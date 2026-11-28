@@ -75,6 +75,7 @@ def _handle_ask_owner(args: dict, **kw) -> str:
                 args.get("words"),
                 board=_board_of_connection(kb, conn) or kb.get_current_board(),
                 expected_run_id=_worker_run_id(tid),
+                path=args.get("path"),
             )
             landed = kb.get_task(conn, tid)
             return _ok(
