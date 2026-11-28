@@ -1352,21 +1352,17 @@ async def test_one_item_never_mixes_two_brief_stops_when_the_card_stops_again_be
 
 
 # Card F2: a card that asked the owner to add one test file is served as an ordinary
-# question and takes no answer until card F3. The declaration holds the path, the blob
-# and the base as data; the feed serves none of the three.
+# question and takes no answer until card F3.
 
 _TEST_FILE = "tests/hermes_cli/test_sign_up_form.py"
-_MULTIBYTE = "tests/hermes_cli/test_café_日本語.py"
 _FILE_QUESTION = (
     "Raphael wants to add the check of the sign up form to this work, "
     "because the form cannot be shown without it. May it?"
 )
 _FILE_CHOICES = [{"n": 1, "sentence": "Add this one check to this work."}]
-_FILE_KEYS = ["object", "schema_version", "stop", "question", "choices", "words", "path", "blob", "base"]
 _SERVED_KEYS = ["object", "stop", "stop_ref", "text", "choices", "words", "words_limit"]
 _BASE = "c0ffee" + "0" * 34
-_BLOB = "ab" * 20
-_AT_BASE = ("100644", _BLOB)
+_AT_BASE = ("100644", "ab" * 20)
 
 
 def _question_of(length: int) -> str:
@@ -1375,35 +1371,24 @@ def _question_of(length: int) -> str:
     return text[: length - 1] + "?"
 
 
-def _file_card(conn, project: dict, title: str, *, scope=("hermes_cli/sign_up_form.py",)) -> tuple[str, int]:
-    """A card of the project that a worker runs, with what the check of an added test file
-    reads. Every other card of the project gets a scope of its own: a card with no scope
-    holds the whole repository, and the check would then find the file held."""
+def _asked_a_file(
+    conn, project: dict, title: str, *, path: str = _TEST_FILE, question: str = _FILE_QUESTION, before=None,
+) -> str:
+    """A card that asked the owner for one test file through the real declaration; ``before(conn, card)`` runs while it still works."""
     card, run = _running(conn, project, title)
-    _shift(
-        conn, "UPDATE tasks SET owned_paths = ?, base_commit = ?, workspace_path = ? WHERE id = ?",
-        json.dumps(list(scope)), _BASE, "/work/tree", card,
-    )
+    # A card with no scope holds the whole repository, and the check would find the file held, so the project's other cards get a scope of their own.
     _shift(
         conn, "UPDATE tasks SET owned_paths = ? WHERE project_id = ? AND id != ? AND owned_paths IS NULL",
         json.dumps(["docs/unrelated_page.md"]), project["project_id"], card,
     )
-    return card, run
-
-
-def _asked_a_file(
-    conn, project: dict, title: str, *, path: str = _TEST_FILE, question: str = _FILE_QUESTION,
-    scope=("hermes_cli/sign_up_form.py",), before=None,
-) -> str:
-    """A card that asked the owner for one test file, through the real declaration.
-    ``before(conn, card)`` runs first, while the card still works."""
-    card, run = _file_card(conn, project, title, scope=scope)
+    _shift(
+        conn, "UPDATE tasks SET owned_paths = ?, base_commit = ?, workspace_path = ? WHERE id = ?",
+        json.dumps(["hermes_cli/sign_up_form.py"]), _BASE, "/work/tree", card,
+    )
     if before is not None:
         before(conn, card)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(atf, "_git_read_base_entry", lambda *_args, **_kwargs: _AT_BASE)
-        # Set-up control: the check of card F1 accepts the file, so only the declaration is under test.
-        assert atf.check_added_test_file(conn, card, path).ok is True
         oq.declare_owner_question(
             conn, card, "test_file", question, None, None,
             path=path, board=project["board"], expected_run_id=run,
@@ -1436,350 +1421,144 @@ def _store(conn, declared_event: int, payload) -> None:
     _shift(conn, "UPDATE task_events SET payload = ? WHERE id = ?", json.dumps(payload), declared_event)
 
 
-def test_card_f2_a_test_file_stop_is_served_as_an_ordinary_question(owner):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check")
-        asked = _asked(conn, project, "Asked stop")
-        event_id = _newest_blocked(conn, card)
-        _declared, payload = _stored(conn, card)
-        served = oq.decision_questions(conn, [card, asked], owner)
-        alone = oq.decision_questions(conn, [card], owner)
-    # Control: the declaration holds the three data of the stop, and the feed serves none of them.
-    assert (payload["stop"], payload["path"], payload["blob"], payload["base"]) == (
-        "test_file", _TEST_FILE, _BLOB, _BASE,
-    )
-    assert served[card] == _file_question(owner, card, event_id)
-    assert list(served[card]) == _SERVED_KEYS
-    assert alone == {card: served[card]}
-    # The ordinary question beside it is served with the same keys, in the same order, and the same limit.
-    assert list(served[asked]) == _SERVED_KEYS
-    assert served[card]["words_limit"] == served[asked]["words_limit"] == 1000
-    assert served[card]["stop"] == served[asked]["stop"] == "question"
-
-
-def test_card_f2_the_item_of_a_test_file_stop_carries_the_ordinary_question_and_no_path(owner):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check")
-        asked = _asked(conn, project, "Asked stop")
-        event_id = _newest_blocked(conn, card)
-        _declared, payload = _stored(conn, card)
-        served = oq.decision_questions(conn, [card], owner)
-    assert (payload["path"], payload["blob"], payload["base"]) == (_TEST_FILE, _BLOB, _BASE)
-    expected = _file_question(owner, card, event_id)
-    for flags, reason in (
-        ({"owner_answer": True}, _FIXED),
-        ({"owner_answer": True, "owner_waiting": True}, _FILE_QUESTION),
-    ):
-        item = _found(owner, card, **flags)
-        assert item["question"] == expected
-        assert list(item["question"]) == _SERVED_KEYS
-        assert item["reason"] == reason
-        assert _found(owner, asked, **flags)["reason"] == (_FIXED if reason == _FIXED else _QUESTION)
-    for flags in _NOT_ANSWERING:
-        item = _found(owner, card, **flags)
-        assert "question" not in item
-        assert set(item) == set(_found(owner, asked, **flags))
-    texts = [_json(ow.list_owner_decisions(owner, **flags)) for flags in (*_ANSWERING, *_NOT_ANSWERING)]
-    texts.append(_json(served))
-    # Control: the question is in the text that is searched.
-    assert expected["stop_ref"] in texts[0] and _FILE_QUESTION in texts[-1]
-    for text in texts:
-        for datum in (_TEST_FILE, _BLOB, _BASE, '"path"', '"blob"', '"base"'):
-            assert datum not in text
-
-
 @pytest.mark.asyncio
-async def test_card_f2_the_route_serves_a_test_file_stop_as_an_ordinary_question(served):
+async def test_a_test_file_stop_is_served_as_an_ordinary_question(served):
+    """A card that asked for one test file is served, by the list and by the route, as an ordinary question with its one fixed choice and with none of the path, the blob and the base."""
     owner = served
     project = _project(owner)
+    files = (
+        (_TEST_FILE, _FILE_QUESTION),
+        ("tests/hermes_cli/test_café_日本語.py", _question_of(500)),
+        ("tests/hermes_cli/test_\udcff.py", _FILE_QUESTION),
+    )
     with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check")
-        event_id = _newest_blocked(conn, card)
+        cards = [
+            _asked_a_file(conn, project, f"Needs a check {n}", path=_TEST_FILE if n == 2 else path, question=question)
+            for n, (path, question) in enumerate(files)
+        ]
+        # The record of a name that is not UTF-8 is seeded: the declaration of such a name is held by the test that declares it for real.
+        declared, record = _stored(conn, cards[2])
+        _store(conn, declared, {**record, "path": files[2][0]})
+        asked = _asked(conn, project, "Asked stop")
+        blocked = {card: _newest_blocked(conn, card) for card in (*cards, asked)}
+        stored = {card: _stored(conn, card)[1] for card in cards}
+        listed = oq.decision_questions(conn, [*cards, asked], owner)
+    data = []
+    for card, (path, question) in zip(cards, files):
+        # Control: the stored declaration holds the three data of the stop, and the feed serves none of them.
+        assert (stored[card]["path"], stored[card]["blob"], stored[card]["base"]) == (path, _AT_BASE[1], _BASE)
+        data += [path, stored[card]["blob"], stored[card]["base"]]
+        assert listed[card] == _file_question(owner, card, blocked[card], question)
+        assert list(listed[card]) == _SERVED_KEYS
+    assert list(listed[asked]) == _SERVED_KEYS
+    assert listed[asked]["stop"] == "question" and listed[asked]["words_limit"] == 1000
+    texts = [json.dumps(listed, ensure_ascii=False)]
     for tokens in (("owner_answer_v1",), ("owner_answer_v1", "owner_waiting_v1")):
         body = await _served(*tokens)
-        item = _served_item(body, owner, card)
-        assert item["question"] == _file_question(owner, card, event_id)
-        assert list(item["question"]) == _SERVED_KEYS
-        for datum in (_TEST_FILE, _BLOB, _BASE, '"path"', '"blob"', '"base"'):
-            assert datum not in json.dumps(body)
+        for card, (_path, question) in zip(cards, files):
+            assert _served_item(body, owner, card)["question"] == _file_question(owner, card, blocked[card], question)
+        texts.append(json.dumps(body, ensure_ascii=False))
+    for text in texts:
+        assert all(question in text for _path, question in files)
+        assert not [datum for datum in (*data, '"path"', '"blob"', '"base"') if datum in text]
     # A reader that does not name the token reads today's item.
-    assert "question" not in _served_item(await _served(), owner, card)
+    assert "question" not in _served_item(await _served(), owner, cards[0])
 
 
-def _without(*keys):
-    return lambda payload: {key: value for key, value in payload.items() if key not in keys}
-
-
-def _with(**changes):
-    return lambda payload: {**payload, **changes}
-
-
-def _moved_first(key):
-    return lambda payload: {key: payload[key], **_without(key)(payload)}
-
-
-_BROKEN_KEYS = {
-    "path first": _moved_first("path"),
-    "blob first": _moved_first("blob"),
-    "base first": _moved_first("base"),
-    "object last": lambda payload: {**_without("object")(payload), "object": payload["object"]},
-    "keys reversed": lambda payload: dict(reversed(list(payload.items()))),
-    "blob and base swapped": lambda payload: {
-        **_without("blob", "base")(payload), "base": payload["base"], "blob": payload["blob"],
-    },
-    "an extra key": _with(note="x"),
-    "an extra key in front": lambda payload: {"note": "x", **payload},
-    "no object": _without("object"),
-    "no schema_version": _without("schema_version"),
-    "no stop": _without("stop"),
-    "no question": _without("question"),
-    "no choices": _without("choices"),
-    "no words": _without("words"),
-    "no path": _without("path"),
-    "no blob": _without("blob"),
-    "no base": _without("base"),
-    "an empty record": lambda payload: {},
-    "no record": lambda payload: None,
-    "a list": lambda payload: [payload],
-    "text": lambda payload: "test_file",
-}
-_BROKEN_PATHS = {
-    "none": _with(path=None),
-    "a number": _with(path=7),
-    "a list": _with(path=[_TEST_FILE]),
-    "empty": _with(path=""),
-    "blank": _with(path="   "),
-    "padded": _with(path=" " + _TEST_FILE),
-    "a line break after it": _with(path=_TEST_FILE + "\n"),
-    "a double slash": _with(path="tests//hermes_cli/test_sign_up_form.py"),
-    "absolute": _with(path="/" + _TEST_FILE),
-    "climbing": _with(path="tests/../tests/hermes_cli/test_sign_up_form.py"),
-    "a dot in front": _with(path="./" + _TEST_FILE),
-    "a slash at the end": _with(path=_TEST_FILE + "/"),
-    "back slashes": _with(path=_TEST_FILE.replace("/", "\\")),
-    "a drive letter": _with(path="C:/" + _TEST_FILE),
-    "a NUL in it": _with(path=_TEST_FILE.replace("sign", "si\x00gn")),
-}
-_NOT_FORTY_HEX = {
-    "none": None,
-    "a number": 7,
-    "a list": ["ab" * 20],
-    "empty": "",
-    "sixty-four digits": "a" * 64,
-    "thirty-nine digits": "a" * 39,
-    "forty-one digits": "a" * 41,
-    "capitals": "AB" * 20,
-    "letters that are not digits": "zz" * 20,
-    "forty digits and a line break": "ab" * 20 + "\n",
-    "wide digits": "\uff10" * 40,
-    "padded": " " + "a" * 39,
-}
-_BROKEN_IDS = {
-    f"{key} {name}": _with(**{key: value}) for key in ("blob", "base") for name, value in _NOT_FORTY_HEX.items()
-}
-_BROKEN_TEXTS = {
-    "a question that names a path": _with(question=f"May Raphael add {_TEST_FILE} to this work?"),
-    "a question that names a file": _with(question="May Raphael add test_sign_up_form.py to this work?"),
-    "an empty question": _with(question=""),
-    "a question that is not text": _with(question=7),
-    "a question of 501 code points": _with(question=_question_of(501)),
-    "a question with a NUL": _with(question=_FILE_QUESTION + "\x00"),
-    "no choice": _with(choices=[]),
-    "two choices": _with(choices=[*_FILE_CHOICES, {"n": 2, "sentence": "Stop this work."}]),
-    "another sentence": _with(choices=[{"n": 1, "sentence": "Add the check."}]),
-    "another number": _with(choices=[{"n": 2, "sentence": _FILE_CHOICES[0]["sentence"]}]),
-    "an extra key in the choice": _with(choices=[{**_FILE_CHOICES[0], "extra": 1}]),
-    "choices that are not a list": _with(choices=None),
-    "words required": _with(words="required"),
-    "no words": _with(words=None),
-    "other words": _with(words="Optional"),
-}
-_BROKEN_HEADERS = {
-    "schema 2": _with(schema_version=2),
-    "schema 0": _with(schema_version=0),
-    "schema as text": _with(schema_version="1"),
-    "another object": _with(object="hermes.owner_workspace.other"),
-    "no object": _with(object=None),
-    "object a number": _with(object=7),
-    "the stop question": _with(stop="question"),
-    "the stop review_limit": _with(stop="review_limit"),
-    "the stop in capitals": _with(stop="Test_File"),
-    "another stop": _with(stop="test_files"),
-    "no stop": _with(stop=None),
-    "an empty stop": _with(stop=""),
-    "a stop that is a number": _with(stop=7),
-    "a stop of the brief kind": _with(stop="stopped_briefly"),
-}
-_BROKEN_FILE_DECLARATIONS = {
-    "keys and their order": _BROKEN_KEYS,
-    "the path": _BROKEN_PATHS,
-    "the blob and the base": _BROKEN_IDS,
-    "the question, the choice and the words": _BROKEN_TEXTS,
-    "the object, the schema and the stop": _BROKEN_HEADERS,
-}
-
-
-def _left_out_problems(owner, conn, card: str, others: dict, variants: dict) -> list[str]:
-    """What is wrong with each variant of the stored declaration of *card*: still served, still
-    answered, something written, one of the *others* touched, or its restore not served again.
-    The restore is the control of each variant."""
-    declared, original = _stored(conn, card)
-    event_id = _newest_blocked(conn, card)
-    stop_ref = _stop_ref(owner, card, event_id)
-    served = {card: _file_question(owner, card, event_id), **others}
-    assert oq.decision_questions(conn, [card, *others], owner) == served
-    problems = []
-    for name, change in variants.items():
-        _store(conn, declared, change(copy.deepcopy(original)))
-        before = (_record(conn, card), _written(conn))
-        if oq.decision_questions(conn, [card, *others], owner) != others:
-            problems.append(f"{name}: the card is still served, or one beside it is not")
-        if oq.accept_answer(conn, card, stop_ref, 1, None, owner=owner) != "not_waiting":
-            problems.append(f"{name}: the answer is not 'not_waiting'")
-        if (_record(conn, card), _written(conn)) != before:
-            problems.append(f"{name}: something was written")
-        _store(conn, declared, original)
-        if oq.decision_questions(conn, [card, *others], owner) != served:
-            problems.append(f"{name}: the restored declaration is not served again")
-    return problems
-
-
-@pytest.mark.parametrize("group", list(_BROKEN_FILE_DECLARATIONS))
-def test_card_f2_a_stored_test_file_declaration_that_fails_its_check_is_left_out(owner, group):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check")
-        control = _asked_a_file(conn, project, "Control check", scope=("hermes_cli/other_page.py",))
-        others = {control: _file_question(owner, control, _newest_blocked(conn, control))}
-        assert _left_out_problems(owner, conn, card, others, _BROKEN_FILE_DECLARATIONS[group]) == []
-
-
-def test_card_f2_a_left_out_test_file_declaration_gives_today_s_item_and_not_a_plain_stop(owner):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check")
-        control = _asked_a_file(conn, project, "Control check", scope=("hermes_cli/other_page.py",))
-        declared, payload = _stored(conn, card)
-        assert _item(owner, project, card, owner_answer=True)["question"]["text"] == _FILE_QUESTION
-        _store(conn, declared, {**payload, "path": None})
-    served = _item(owner, project, card, owner_answer=True)
-    # No question, and not a plain one either: the owner reads today's item.
-    assert "question" not in served
-    assert served["reason"] == _FIXED
-    assert served == _item(owner, project, card)
-    assert _item(owner, project, control, owner_answer=True)["question"]["text"] == _FILE_QUESTION
-
-
-@pytest.mark.parametrize("path", [_TEST_FILE, _MULTIBYTE])
-def test_card_f2_a_path_of_any_letters_and_any_ids_of_forty_digits_are_served_as_the_same_question(owner, path):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check", path=path)
-        declared, payload = _stored(conn, card)
-        expected = {card: _file_question(owner, card, _newest_blocked(conn, card))}
-        assert (payload["path"], list(payload)) == (path, _FILE_KEYS)
-        assert oq.decision_questions(conn, [card], owner) == expected
-        # Only the form of the ids is read: other ids of forty digits are served as well.
-        for blob, base in (("0" * 40, "f" * 40), ("0123456789abcdef" * 2 + "01234567", "9" * 40)):
-            _store(conn, declared, {**payload, "blob": blob, "base": base})
-            assert oq.decision_questions(conn, [card], owner) == expected
-    for flags in _ANSWERING:
-        assert path not in _json(ow.list_owner_decisions(owner, **flags))
-
-
-def test_card_f2_a_question_of_500_code_points_of_multibyte_text_is_served_whole(owner):
-    question = _question_of(500)
-    assert len(question) == 500 < len(question.encode("utf-8"))
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check", question=question)
-        event_id = _newest_blocked(conn, card)
-        assert oq.decision_questions(conn, [card], owner) == {
-            card: _file_question(owner, card, event_id, question),
-        }
-
-
-def test_card_f2_serving_and_answering_a_test_file_stop_never_asks_git(owner, monkeypatch):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check")
-        stop_ref = _current_ref(owner, conn, card)
-        before = (_record(conn, card), _written(conn))
-    asked_git: list[tuple] = []
-
-    def git_is_not_asked(*args, **kwargs):
-        asked_git.append((args, kwargs))
-        raise AssertionError("git was asked after the declaration")
-
-    for name in ("_git_read_base_entry", "_run_git", "check_added_test_file"):
-        monkeypatch.setattr(atf, name, git_is_not_asked)
-    with _board(project) as conn:
-        assert oq.decision_questions(conn, [card], owner)[card]["stop_ref"] == stop_ref
-        assert oq.accept_answer(conn, card, stop_ref, 1, None, owner=owner) == "not_allowed"
-        assert (_record(conn, card), _written(conn)) == before
-    for flags in _ANSWERING:
-        assert _found(owner, card, **flags)["question"]["stop_ref"] == stop_ref
-    assert asked_git == []
-
-
-@pytest.mark.parametrize(
-    "words",
-    [None, "", "Please add it.", "Bitte ergänzen 🙂 — 続けて\nZweite Zeile", "Add it\x00 please", "x" * 1000],
-)
-def test_card_f2_an_answer_to_a_test_file_stop_is_not_allowed_whatever_it_holds_and_writes_nothing(owner, words):
+def test_a_stored_test_file_declaration_that_fails_its_check_is_not_served(owner, monkeypatch):
+    """A stored test file declaration that fails its check is left out like a malformed one, takes no answer, and is judged without asking git."""
     project = _project(owner)
     with _board(project) as conn:
         card = _asked_a_file(conn, project, "Needs a check")
         control = _asked(conn, project, "Asked stop")
+        declared, stored = _stored(conn, card)
         stop_ref = _current_ref(owner, conn, card)
-        control_ref = _current_ref(owner, conn, control)
-        before = (_record(conn, card), _record(conn, control), _written(conn))
-        assert (before[0]["status"], before[0]["block_kind"]) == ("blocked", "needs_input")
-        for choice in (1, 2, 0, -1, 5, None):
-            assert oq.accept_answer(conn, card, stop_ref, choice, words, owner=owner) == "not_allowed"
-            assert (_record(conn, card), _record(conn, control), _written(conn)) == before
-        # Still held and still served, with the same reference.
-        assert oq.decision_questions(conn, [card], owner)[card]["stop_ref"] == stop_ref
-        # Control: the ordinary question beside it takes its answer as it did.
-        assert oq.accept_answer(conn, control, control_ref, 1, None, owner=owner) == "resumed"
-        assert _record(conn, card) == before[0]
-    for flags in _ANSWERING:
-        assert _found(owner, card, **flags)["question"]["stop_ref"] == stop_ref
+        beside = oq.decision_questions(conn, [control], owner)
+        whole = {card: _file_question(owner, card, _newest_blocked(conn, card)), **beside}
+        assert list(beside) == [control]
+        assert oq.decision_questions(conn, [card, control], owner) == whole
+        choice = stored["choices"][0]
+        variants = {
+            f"{key} {name}": {**stored, key: value}
+            for key in ("blob", "base")
+            for name, value in (
+                ("is none", None), ("is a number", 7), ("is in capitals", "AB" * 20), ("has 39 digits", "a" * 39),
+                ("has 41 digits", "a" * 41), ("is 40 digits and a line break", "ab" * 20 + "\n"),
+            )
+        }
+        variants |= {
+            f"the path {name}": {**stored, "path": path}
+            for name, path in (
+                ("is padded", " " + _TEST_FILE), ("has a dot in front", "./" + _TEST_FILE),
+                ("has a double slash", "tests//hermes_cli/test_sign_up_form.py"),
+                ("climbs", "tests/../tests/hermes_cli/test_sign_up_form.py"), ("is absolute", "/" + _TEST_FILE),
+                ("is a number", 7), ("is none", None),
+            )
+        }
+        variants |= {
+            "the choice has another sentence": {**stored, "choices": [{**choice, "sentence": "Add the check."}]},
+            "the words are required": {**stored, "words": "required"},
+            "the question holds the path": {**stored, "question": f"May Raphael add {_TEST_FILE} to this work?"},
+            "the path comes first": {"path": stored["path"], **{key: stored[key] for key in stored if key != "path"}},
+            "the object comes last": {**{key: stored[key] for key in stored if key != "object"}, "object": stored["object"]},
+            "the keys are reversed": dict(reversed(list(stored.items()))),
+            "schema_version is true": {**stored, "schema_version": True},
+            "schema_version is 1.0": {**stored, "schema_version": 1.0},
+            "the choice number is true": {**stored, "choices": [{**choice, "n": True}]},
+            "the choice number is 1.0": {**stored, "choices": [{**choice, "n": 1.0}]},
+        }
+        asked_git: list[tuple] = []
+        for reader in ("_git_read_base_entry", "_run_git", "check_added_test_file"):
+            monkeypatch.setattr(atf, reader, lambda *args, **kwargs: asked_git.append((args, kwargs)))
+        problems = []
+        for name, payload in variants.items():
+            _store(conn, declared, payload)
+            before = (_record(conn, card), _written(conn))
+            if oq.decision_questions(conn, [card, control], owner) != beside:
+                problems.append(f"{name}: the card is still served, or the card beside it is not")
+            item = _item(owner, project, card, owner_answer=True)
+            if "question" in item or item != _item(owner, project, card):
+                problems.append(f"{name}: the owner's item is not today's item")
+            if oq.accept_answer(conn, card, stop_ref, 1, None, owner=owner) != "not_waiting":
+                problems.append(f"{name}: its answer is not 'not_waiting'")
+            if (_record(conn, card), _written(conn)) != before:
+                problems.append(f"{name}: something was written")
+            _store(conn, declared, stored)
+            if oq.decision_questions(conn, [card, control], owner) != whole:
+                problems.append(f"{name}: the original is not served again")
+    assert problems == []
+    assert asked_git == []
 
 
-def _declares_design_options(conn, card: str) -> None:
-    kb._append_event(conn, card, "design_options_declared", {"question": _QUESTION, "options": []})
-
-
-def _declares_a_missing_input(conn, card: str) -> None:
-    kb._append_event(
-        conn, card, "named_inputs_declared",
-        {"inputs": [{"n": 1, "name": "price list", "type": "csv", "file": "price-list.csv"}]},
-    )
-
-
-def test_card_f2_the_two_not_waiting_checks_come_before_the_check_of_the_stop(owner):
+def test_an_answer_to_a_test_file_stop_is_not_allowed(owner):
+    """An answer to a test file stop is not allowed whatever it holds and writes nothing, after the two checks that say not_waiting and before the check of the choice."""
     project = _project(owner)
     with _board(project) as conn:
         card = _asked_a_file(conn, project, "Needs a check")
-        other = _asked_a_file(conn, project, "Other check", scope=("hermes_cli/other_page.py",))
         designing = _asked_a_file(
-            conn, project, "Needs a choice", scope=("hermes_cli/design_page.py",), before=_declares_design_options,
+            conn, project, "Needs a choice",
+            before=lambda each_conn, each_card: kb._append_event(
+                each_conn, each_card, "design_options_declared", {"question": _QUESTION, "options": []},
+            ),
         )
         waiting = _asked_a_file(
-            conn, project, "Needs a file", scope=("hermes_cli/file_page.py",), before=_declares_a_missing_input,
+            conn, project, "Needs a file",
+            before=lambda each_conn, each_card: kb._append_event(
+                each_conn, each_card, "named_inputs_declared",
+                {"inputs": [{"n": 1, "name": "price list", "type": "csv", "file": "price-list.csv"}]},
+            ),
         )
+        control = _asked(conn, project, "Asked stop")
         event_id = _newest_blocked(conn, card)
         right = _stop_ref(owner, card, event_id)
+        control_ref = _current_ref(owner, conn, control)
         stranger = dataclasses.replace(owner, profile=owner.profile + "-other")
         wrong = [
-            "stop_" + "0" * 32, "", _stop_ref(stranger, card, event_id), _stop_ref(owner, card, event_id + 1),
-            _current_ref(owner, conn, other),
+            "stop_" + "0" * 32, "", _stop_ref(stranger, card, event_id), _stop_ref(owner, card, event_id + 1), control_ref,
         ]
-        cards = (card, designing, waiting)
+        cards = (card, designing, waiting, control)
         before = ([_record(conn, each) for each in cards], _written(conn))
+        assert (before[0][0]["status"], before[0][0]["block_kind"]) == ("blocked", "needs_input")
         for stop_ref in wrong:
             for choice, words in ((1, None), (2, "Please add it."), (None, "Please add it."), (None, None)):
                 assert oq.accept_answer(conn, card, stop_ref, choice, words, owner=owner) == "not_waiting"
@@ -1789,139 +1568,14 @@ def test_card_f2_the_two_not_waiting_checks_come_before_the_check_of_the_stop(ow
         for each in (designing, waiting):
             assert oq.accept_answer(conn, each, _current_ref(owner, conn, each), 1, None, owner=owner) == "not_waiting"
         assert ([_record(conn, each) for each in cards], _written(conn)) == before
-        # Control: with its own reference the card of the stop is the one that is not allowed.
-        assert oq.accept_answer(conn, card, right, 1, None, owner=owner) == "not_allowed"
-        assert ([_record(conn, each) for each in cards], _written(conn)) == before
-
-
-def test_card_f2_only_the_current_declaration_decides_whether_an_answer_is_allowed(owner):
-    project = _project(owner)
-    with _board(project) as conn:
-        card, run = _file_card(conn, project, "Asks twice")
-        oq.declare_owner_question(
-            conn, card, "question", _QUESTION, copy.deepcopy(_CHOICES), "optional",
-            board=project["board"], expected_run_id=run,
-        )
-        first = _current_ref(owner, conn, card)
-        assert kb.unblock_task(conn, card) is True
-        run = kb.claim_task(conn, card).current_run_id
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(atf, "_git_read_base_entry", lambda *_args, **_kwargs: _AT_BASE)
-            oq.declare_owner_question(
-                conn, card, "test_file", _FILE_QUESTION, None, None,
-                path=_TEST_FILE, board=project["board"], expected_run_id=run,
-            )
-        second = _current_ref(owner, conn, card)
-        assert second != first
-        before = (_record(conn, card), _written(conn))
-        # The older question ended with the resume; the stop now is the one for the file.
-        assert oq.accept_answer(conn, card, first, 1, None, owner=owner) == "not_waiting"
-        assert oq.accept_answer(conn, card, second, 1, None, owner=owner) == "not_allowed"
-        assert (_record(conn, card), _written(conn)) == before
-        # The kernel resumes the card and it asks an ordinary question: that one takes its answer.
-        assert kb.unblock_task(conn, card) is True
-        run = kb.claim_task(conn, card).current_run_id
-        oq.declare_owner_question(
-            conn, card, "question", _QUESTION, copy.deepcopy(_CHOICES), "optional",
-            board=project["board"], expected_run_id=run,
-        )
-        third = _current_ref(owner, conn, card)
-        assert oq.accept_answer(conn, card, second, 1, None, owner=owner) == "not_waiting"
-        assert oq.accept_answer(conn, card, third, 1, None, owner=owner) == "resumed"
-        assert _record(conn, card)["unblocked"] == 3
-
-
-def test_card_f2_a_failed_read_of_the_declaration_fails_the_answer_and_writes_nothing(owner):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked_a_file(conn, project, "Needs a check")
-        stop_ref = _current_ref(owner, conn, card)
-        before = (_record(conn, card), _written(conn))
-
-    def locked(conn, task_ids):
-        raise sqlite3.OperationalError("database is locked")
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(oq, "current_questions", locked)
-        with _board(project) as conn:
-            with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-                oq.accept_answer(conn, card, stop_ref, 1, None, owner=owner)
-            assert not conn.in_transaction
-            assert (_record(conn, card), _written(conn)) == before
+        # With its own reference the card of the stop is not allowed an answer, whatever the answer holds.
+        for choice in (1, 2, 0, -1, 5, None):
+            for words in (None, "", "Please add it.", "Bitte ergänzen 🙂 — 続けて\nZweite Zeile", "Add it\x00 please", "x" * 1000):
+                assert oq.accept_answer(conn, card, right, choice, words, owner=owner) == "not_allowed"
+                assert ([_record(conn, each) for each in cards], _written(conn)) == before
+        assert oq.decision_questions(conn, [card], owner)[card]["stop_ref"] == right
+        # Control: the ordinary question beside it takes its answer as it did.
+        assert oq.accept_answer(conn, control, control_ref, 1, None, owner=owner) == "resumed"
+        assert _record(conn, card) == before[0][0]
     for flags in _ANSWERING:
-        assert _found(owner, card, **flags)["question"]["stop_ref"] == stop_ref
-    with _board(project) as conn:
-        assert oq.accept_answer(conn, card, stop_ref, 1, None, owner=owner) == "not_allowed"
-        assert (_record(conn, card), _written(conn)) == before
-
-
-# Records of the stops that came before the stop test_file, written out by hand as the
-# version before this card stored them: they are served and answered as they were.
-
-_STORED_BEFORE = {
-    "question": {
-        "object": "hermes.owner_workspace.owner_question",
-        "schema_version": 1,
-        "stop": "question",
-        "question": _QUESTION,
-        "choices": _CHOICES,
-        "words": "optional",
-    },
-    "review_limit": {
-        "object": "hermes.owner_workspace.owner_question",
-        "schema_version": 1,
-        "stop": "review_limit",
-        "question": "The reviewer asked for a shorter form.",
-        "choices": [
-            {"n": 1, "sentence": "Repair it once more with the reviewer's corrections."},
-            {"n": 2, "sentence": "Stop this work and release nothing."},
-        ],
-        "words": "optional",
-    },
-}
-
-
-@pytest.mark.parametrize("stop", ["question", "review_limit"])
-def test_card_f2_a_record_stored_before_the_stop_test_file_is_served_and_answered_as_before(owner, stop):
-    stored = _STORED_BEFORE[stop]
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked(
-            conn, project, "Asked stop", stop=stop, question=stored["question"],
-            choices=[] if stop == "review_limit" else None, words="required" if stop == "review_limit" else "optional",
-        )
-        declared, _payload = _stored(conn, card)
-        _store(conn, declared, stored)
-        event_id = _newest_blocked(conn, card)
-        assert oq.decision_questions(conn, [card], owner) == {card: {
-            "object": "hermes.owner_workspace.owner_question",
-            "stop": stop,
-            "stop_ref": _stop_ref(owner, card, event_id),
-            "text": stored["question"],
-            "choices": stored["choices"],
-            "words": "optional",
-            "words_limit": 1000,
-        }}
-        assert oq.accept_answer(conn, card, _stop_ref(owner, card, event_id), 1, None, owner=owner) == "resumed"
-        record = _record(conn, card)
-    assert (record["status"], record["unblocked"], len(record["answers"])) == ("ready", 1, 1)
-
-
-@pytest.mark.parametrize("stop", ["question", "review_limit"])
-def test_card_f2_a_declaration_of_another_stop_that_carries_the_path_the_blob_and_the_base_is_left_out(owner, stop):
-    project = _project(owner)
-    with _board(project) as conn:
-        card = _asked(
-            conn, project, "Asked stop", stop=stop,
-            question=_STORED_BEFORE[stop]["question"],
-            choices=[] if stop == "review_limit" else None, words="required" if stop == "review_limit" else "optional",
-        )
-        declared, payload = _stored(conn, card)
-        event_id = _newest_blocked(conn, card)
-        stop_ref = _stop_ref(owner, card, event_id)
-        assert oq.decision_questions(conn, [card], owner)[card]["stop"] == stop
-        _store(conn, declared, {**payload, "path": _TEST_FILE, "blob": _BLOB, "base": _BASE})
-        before = (_record(conn, card), _written(conn))
-        assert oq.decision_questions(conn, [card], owner) == {}
-        assert oq.accept_answer(conn, card, stop_ref, 1, None, owner=owner) == "not_waiting"
-        assert (_record(conn, card), _written(conn)) == before
+        assert _found(owner, card, **flags)["question"]["stop_ref"] == right

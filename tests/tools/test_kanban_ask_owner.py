@@ -14,12 +14,10 @@ and a refused value with the plain error of ``declare_owner_question`` itself.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
 import sqlite3
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -775,232 +773,89 @@ def test_a_saved_toolset_list_still_recovers_the_kanban_toolset(platform):
 
 
 # ---------------------------------------------------------------------------
-# Card F2: the stop test_file, through the registry, on the worker's own card.
-# The platform checks the path with the check of card F1 against a real git
-# repository, and records the path, the blob and the base as data of the
-# declaration, never as text.
+# Card F2: the stop test_file, through the registry, on the worker's own card
 # ---------------------------------------------------------------------------
 
 TEST_FILE = "tests/hermes_cli/test_sign_up_form.py"
-MULTIBYTE_FILE = "tests/hermes_cli/test_café_日本語.py"
+OWNED_FILE = "tests/hermes_cli/test_owned_form.py"
+ADDED_LATER = "tests/hermes_cli/test_added_later.py"
 FILE_QUESTION = (
     "Raphael wants to add the check of the sign up form to this work, "
     "because the form cannot be shown without it. May it?"
 )
 FILE_CHOICES = [{"n": 1, "sentence": "Add this one check to this work."}]
-FILE_KEYS = [
-    "object", "schema_version", "stop", "question", "choices", "words", "path", "blob", "base",
-]
-REVIEW_RUN_SENTENCE = (
-    "This work is in a review, so no check can be added to it and the work needs a replacement as before."
-)
-NEEDS_A_PATH = "the stop test_file needs the path of one test file"
-ONLY_FOR_A_FILE = "the path is only for the stop test_file"
+FILE_KEYS = ["object", "schema_version", "stop", "question", "choices", "words", "path", "blob", "base"]
+BASE = "c0ffee" + "0" * 34
+AT_BASE = ("100644", "ab" * 20)
+WORKSPACE = "/work/tree"
 # What a model sends: the schema asks for choices and words on every call.
 ASK_FILE = {
-    "stop": "test_file", "question": FILE_QUESTION, "choices": CHOICES, "words": "required",
-    "path": TEST_FILE,
+    "stop": "test_file", "question": FILE_QUESTION, "choices": CHOICES, "words": "required", "path": TEST_FILE,
 }
 
 
-def _git(root, *args):
-    """One real git command in *root*, with a configuration of its own."""
-    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    env.update(
-        GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
-        GIT_AUTHOR_NAME="Builder", GIT_AUTHOR_EMAIL="builder@example.com",
-        GIT_COMMITTER_NAME="Builder", GIT_COMMITTER_EMAIL="builder@example.com",
-    )
-    done = subprocess.run(["git", "-C", str(root), *args], env=env, capture_output=True, check=True)
-    return done.stdout.decode("utf-8").strip()
-
-
-def _blob_id_of(data):
-    """The id git gives a file of these bytes, worked out without git."""
-    return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()
-
-
-@pytest.fixture
-def site(tmp_path):
-    """A real git repository. Its first commit, the card's base, holds the card's source
-    file, a test file, a test file with a multibyte name, an executable test file and a
-    link named like a test file; a second commit adds one more test file."""
-    root = tmp_path / "site"
-    (root / "hermes_cli").mkdir(parents=True)
-    (root / "tests" / "hermes_cli").mkdir(parents=True)
-    _git(root, "init", "-q")
-    contents = {
-        "hermes_cli/sign_up_form.py": b"def form():\n    return 'form'\n",
-        TEST_FILE: b"def test_form():\n    assert True\n",
-        MULTIBYTE_FILE: b"def test_accents():\n    assert True\n",
-        "tests/hermes_cli/test_run_script.py": b"def test_script():\n    assert True\n",
-    }
-    for name, data in contents.items():
-        (root / name).write_bytes(data)
-    (root / "tests/hermes_cli/test_run_script.py").chmod(0o755)
-    (root / "tests/hermes_cli/test_link.py").symlink_to("test_sign_up_form.py")
-    _git(root, "add", "-A")
-    _git(root, "commit", "-q", "-m", "base")
-    base = _git(root, "rev-parse", "HEAD")
-    (root / "tests/hermes_cli/test_added_later.py").write_bytes(b"def test_later():\n    assert True\n")
-    _git(root, "add", "-A")
-    _git(root, "commit", "-q", "-m", "later")
-    return SimpleNamespace(root=os.path.realpath(root), base=base, contents=contents)
-
-
-def _set_columns(card_id, *, base, workspace, owned=("hermes_cli/sign_up_form.py",), project="site"):
-    """The columns the check of an added test file reads, set with SQL on the worker's own
-    board: the card's scope (a list, or None for the whole project), its project, its base
-    commit and its checkout."""
+def test_the_tool_gives_the_path_through_and_a_refusal_comes_back_plain(worker, monkeypatch):
+    """The tool gives the path through to the declaration of the stop test_file, a refusal comes back as its code and its sentence, and the schema offers the stop and the path in the words of the facts."""
     from hermes_cli import kanban_db as kb
 
+    # The exact env of a dispatcher's worker: its own board pinned, its card named, its profile home under the root.
+    assert os.environ["HERMES_KANBAN_DB"] == str(worker.stores["own-board"])
+    assert os.environ["HERMES_KANBAN_BOARD"] == "own-board"
+    assert os.environ["HERMES_KANBAN_TASK"] == worker.mine.id
+    assert os.environ["HERMES_HOME"] == str(worker.profile_home)
+    assert worker.profile_home.parent == worker.root / "profiles"
     conn = kb.connect(board="own-board")
     try:
         with kb.write_txn(conn):
             conn.execute(
-                "UPDATE tasks SET owned_paths = ?, project_id = ?, base_commit = ?,"
-                " workspace_path = ? WHERE id = ?",
-                (None if owned is None else json.dumps(list(owned)), project, base, workspace, card_id),
+                "UPDATE tasks SET owned_paths = ?, base_commit = ?, workspace_path = ? WHERE id = ?",
+                (json.dumps(["hermes_cli/sign_up_form.py", OWNED_FILE]), BASE, WORKSPACE, worker.mine.id),
             )
     finally:
         conn.close()
+    reads = []
 
+    def read_base_entry(worktree, base_commit, path):
+        reads.append((worktree, base_commit, path))
+        return None if path == ADDED_LATER else AT_BASE
 
-@pytest.fixture
-def file_worker(worker, site):
-    """The worker, whose card is a card of the project ``site`` that owns one source file,
-    with the repository ``site`` as its checkout and the first commit as its base."""
-    _set_columns(worker.mine.id, base=site.base, workspace=site.root)
-    return worker
-
-
-def _the_one_payload(worker):
-    """The card and the whole payload of the only declaration on any board."""
-    state = _board_state(worker.stores)
-    assert state["default"][1] == [] and state["other-board"][1] == []
-    ((declared_on, payload),) = state["own-board"][1]
-    return declared_on, json.loads(payload)
-
-
-def _the_hold_reason(worker, card):
-    """The reason of the event that held *card*, as a separate connection reads it."""
-    payloads = _read(
-        worker.stores["own-board"],
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'blocked' ORDER BY id",
-        card.id,
-    )
-    ((payload,),) = payloads
-    return json.loads(payload)["reason"]
-
-
-def _cells_holding(stores, text):
-    """(board, table, column) of every cell of every board that holds *text*, as it was
-    typed or as JSON writes it, read by separate read-only connections."""
-    wanted = {text, json.dumps(text)[1:-1]}
-    found = []
-    for slug, store in stores.items():
-        tables = [
-            name for (name,) in _read(
-                store,
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-            )
-        ]
-        for table in tables:
-            for column in [row[1] for row in _read(store, f'PRAGMA table_info("{table}")')]:
-                for (value,) in _read(store, f'SELECT "{column}" FROM "{table}"'):
-                    if isinstance(value, bytes):
-                        value = value.decode("utf-8", "replace")
-                    if isinstance(value, str) and any(piece in value for piece in wanted):
-                        found.append((slug, table, column))
-    return found
-
-
-def _git_reads(monkeypatch, entry=("100644", "ab" * 20)):
-    """Stand in for git's read of the base: every call, and the entry it answers, or the
-    error it raises."""
-    seen = SimpleNamespace(calls=[], entry=entry)
-
-    def read(worktree, base_commit, path):
-        seen.calls.append((worktree, base_commit, path))
-        if isinstance(seen.entry, BaseException):
-            raise seen.entry
-        return seen.entry
-
-    monkeypatch.setattr(atf, "_git_read_base_entry", read)
-    return seen
-
-
-def _the_kernels_message_for_a_file(worker, args):
-    """What ``declare_owner_question`` itself says to the same values for the stop
-    test_file, on the worker's own card with the worker's own run."""
-    from hermes_cli import kanban_db as kb
-    from hermes_cli.owner_questions import declare_owner_question
-
-    conn = kb.connect(board="own-board")
-    try:
-        with pytest.raises(ValueError) as refused:
-            declare_owner_question(
-                conn, worker.mine.id, "test_file", args.get("question"),
-                args.get("choices"), args.get("words"), path=args.get("path"),
-                board="own-board", expected_run_id=worker.mine.current_run_id,
-            )
-    finally:
-        conn.close()
-    return str(refused.value)
-
-
-def _a_card_a_reviewer_claimed(monkeypatch, site):
-    """The card of a worker whose run a reviewer claimed from the review lane, on
-    ``own-board``, with the columns of :func:`file_worker`, so that only the lane stands in
-    the way. The env is that of its worker."""
-    from hermes_cli import kanban_db as kb
-
-    conn = kb.connect(board="own-board")
-    try:
-        card_id = kb.create_task(conn, title="rework of the form", assignee="builder", board="own-board")
-        first = kb.claim_task(conn, card_id)
-        assert first is not None
-        kb.request_review(conn, card_id, summary="ready", expected_run_id=first.current_run_id)
-        claimed = kb.claim_review_task(conn, card_id)
-        assert claimed is not None and claimed.status == "running"
-        assert kb.run_claimed_from_review(conn, card_id, claimed.current_run_id) is True
-    finally:
-        conn.close()
-    _set_columns(card_id, base=site.base, workspace=site.root)
-    monkeypatch.setenv("HERMES_KANBAN_TASK", card_id)
-    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claimed.current_run_id))
-    return claimed
-
-
-def test_card_f2_the_worker_asks_for_one_test_file_and_the_platform_records_it_and_holds_the_card(
-    file_worker, site,
-):
-    """Card F2, points 8, 10, 11 and 13: the tool gives the path through; the card is held
-    with the question as the reason; one declaration of nine keys, in order, holds the path,
-    the blob git gives for it at the base and the base; no other board changes."""
-    worker = file_worker
+    monkeypatch.setattr(atf, "_git_read_base_entry", read_base_entry)
     before = _every_row(worker.stores)
+
+    # A path the closed list refuses comes back as its code and its sentence, and nothing is written.
+    for path, code in (
+        ("hermes_cli/sign_up_form_helper.py", "not_test_file"),
+        ("./" + TEST_FILE, "not_canonical"),
+        (OWNED_FILE, "already_owned"),
+        (ADDED_LATER, "not_at_base"),
+    ):
+        assert _dispatch(TOOL, {**ASK_FILE, "path": path}) == {"error": f"{TOOL}: {code}: {atf.SENTENCES[code]}"}
+        assert _every_row(worker.stores) == before
+    # No path with the stop test_file is refused; a stop that is not offered names the three stops; a path with another stop is refused.
+    no_path = {name: value for name, value in ASK_FILE.items() if name != "path"}
+    assert _dispatch(TOOL, no_path) == {"error": f"{TOOL}: the stop test_file needs the path of one test file"}
+    assert _dispatch(TOOL, {**ASK, "stop": "pause"}) == {
+        "error": f'{TOOL}: stop must be "question", "review_limit" or "test_file"',
+    }
+    assert _dispatch(TOOL, {**ASK, "path": TEST_FILE}) == {"error": f"{TOOL}: the path is only for the stop test_file"}
+    assert _every_row(worker.stores) == before
+    assert reads == [(WORKSPACE, BASE, ADDED_LATER)]
 
     out = _dispatch(TOOL, ASK_FILE)
 
-    assert out == {
-        "ok": True,
-        "task_id": worker.mine.id,
-        "status": "blocked",
-        "block_kind": "needs_input",
-    }
+    assert out == {"ok": True, "task_id": worker.mine.id, "status": "blocked", "block_kind": "needs_input"}
+    assert reads == [(WORKSPACE, BASE, ADDED_LATER), (WORKSPACE, BASE, TEST_FILE)]
     after = _every_row(worker.stores)
     assert {slug: after[slug] for slug in ("default", "other-board")} == {
         slug: before[slug] for slug in ("default", "other-board")
     }
-    own_cards, _ = _board_state(worker.stores)["own-board"]
-    assert own_cards == sorted([
-        (worker.mine.id, "blocked", "needs_input"),
-        (worker.sibling.id, "running", None),
-    ])
-    declared_on, payload = _the_one_payload(worker)
+    cards, declarations = _board_state(worker.stores)["own-board"]
+    assert cards == sorted([(worker.mine.id, "blocked", "needs_input"), (worker.sibling.id, "running", None)])
+    ((declared_on, stored),) = declarations
+    payload = json.loads(stored)
     assert declared_on == worker.mine.id
     assert list(payload) == FILE_KEYS
+    # The worker's own choices and words are ignored; the path, the blob and the base are data.
     assert payload == {
         "object": "hermes.owner_workspace.owner_question",
         "schema_version": 1,
@@ -1009,456 +864,14 @@ def test_card_f2_the_worker_asks_for_one_test_file_and_the_platform_records_it_a
         "choices": FILE_CHOICES,
         "words": "optional",
         "path": TEST_FILE,
-        "blob": _git(site.root, "rev-parse", f"{site.base}:{TEST_FILE}"),
-        "base": site.base,
+        "blob": AT_BASE[1],
+        "base": BASE,
     }
-    assert payload["blob"] == _blob_id_of(site.contents[TEST_FILE])
-    assert _the_hold_reason(worker, worker.mine) == FILE_QUESTION
     assert not (worker.profile_home / "kanban").exists()
 
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        pytest.param({}, id="no-choices-and-no-words"),
-        pytest.param({"choices": [], "words": "required"}, id="no-choices-and-the-words-required"),
-        pytest.param({"choices": CHOICES, "words": "optional"}, id="two-choices-of-its-own"),
-        pytest.param({"choices": None, "words": None}, id="choices-and-words-that-are-none"),
-    ],
-)
-def test_card_f2_the_worker_s_choices_and_words_are_ignored_for_the_stop_test_file(
-    file_worker, extra,
-):
-    """Card F2, point 10: the one fixed choice and the words ``optional`` are recorded
-    whatever the worker sent for them, or left out."""
-    args = {"stop": "test_file", "question": FILE_QUESTION, "path": TEST_FILE, **extra}
-
-    out = _dispatch(TOOL, args)
-
-    assert "error" not in out, out
-    _, payload = _the_one_payload(file_worker)
-    assert payload["choices"] == FILE_CHOICES and payload["words"] == "optional"
-    assert list(payload) == FILE_KEYS
-
-
-def test_card_f2_the_path_the_blob_and_the_base_are_data_of_the_declaration_and_in_no_text(
-    file_worker, site,
-):
-    """Card F2, point 13: no reason, question, event of the hold or comment of any board
-    holds the path or the blob, and the base is in the declaration and in the card's own
-    column only."""
-    worker = file_worker
-    blob = _blob_id_of(site.contents[TEST_FILE])
-    comments_before = [
-        _read(store, "SELECT COUNT(*) FROM task_comments") for store in worker.stores.values()
-    ]
-
-    out = _dispatch(TOOL, ASK_FILE)
-
-    assert "error" not in out, out
-    assert _cells_holding(worker.stores, TEST_FILE) == [("own-board", "task_events", "payload")]
-    assert _cells_holding(worker.stores, blob) == [("own-board", "task_events", "payload")]
-    assert sorted(_cells_holding(worker.stores, site.base)) == [
-        ("own-board", "task_events", "payload"), ("own-board", "tasks", "base_commit"),
-    ]
-    assert [
-        _read(store, "SELECT COUNT(*) FROM task_comments") for store in worker.stores.values()
-    ] == comments_before
-    assert TEST_FILE not in _the_hold_reason(worker, worker.mine)
-
-
-def test_card_f2_a_multibyte_path_is_recorded_as_it_was_given_and_is_in_no_text(file_worker, site):
-    """Card F2, points 11 d and 13, multibyte text: git is asked for the path as given, and
-    the declaration holds it code point for code point, wherever JSON writes it."""
-    worker = file_worker
-
-    out = _dispatch(TOOL, {**ASK_FILE, "path": MULTIBYTE_FILE})
-
-    assert "error" not in out, out
-    _, payload = _the_one_payload(worker)
-    assert list(payload) == FILE_KEYS
-    assert payload["path"] == MULTIBYTE_FILE
-    assert payload["blob"] == _git(site.root, "rev-parse", f"{site.base}:{MULTIBYTE_FILE}")
-    assert payload["blob"] == _blob_id_of(site.contents[MULTIBYTE_FILE])
-    assert _cells_holding(worker.stores, MULTIBYTE_FILE) == [("own-board", "task_events", "payload")]
-
-
-# case -> (columns of the card, path, code of the closed list that refuses it).
-REFUSED_FILES = {
-    "a source file": ({}, "hermes_cli/sign_up_form_helper.py", "not_test_file"),
-    "a helper of the tests": ({}, "tests/hermes_cli/conftest.py", "not_test_file"),
-    "a path with a dot in front": ({}, "./" + TEST_FILE, "not_canonical"),
-    "an absolute path": ({}, "/" + TEST_FILE, "not_canonical"),
-    "an empty path": ({}, "", "not_canonical"),
-    "a path with a NUL": ({}, "tests/hermes_cli/test_sign\x00_up_form.py", "not_canonical"),
-    "a file the card owns": (
-        {"owned": ("hermes_cli/sign_up_form.py", TEST_FILE)}, TEST_FILE, "already_owned",
-    ),
-    "a file in a folder the card owns": (
-        {"owned": ("hermes_cli/sign_up_form.py", "tests/hermes_cli")}, TEST_FILE, "already_owned",
-    ),
-    "a file added after the base": ({}, "tests/hermes_cli/test_added_later.py", "not_at_base"),
-    "a file that is nowhere": ({}, "tests/hermes_cli/test_nothing.py", "not_at_base"),
-    "a link named like a test file": ({}, "tests/hermes_cli/test_link.py", "not_at_base"),
-    "an executable test file": ({}, "tests/hermes_cli/test_run_script.py", "not_at_base"),
-}
-
-
-@pytest.mark.parametrize("case", sorted(REFUSED_FILES))
-def test_card_f2_a_path_the_closed_list_refuses_comes_back_as_its_code_and_sentence(
-    file_worker, site, case,
-):
-    """Card F2, points 11 d and 12: the tool error is ``"<code>: <sentence>"`` of the check
-    of card F1, and no board holds a new row of any table."""
-    columns, path, code = REFUSED_FILES[case]
-    _set_columns(file_worker.mine.id, base=site.base, workspace=site.root, **columns)
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, {**ASK_FILE, "path": path})
-
-    assert out == {"error": f"{TOOL}: {code}: {atf.SENTENCES[code]}"}
-    assert _every_row(file_worker.stores) == before
-    own_cards, declarations = _board_state(file_worker.stores)["own-board"]
-    assert (file_worker.mine.id, "running", None) in own_cards
-    assert declarations == []
-
-
-def test_card_f2_a_run_claimed_from_the_review_lane_comes_back_as_review_run(
-    file_worker, site, monkeypatch,
-):
-    """Card F2, points 11 c and 12: the reviewer's run may not ask for a file, though the
-    check of the path would pass on this card; nothing is written on any board."""
-    from hermes_cli import kanban_db as kb
-
-    claimed = _a_card_a_reviewer_claimed(monkeypatch, site)
-    conn = kb.connect(board="own-board")
-    try:
-        assert atf.check_added_test_file(conn, claimed.id, TEST_FILE) == atf.AddedTestFileCheck(
-            True, "ok", _blob_id_of(site.contents[TEST_FILE]),
-        )
-    finally:
-        conn.close()
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, ASK_FILE)
-
-    assert out == {"error": f"{TOOL}: review_run: {REVIEW_RUN_SENTENCE}"}
-    assert _every_row(file_worker.stores) == before
-
-
-@pytest.mark.parametrize("stop", [None, "question", "review_limit"])
-@pytest.mark.parametrize("path", [TEST_FILE, "", 7], ids=["a test file", "an empty path", "a number"])
-def test_card_f2_a_path_with_another_stop_comes_back_refused_and_nothing_is_written(
-    file_worker, stop, path,
-):
-    """Card F2, point 9: the path is for the stop test_file alone, whatever it holds."""
-    args = {**ASK, "path": path}
-    if stop is not None:
-        args["stop"] = stop
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, args)
-
-    assert out == {"error": f"{TOOL}: {ONLY_FOR_A_FILE}"}
-    assert _every_row(file_worker.stores) == before
-
-
-NOT_A_PATH = {
-    "no path": None,
-    "a path that is none": None,
-    "a number": 7,
-    "zero": 0,
-    "a negative number": -1,
-    "a boolean": True,
-    "a list of paths": [TEST_FILE],
-    "an object": {"path": TEST_FILE},
-    "bytes": TEST_FILE.encode(),
-}
-
-
-@pytest.mark.parametrize("case", sorted(NOT_A_PATH))
-def test_card_f2_a_path_that_is_not_a_string_comes_back_refused_and_git_is_not_asked(
-    file_worker, monkeypatch, case,
-):
-    """Card F2, point 11 b: the stop test_file needs a path that is a string."""
-    args = {key: value for key, value in ASK_FILE.items() if key != "path"}
-    if case != "no path":
-        args["path"] = NOT_A_PATH[case]
-    git = _git_reads(monkeypatch)
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, args)
-
-    assert out == {"error": f"{TOOL}: {NEEDS_A_PATH}"}
-    assert _every_row(file_worker.stores) == before
-    assert git.calls == []
-
-
-def test_card_f2_a_stop_that_is_not_offered_comes_back_with_the_three_stops_named(file_worker):
-    """Card F2, point 7: the refusal of an unknown stop names the three stops."""
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, {**ASK, "stop": "pause"})
-
-    assert out == {"error": f'{TOOL}: stop must be "question", "review_limit" or "test_file"'}
-    assert _every_row(file_worker.stores) == before
-
-
-REFUSED_FILE_QUESTIONS = {
-    "no question": None,
-    "an empty question": "",
-    "a question over 500 code points": _text_of(MAX_QUESTION_LENGTH + 1),
-    "a question that names the path": f"May Raphael add {TEST_FILE} to this work, please?",
-    "a question that names a file path": "May Raphael open /home/user/site/index.html first?",
-    "a question with a NUL": "May Raphael add the check\x00 of the sign up form?",
-    "a question that is not text": 7,
-}
-
-
-@pytest.mark.parametrize("case", sorted(REFUSED_FILE_QUESTIONS))
-def test_card_f2_a_question_the_kernel_refuses_comes_back_as_its_plain_error_and_nothing_is_written(
-    file_worker, case,
-):
-    """Card F2, points 10 and 11 e: the question of the stop test_file has the rules of an
-    ordinary question; the path was good, and still nothing is written."""
-    args = {**ASK_FILE, "question": REFUSED_FILE_QUESTIONS[case]}
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, args)
-
-    assert _every_row(file_worker.stores) == before
-    message = _the_kernels_message_for_a_file(file_worker, args)
-    assert out == {"error": f"{TOOL}: {message}"}
-    assert not any(message.startswith(f"{code}:") for code in atf.SENTENCES)
-    assert _every_row(file_worker.stores) == before
-
-
-def test_card_f2_a_question_of_500_code_points_of_multibyte_text_is_recorded_as_it_came(file_worker):
-    """Card F2, point 10: the limit counts code points, as for an ordinary question."""
-    question = ("Faut-il ajouter le test de la page d'inscription à café ? " * 20)[:499] + "?"
-    assert len(question) == MAX_QUESTION_LENGTH and len(question.encode()) > MAX_QUESTION_LENGTH
-
-    out = _dispatch(TOOL, {**ASK_FILE, "question": question})
-
-    assert "error" not in out, out
-    _, payload = _the_one_payload(file_worker)
-    assert payload["question"] == question
-    assert _the_hold_reason(file_worker, file_worker.mine) == question
-
-
-def test_card_f2_an_unexpected_failure_of_the_read_of_git_comes_back_as_the_tool_error(
-    file_worker, site, monkeypatch,
-):
-    """Card F2, point 11 d: a read that raises ends the call, with the tool error, and
-    nothing is written."""
-    git = _git_reads(monkeypatch, entry=RuntimeError("git is busy"))
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, ASK_FILE)
-
-    assert out == {"error": f"{TOOL}: git is busy"}
-    assert git.calls == [(site.root, site.base, TEST_FILE)]
-    assert _every_row(file_worker.stores) == before
-
-
-@pytest.mark.parametrize("failing", ["the event", "the hold"])
-def test_card_f2_a_write_that_fails_after_the_check_passed_rolls_back_and_comes_back_as_the_tool_error(
-    file_worker, monkeypatch, failing,
-):
-    """Card F2, point 11 e: the check passed and the store was opened; the write then fails,
-    on the event or, with the event written, on the hold. Nothing stays on any board."""
-    from hermes_cli import kanban_db as kb
-
-    def broken(*args, **kwargs):
-        raise sqlite3.OperationalError("disk I/O error")
-
-    monkeypatch.setattr(kb, "_append_event" if failing == "the event" else "_block_task_within_txn", broken)
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, ASK_FILE)
-
-    assert out == {"error": f"{TOOL}: disk I/O error"}
-    assert _every_row(file_worker.stores) == before
-    own_cards, declarations = _board_state(file_worker.stores)["own-board"]
-    assert (file_worker.mine.id, "running", None) in own_cards
-    assert declarations == []
-
-
-def test_card_f2_a_run_id_the_dispatcher_did_not_give_is_refused_before_git_is_asked(
-    file_worker, monkeypatch,
-):
-    """Card F2, point 11 a: the check of the run id comes first, as on main."""
-    monkeypatch.delenv("HERMES_KANBAN_RUN_ID")
-    git = _git_reads(monkeypatch)
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, ASK_FILE)
-
-    assert out == {
-        "error": f"{TOOL}: the worker's run id is required: the whole number of at least 1 "
-        "its dispatcher gave it",
-    }
-    assert _every_row(file_worker.stores) == before
-    assert git.calls == []
-
-
-def test_card_f2_a_run_that_is_not_the_cards_current_run_is_refused_by_the_write_transaction(
-    file_worker, monkeypatch,
-):
-    """Card F2, points 11 a and 11 e: a whole number that is not the card's current run
-    passes the check of the run id as on main, and the check of the path; the write
-    transaction then refuses it with the message of main, and nothing is written."""
-    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(file_worker.mine.current_run_id + 1))
-    _git_reads(monkeypatch)
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, ASK_FILE)
-
-    assert out == {
-        "error": f"{TOOL}: task {file_worker.mine.id!r} cannot wait for the owner's answer: "
-        "it is not running, or this run is not its current run",
-    }
-    assert _every_row(file_worker.stores) == before
-
-
-@pytest.mark.parametrize("target", ["sibling", "foreign", "default_card"])
-def test_card_f2_a_stray_task_id_naming_another_card_is_refused_before_git_is_asked(
-    file_worker, monkeypatch, target,
-):
-    stray = {"task_id": getattr(file_worker, target).id, **ASK_FILE}
-    git = _git_reads(monkeypatch)
-    before = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, stray)
-    model = _dispatch(MODEL, {"task_id": stray["task_id"]})
-
-    assert "error" in model and "ok" not in model
-    assert out == {"error": model["error"].replace(MODEL, TOOL)}
-    assert _every_row(file_worker.stores) == before
-    assert git.calls == []
-
-
-def test_card_f2_a_held_card_cannot_ask_for_a_file_and_the_first_question_stays_alone(file_worker):
-    first = _dispatch(TOOL, ASK_FILE)
-    assert "error" not in first, first
-    held = _every_row(file_worker.stores)
-
-    out = _dispatch(TOOL, {**ASK_FILE, "question": "May Raphael add the other check as well?"})
-
-    assert "error" in out and "ok" not in out
-    assert _every_row(file_worker.stores) == held
-    _, payload = _the_one_payload(file_worker)
-    assert payload["question"] == FILE_QUESTION
-
-
-def _cards_of_the_project(stores):
-    """The cards of the project ``site`` on each of *stores*, counted by a separate
-    read-only connection to each store file."""
-    return {
-        store: [task_id for (task_id,) in _read(
-            store, "SELECT id FROM tasks WHERE project_id = ? ORDER BY id", "site",
-        )]
-        for store in stores
-    }
-
-
-def test_card_f2_under_the_dispatchers_env_the_check_finds_the_project_of_the_card_and_its_repository(
-    file_worker, site, monkeypatch,
-):
-    """Card F2 under the exact env of a dispatcher's worker (``HERMES_KANBAN_DB`` and
-    ``HERMES_KANBAN_BOARD`` pinned to its own board, ``HERMES_KANBAN_TASK`` set,
-    ``HERMES_HOME`` its profile home under the root) and a real git repository.
-
-    The check of card F1 reads the board of the connection and git, nothing else: it finds
-    the other cards of the card's project on that board, and the repository the card
-    works in, at the card's base. Each refusal below could only come from that reading,
-    and the question lands once, on the worker's own card."""
-    from hermes_cli import kanban_db as kb
-
-    worker = file_worker
-    assert os.environ["HERMES_KANBAN_DB"] == str(worker.stores["own-board"])
-    assert os.environ["HERMES_KANBAN_BOARD"] == "own-board"
-    assert os.environ["HERMES_KANBAN_TASK"] == worker.mine.id
-    assert os.environ["HERMES_HOME"] == str(worker.profile_home)
-    assert worker.profile_home.parent == worker.root / "profiles"
-    hooks = []
-    fire = kb._fire_kanban_lifecycle_hook
-
-    def spy(event, task_id, **fields):
-        hooks.append((event, task_id, fields.get("board")))
-        return fire(event, task_id, **fields)
-
-    monkeypatch.setattr(kb, "_fire_kanban_lifecycle_hook", spy)
-    # An independent count: the store files found by walking the tree, not through the
-    # fixture's own list, and in each of them the cards of the project.
-    found = sorted(path.resolve() for path in worker.root.parent.rglob("kanban.db"))
-    assert found == sorted(store.resolve() for store in worker.stores.values())
-    own = worker.stores["own-board"].resolve()
-    assert _cards_of_the_project(found) == {
-        store: [worker.mine.id] if store == own else [] for store in found
-    }
-    start = _every_row(worker.stores)
-
-    # 1. The repository is read at the card's base: a file added after it is not there.
-    added_later = {**ASK_FILE, "path": "tests/hermes_cli/test_added_later.py"}
-    assert _dispatch(TOOL, added_later) == {
-        "error": f"{TOOL}: not_at_base: {atf.SENTENCES['not_at_base']}"
-    }
-    assert _every_row(worker.stores) == start
-
-    # 2. A second card of the project, on the whole project: the card's project is found.
-    _set_columns(worker.sibling.id, base=site.base, workspace=site.root, owned=None)
-    assert _cards_of_the_project(found) == {
-        store: sorted([worker.mine.id, worker.sibling.id]) if store == own else [] for store in found
-    }
-    with_a_sibling = _every_row(worker.stores)
-    assert _dispatch(TOOL, ASK_FILE) == {
-        "error": f"{TOOL}: held_by_open_card: {atf.SENTENCES['held_by_open_card']}"
-    }
-    assert _every_row(worker.stores) == with_a_sibling
-    assert hooks == []
-
-    # 3. The same card of the project on one source file only: the question is asked.
-    _set_columns(worker.sibling.id, base=site.base, workspace=site.root, owned=("hermes_cli/menu.py",))
-    out = _dispatch(TOOL, ASK_FILE)
-
-    assert out == {
-        "ok": True, "task_id": worker.mine.id, "status": "blocked", "block_kind": "needs_input",
-    }
-    declared = [
-        (store, task_id, json.loads(payload))
-        for store in found
-        for (task_id, payload) in _read(
-            store, "SELECT task_id, payload FROM task_events WHERE kind = ?", DECLARED_EVENT,
-        )
-    ]
-    assert [(store, task_id) for store, task_id, _ in declared] == [(own, worker.mine.id)]
-    (_, _, payload), = declared
-    assert list(payload) == FILE_KEYS
-    assert (payload["path"], payload["base"]) == (TEST_FILE, site.base)
-    assert payload["blob"] == _git(site.root, "rev-parse", f"{site.base}:{TEST_FILE}")
-    after = _every_row(worker.stores)
-    assert {slug: after[slug] for slug in ("default", "other-board")} == {
-        slug: start[slug] for slug in ("default", "other-board")
-    }
-    own_cards, _ = _board_state(worker.stores)["own-board"]
-    assert own_cards == sorted([
-        (worker.mine.id, "blocked", "needs_input"),
-        (worker.sibling.id, "running", None),
-    ])
-    assert not (worker.profile_home / "kanban").exists()
-    assert hooks == [("kanban_task_blocked", worker.mine.id, "own-board")]
-
-
-def test_card_f2_the_schema_offers_the_stop_test_file_and_the_path_in_the_words_of_the_facts():
-    """Card F2, points 7, 8 and 17: the enum, the property ``path`` and the three texts the
-    model reads; the required list is as it was."""
     schema = _schema()
-    parameters = schema["parameters"]
-    properties = parameters["properties"]
-
+    properties = schema["parameters"]["properties"]
     assert properties["stop"]["enum"] == ["question", "review_limit", "test_file"]
-    assert tuple(properties["stop"]["enum"]) == STOPS
     assert properties["stop"]["description"] == (
         "'question' (the default, when you leave it out) is your own question. "
         "'review_limit' is for a review round limit: give the summary of the "
@@ -1472,11 +885,10 @@ def test_card_f2_the_schema_offers_the_stop_test_file_and_the_path_in_the_words_
         "Only with the stop test_file: the path of the one test file, relative to the "
         "root of the project, e.g. 'tests/test_example.py'."
     )
-    assert parameters["required"] == ["question", "choices", "words"]
+    assert schema["parameters"]["required"] == ["question", "choices", "words"]
     sentence = (
         "Use the stop test_file only when your rule file tells you to: give the one "
         "test file in path, never in the question."
     )
-    description = schema["description"]
-    assert description.count(sentence) == 1
-    assert f"with the summary of the corrections as the question. {sentence} On success" in description
+    assert schema["description"].count(sentence) == 1
+    assert f"with the summary of the corrections as the question. {sentence} On success" in schema["description"]

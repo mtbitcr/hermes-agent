@@ -178,6 +178,14 @@ def _declaration(
     return declared
 
 
+def _append_test_file_declaration(conn: sqlite3.Connection, task_id: str, payload: dict) -> None:
+    """The insert of ``kanban_db._append_event`` with ASCII-only JSON, so a path that is not valid UTF-8 can be stored."""
+    conn.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, ?, ?, ?)",
+        (task_id, DECLARED_EVENT, json.dumps(payload, ensure_ascii=True), int(time.time())),
+    )
+
+
 def declare_owner_question(
     conn: sqlite3.Connection,
     task_id: str,
@@ -248,7 +256,10 @@ def declare_owner_question(
             row = conn.execute("SELECT base_commit FROM tasks WHERE id = ?", (task_id,)).fetchone()
             base = row[0] if row is not None else None
         payload = _declaration(stop, question, choices, words, path, blob, base)
-        kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
+        if stop == "test_file":
+            _append_test_file_declaration(conn, task_id, payload)
+        else:
+            kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
         blocked = kanban_db._block_task_within_txn(
             conn, task_id, reason=payload["question"], kind="needs_input",
             expected_run_id=expected_run_id,
@@ -337,8 +348,9 @@ def _served_declaration(payload: Any) -> dict | None:
 
     A test file stop (card F2) passes again only with its path, blob and base
     as :func:`_file_keys` takes them, after the six keys and in the order it
-    was declared in. Git is not asked: the check was made once, when it was
-    declared.
+    was declared in, and with its schema version and its choice number as
+    whole numbers: ``true`` and ``1.0`` are equal to 1 but are not 1. Git is
+    not asked: the check was made once, when it was declared.
     """
     if not isinstance(payload, dict) or payload.get("object") != OBJECT:
         return None
@@ -349,7 +361,13 @@ def _served_declaration(payload: Any) -> dict | None:
         )
     except ValueError:
         return None
-    if checked != payload or (checked["stop"] == "test_file" and list(checked) != list(payload)):
+    if checked != payload:
+        return None
+    if checked["stop"] == "test_file" and (
+        list(checked) != list(payload)
+        or type(payload["schema_version"]) is not int
+        or type(payload["choices"][0]["n"]) is not int
+    ):
         return None
     return payload
 
