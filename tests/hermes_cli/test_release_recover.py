@@ -24,14 +24,15 @@ from agent import estop
 from hermes_cli import release_ledger as ledger
 from hermes_cli import release_runner, release_unit
 from hermes_cli.release_guards import Pins
+from hermes_cli.release_routes import RoutePlan, RoutePlanError
 from hermes_cli.release_runner import PLATFORM_UNITS, SANDBOX_TUNNEL_UNIT
 from hermes_cli.subcommands.release import build_release_parser
 from tests.hermes_cli.test_release_cmd import (
     RECOVERY_CAUSES, SECRET, _printed_outcome, _root_at, _send_fails, _two_homes, _unprivileged,
 )
 from tests.hermes_cli.test_release_sequence import (
-    BOTH, SAVED, WITH_JOBS, WITH_RUNS, RouteFiles, live_files, real_config,
-    refuse_the_first_rename_onto,
+    ADD_JOBS, BOTH, CODER_TEXT, ROUTE_TEXT, SAVED, STAND_INS, WITH_JOBS, WITH_RUNS, RouteFiles,
+    live_files, real_config, refuse_the_first_rename_onto,
 )
 
 
@@ -1120,3 +1121,196 @@ def test_a_recovery_that_keeps_new_prints_its_readback(root, monkeypatch, capsys
     out = capsys.readouterr().out
     assert _readbacks(out) == [f"Readback 1 of 1, expecting {NEW}: held ({HELD})."]
     assert _printed_outcome(out, batch_id) == "was released."
+
+
+# The route plan of a recovery (card 6): read from NEW's snapshot before the runner is asked.
+ROOT_TEXT = yaml.safe_dump({"release": SETTINGS}).encode() + ROUTE_TEXT
+SAVED_HERE = {"config.yaml": ROOT_TEXT, "profiles/coder/config.yaml": CODER_TEXT}
+# The live files as the release left them: no entry written, the coder's only, or all.
+WRITTEN = {
+    "none": SAVED_HERE,
+    "half": {**SAVED_HERE, "profiles/coder/config.yaml": WITH_RUNS},
+    "all": {
+        "config.yaml": ROOT_TEXT + b"      - GET /v1/jobs\n",
+        "profiles/coder/config.yaml": WITH_RUNS,
+    },
+}
+HALF = RoutePlan((ADD_JOBS,), ())  # what a live read finds to add once the coder's entry is written
+
+
+@dataclass
+class PlanHost(FakeHost):
+    """A midway FakeHost whose plan read answers ``plan``, or raises it when it is an exception."""
+
+    running: str | None = None
+    active: set[str] = field(default_factory=lambda: {SANDBOX_TUNNEL_UNIT})
+    environment_snapshot: str = NEW
+    plan: RoutePlan | Exception = RoutePlan((), ())
+    reads: list = field(default_factory=list)
+
+    def route_plan(self, prev, new, *, from_snapshot=False):
+        self.reads.append((prev, new, from_snapshot))
+        if isinstance(self.plan, Exception):
+            raise self.plan
+        return self.plan
+
+
+class PlanRouteHost(RouteHost):
+    """RouteHost whose plan read answers ``snapshot`` or ``live``; its plan reaches the actions."""
+
+    def __init__(self, reader, actions, snapshot, live):
+        super().__init__(reader, actions)
+        self.snapshot, self.live, self.reads = snapshot, live, []
+
+    @property
+    def planned_routes(self):
+        return self.actions.planned_routes
+
+    @planned_routes.setter
+    def planned_routes(self, plan):
+        self.actions.planned_routes = plan
+
+    def route_plan(self, prev, new, *, from_snapshot=False):
+        self.reads.append((prev, new, from_snapshot))
+        return self.snapshot if from_snapshot else self.live
+
+
+def _route_files(root: Path, monkeypatch: pytest.MonkeyPatch, written: str):
+    """The root home as a release left it; returns the real reader and the real actions."""
+    from hermes_cli.release_host import LiveHostReader
+    from hermes_cli.release_host_actions import ReleaseHostActions
+
+    (root / "profiles" / "coder").mkdir(parents=True)
+    (root / "config.yaml").write_bytes(ROOT_TEXT)
+    (root / ".env").write_bytes(b"KEY=1\n")
+    (root / "profiles" / "coder" / "config.yaml").write_bytes(CODER_TEXT)
+    settings = {
+        "checkout": root.parent / "checkout", "root_home": root, "units": STAND_INS,
+        "snapshot_root": root / "release-snapshots",
+    }
+    actions = ReleaseHostActions(
+        **settings, health_url="", workspace_container="stand-in-workspace"
+    )
+    actions.save_config_snapshot(NEW)
+    actions.planned_routes = BOTH
+    if written == "half":
+        refused = refuse_the_first_rename_onto(monkeypatch, root / "config.yaml")
+        with pytest.raises(PermissionError):
+            actions.write_route_entries()
+        assert refused == [None]
+    elif written == "all":
+        actions.write_route_entries()
+    actions.planned_routes = RoutePlan((), ())
+    assert live_files(actions) == WRITTEN[written]
+    return LiveHostReader(**settings, snapshot_name=NEW), actions
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("written", ["none", "half"])
+def test_a_recovery_with_the_snapshot_saved_reads_the_plan_from_it_and_restores_prev(
+    root, monkeypatch, written
+):
+    """NEW reads back whole but for the entries the snapshot's plan expects, so PREV is restored."""
+    batch_id = _stopped_midway()
+    reader, actions = _route_files(root, monkeypatch, written)
+    host = PlanRouteHost(reader, actions, snapshot=BOTH, live=HALF)
+
+    code = _command(monkeypatch, host, "recover", str(batch_id))
+
+    assert code == release_unit.RESTORED_EXIT_STATUS
+    assert (host.reads, actions.planned_routes) == ([(PREV, NEW, True)], BOTH)
+    assert (_batch(batch_id)["outcome"], host.calls) == ("restored", RESTORE)
+    assert live_files(actions) == WRITTEN["none"]
+
+
+@pytest.mark.linux_only
+def test_a_recovery_keeps_new_when_every_entry_of_the_snapshot_plan_is_written(
+    root, monkeypatch, sent, delivered
+):
+    batch_id = _stopped_midway()
+    reader, actions = _route_files(root, monkeypatch, "all")
+    host = PlanRouteHost(reader, actions, snapshot=BOTH, live=HALF)
+
+    assert _command(monkeypatch, host, "recover", str(batch_id)) == 0
+
+    assert (host.reads, actions.planned_routes) == ([(PREV, NEW, True)], BOTH)
+    assert (_batch(batch_id)["outcome"], host.calls, _sentinel()) == ("released", [], None)
+    assert live_files(actions) == WRITTEN["all"]
+    assert sent == [f"Release {batch_id} was released."]
+    assert delivered == [batch_id]
+
+
+def test_a_recovery_without_the_snapshot_reads_no_plan_and_keeps_the_empty_one(root, monkeypatch):
+    batch_id = _stopped_midway()
+    host = PlanHost(saved=_snapshots(root, f"config/{PREV}"), plan=BOTH)  # NEW's was not saved
+
+    _command(monkeypatch, host, "recover", str(batch_id))
+
+    assert host.reads == [] and "planned_routes" not in vars(host)
+    assert _batch(batch_id)["outcome"] == "failed"  # NEW is not kept without its snapshot
+
+
+def _plan_read_that_raises(root, monkeypatch, error):
+    """NEW's snapshot saved, a runner trap, and a host whose plan read raises ``error``."""
+    _snapshots(root, f"config/{NEW}")
+
+    def asked(*args, **kwargs):
+        raise AssertionError("the runner was asked for a host step")
+
+    monkeypatch.setattr(release_runner, "recover", asked)
+    return PlanHost(plan=error)
+
+
+READ_ERRORS = [
+    RoutePlanError("NEW holds no gateway/platforms/api_server_route_profiles.json"),
+    RoutePlanError("role coder has a route list that is not valid"),
+    PermissionError(errno.EACCES, "Permission denied"),
+    ValueError("the snapshot of rôle 模型 holds a \x00 byte"),
+]
+
+
+@pytest.mark.parametrize("command", ["recover", "run"])
+@pytest.mark.parametrize(
+    "error",
+    READ_ERRORS,
+    ids=["route-file-missing", "route-list-not-valid", "unreadable", "multibyte-and-nul-text"],
+)
+def test_a_recovery_whose_plan_read_raises_records_failed_and_asks_no_host_step(
+    root, monkeypatch, capsys, sent, delivered, command, error
+):
+    batch_id = _stopped_midway()
+    host, before = _plan_read_that_raises(root, monkeypatch, error), _sentinel()
+
+    assert _command(monkeypatch, host, command, str(batch_id)) == 1
+
+    out = capsys.readouterr().out
+    batch = _batch(batch_id)
+    assert (batch["state"], batch["outcome"], batch["recovery_attempts"]) == ("failed", "failed", 1)
+    assert (host.reads, host.calls) == ([(PREV, NEW, True)], [])
+    assert _sentinel() == before
+    assert sent == [
+        f"Release {batch_id} failed midway and is kept for recovery. The platform stays paused."
+    ]
+    assert delivered == []
+    assert [line for line in out.splitlines() if f"{type(error).__name__}: {error}" in line]
+    assert out.endswith(f"The platform stays paused (release {batch_id}).\n")
+
+
+def test_a_recovery_whose_plan_read_raises_at_the_last_attempt_ends_at_the_cap(
+    root, monkeypatch, capsys, sent
+):
+    batch_id = _at_attempt_two()
+    host = _plan_read_that_raises(root, monkeypatch, READ_ERRORS[0])
+
+    assert _command(monkeypatch, host, "recover", str(batch_id)) == 0
+
+    batch = _batch(batch_id)
+    assert (batch["state"], batch["outcome"], batch["recovery_attempts"]) == ("failed", "failed", 3)
+    assert (host.reads, host.calls) == ([(PREV, NEW, True)], [])
+    assert sent == [
+        f"Release {batch_id} failed midway and is kept for recovery. The platform stays paused."
+    ]
+    assert capsys.readouterr().out.endswith(
+        f"Batch {batch_id} stays failed after 3 recovery attempts: a person must bring the"
+        " platform back.\n"
+    )

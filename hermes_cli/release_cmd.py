@@ -54,6 +54,7 @@ from hermes_cli.profiles import seed_profile_skills
 from hermes_cli.release_guards import GATEWAY_UNIT, GUARDS, SERVE_UNIT, Pins, RecordedMerge
 from hermes_cli.release_host import LiveHostReader
 from hermes_cli.release_host_actions import SYNC_EXTRAS, ReleaseHostActions
+from hermes_cli.release_routes import RoutePlan
 from hermes_cli.release_runner import SANDBOX_TUNNEL_UNIT, run_release
 from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_deleted
 
@@ -346,6 +347,8 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
                 refusals.append("the platform is already paused")
             if failed:
                 refusals.append(_guards_failed(failed))
+            if not refusals:  # from the snapshot saved above: the bytes the write reads
+                actions.planned_routes = reader.route_plan(pins.prev, pins.new, from_snapshot=True)
             # The publication refuses an owner's pause written since that read, too.
             if not refusals and not _pause(reason, token):
                 refusals.append("the platform is already paused")
@@ -384,6 +387,8 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
         release_ledger.finish_release(conn, batch_id, outcome=outcome)
         paused = " The platform stays paused." if outcome == "failed" else ""
         _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused}")
+        if outcome == "released" and (line := _route_line(batch_id, actions.planned_routes)):
+            _tell_owner(line)
     # S-A: lift only the release's own pause, the one with its token, unless the outcome failed;
     # an owner's pause stays. One written between the token's read and the removal goes with it,
     # by design: the owner page then shows the platform running, and the owner can pause again.
@@ -445,6 +450,29 @@ def _tell_owner(line: str) -> None:
     else:
         if sent.returncode:
             print(f"The owner was not told: the send exited with status {sent.returncode}.")
+
+
+def _route_line(batch_id: int, plan: RoutePlan) -> str:
+    """The owner's line for the route entries a plan changed; it imports nothing (K6)."""
+    if not plan.changes:
+        return ""
+    parts = []
+    for verb, pairs in (
+        ("added", [(change.role, entry) for change in plan.changes for entry in change.add]),
+        ("removed", [(change.role, entry) for change in plan.changes for entry in change.remove]),
+    ):
+        roles: dict[str, list[str]] = {}
+        for role, entry in pairs:
+            roles.setdefault(entry, []).append(role)
+        if roles:
+            groups = "; ".join(f"{entry} for {', '.join(names)}" for entry, names in roles.items())
+            head = "It" if parts else f"Release {batch_id}"
+            noun = "entry" if len(roles) == 1 else "entries"
+            parts.append(f"{head} {verb} {len(roles)} route {noun}: {groups}.")
+    if plan.notes:
+        kept = "; ".join(f"{note.entry} for {note.role} ({note.reason})" for note in plan.notes)
+        parts.append(f"Left as they are: {kept}.")
+    return " ".join(parts)
 
 
 def _deliver_skills(batch_id: int, actions: ReleaseHostActions) -> None:
@@ -838,13 +866,24 @@ def _recover(batch_id: int) -> int:
         actions.environment_snapshot = pins.new  # and the environment snapshot it took
         host = _Host(reader, actions, "")
         host.cut_over = True  # the release cut over before it stopped: every action goes through
-        result = release_runner.recover(host, pins, saved=_saved(root, settings, pins.new))
-        _print_readbacks(result.readbacks)
-        if result.error:
-            print(f"The checked-out version did not read back ({result.error}).")
-            for error in result.restore_errors:
-                print(f"    Going back, a step failed too: {error}")
-        outcome = result.outcome
+        saved = _saved(root, settings, pins.new)
+        try:
+            if saved:  # without its snapshot the release wrote no entry: the plan stays empty
+                actions.planned_routes = reader.route_plan(pins.prev, pins.new, from_snapshot=True)
+        except Exception as error:  # the entries are not guessed: no host step, a person decides
+            print(
+                "The route plan could not be read from the snapshot"
+                f" ({type(error).__name__}: {error})."
+            )
+            outcome = "failed"
+        else:
+            result = release_runner.recover(host, pins, saved=saved)
+            _print_readbacks(result.readbacks)
+            if result.error:
+                print(f"The checked-out version did not read back ({result.error}).")
+                for error in result.restore_errors:
+                    print(f"    Going back, a step failed too: {error}")
+            outcome = result.outcome
         release_ledger.finish_release(conn, batch_id, outcome=outcome)
         paused = " The platform stays paused." if outcome == "failed" else ""
         _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused}")

@@ -29,6 +29,7 @@ from hermes_cli import (
 )
 from hermes_cli import release_ledger as ledger
 from hermes_cli.release_guards import GUARDS, OpenRun
+from hermes_cli.release_routes import RouteChange, RouteNote, RoutePlan, RoutePlanError
 from hermes_cli.subcommands.release import build_release_parser
 from tests.hermes_cli.test_release_cmd import (
     CAUSES, SECRET, _printed_outcome, _send_fails, _two_homes,
@@ -1172,6 +1173,307 @@ def test_a_send_that_fails_changes_nothing_else_and_names_its_cause(
     assert lines.count(f"Batch {batch_id} {release_cmd._OUTCOMES[outcome]}.") == 1
     assert len([line for line in lines if all(part in line for part in CAUSES[how])]) == 1
     assert len(told) == 1 and SECRET not in shown.out + shown.err
+
+
+# The route plan of a release (card 6): read from the snapshot of NEW before the pause, then told.
+JOBS, RUNS, OLD, OLDER = "GET /v1/jobs", "POST /v1/runs", "GET /v1/old", "GET /v1/older"
+SNAPSHOT_READ = "route plan from the snapshot"
+ADD_JOBS = RoutePlan((RouteChange("coder", (JOBS,), ()), RouteChange("default", (JOBS,), ())), ())
+
+
+@dataclass
+class RoutedHost(FakeHost):
+    """FakeHost with a route plan: ``plan`` answers the snapshot read, ``live`` G13's reads."""
+
+    plan: RoutePlan | Exception = RoutePlan((), ())
+    live: RoutePlan | Exception = RoutePlan((), ())
+    reads: list = field(default_factory=list)
+    written: list = field(default_factory=list)
+    modules_at_stop: set | None = None
+
+    def stop_units(self, units):
+        if self.modules_at_stop is None:
+            self.modules_at_stop = set(sys.modules)
+        super().stop_units(units)
+
+    def route_plan(self, prev, new, *, from_snapshot=False):
+        self.reads.append((prev, new, from_snapshot))
+        if from_snapshot:
+            self.note(SNAPSHOT_READ)
+        answer = self.plan if from_snapshot else self.live
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def write_route_entries(self):
+        self.written.append(self.planned_routes)
+
+    def snapshot_reads(self):
+        return [read for read in self.reads if read[2]]
+
+
+def test_a_released_run_tells_the_added_route_entry_between_the_outcome_and_the_skills(
+    root, monkeypatch, sent
+):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    monkeypatch.setattr(
+        release_cmd, "_deliver_skills", lambda batch_id, actions: sent.append("<skills>")
+    )
+
+    assert _run(monkeypatch, RoutedHost(plan=ADD_JOBS)) == 0
+
+    assert _batches()[0]["outcome"] == "released"
+    assert sent == [
+        f"Release {batch_id} was released.",
+        f"Release {batch_id} added 1 route entry: {JOBS} for coder, default.",
+        "<skills>",
+    ]
+
+
+def test_a_released_run_with_an_empty_plan_sends_no_more_lines_than_before(
+    root, monkeypatch, sent, delivered
+):
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost()
+
+    assert _run(monkeypatch, host) == 0
+
+    assert (host.planned_routes, host.snapshot_reads()) == (RoutePlan((), ()), [(PREV, NEW, True)])
+    assert sent == [f"Release {batch_id} was released."]
+    assert delivered == [batch_id]
+
+
+def test_a_run_refused_by_g13_writes_no_configuration_file_and_sends_no_route_line(
+    root, monkeypatch, capsys, sent
+):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=ADD_JOBS, live=RoutePlanError("NEW holds no route file"))
+
+    assert _run(monkeypatch, host) == 1
+
+    assert "Refused: release guard G13 failed." in capsys.readouterr().out.splitlines()
+    assert host.journal == BEFORE_PAUSE + ["outcome refused"]
+    assert (host.snapshot_reads(), host.written, _sentinel()) == ([], [], None)
+    assert "planned_routes" not in vars(host)
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RoutePlanError("NEW holds no gateway/platforms/api_server_route_profiles.json"),
+        RoutePlanError("role coder has a route list that is not valid"),
+        PermissionError(errno.EACCES, "no"),
+        ValueError("the snapshot of rôle 模型 holds a \x00 byte"),
+    ],
+    ids=["route-file-missing", "route-list-not-valid", "unreadable", "multibyte-and-nul-text"],
+)
+def test_a_plan_read_that_raises_refuses_before_the_pause(root, monkeypatch, capsys, sent, error):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=error)
+
+    assert _run(monkeypatch, host) == 1
+
+    refusal = f"Refused: a step before the cutover failed ({type(error).__name__}: {error})."
+    assert refusal in capsys.readouterr().out.splitlines()
+    assert host.journal == BEFORE_PAUSE + [SNAPSHOT_READ, "outcome refused"]
+    assert (host.stops, host.results, host.written, _sentinel()) == (0, [], [], None)
+    assert [batch["outcome"] for batch in _batches()] == ["refused", None]
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+def test_the_plan_is_read_once_from_the_snapshot_after_the_checks_and_before_the_pause(
+    root, monkeypatch
+):
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=ADD_JOBS)
+
+    assert _run(monkeypatch, host) == 0
+
+    assert host.snapshot_reads() == [(PREV, NEW, True)]
+    assert host.journal[: len(BEFORE_PAUSE) + 2] == BEFORE_PAUSE + [
+        SNAPSHOT_READ, f"pause 'release {batch_id}' at {root / 'ESTOP'}",
+    ]
+    assert host.written == [ADD_JOBS]  # the actions held the plan when the entries were written
+
+
+def test_a_run_the_pause_state_refuses_reads_no_plan(root, monkeypatch, capsys, sent):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    sentinel = estop.engage(OWNER).read_bytes()
+    host = RoutedHost(plan=ADD_JOBS)
+
+    assert _run(monkeypatch, host) == 1
+
+    assert "Refused: the platform is already paused." in capsys.readouterr().out.splitlines()
+    assert (host.journal, host.snapshot_reads(), _sentinel()) == (
+        BEFORE_PAUSE + ["outcome refused"], [], sentinel,
+    )
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+@pytest.mark.parametrize(
+    ("host", "outcome"),
+    [
+        ({"unhealthy": {NEW}}, "restored"), ({"origin": PREV}, "refused"),
+        ({"unhealthy": {NEW, PREV}}, "failed"),
+    ],
+)
+def test_only_a_released_outcome_tells_the_route_line(root, monkeypatch, sent, host, outcome):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    monkeypatch.setattr(release_runner, "_wait", lambda seconds: None)
+
+    _run(monkeypatch, RoutedHost(plan=ADD_JOBS, **host))
+
+    paused = " The platform stays paused." if outcome == "failed" else ""
+    assert _batches()[0]["outcome"] == outcome
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES[outcome]}.{paused}"]
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        RoutePlan((), (RouteNote("coder", RUNS, "already admitted"),)),
+        RoutePlan((RouteChange("default", (), ()),), ()),
+    ],
+    ids=["notes-and-no-change", "a-change-with-no-entry"],
+)
+def test_a_plan_with_nothing_to_tell_sends_no_route_line(root, monkeypatch, sent, plan):
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=plan)
+
+    assert _run(monkeypatch, host) == 0
+
+    assert host.written == [plan]
+    assert sent == [f"Release {batch_id} was released."]
+
+
+def test_a_plan_with_a_removal_and_a_note_gives_the_exact_text(root, monkeypatch, sent):
+    batch_id = _accepted(1)["batch_id"]
+    plan = RoutePlan(
+        (
+            RouteChange("coder", (JOBS,), (OLD,)),
+            RouteChange("default", (JOBS,), ()),
+            RouteChange("writer", (), (OLD,)),
+        ),
+        (
+            RouteNote("coder", RUNS, "already admitted"),
+            RouteNote("writer", RUNS, "kept: the last entry of the list"),
+        ),
+    )
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert sent[1:] == [
+        f"Release {batch_id} added 1 route entry: {JOBS} for coder, default."
+        f" It removed 1 route entry: {OLD} for coder, writer."
+        f" Left as they are: {RUNS} for coder (already admitted);"
+        f" {RUNS} for writer (kept: the last entry of the list)."
+    ]
+
+
+def test_the_line_counts_distinct_entries_and_groups_their_roles_in_plan_order(
+    root, monkeypatch, sent
+):
+    batch_id = _accepted(1)["batch_id"]
+    plan = RoutePlan(
+        (
+            RouteChange("coder", (JOBS, RUNS), ()),
+            RouteChange("default", (JOBS,), (OLD, OLDER)),
+            RouteChange("writer", (RUNS,), (OLDER,)),
+        ),
+        (),
+    )
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert sent[1:] == [
+        f"Release {batch_id} added 2 route entries:"
+        f" {JOBS} for coder, default; {RUNS} for coder, writer."
+        f" It removed 2 route entries: {OLD} for default; {OLDER} for default, writer."
+    ]
+
+
+def test_a_plan_that_only_removes_starts_its_line_with_the_release(root, monkeypatch, sent):
+    batch_id = _accepted(1)["batch_id"]
+    plan = RoutePlan((RouteChange("default", (), (OLD,)),), ())
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert sent[1:] == [f"Release {batch_id} removed 1 route entry: {OLD} for default."]
+
+
+def test_the_route_line_imports_nothing_after_the_units_stop(root, monkeypatch, sent):
+    """K6: the line is built and sent after the cutover, so no module loads for it."""
+    _accepted(1)
+    plan = RoutePlan(
+        (RouteChange("coder", (JOBS,), (OLD,)),), (RouteNote("coder", RUNS, "already admitted"),)
+    )
+    host = RoutedHost(plan=plan)
+
+    assert _run(monkeypatch, host) == 0
+
+    assert len(sent) == 2 and host.modules_at_stop is not None
+    assert set(sys.modules) - host.modules_at_stop == set()
+
+
+def test_the_line_hands_the_send_every_text_of_the_plan_as_it_is(root, monkeypatch, sent):
+    """Multibyte text and a NUL byte reach the one send process whole, as the line's input."""
+    from hermes_cli import release_cmd
+
+    batch_id, told, real = _accepted(1)["batch_id"], [], subprocess.run
+    plan = RoutePlan(
+        (RouteChange("écrivain", (JOBS,), ()), RouteChange("模型", (JOBS,), ())),
+        (RouteNote("模型", RUNS, "déjà là\x00 (fin)"),),
+    )
+
+    def run(argv, **options):
+        if list(argv[1:4]) != ["-m", "hermes_cli.main", "send"]:
+            return real(argv, **options)
+        told.append(options["input"])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(release_cmd, "_tell_owner", sent.real)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert told == [
+        f"Release {batch_id} was released.",
+        f"Release {batch_id} added 1 route entry: {JOBS} for écrivain, 模型."
+        f" Left as they are: {RUNS} for 模型 (déjà là\x00 (fin)).",
+    ]
+
+
+@pytest.mark.parametrize("how", list(CAUSES))
+def test_a_route_line_whose_send_fails_changes_nothing_else_and_names_its_cause(
+    root, monkeypatch, capsys, sent, delivered, how
+):
+    from hermes_cli import release_cmd
+
+    batch_id, told = _accepted(1)["batch_id"], []
+    monkeypatch.setattr(release_cmd, "_tell_owner", sent.real)
+    _send_fails(monkeypatch, how, told)
+
+    code = _run(monkeypatch, RoutedHost(plan=ADD_JOBS))
+
+    shown = capsys.readouterr()
+    assert (code, _batches()[0]["outcome"], delivered) == (0, "released", [batch_id])
+    assert told == [
+        f"Release {batch_id} was released.",
+        f"Release {batch_id} added 1 route entry: {JOBS} for coder, default.",
+    ]
+    lines = [line for line in shown.out.splitlines() if all(part in line for part in CAUSES[how])]
+    assert len(lines) == 2 and SECRET not in shown.out + shown.err
 
 
 # The owner journeys, started once after a release: scripts/journeys/start.sh of this checkout.
