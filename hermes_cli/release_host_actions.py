@@ -22,10 +22,12 @@ from __future__ import annotations
 
 import contextlib
 import encodings.idna  # noqa: F401  (K6: sockets load it at their first host name)
+import hashlib
 import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -45,6 +47,7 @@ import hermes_cli.build_info  # noqa: F401  (K6: update_receipt loads it for the
 from hermes_cli.backup import _SQLITE_HEADER, _iter_backup_files, _safe_copy_db
 from hermes_cli.managed_uv import resolve_uv
 from hermes_cli.profiles import _PROFILE_ID_RE
+from hermes_cli.release_routes import RoutePlan, apply_routes
 from hermes_cli.release_runner import PLATFORM_UNITS, EnvironmentUnreadable
 from hermes_cli.sqlite_safe_read import has_live_connection, read_header_bytes_preopen
 from hermes_cli.update_receipt import collect_fleet_versions
@@ -60,6 +63,7 @@ STATE, CONFIG, ENVIRONMENT = "state", "config", "env"
 SYNC_EXTRAS = ("all",)
 SYNC_TIMEOUT_SECONDS = 900
 ENVIRONMENT_READ_TIMEOUT_SECONDS = 60
+STAGING_ATTEMPTS = 16
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _SNAPSHOT_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*")
@@ -130,6 +134,8 @@ class ReleaseHostActions:
         self.extras = tuple(extras)
         # The configuration snapshot this release saved: the one the restore puts back.
         self.config_snapshot = ""
+        # The route entries the forward move writes into the live configuration. Empty: none.
+        self.planned_routes = RoutePlan((), ())
         # The environment snapshot this release took: the one its restore moves back.
         self.environment_snapshot = ""
 
@@ -270,6 +276,127 @@ class ReleaseHostActions:
         for rel in self._config_files():
             if self.root_home / rel not in kept:
                 (self.root_home / rel).unlink(missing_ok=True)  # created after the save
+
+    def write_route_entries(self) -> None:
+        """Write the planned route entries into the live configuration files, each one from its
+        saved copy by one atomic replace. Without a planned change nothing is read or written.
+        The whole save is read and every change checked before the first file is written, and
+        each planned live file must still equal its saved copy, by the SHA-256 of its bytes: the
+        live file is read for that digest alone, and what is written comes from the saved copy
+        alone, so an edit made after that read is neither found nor kept. A profile marked
+        deleted is refused before its file is read, as the restore skips it and could not take a
+        write back. Before the first file is made the whole plan is also checked by real path: a
+        destination that lies in the rollback snapshot, is another configuration file or a staging
+        file, or repeats another change is refused, as a link in its path can lead there, and so
+        is a planned file whose folder is the rollback snapshot or lies in it. A link made after
+        that check is not found, as an edit made after the read is not.
+
+        Each file is staged under a new random name, ``.NAME.release-routes-`` and 16 hex digits,
+        in the folder of the live file. The staging file is made by an exclusive create, so a name
+        that exists, a link included, is never used: the write never removes, opens or follows a
+        name it did not create in this write. It writes the new text there and replaces the live
+        file with it atomically. A staging file left by an error stays, as nothing is removed.
+        Any error raises, so the release is taken back."""
+        if not self.planned_routes.changes:
+            return
+        planned = self._planned_texts()
+        for key, copy, _text in planned:
+            live = self.root_home / key
+            if live.parent != self.root_home and named_profile_is_deleted(live.parent):
+                raise RuntimeError(f"{key} belongs to a profile that is marked deleted")
+            if not live.is_file() or _sha256(live) != _sha256(copy):
+                raise RuntimeError(
+                    f"{key} changed or is missing after the configuration snapshot was saved"
+                )
+        self._refuse_colliding_destinations(planned)
+        for key, copy, text in planned:
+            live = self.root_home / key
+            descriptor, staging = _new_staging_file(live.parent, f".{live.name}.release-routes-")
+            with os.fdopen(descriptor, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(text)
+                handle.flush()
+                os.fchmod(handle.fileno(), stat.S_IMODE(copy.stat().st_mode))
+            atomic_replace(staging, live)
+
+    def expected_config(self, version: str, snapshot: Mapping[str, str]) -> dict[str, str]:
+        """The live configuration digests a readback of ``version`` expects: the snapshot's, and
+        for the saved version each planned file as its rewritten saved copy reads. Only the saved
+        copies are read, and nothing is written."""
+        expected = dict(snapshot)
+        if version == self.config_snapshot and self.planned_routes.changes:
+            for key, _copy, text in self._planned_texts():
+                expected[key] = hashlib.sha256(text).hexdigest()
+        return expected
+
+    def _planned_texts(self) -> list[tuple[str, Path, bytes]]:
+        """Each planned change in plan order as (the live file's path relative to the root home,
+        its saved copy, the saved bytes rewritten by the change). The save is read as in
+        restore_config, and every change is checked before any text is returned."""
+        if not self.config_snapshot:
+            raise RuntimeError("no configuration snapshot was saved")
+        saved = self._named(CONFIG, self.config_snapshot)
+        if not saved.is_dir():
+            raise FileNotFoundError(f"the configuration snapshot {self.config_snapshot} is gone")
+        held = {copy.relative_to(saved).as_posix(): copy for copy in _read_config_save(saved)}
+        checked = []
+        for change in self.planned_routes.changes:
+            if change.role == "default":
+                key = "config.yaml"
+            elif _PROFILE_ID_RE.fullmatch(change.role):
+                key = f"profiles/{change.role}/config.yaml"
+            else:
+                raise ValueError(f"the route plan names the role {change.role!r}, no profile name")
+            if key not in held:
+                raise FileNotFoundError(
+                    f"the configuration snapshot {self.config_snapshot} holds no {key}"
+                )
+            checked.append((key, held[key], change))
+        return [
+            (key, copy, apply_routes(copy.read_bytes(), change)) for key, copy, change in checked
+        ]
+
+    def _refuse_colliding_destinations(self, planned: list[tuple[str, Path, bytes]]) -> None:
+        """Raise, before any file is made, for a destination of the plan that is not its own file.
+        By real path it lies in the rollback snapshot, is the configuration file of another key,
+        is a staging file of a home, or is the destination of another change. The staging names
+        of both writes, ``.NAME.release-routes`` and ``.NAME.release-restore``, are taken as they
+        were in round four: both at their own place and as the file a link at that name reaches.
+        A planned file whose folder is the rollback snapshot or lies in it is refused too, as the
+        write stages in that folder. No file is opened or read, and no profile is asked about:
+        each entry below profiles is a home, whatever its name and whether it is marked deleted
+        or not."""
+        profiles = self.root_home / "profiles"
+        homes = [self.root_home]
+        if profiles.is_dir():
+            homes += sorted(profiles.iterdir())
+        configuration: dict[str, str] = {}
+        staging: set[str] = set()
+        for home in homes:
+            for name in CONFIG_FILES:
+                key = (home / name).relative_to(self.root_home).as_posix()
+                configuration[key] = os.path.realpath(home / name)
+                for step in ("routes", "restore"):
+                    staged = f".{name}.release-{step}"
+                    staging.add(os.path.join(os.path.realpath(home), staged))
+                    staging.add(os.path.realpath(home / staged))
+        snapshots = Path(os.path.realpath(self.snapshot_root))
+        destinations = [os.path.realpath(self.root_home / key) for key, _copy, _text in planned]
+        for at, (key, _copy, _text) in enumerate(planned):
+            if Path(destinations[at]).is_relative_to(snapshots):
+                raise RuntimeError(f"{key} resolves into the rollback snapshot")
+            if Path(os.path.realpath((self.root_home / key).parent)).is_relative_to(snapshots):
+                raise RuntimeError(f"{key} would be staged in the rollback snapshot")
+            for other, real in configuration.items():
+                if other != key and real == destinations[at]:
+                    raise RuntimeError(f"{key} resolves to another configuration file, {other}")
+            if destinations[at] in staging:
+                raise RuntimeError(f"{key} resolves to a staging file of the release")
+            for later, (other, _copy, _text) in enumerate(planned):
+                if later != at and destinations[later] == destinations[at]:
+                    raise RuntimeError(
+                        f"{key} resolves to the same file as another planned change, {other}"
+                    )
 
     # The platform environment (D2, D3).
 
@@ -599,6 +726,23 @@ def _locked_here(exported: str) -> dict[str, Version]:
     return locked
 
 
+def _new_staging_file(folder: Path, stem: str) -> tuple[int, Path]:
+    """Make a new file in ``folder`` named ``stem`` and 16 random hex digits, by an exclusive
+    create with mode 0600, and give back its open descriptor and its path.
+
+    A name that exists is never used, opened or followed, whatever it is, a link included: the
+    next name is drawn, up to STAGING_ATTEMPTS draws in all, and the last one raises
+    FileExistsError with no path in its message. Any other error raises at once. Nothing is
+    removed or renamed."""
+    for _ in range(STAGING_ATTEMPTS):
+        path = folder / (stem + secrets.token_hex(8))
+        try:
+            return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"no staging name was free after {STAGING_ATTEMPTS} draws")
+
+
 def _copied(source: Path, copy: Path) -> bool:
     """Copy a file that does not start with SQLite's header as it is."""
     try:
@@ -641,6 +785,11 @@ def _read_config_save(saved: Path) -> list[Path]:
     if saved / "config.yaml" not in files:
         raise FileNotFoundError(f"the configuration snapshot {saved.name} holds no config.yaml")
     return sorted(files)
+
+
+def _sha256(path: Path) -> str:
+    """The SHA-256 of the bytes of a file, as release_host's _digests takes it."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _answers_ok(url: str) -> bool:
