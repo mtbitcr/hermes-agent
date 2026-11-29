@@ -25,10 +25,13 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import json
 import logging
 import os
+import signal
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -280,26 +283,36 @@ def test_a_retry_makes_a_held_ready_card_spawnable_on_the_next_tick(root, owner,
 
 
 @pytest.mark.parametrize(
-    ("role", "tier", "offered"),
+    ("role", "tier", "offered", "source_provider"),
     [
-        ("default", "routine", True),
-        ("default", "deep", True),
-        ("raphael-planner", "routine", True),
-        ("raphael-planner", "deep", True),
-        ("raphael-business", "routine", True),
-        ("raphael-business", "deep", True),
-        ("raphael-verifier", "routine", True),
-        ("raphael-verifier", "deep", True),
-        ("raphael-claude-worker", "deep", True),
-        ("raphael-builder", "routine", True),
-        ("raphael-designer", "routine", False),
-        ("raphael-designer", "deep", False),
-        ("raphael-claude-worker", "routine", False),
-        ("raphael-builder", "deep", False),
+        ("default", "routine", True, "anthropic"),
+        ("default", "deep", True, "anthropic"),
+        ("raphael-planner", "routine", True, "anthropic"),
+        ("raphael-planner", "deep", True, "anthropic"),
+        ("raphael-business", "routine", True, "anthropic"),
+        ("raphael-business", "deep", True, "anthropic"),
+        ("raphael-verifier", "routine", True, "anthropic"),
+        ("raphael-verifier", "deep", True, "anthropic"),
+        ("raphael-claude-worker", "deep", True, "anthropic"),
+        ("raphael-builder", "routine", True, "anthropic"),
+        ("raphael-designer", "routine", False, "anthropic"),
+        ("raphael-designer", "deep", False, "anthropic"),
+        ("raphael-claude-worker", "routine", False, "anthropic"),
+        ("raphael-builder", "deep", False, "anthropic"),
+        ("default", "routine", True, "openai-codex"),
+        ("default", "deep", True, "openai-codex"),
+        ("raphael-planner", "routine", True, "openai-codex"),
+        ("raphael-planner", "deep", True, "openai-codex"),
+        ("raphael-business", "routine", True, "openai-codex"),
+        ("raphael-business", "deep", True, "openai-codex"),
+        ("raphael-verifier", "routine", True, "openai-codex"),
+        ("raphael-verifier", "deep", True, "openai-codex"),
+        ("raphael-claude-worker", "deep", False, "openai-codex"),
+        ("raphael-builder", "routine", False, "openai-codex"),
     ],
 )
 def test_alternate_retry_requires_a_fresh_choice_after_a_card_change(
-    root, owner, clock, monkeypatch, role, tier, offered,
+    root, owner, clock, monkeypatch, role, tier, offered, source_provider,
 ):
     from hermes_cli import owner_retry_route
     from plugins.dashboard_auth.raphael_workspace import model_policy
@@ -315,22 +328,26 @@ def test_alternate_retry_requires_a_fresh_choice_after_a_card_change(
                 source.backup(target)
     board = project["board"]
     (root / "profiles" / role).mkdir()
-    assignment = model_policy.task_assignment_for(role, "anthropic", tier)
+    assignment = model_policy.task_assignment_for(role, source_provider, tier)
     lock = model_policy.mint_policy_lock(
-        role, "anthropic", assignment.model, assignment.reasoning_effort, tier,
+        role, source_provider, assignment.model, assignment.reasoning_effort, tier, owner_retry=True,
     )
     requires_review = role not in ow.REVIEW_REQUIREMENT_REFUSED_ASSIGNEES
     with _board(board) as conn:
         task_id = kb.create_task(
             conn, title="Draft the placeholder brief", assignee=role,
-            project_id=project["project_id"], provider_override="anthropic",
+            project_id=project["project_id"], provider_override=source_provider,
             model_override=assignment.model, reasoning_effort=assignment.reasoning_effort,
             execution_tier=tier, model_policy_lock=lock, requires_review=requires_review,
         )
         held = _held(conn, board, task_id, 4211)
     clock["t"] = held.ended_at + 60
-    monkeypatch.setenv("HERMES_OPENAI_RETRY_TASK_ID", task_id)
+    returning = source_provider == "openai-codex"
+    target_provider = "anthropic" if returning else "openai-codex"
+    setting = "HERMES_ALTERNATE_RETRY_TASK_ID" if returning else "HERMES_OPENAI_RETRY_TASK_ID"
+    monkeypatch.setenv(setting, task_id)
     monkeypatch.setattr(owner_retry_route, "openai_ready", lambda _role: True)
+    monkeypatch.setattr(owner_retry_route, "anthropic_ready", lambda _role: True)
 
     def read_choice():
         snapshot = ow.read_project_snapshot(owner, project["slug"], provider_wait=True)
@@ -341,10 +358,19 @@ def test_alternate_retry_requires_a_fresh_choice_after_a_card_change(
 
     env = _steward_env(root, board)
     with _as_worker(monkeypatch, env):
+        if returning:
+            with monkeypatch.context() as legacy:
+                legacy.delenv("HERMES_ALTERNATE_RETRY_TASK_ID")
+                legacy.setenv("HERMES_OPENAI_RETRY_TASK_ID", task_id)
+                assert read_choice() is None
         old_choice = read_choice()
     assert (old_choice is not None) is offered
     if not offered:
         return
+    assert old_choice.get("provider", "openai-codex") == target_provider
+    assert ("provider" in old_choice) is returning
+    if returning:
+        assert old_choice["effort"] == "max"
 
     with _board(board) as conn:
         earlier_revision = kb.task_event_revision(conn, task_id)
@@ -356,7 +382,7 @@ def test_alternate_retry_requires_a_fresh_choice_after_a_card_change(
     assert stale["ok"] is False, stale
 
     with _board(board) as conn:
-        assert kb.get_task(conn, task_id).provider_override == "anthropic"
+        assert kb.get_task(conn, task_id).provider_override == source_provider
         assert kb.check_respawn_guard(conn, task_id) == "rate_limit_cooldown"
         assert not _events(conn, task_id, "owner_retry")
 
@@ -371,10 +397,52 @@ def test_alternate_retry_requires_a_fresh_choice_after_a_card_change(
         assert event.run_id == held.id
         assert kb.get_run(conn, held.id).outcome == "rate_limited"
         task = kb.get_task(conn, task_id)
-        assert task.provider_override == "openai-codex"
+        assert task.provider_override == target_provider
+        assert task.reasoning_effort == fresh["effort"]
         assert task.requires_review == requires_review
         _result, spawned = _tick(conn, board, {task_id: 4212})
         assert spawned == [task_id]
+
+
+@pytest.mark.parametrize(
+    ("auth_type", "ttl_ms", "base_url", "profile_url", "ready"),
+    [
+        ("oauth", 120_000, None, None, True),
+        ("oauth", -120_000, None, None, False),
+        ("oauth", 30_000, None, None, False),
+        ("oauth", None, None, None, False),
+        ("api_key", 120_000, None, None, False),
+        ("oauth", 120_000, "https://other.example.invalid", None, False),
+        ("oauth", 120_000, "https://api.anthropic.com/", None, True),
+        ("oauth", 120_000, None, "https://other.example.invalid/anthropic", False),
+    ],
+)
+def test_retry_anthropic_requires_an_unexpired_subscription(
+    clock, monkeypatch, auth_type, ttl_ms, base_url, profile_url, ready,
+):
+    from agent import credential_pool
+    from hermes_cli import config, model_update_check, owner_retry_route
+
+    entry = SimpleNamespace(
+        auth_type=auth_type, expires_at_ms=None if ttl_ms is None else clock["t"] * 1_000 + ttl_ms,
+        runtime_api_key="fixture-key-not-a-secret", access_token="fixture-key-not-a-secret",
+        runtime_base_url=base_url, base_url=base_url,
+    )
+
+    def preview(provider):
+        assert provider == "anthropic"
+        return entry, False
+
+    def role_value(role, read):
+        assert role == "raphael-business"
+        return read()
+
+    monkeypatch.setattr(credential_pool, "preview_runtime_selection", preview)
+    monkeypatch.setattr(
+        config, "load_config", lambda: {"model": {"provider": "anthropic", "base_url": profile_url}},
+    )
+    monkeypatch.setattr(model_update_check, "_role_value", role_value)
+    assert owner_retry_route.anthropic_ready("raphael-business") is ready
 
 
 @pytest.mark.parametrize(
@@ -3020,3 +3088,948 @@ def test_an_own_store_that_does_not_parse_logs_one_provider_only_warning_and_wri
     run = scene["run"]
     assert _board_rows(scene["board"], scene["task_id"], run.id) == ((run.id, "rate_limited"), 1)
     _one_provider_only_warning(caplog, root, scene["task_id"])
+
+
+# The way back: a card held on openai-codex returns to anthropic by the owner's retry.
+_FIXTURE_KEY = "fixture-key-not-a-secret"
+
+
+def _route_columns(role: str, tier: str, provider: str) -> dict:
+    """The card columns of ``role``'s ``tier`` route on ``provider``, its lock as the owner's retry mints it."""
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    route = model_policy.task_assignment_for(role, provider, tier)
+    return {
+        "provider_override": provider, "model_override": route.model,
+        "reasoning_effort": route.reasoning_effort, "execution_tier": tier,
+        "model_policy_lock": model_policy.mint_policy_lock(
+            role, provider, route.model, route.reasoning_effort, tier, owner_retry=True,
+        ),
+    }
+
+
+def _held_scene(
+    root: Path, owner: ow.OwnerContext, clock, monkeypatch, name: str, *lanes: tuple,
+) -> SimpleNamespace:
+    """One Project with a held card for each lane ``(role, tier, provider)``, on that provider's route.
+
+    Neither retry setting is set. ``env`` is the environment the dispatcher gives a worker.
+    """
+    import sqlite3
+
+    profile_home = Path(os.environ["HERMES_HOME"])
+    with monkeypatch.context() as shared_root:
+        shared_root.setenv("HERMES_HOME", str(root))
+        project = _project(owner, name)
+        with contextlib.closing(sqlite3.connect(root / "projects.db")) as source:
+            with contextlib.closing(sqlite3.connect(profile_home / "projects.db")) as target:
+                source.backup(target)
+    board, task_ids = project["board"], []
+    with _board(board) as conn:
+        for role, tier, provider in lanes:
+            (root / "profiles" / role).mkdir(exist_ok=True)
+            task_ids.append(kb.create_task(
+                conn, title=f"Draft the placeholder brief {len(task_ids) + 1}", assignee=role,
+                project_id=project["project_id"], requires_review=role not in ow.REVIEW_REQUIREMENT_REFUSED_ASSIGNEES,
+                **_route_columns(role, tier, provider),
+            ))
+            held = _held(conn, board, task_ids[-1], 4900 + len(task_ids))
+    clock["t"] = held.ended_at + 60
+    for setting in ("HERMES_ALTERNATE_RETRY_TASK_ID", "HERMES_OPENAI_RETRY_TASK_ID"):
+        monkeypatch.delenv(setting, raising=False)
+    return SimpleNamespace(project=project, board=board, task_ids=task_ids, env=_steward_env(root, board))
+
+
+def _offer(conn, task_id: str, *, via=None, **fields):
+    """What ``owner_retry_route.offer`` gives for the card and its latest run, with ``fields`` of the card replaced.
+
+    ``via`` is the connection the offer reads with; it is ``conn`` unless given.
+    """
+    import dataclasses
+
+    from hermes_cli import owner_retry_route
+
+    task = dataclasses.replace(kb.get_task(conn, task_id), **fields)
+    held = conn.execute("SELECT * FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    return owner_retry_route.offer(
+        conn if via is None else via, task, held, revision=kb.task_event_revision(conn, task_id),
+    )
+
+
+def _subscription(clock, **fields) -> SimpleNamespace:
+    """A made-up OAuth entry of the Anthropic pool that expires in two minutes, on the default endpoint."""
+    return SimpleNamespace(**{
+        "auth_type": "oauth", "expires_at_ms": clock["t"] * 1_000 + 120_000,
+        "runtime_api_key": _FIXTURE_KEY, "access_token": _FIXTURE_KEY,
+        "runtime_base_url": None, "base_url": None, **fields,
+    })
+
+
+@pytest.mark.parametrize(
+    ("alternate", "legacy", "named", "offered"),
+    [
+        ("{o}", "{a}", "{o}", {"o"}),
+        (None, "{a}", "{a}", {"a"}),
+        ("{a}", None, "{a}", {"a"}),
+        (None, None, None, set()),
+        ("", "{a}", "", set()),
+        ("{o} ", None, "{o} ", set()),
+        (" {a}", None, " {a}", set()),
+        ("placeholder-other-card", "{a}", "placeholder-other-card", set()),
+        ("tâche-中文", None, "tâche-中文", set()),
+    ],
+    ids=[
+        "alternate_beats_old", "only_old", "alternate_for_openai", "neither", "empty_hides_old",
+        "trailing_space", "leading_space", "other_card", "multibyte",
+    ],
+)
+def test_pilot_card_id_precedence_and_exact_match(
+    root, owner, clock, monkeypatch, alternate, legacy, named, offered,
+):
+    from hermes_cli import owner_retry_route
+
+    scene = _held_scene(
+        root, owner, clock, monkeypatch, "Pilot Card Id",
+        ("default", "routine", "anthropic"), ("default", "routine", "openai-codex"),
+    )
+    cards = dict(zip("ao", scene.task_ids))
+    for setting, value in (("HERMES_ALTERNATE_RETRY_TASK_ID", alternate), ("HERMES_OPENAI_RETRY_TASK_ID", legacy)):
+        if value is not None:
+            monkeypatch.setenv(setting, value.format(**cards))
+    assert owner_retry_route.pilot_card_id() == (None if named is None else named.format(**cards))
+    with _board(scene.board) as conn:
+        assert {name for name, task_id in cards.items() if _offer(conn, task_id) is not None} == offered
+
+
+def test_the_old_setting_alone_offers_only_the_openai_direction(root, owner, clock, monkeypatch):
+    scene = _held_scene(
+        root, owner, clock, monkeypatch, "Old Setting Alone",
+        ("default", "routine", "anthropic"), ("default", "routine", "openai-codex"),
+    )
+    there, back = scene.task_ids
+    with _board(scene.board) as conn:
+        monkeypatch.setenv("HERMES_OPENAI_RETRY_TASK_ID", back)
+        assert _offer(conn, back) is None
+        monkeypatch.setenv("HERMES_OPENAI_RETRY_TASK_ID", there)
+        assert _offer(conn, there).replacement["provider"] == "openai-codex"
+        monkeypatch.setenv("HERMES_ALTERNATE_RETRY_TASK_ID", back)
+        assert _offer(conn, back).replacement["provider"] == "anthropic"
+
+    # A choice offered under the new setting is refused when the retry arrives with the old one alone.
+    with _as_worker(monkeypatch, {**scene.env, "HERMES_ALTERNATE_RETRY_TASK_ID": back}):
+        snapshot = ow.read_project_snapshot(owner, scene.project["slug"], provider_wait=True)
+    token = _task(snapshot, back)["retry_route"]["token"]
+    with _as_worker(monkeypatch, {**scene.env, "HERMES_OPENAI_RETRY_TASK_ID": back}):
+        refused = _retry(owner, scene.project, back, "retry-old-setting", route_token=token)
+    assert refused["ok"] is False
+    assert refused["reason"] == "This retry choice is no longer available. Reload this Project and check the work."
+    with _board(scene.board) as conn:
+        assert kb.get_task(conn, back).provider_override == "openai-codex"
+        assert not _events(conn, back, "owner_retry")
+
+
+def test_retry_view_has_three_keys_to_openai_and_four_to_anthropic(root, owner, clock, monkeypatch):
+    scene = _held_scene(
+        root, owner, clock, monkeypatch, "Retry View",
+        ("default", "routine", "anthropic"), ("default", "routine", "openai-codex"),
+    )
+    views = {}
+    with _board(scene.board) as conn:
+        for provider, task_id in zip(("openai-codex", "anthropic"), scene.task_ids):
+            monkeypatch.setenv("HERMES_ALTERNATE_RETRY_TASK_ID", task_id)
+            views[provider] = _offer(conn, task_id).view()
+    assert set(views["openai-codex"]) == {"token", "model", "effort"}
+    assert set(views["anthropic"]) == {"token", "model", "effort", "provider"}
+    assert views["anthropic"]["provider"] == "anthropic"
+
+
+def test_only_roles_with_a_role_wide_openai_route_can_go_back(root, owner, clock, monkeypatch):
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    lanes = (
+        ("default", "routine"), ("raphael-planner", "deep"), ("raphael-business", "routine"),
+        ("raphael-business", "deep"), ("raphael-verifier", "routine"),
+        ("raphael-builder", "routine"), ("raphael-claude-worker", "deep"),
+    )
+    scene = _held_scene(
+        root, owner, clock, monkeypatch, "Roles Going Back",
+        *((role, tier, "openai-codex") for role, tier in lanes),
+    )
+    with _board(scene.board) as conn:
+        for (role, tier), task_id in zip(lanes, scene.task_ids):
+            monkeypatch.setenv("HERMES_ALTERNATE_RETRY_TASK_ID", task_id)
+            route = _offer(conn, task_id)
+            if role in ("raphael-builder", "raphael-claude-worker"):
+                # Their OpenAI routes are task-only, so the card has no role-wide route to leave.
+                assert route is None, (role, tier)
+                continue
+            back = model_policy.task_assignment_for(role, "anthropic", tier)
+            assert {key: route.replacement[key] for key in ("assignee", "provider", "model", "execution_tier")} == {
+                "assignee": role, "provider": "anthropic", "model": back.model, "execution_tier": tier,
+            }, (role, tier)
+
+
+def test_a_return_uses_the_pinned_effort_else_the_route_effort(root, owner, clock, monkeypatch):
+    import sqlite3
+
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    role, tier = "raphael-business", "routine"
+    scene = _held_scene(
+        root, owner, clock, monkeypatch, "Return Effort", (role, tier, "openai-codex"), (role, tier, "anthropic"),
+    )
+    [task_id, forward_id] = scene.task_ids
+    back = model_policy.task_assignment_for(role, "anthropic", tier)
+    other = "high" if back.reasoning_effort == "max" else "max"
+
+    def pin(conn, value, card=task_id):
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET pinned_effort = ? WHERE id = ?", (value, card))
+
+    def returned_effort(conn, **kwargs):
+        route = _offer(conn, task_id, **kwargs)
+        if route is None:
+            return None
+        expected_lock = model_policy.mint_policy_lock(
+            role, "anthropic", back.model, route.replacement["reasoning_effort"], tier, owner_retry=True,
+        )
+        assert route.replacement["model_policy_lock"] == expected_lock
+        assert route.view()["effort"] == route.replacement["reasoning_effort"]
+        return route.replacement["reasoning_effort"]
+
+    with _board(scene.board) as conn:
+        # Only a return reads the pin: a card pinned at another effort still goes to openai-codex with the route's.
+        forward = model_policy.task_assignment_for(role, "openai-codex", tier)
+        monkeypatch.setenv("HERMES_ALTERNATE_RETRY_TASK_ID", forward_id)
+        pin(conn, "high" if forward.reasoning_effort == "max" else "max", forward_id)
+        assert _offer(conn, forward_id).replacement["reasoning_effort"] == forward.reasoning_effort
+
+        monkeypatch.setenv("HERMES_ALTERNATE_RETRY_TASK_ID", task_id)
+        pin(conn, None)
+        assert returned_effort(conn) == back.reasoning_effort
+        unpinned = _offer(conn, task_id).token
+        pin(conn, other)
+        assert returned_effort(conn) == other
+        assert _offer(conn, task_id).token != unpinned  # a pin changed after the owner looked makes that choice stale
+        for unreadable in ("", "0", "-1", "\x00", "高", "extreme"):
+            pin(conn, unreadable)
+            assert returned_effort(conn) is None, repr(unreadable)
+
+        pin(conn, None)
+        with contextlib.closing(sqlite3.connect(":memory:")) as stand_in:
+            assert returned_effort(conn, via=stand_in) is None  # no table to read
+            stand_in.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, pinned_effort TEXT)")
+            assert returned_effort(conn, via=stand_in) is None  # no row for the card
+            stand_in.execute("INSERT INTO tasks VALUES (?, NULL)", (task_id,))
+            assert returned_effort(conn, via=stand_in) == back.reasoning_effort
+        assert returned_effort(conn, via=stand_in) is None  # the read raises on a closed connection
+
+        def no_route(*_args):
+            raise ValueError("no such route")
+
+        monkeypatch.setattr(model_policy, "task_assignment_for", no_route)
+        assert returned_effort(conn) is None
+
+
+@pytest.mark.parametrize(
+    ("entry", "raises", "ready"),
+    [
+        ({}, None, True),
+        (None, None, False),
+        ({"runtime_api_key": "", "access_token": "  "}, None, False),
+        ({"expires_at_ms": 0}, None, False),
+        ({"expires_at_ms": -1}, None, False),
+        ({"expires_at_ms": float("inf")}, None, False),
+        ({"expires_at_ms": float("nan")}, None, False),
+        ({}, OSError, False),
+        ({}, RuntimeError, False),
+        ({}, TypeError, False),
+        ({}, ValueError, False),
+        ({}, AttributeError, False),
+        ({}, OverflowError, False),
+    ],
+    ids=[
+        "valid", "no_entry", "empty_key", "zero_expiry", "negative_expiry", "infinite_expiry", "nan_expiry",
+        "oserror", "runtimeerror", "typeerror", "valueerror", "attributeerror", "overflowerror",
+    ],
+)
+def test_anthropic_ready_fails_closed_and_leaks_no_value(
+    root, clock, monkeypatch, caplog, capsys, entry, raises, ready,
+):
+    import socket
+
+    from hermes_cli import config, owner_retry_route
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("the sign-in check only reads the stored entry")
+
+    # A refresh of a credential, or a request to a provider, would end in one of these.
+    monkeypatch.setattr(credential_pool.CredentialPool, "_refresh_entry", forbidden)
+    monkeypatch.setattr(credential_pool, "load_pool", forbidden)
+    monkeypatch.setattr(socket.socket, "connect", forbidden)
+    monkeypatch.setattr(socket, "getaddrinfo", forbidden)
+    monkeypatch.setattr(config, "load_config", lambda: {})
+    (root / "profiles" / "raphael-business").mkdir(exist_ok=True)
+
+    def preview(provider):
+        assert provider == "anthropic"
+        if raises:
+            raise raises(f"cannot read {_FIXTURE_KEY}")
+        return (None if entry is None else _subscription(clock, **entry)), False
+
+    monkeypatch.setattr(credential_pool, "preview_runtime_selection", preview)
+    with caplog.at_level(logging.DEBUG):
+        result = owner_retry_route.anthropic_ready("raphael-business")
+    assert result is ready
+    printed = capsys.readouterr()
+    assert _FIXTURE_KEY not in caplog.text + printed.out + printed.err + repr(result)
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize(
+    ("provider", "asked"),
+    [("openai-codex", "openai_ready"), ("anthropic", "anthropic_ready"), ("xai-oauth", None), ("", None)],
+)
+def test_replacement_ready_checks_the_replacement_provider(monkeypatch, provider, asked, signed_in):
+    from hermes_cli import owner_retry_route
+
+    calls = []
+    for name in ("openai_ready", "anthropic_ready"):
+        monkeypatch.setattr(
+            owner_retry_route, name, lambda role, name=name: calls.append((name, role)) or signed_in,
+        )
+    route = owner_retry_route.RetryRoute(
+        "placeholder-token", {"assignee": "previous-role"},
+        {"assignee": "replacement-role", "provider": provider},
+    )
+    assert owner_retry_route.replacement_ready(route) is (asked is not None and signed_in)
+    assert calls == ([] if asked is None else [(asked, "replacement-role")])
+
+
+def test_a_return_retry_without_a_subscription_leaves_the_card_waiting(root, owner, clock, monkeypatch, caplog):
+    scene = _held_scene(
+        root, owner, clock, monkeypatch, "Return Needs A Subscription",
+        ("raphael-business", "routine", "openai-codex"),
+    )
+    [task_id] = scene.task_ids
+    caplog.set_level(logging.DEBUG)
+    env = {**scene.env, "HERMES_ALTERNATE_RETRY_TASK_ID": task_id}
+    store = {"error": OSError("the credential store is locked"), "entry": None}
+
+    def preview(provider):
+        assert provider == "anthropic"
+        if store["error"]:
+            raise store["error"]
+        return store["entry"], False
+
+    monkeypatch.setattr(credential_pool, "preview_runtime_selection", preview)
+
+    def choice_token() -> str:
+        snapshot = ow.read_project_snapshot(owner, scene.project["slug"], provider_wait=True)
+        return _task(snapshot, task_id)["retry_route"]["token"]
+
+    with _as_worker(monkeypatch, env):
+        refused = _retry(owner, scene.project, task_id, "retry-no-subscription", route_token=choice_token())
+    assert refused["ok"] is False
+    assert refused["reason"] == "This role needs a valid sign-in for the selected provider. This work is still waiting."
+    with _board(scene.board) as conn:
+        assert kb.get_task(conn, task_id).provider_override == "openai-codex"
+        assert kb.check_respawn_guard(conn, task_id) == "rate_limit_cooldown"
+        assert not _events(conn, task_id, "owner_retry") and not _events(conn, task_id, "model_route_repinned")
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'owner_retry_run_pins'").fetchone() is None
+        assert _tick(conn, scene.board, {task_id: 4990})[1] == []
+
+    # The choice goes through once the subscription can be read.
+    store.update(error=None, entry=_subscription(clock))
+    with _as_worker(monkeypatch, env):
+        accepted = _retry(owner, scene.project, task_id, "retry-with-subscription", route_token=choice_token())
+    assert accepted["ok"] is True, accepted
+    with _board(scene.board) as conn:
+        assert kb.get_task(conn, task_id).provider_override == "anthropic"
+        assert _tick(conn, scene.board, {task_id: 4991})[1] == [task_id]
+        events = repr([(event.kind, event.payload) for event in kb.list_events(conn, task_id)])
+    assert _FIXTURE_KEY not in events + repr(refused) + repr(accepted) + caplog.text
+
+
+def test_a_held_run_that_recorded_the_other_provider_gives_no_offer(root, owner, clock, monkeypatch):
+    scene = _held_scene(
+        root, owner, clock, monkeypatch, "Recorded Stop",
+        ("default", "routine", "anthropic"), ("default", "routine", "openai-codex"),
+    )
+    with _board(scene.board) as conn:
+        for task_id, other in zip(scene.task_ids, ("openai-codex", "anthropic")):
+            monkeypatch.setenv("HERMES_ALTERNATE_RETRY_TASK_ID", task_id)
+            assert _offer(conn, task_id) is not None
+            # The card reads as on the other provider, but its held run stopped at the first one.
+            assert _offer(conn, task_id, **_route_columns("default", "routine", other)) is None
+            assert _offer(conn, task_id, provider_override="xai-oauth") is None
+            assert _offer(conn, task_id, provider_override=None) is None
+
+
+# The way back reads the role's Anthropic sign-in from real auth stores and changes nothing on disk (round 3).
+_AUTH_ROLE = "raphael-business"
+_A_DIRECTORY = object()
+_COPY_MARKS = (".corrupt", ".bak", "backup", ".tmp", ".orig", ".new")
+_ANTHROPIC_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
+_REFUSAL = "This role needs a valid sign-in for the selected provider. This work is still waiting."
+
+
+def _oauth_row(clock, **fields) -> dict:
+    """A made-up OAuth row of the Anthropic pool that expires in two minutes."""
+    return {
+        "id": "fixture-row", "label": "fixture", "auth_type": "oauth", "priority": 0, "source": "manual",
+        "access_token": _FIXTURE_KEY, "expires_at_ms": clock["t"] * 1_000 + 120_000, **fields,
+    }
+
+
+def _pool_text(*rows, **dump) -> str:
+    return json.dumps({"version": 1, "providers": {}, "credential_pool": {"anthropic": list(rows)}}, **dump)
+
+
+def _login_text(clock, expires_in_ms: int) -> str:
+    """The shared Claude Code login, in the record shape ``_claude_oauth_record`` takes."""
+    return json.dumps({"claudeAiOauth": {"accessToken": _FIXTURE_KEY, "expiresAt": clock["t"] * 1_000 + expires_in_ms}})
+
+
+# Stores that parse but hold credential data the preview cannot take.
+_INVALID_DATA_STORES = {
+    "text_row": lambda clock: _pool_text("text"),
+    "number_row": lambda clock: _pool_text(7),
+    "list_row": lambda clock: _pool_text(["list"]),
+    "null_row": lambda clock: _pool_text(None),
+    "number_key": lambda clock: _pool_text(_oauth_row(clock, access_token=7)),
+    "list_key": lambda clock: _pool_text(_oauth_row(clock, access_token=["a"])),
+    "object_key": lambda clock: _pool_text(_oauth_row(clock, access_token={"a": 1})),
+    "null_key": lambda clock: _pool_text(_oauth_row(clock, access_token=None)),
+    "number_source": lambda clock: _pool_text(_oauth_row(clock, source=7)),
+    "pool_is_a_list": lambda clock: json.dumps({"credential_pool": []}),
+    "pool_is_text": lambda clock: json.dumps({"credential_pool": "text"}),
+    "pool_is_a_number": lambda clock: json.dumps({"credential_pool": 7}),
+    "anthropic_is_an_object": lambda clock: json.dumps({"credential_pool": {"anthropic": {"id": "x"}}}),
+    "anthropic_is_text": lambda clock: json.dumps({"credential_pool": {"anthropic": "text"}}),
+    "anthropic_is_a_number": lambda clock: json.dumps({"credential_pool": {"anthropic": 7}}),
+}
+_INVALID_DATA = tuple(_INVALID_DATA_STORES)
+# Stores whose Anthropic row looks fine: the preview itself raises on the rest of them, where it reads them.
+_PREVIEW_RAISES_STORES = {
+    "nous_url_is_a_number": lambda clock: json.dumps({
+        "providers": {"nous": {"portal_base_url": 7}}, "credential_pool": {"anthropic": [_oauth_row(clock)]},
+    }),
+    "row_id_is_a_list": lambda clock: json.dumps({"credential_pool": {"anthropic": [_oauth_row(clock, id=["a"])]}}),
+    "reset_time_too_large": lambda clock: _pool_text(
+        _oauth_row(clock, last_status="exhausted", last_status_at=1.0, last_error_reset_at=10 ** 400),
+    ),
+    "status_time_too_large": lambda clock: _pool_text(
+        _oauth_row(clock, last_status="dead", last_status_at=-(10 ** 400)),
+    ),
+}
+
+# Stores by name: what a real writer leaves, a store whose one row is no usable subscription, and the invalid ones.
+# The three "login" names are for the shared Claude Code login ("login_missing" is no file).
+_FIXTURE_STORES = {
+    "login": lambda clock: _login_text(clock, 120_000),
+    "login_expired": lambda clock: _login_text(clock, -1_000),
+    "login_missing": lambda clock: None,
+    "healthy": lambda clock: _pool_text(_oauth_row(clock)),
+    "healthy_multibyte": lambda clock: _pool_text(_oauth_row(clock, label="標籤-ü-🔑"), ensure_ascii=False),
+    "healthy_with_bom": lambda clock: b"\xef\xbb\xbf" + _pool_text(_oauth_row(clock)).encode("utf-8"),
+    "healthy_escaped_nul": lambda clock: _pool_text(_oauth_row(clock, label="a\x00b")),
+    "expired": lambda clock: _pool_text(_oauth_row(clock, expires_at_ms=clock["t"] * 1_000 - 1_000)),
+    "almost_expired": lambda clock: _pool_text(_oauth_row(clock, expires_at_ms=clock["t"] * 1_000 + 30_000)),
+    "zero_expiry": lambda clock: _pool_text(_oauth_row(clock, expires_at_ms=0)),
+    "negative_expiry": lambda clock: _pool_text(_oauth_row(clock, expires_at_ms=-1)),
+    "empty_key": lambda clock: _pool_text(_oauth_row(clock, access_token="")),
+    "api_key_type": lambda clock: _pool_text(_oauth_row(clock, auth_type="api_key")),
+    "other_endpoint": lambda clock: _pool_text(_oauth_row(clock, base_url="https://example.invalid")),
+    **_INVALID_DATA_STORES,
+    **_PREVIEW_RAISES_STORES,
+}
+
+
+def _store_content(content, clock):
+    """A name of ``_FIXTURE_STORES`` is that store; anything else is the file's own text or bytes."""
+    build = _FIXTURE_STORES.get(content) if isinstance(content, str) else None
+    return build(clock) if build else content
+
+
+def _auth_scene(root: Path, clock, monkeypatch, role_store=None, shared_store=None, login=None) -> SimpleNamespace:
+    """The role's home, set up, and its stores laid out as the preview reads them, all under tmp_path.
+
+    A store is a name of ``_FIXTURE_STORES``, a file's text or bytes, ``_A_DIRECTORY``, or None for no file.
+    With a ``login`` (the shared Claude Code login) the role also names Anthropic in its own config: that is
+    when the preview reads the login.
+    """
+    from agent.anthropic_credentials import claude_code_credentials_path
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    for name in _ANTHROPIC_ENV:
+        monkeypatch.delenv(name, raising=False)
+    home = root / "profiles" / _AUTH_ROLE
+    home.mkdir(parents=True, exist_ok=True)
+    for provisioned in (home, root):  # the default role's home is the root itself
+        token = set_hermes_home_override(provisioned)
+        try:
+            ensure_hermes_home()  # a process sets its home up long before this check: only what the check adds counts
+        finally:
+            reset_hermes_home_override(token)
+    scene = SimpleNamespace(
+        top=root.parent, role_store=home / "auth.json", shared_store=root / "auth.json",
+        login=claude_code_credentials_path(),
+    )
+    scene.by_name = {"role": scene.role_store, "shared": scene.shared_store, "login": scene.login}
+    if login is not None:
+        (home / "config.yaml").write_text("model:\n  provider: anthropic\n", encoding="utf-8")
+        scene.login.parent.mkdir(exist_ok=True)  # where Claude Code keeps it
+    for path, content in ((scene.role_store, role_store), (scene.shared_store, shared_store), (scene.login, login)):
+        content = _store_content(content, clock)
+        if content is _A_DIRECTORY:
+            path.mkdir()
+        elif content is not None:
+            path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+    return scene
+
+
+def _disk_state(top: Path, keep=lambda name: True) -> dict:
+    """Each path under ``top`` that ``keep`` takes: its kind, and for a file its digest and mtime, never its text."""
+    state = {}
+    for path in sorted(top.rglob("*")):
+        name = path.relative_to(top).as_posix()
+        if not keep(name):
+            continue
+        if path.is_symlink():
+            state[name] = ("link", os.readlink(path))
+        elif path.is_file():
+            state[name] = (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+        else:
+            state[name] = "directory"
+    return state
+
+
+def _watched(name: str) -> bool:
+    """For the tests that run the whole owner operation: ``auth*`` files anywhere, the shared login's directory,
+    and the role's whole home."""
+    return "auth" in name.rsplit("/", 1)[-1] or name.startswith(".claude") or f"profiles/{_AUTH_ROLE}" in name
+
+
+def _assert_disk_unchanged(top: Path, before: dict, keep=lambda name: True) -> None:
+    after = _disk_state(top, keep)
+    assert after == before
+    assert not [name for name in after if any(mark in name.lower() for mark in _COPY_MARKS)]
+
+
+@contextlib.contextmanager
+def _hold_writer_lock(store: Path, shared: bool = False):
+    """A real flock on the lock file beside ``store``: the writer's (exclusive), or another check's probe (shared)."""
+    fcntl = pytest.importorskip("fcntl")
+    fd = os.open(store.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _not_blocked_for(seconds: int):
+    """A check that waits on a lock fails after ``seconds`` instead of hanging the run; the failure is no Exception."""
+    before = signal.signal(signal.SIGALRM, lambda *_: pytest.fail("the check blocked on the writer's lock"))
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def _assert_no_key_in(*records) -> None:
+    assert not any(_FIXTURE_KEY in str(record) for record in records)
+
+
+def _anthropic_ready_changes_nothing(scene, expected: bool, caplog, role: str = _AUTH_ROLE) -> None:
+    from hermes_cli import owner_retry_route
+
+    caplog.set_level(logging.DEBUG)
+    before = _disk_state(scene.top)
+    assert owner_retry_route.anthropic_ready(role) is expected
+    _assert_disk_unchanged(scene.top, before)
+    _assert_no_key_in(caplog.text)
+
+
+@pytest.mark.parametrize(
+    ("role_store", "shared_store"),
+    [
+        ("{not json", None),
+        ("{not json", "healthy"),
+        ("{不是 JSON 🔑", "healthy"),
+        ("healthy", "{not json"),
+        (None, "{not json"),
+        (b"", "healthy"),
+        ("healthy", b""),
+        (b'{"credential_pool": "\xff\xfe"}', "healthy"),
+        ('{"credential_pool": "x\x00y"}', "healthy"),
+        ("[1, 2]", "healthy"),
+        ('"text"', "healthy"),
+        ("[" * 100_000, "healthy"),
+        ("healthy", "[1, 2]"),
+        (_A_DIRECTORY, None),
+        (_A_DIRECTORY, "healthy"),
+        ("healthy", _A_DIRECTORY),
+        (None, _A_DIRECTORY),
+        ("nous_url_is_a_number", None),
+        ("nous_url_is_a_number", "healthy"),
+        (None, "nous_url_is_a_number"),
+        ("row_id_is_a_list", None),
+        ("row_id_is_a_list", "healthy"),
+        (None, "row_id_is_a_list"),
+        ("reset_time_too_large", None),
+        ("reset_time_too_large", "healthy"),
+        (None, "reset_time_too_large"),
+        ("status_time_too_large", None),
+        ("status_time_too_large", "healthy"),
+        (None, "status_time_too_large"),
+    ],
+    ids=[
+        "role_malformed", "role_malformed_shared_usable", "role_malformed_multibyte", "role_usable_shared_malformed",
+        "no_role_shared_malformed", "role_zero_bytes", "shared_zero_bytes", "role_invalid_utf8", "role_nul",
+        "role_top_level_list", "role_top_level_text", "role_nested_too_deep", "shared_top_level_list",
+        "role_is_a_directory", "role_is_a_directory_shared_usable", "shared_is_a_directory",
+        "no_role_shared_is_a_directory",
+        "role_nous_url_is_a_number", "role_nous_url_is_a_number_shared_usable", "shared_nous_url_is_a_number",
+        "role_row_id_is_a_list", "role_row_id_is_a_list_shared_usable", "shared_row_id_is_a_list",
+        "role_reset_time_too_large", "role_reset_time_too_large_shared_usable", "shared_reset_time_too_large",
+        "role_status_time_too_large", "role_status_time_too_large_shared_usable", "shared_status_time_too_large",
+    ],
+)
+def test_an_unusable_auth_store_gives_false_and_nothing_is_written(
+    root, clock, monkeypatch, caplog, role_store, shared_store,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, shared_store)
+    _anthropic_ready_changes_nothing(scene, False, caplog)
+
+
+@pytest.mark.parametrize("other", [None, "healthy"], ids=["alone", "other_store_usable"])
+@pytest.mark.parametrize("where", ["role", "shared"])
+@pytest.mark.parametrize("invalid", _INVALID_DATA)
+def test_an_auth_store_with_invalid_credential_data_gives_false_and_does_not_raise(
+    root, clock, monkeypatch, caplog, invalid, where, other,
+):
+    stores = (invalid, other) if where == "role" else (other, invalid)
+    scene = _auth_scene(root, clock, monkeypatch, *stores)
+    _anthropic_ready_changes_nothing(scene, False, caplog)
+
+
+@pytest.mark.parametrize(
+    ("role_store", "shared_store", "expected"),
+    [
+        ("healthy", None, True),
+        ("healthy", "healthy", True),
+        ("healthy_multibyte", None, True),
+        ("healthy_with_bom", None, True),
+        ("healthy_escaped_nul", None, True),
+        (None, "healthy", True),
+        ('{"credential_pool": {"anthropic": []}}', "healthy", True),
+        ('{"version": 1, "providers": {}}', "healthy", True),
+        ('{"systems": {"nous_portal": {}}}', "healthy", True),
+        ("{}", "healthy", True),
+        ('{"credential_pool": {"anthropic": []}}', None, False),
+        ('{"version": 1, "providers": {}}', None, False),
+        ('{"systems": {"nous_portal": {}}}', None, False),
+        ("{}", None, False),
+        (None, None, False),
+        ("expired", "healthy", False),
+        ("almost_expired", None, False),
+        ("zero_expiry", None, False),
+        ("negative_expiry", None, False),
+        ("empty_key", None, False),
+        ("api_key_type", None, False),
+        ("other_endpoint", None, False),
+    ],
+    ids=[
+        "healthy", "healthy_both", "multibyte_text", "byte_order_mark", "escaped_nul", "role_missing_shared_usable",
+        "empty_pool_shared_usable", "old_shape_no_pool_shared_usable", "oldest_shape_shared_usable",
+        "empty_object_shared_usable", "empty_pool", "old_shape_no_pool", "oldest_shape", "empty_object",
+        "both_missing", "expired_role_wins", "almost_expired", "zero_expiry", "negative_expiry", "empty_key",
+        "api_key_type", "other_endpoint",
+    ],
+)
+def test_a_well_formed_auth_store_gives_the_answer_it_always_gave_and_nothing_is_written(
+    root, clock, monkeypatch, caplog, role_store, shared_store, expected,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, shared_store)
+    _anthropic_ready_changes_nothing(scene, expected, caplog)
+
+
+@pytest.mark.parametrize(
+    "login",
+    [
+        "login_missing", b"", "{not json", '{"claudeAiOauth": {"accessToken": "a\x00b"}}', b"\xff\xfe", _A_DIRECTORY,
+        "login_expired",
+    ],
+    ids=["missing", "zero_bytes", "malformed", "nul", "invalid_utf8", "is_a_directory", "expired"],
+)
+def test_a_shared_login_the_preview_cannot_use_gives_false_and_nothing_is_written(
+    root, clock, monkeypatch, caplog, login,
+):
+    scene = _auth_scene(root, clock, monkeypatch, login=login)
+    _anthropic_ready_changes_nothing(scene, False, caplog)
+
+
+@pytest.mark.parametrize(
+    ("role_store", "shared_store", "held", "read_locked"),
+    [
+        ("healthy", "healthy", (), False),
+        ("healthy", "healthy", ("role",), False),
+        ("healthy", "healthy", ("shared",), False),
+        ("healthy", "healthy", ("role", "shared"), False),
+        ("healthy", "healthy", ("role", "shared"), True),
+        (None, None, (), False),
+        (None, None, ("login",), False),
+        (None, None, ("login",), True),
+        ("healthy", "healthy", ("role", "shared", "login"), True),
+    ],
+    ids=[
+        "no_lock_file", "role_lock_file", "shared_lock_file", "both_lock_files", "both_read_locked_by_another_check",
+        "login_only_no_lock_file", "login_lock_file", "login_read_locked_by_another_check",
+        "all_three_read_locked_by_another_check",
+    ],
+)
+def test_a_lock_file_that_no_writer_holds_is_not_contention_and_is_left_alone(
+    root, clock, monkeypatch, caplog, role_store, shared_store, held, read_locked,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, shared_store, "login")
+    for name in held:
+        scene.by_name[name].with_suffix(".lock").write_bytes(b"")  # what a finished writer leaves behind
+    with contextlib.ExitStack() as readers:  # another check's probe holds the same lock for the moment it reads
+        for name in held if read_locked else ():
+            readers.enter_context(_hold_writer_lock(scene.by_name[name], shared=True))
+        _anthropic_ready_changes_nothing(scene, True, caplog)
+    with contextlib.ExitStack() as writers:  # the check let go: a writer can take each lock now
+        for name in held:
+            writers.enter_context(_hold_writer_lock(scene.by_name[name]))
+
+
+def _preview_must_not_run(*_args, **_kwargs):
+    pytest.fail("the check reached the preview while a writer holds a lock")
+
+
+def _assert_false_at_once(scene, monkeypatch, caplog) -> None:
+    """While a writer holds a lock: False at once, no waiting, no preview, nothing on disk changes, no key logged."""
+    from hermes_cli import owner_retry_route
+
+    caplog.set_level(logging.DEBUG)
+    before = _disk_state(scene.top)
+    started = time.monotonic()
+    with monkeypatch.context() as no_wait, _not_blocked_for(10):
+        no_wait.setattr(time, "sleep", lambda _seconds: pytest.fail("the check waited for the writer"))
+        no_wait.setattr("agent.credential_pool.preview_runtime_selection", _preview_must_not_run)
+        assert owner_retry_route.anthropic_ready(_AUTH_ROLE) is False
+    assert time.monotonic() - started < 5  # the writer itself gives up after 15 seconds
+    _assert_disk_unchanged(scene.top, before)
+    _assert_no_key_in(caplog.text)
+
+
+@pytest.mark.parametrize(
+    ("role_store", "shared_store", "login", "held"),
+    [
+        ("healthy", None, None, "role"),
+        ("healthy", "healthy", None, "role"),
+        (None, "healthy", None, "role"),
+        (None, "healthy", None, "shared"),
+        ("healthy", "healthy", None, "shared"),
+        (None, None, "login", "login"),
+        ("healthy", None, "login", "login"),
+        ("healthy", "healthy", "login", "login"),
+    ],
+    ids=[
+        "role_store_locked", "role_store_locked_shared_usable", "role_store_missing_but_locked",
+        "shared_locked_role_depends_on_it", "shared_locked_role_has_its_own_entry",
+        "login_locked_role_depends_on_it", "login_locked_role_has_its_own_entry", "login_locked_both_stores_healthy",
+    ],
+)
+def test_a_locked_auth_store_gives_false_at_once_and_nothing_is_written(
+    root, clock, monkeypatch, caplog, role_store, shared_store, login, held,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, shared_store, login)
+    with _hold_writer_lock(scene.by_name[held]):
+        _assert_false_at_once(scene, monkeypatch, caplog)
+    _anthropic_ready_changes_nothing(scene, True, caplog)  # the lock was the only reason
+
+
+def test_the_login_locked_by_the_platforms_own_writer_gives_false_at_once_and_nothing_is_written(
+    root, clock, monkeypatch, caplog,
+):
+    from agent.anthropic_credentials import claude_code_credentials_path
+    from hermes_cli.auth import _auth_store_lock
+
+    scene = _auth_scene(root, clock, monkeypatch, login="login")
+    with _auth_store_lock(target_path=claude_code_credentials_path()):  # the lock every refresh of the login holds
+        _assert_false_at_once(scene, monkeypatch, caplog)
+    _anthropic_ready_changes_nothing(scene, True, caplog)  # the lock was the only reason
+
+
+@pytest.mark.parametrize(
+    ("role_store", "login"),
+    [(None, None), (None, "login_missing"), ("healthy", "login_missing")],
+    ids=["nothing_stored_nothing_named", "role_names_anthropic_no_login_file", "role_has_its_own_entry_no_login_file"],
+)
+def test_a_held_login_lock_ends_the_check_before_the_preview_whatever_the_role_has(
+    root, clock, monkeypatch, caplog, role_store, login,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, login=login)
+    scene.login.parent.mkdir(exist_ok=True)  # a first sign-in holds the lock before any login file exists
+    with _hold_writer_lock(scene.login):
+        _assert_false_at_once(scene, monkeypatch, caplog)
+
+
+def test_the_check_asks_the_writer_lock_of_exactly_the_three_stores_it_reads(root, clock, monkeypatch):
+    from hermes_cli import owner_retry_route
+
+    scene = _auth_scene(root, clock, monkeypatch, "healthy", "healthy", "login")
+    asked, real = set(), owner_retry_route._writer_holds
+
+    def record(store):
+        asked.add(Path(store))
+        return real(store)
+
+    monkeypatch.setattr(owner_retry_route, "_writer_holds", record)
+    assert owner_retry_route.anthropic_ready(_AUTH_ROLE) is True
+    assert asked == {scene.role_store, scene.shared_store, scene.login}
+
+
+@pytest.mark.parametrize(
+    ("store", "locked", "expected"),
+    [
+        ("healthy", False, True), ("healthy", True, False), ("{not json", False, False), ("number_key", False, False),
+        (b"", False, False), ("expired", False, False), (None, False, False),
+    ],
+    ids=["healthy", "locked", "malformed", "number_key", "zero_bytes", "expired", "missing"],
+)
+def test_the_default_role_whose_store_is_the_shared_one_gets_the_same_answers(
+    root, clock, monkeypatch, caplog, store, locked, expected,
+):
+    # The default role's home is the root: one store. The fixture's home is where the test seat belt guards the
+    # real auth store, so the "real" home moves aside.
+    monkeypatch.setattr(Path, "home", lambda: root.parent / "elsewhere")
+    scene = _auth_scene(root, clock, monkeypatch, None, store)
+    with contextlib.ExitStack() as writer, _not_blocked_for(10):
+        if locked:
+            writer.enter_context(_hold_writer_lock(scene.shared_store))
+        _anthropic_ready_changes_nothing(scene, expected, caplog, role="default")
+
+
+@pytest.mark.parametrize(
+    ("role_store", "login", "held"),
+    [("healthy", None, "role"), (None, "login", "login"), ("healthy", "login", "login")],
+    ids=["role_lock_file", "login_lock_file_role_depends_on_it", "login_lock_file_role_has_its_own_entry"],
+)
+def test_a_lock_file_that_cannot_be_opened_gives_false_and_nothing_is_written(
+    root, clock, monkeypatch, caplog, role_store, login, held,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, login=login)
+    lock = scene.by_name[held].with_suffix(".lock")
+    lock.symlink_to(lock.name)  # a link to itself: opening it raises
+    _anthropic_ready_changes_nothing(scene, False, caplog)
+
+
+def _return_retry(owner, scene, monkeypatch, key: str) -> dict:
+    """The owner's retry of the held card back to anthropic, with a fresh choice token."""
+    task_id = scene.task_ids[0]
+    with _as_worker(monkeypatch, {**scene.env, "HERMES_ALTERNATE_RETRY_TASK_ID": task_id}):
+        snapshot = ow.read_project_snapshot(owner, scene.project["slug"], provider_wait=True)
+        return _retry(owner, scene.project, task_id, key, route_token=_task(snapshot, task_id)["retry_route"]["token"])
+
+
+def _assert_card_still_waits(scene, refused: dict) -> None:
+    task_id = scene.task_ids[0]
+    assert refused["ok"] is False
+    assert refused["reason"] == _REFUSAL
+    with _board(scene.board) as conn:
+        assert kb.get_task(conn, task_id).provider_override == "openai-codex"
+        assert kb.check_respawn_guard(conn, task_id) == "rate_limit_cooldown"
+        assert not _events(conn, task_id, "owner_retry") and not _events(conn, task_id, "model_route_repinned")
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name = 'owner_retry_run_pins'").fetchone() is None
+        assert _tick(conn, scene.board, {task_id: 4990})[1] == []
+
+
+def _assert_card_returned(scene, accepted: dict) -> str:
+    task_id = scene.task_ids[0]
+    assert accepted["ok"] is True, accepted
+    with _board(scene.board) as conn:
+        assert kb.get_task(conn, task_id).provider_override == "anthropic"
+        assert len(_events(conn, task_id, "owner_retry")) == 1
+        return repr([(event.kind, event.payload) for event in kb.list_events(conn, task_id)])
+
+
+@pytest.mark.parametrize(
+    ("role_store", "shared_store", "login", "held"),
+    [
+        (None, None, None, None),
+        ("{not json", "healthy", None, None),
+        ("healthy", "{not json", None, None),
+        (_A_DIRECTORY, None, None, None),
+        ("number_key", None, None, None),
+        ("healthy", None, None, "role"),
+        (None, "healthy", None, "shared"),
+        ("healthy", "healthy", None, "shared"),
+        (None, None, "login", "login"),
+        ("healthy", None, "login", "login"),
+    ],
+    ids=[
+        "no_store_at_all", "role_malformed_shared_usable", "role_usable_shared_malformed", "role_is_a_directory",
+        "role_has_a_number_key", "role_store_locked", "shared_locked_role_depends_on_it",
+        "shared_locked_role_has_its_own_entry", "login_locked_role_depends_on_it",
+        "login_locked_role_has_its_own_entry",
+    ],
+)
+def test_the_owner_return_retry_is_refused_by_an_unusable_or_locked_auth_store_until_it_is_fixed(
+    root, owner, clock, monkeypatch, caplog, role_store, shared_store, login, held,
+):
+    scene = _held_scene(root, owner, clock, monkeypatch, "Return Needs Stores", (_AUTH_ROLE, "routine", "openai-codex"))
+    stores = _auth_scene(root, clock, monkeypatch, role_store, shared_store, login)
+    caplog.set_level(logging.DEBUG)
+    with contextlib.ExitStack() as writer:
+        if held:
+            writer.enter_context(_hold_writer_lock(stores.by_name[held]))
+        before = _disk_state(stores.top, _watched)
+        refused = _return_retry(owner, scene, monkeypatch, "retry-needs-stores")
+        _assert_disk_unchanged(stores.top, before, _watched)
+    _assert_card_still_waits(scene, refused)
+
+    # Once the writer lets go, or the stores are put right, the same choice goes through.
+    if not held:
+        for path in (stores.role_store, stores.shared_store):
+            if path.is_dir():
+                path.rmdir()
+            elif path.exists():
+                path.unlink()
+        stores.role_store.write_text(_store_content("healthy", clock))
+    before = _disk_state(stores.top, _watched)
+    accepted = _return_retry(owner, scene, monkeypatch, "retry-stores-fixed")
+    _assert_disk_unchanged(stores.top, before, _watched)
+    _assert_no_key_in(_assert_card_returned(scene, accepted), refused, accepted, caplog.text)
+
+
+@pytest.mark.parametrize(
+    ("role_store", "shared_store", "login", "lock_files"),
+    [
+        ("healthy", None, None, ()),
+        (None, "healthy", None, ()),
+        ("healthy_multibyte", None, None, ()),
+        ("healthy", "healthy", None, ("role", "shared")),
+        (None, None, "login", ()),
+        (None, None, "login", ("login",)),
+    ],
+    ids=["role_entry", "shared_entry", "multibyte_text", "lock_files_nobody_holds", "login_only", "login_lock_file"],
+)
+def test_the_owner_return_retry_goes_through_on_well_formed_auth_stores_and_writes_none(
+    root, owner, clock, monkeypatch, caplog, role_store, shared_store, login, lock_files,
+):
+    scene = _held_scene(root, owner, clock, monkeypatch, "Return With Stores", (_AUTH_ROLE, "routine", "openai-codex"))
+    stores = _auth_scene(root, clock, monkeypatch, role_store, shared_store, login)
+    caplog.set_level(logging.DEBUG)
+    for name in lock_files:
+        stores.by_name[name].with_suffix(".lock").write_bytes(b"")
+    before = _disk_state(stores.top, _watched)
+    accepted = _return_retry(owner, scene, monkeypatch, "retry-with-stores")
+    _assert_disk_unchanged(stores.top, before, _watched)
+    _assert_no_key_in(_assert_card_returned(scene, accepted), accepted, caplog.text)
