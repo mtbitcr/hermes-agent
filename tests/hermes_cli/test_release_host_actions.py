@@ -13,7 +13,6 @@ import hashlib
 import http.server
 import json
 import os
-import resource
 import shutil
 import signal
 import socket
@@ -802,6 +801,8 @@ def routes_saved(
 def no_byte_can_be_written():
     """The kernel refuses each write that would make a file longer than zero bytes: a file can be
     made and opened for writing, never filled. Python ignores SIGXFSZ, so the write raises."""
+    import resource  # Unix only: at module level it would stop this file loading on Windows
+
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
     ignored = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, hard))
@@ -915,6 +916,7 @@ def test_the_actions_have_no_route_plan_so_the_hosts_route_plan_is_the_readers(t
     assert reads == [] and (host.cut_over, host.refused) == (False, False)
 
 
+@pytest.mark.linux_only
 def test_route_entries_replace_each_live_file_by_the_rewritten_saved_copy(tmp_path, monkeypatch):
     """Point 7 b to d, in plan order (the coder file first): each live file equals its save when
     the write comes, and is replaced by the rewrite of its saved copy. A file the plan does not
@@ -947,6 +949,7 @@ def test_route_entries_replace_each_live_file_by_the_rewritten_saved_copy(tmp_pa
     }
 
 
+@pytest.mark.linux_only
 def test_the_planned_live_files_are_read_for_their_digests_before_the_first_rename_only(
     tmp_path, monkeypatch
 ):
@@ -1057,6 +1060,7 @@ def test_a_live_file_that_differs_from_its_save_in_any_byte_raises(tmp_path, mon
     assert published(tmp_path) == before
 
 
+@pytest.mark.linux_only
 def test_a_live_file_with_the_bytes_of_its_multibyte_save_passes_whatever_its_mode_and_time(
     tmp_path,
 ):
@@ -1080,7 +1084,10 @@ def test_a_live_file_with_the_bytes_of_its_multibyte_save_passes_whatever_its_mo
 @pytest.mark.parametrize(
     "edited", ["config.yaml", "profiles/coder/config.yaml"], ids=["first in plan", "second in plan"]
 )
-@pytest.mark.parametrize("instead", ["nothing", "a directory", "a dangling link"])
+@pytest.mark.parametrize(
+    "instead",
+    ["nothing", "a directory", pytest.param("a dangling link", marks=pytest.mark.linux_only)],
+)
 def test_a_planned_file_that_is_no_file_raises_before_any_file_is_made(
     tmp_path, monkeypatch, edited, instead
 ):
@@ -1132,6 +1139,217 @@ def test_a_live_file_whose_read_raises_raises_its_own_error_before_any_file_is_m
     assert published(tmp_path) == before
 
 
+def coder_config_as(tmp_path: Path, kind: str) -> Path:
+    """The coder profile's live config.yaml, which holds the bytes of its save, as a regular file or
+    as a link to a file outside the root home. Returns the file that holds the bytes: the live
+    file itself, or the link's target."""
+    live = tmp_path / "root" / "profiles" / "coder" / "config.yaml"
+    if kind == "a regular file":
+        return live
+    target = tmp_path / "elsewhere" / "config.yaml"
+    target.parent.mkdir()
+    target.write_bytes(CODER_TEXT)
+    live.unlink()
+    live.symlink_to(target)
+    return target
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["a regular file", pytest.param("a symbolic link", marks=pytest.mark.linux_only)],
+)
+def test_a_planned_profile_marked_deleted_after_the_save_raises_before_any_file_is_made(
+    tmp_path, monkeypatch, kind
+):
+    """Point 7 c: the first change, for the root home, is fine; the second names the coder profile,
+    marked deleted after the save, whose config.yaml still holds the saved bytes. The restore
+    skips a deleted profile, so a write into it could not be taken back: nothing is written, for
+    either change. The live file of the deleted profile is not even read, and its link and the
+    link's target keep what they hold."""
+    actions = routes_saved(tmp_path)
+    coder = tmp_path / "root" / "profiles" / "coder"
+    target = coder_config_as(tmp_path, kind)
+    mark_named_profile_deleted(coder)
+    before = (sorted(tmp_path.rglob("*")), published(tmp_path))
+
+    with spied(monkeypatch, tmp_path) as events, pytest.raises(
+        RuntimeError, match=r"^profiles/coder/config\.yaml .*marked deleted"
+    ):
+        actions.write_route_entries()
+
+    assert {event for event, _, _ in events}.isdisjoint({"open", "replace"})
+    assert [path for _, path, _ in events if coder in path.parents] == []
+    assert (sorted(tmp_path.rglob("*")), published(tmp_path)) == before
+    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    assert (tmp_path / "root" / "config.yaml").read_bytes() == ROUTE_TEXT
+    assert target.read_bytes() == CODER_TEXT
+    assert (coder / "config.yaml").is_symlink() == (kind == "a symbolic link")
+    if kind == "a symbolic link":
+        assert os.readlink(coder / "config.yaml") == str(target)
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("kind", ["a regular file", "a symbolic link"])
+def test_the_same_plan_is_written_when_the_profile_is_not_marked_deleted(
+    tmp_path, monkeypatch, kind
+):
+    """The control of the refusal above, with no tombstone: both files are written, and a link
+    stays in place while its target is written. The question whether a profile is marked deleted
+    is put for the planned profile's home alone: the role default lives in the root home and is
+    never asked."""
+    actions = routes_saved(tmp_path)
+    coder = tmp_path / "root" / "profiles" / "coder"
+    target = coder_config_as(tmp_path, kind)
+    asked, really_asked = [], release_host_actions.named_profile_is_deleted
+
+    def ask(home):
+        asked.append(Path(home))
+        return really_asked(home)
+
+    monkeypatch.setattr(release_host_actions, "named_profile_is_deleted", ask)
+    actions.write_route_entries()
+
+    assert (tmp_path / "root" / "config.yaml").read_bytes() == WITH_JOBS
+    assert target.read_bytes() == WITH_RUNS
+    assert (coder / "config.yaml").is_symlink() == (kind == "a symbolic link")
+    assert asked == [coder]
+    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+
+
+@pytest.mark.linux_only
+def test_a_plan_for_the_root_home_alone_is_written_and_asks_about_no_profile(tmp_path, monkeypatch):
+    """The refusal is for a planned profile alone: the plan names the root home only, so the coder
+    profile, marked deleted, is not asked about and does not stop the write. Its file is left as
+    it is, as the restore leaves it."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    coder = tmp_path / "root" / "profiles" / "coder"
+    mark_named_profile_deleted(coder)
+    asked, really_asked = [], release_host_actions.named_profile_is_deleted
+
+    def ask(home):
+        asked.append(Path(home))
+        return really_asked(home)
+
+    monkeypatch.setattr(release_host_actions, "named_profile_is_deleted", ask)
+    actions.write_route_entries()
+
+    assert asked == []
+    assert (tmp_path / "root" / "config.yaml").read_bytes() == WITH_JOBS
+    assert (coder / "config.yaml").read_bytes() == CODER_TEXT
+    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+
+
+def test_a_planned_profile_marked_deleted_and_removed_is_refused_for_its_deletion(tmp_path):
+    """The usual end of a profile deletion: the tombstone stays and the directory is removed. The
+    error names the deletion and not a missing file, and no directory is made again."""
+    actions = routes_saved(tmp_path)
+    coder = tmp_path / "root" / "profiles" / "coder"
+    shutil.rmtree(coder)
+    mark_named_profile_deleted(coder)
+    before = (sorted(tmp_path.rglob("*")), published(tmp_path))
+
+    with pytest.raises(RuntimeError, match=r"^profiles/coder/config\.yaml .*marked deleted"):
+        actions.write_route_entries()
+
+    assert (sorted(tmp_path.rglob("*")), published(tmp_path)) == before
+    assert not coder.exists()
+
+
+@pytest.mark.parametrize(
+    "record", [b"", "删除é\x00\n".encode(), None], ids=["empty", "multibyte and NUL text", "a directory"]
+)
+def test_the_write_refuses_each_record_of_a_deletion_that_the_restore_skips(tmp_path, record):
+    """The mark is the path of the record, and what it holds is never read: an empty record, one
+    with multibyte and NUL text, and a directory, as another version of the tool could have left
+    them, all mark the profile deleted. The write refuses the profile that the restore skips: the
+    restore puts the root's file back and leaves the profile's file as it is."""
+    actions = routes_saved(tmp_path)
+    root, coder = tmp_path / "root", tmp_path / "root" / "profiles" / "coder"
+    (coder.parent / ".deleted").mkdir()
+    if record is None:
+        (coder.parent / ".deleted" / "coder").mkdir()
+    else:
+        (coder.parent / ".deleted" / "coder").write_bytes(record)
+
+    with pytest.raises(RuntimeError, match=r"^profiles/coder/config\.yaml .*marked deleted"):
+        actions.write_route_entries()
+
+    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    (root / "config.yaml").write_bytes(b"edited\n")
+    (coder / "config.yaml").write_bytes(b"edited\n")
+    actions.restore_config()
+    assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
+    assert (coder / "config.yaml").read_bytes() == b"edited\n"
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EIO], ids=["permission denied", "input/output"])
+def test_a_deleted_profile_test_that_raises_an_os_error_raises_it_before_any_file_is_made(
+    tmp_path, monkeypatch, code
+):
+    """The new read of the check: the root's change, first in the plan, is fine, and the question
+    about the coder profile fails. The file system's own error is not caught, so the release is
+    taken back, and no file was made or moved. It was put for the coder's home."""
+    actions = routes_saved(tmp_path)
+    coder = tmp_path / "root" / "profiles" / "coder"
+    before = (sorted(tmp_path.rglob("*")), published(tmp_path))
+
+    def ask(home):
+        raise OSError(code, os.strerror(code), str(home))
+
+    monkeypatch.setattr(release_host_actions, "named_profile_is_deleted", ask)
+    with spied(monkeypatch, tmp_path) as events, pytest.raises(OSError) as raised:
+        actions.write_route_entries()
+
+    assert (raised.value.errno, raised.value.filename) == (code, str(coder))
+    assert {event for event, _, _ in events}.isdisjoint({"open", "replace"})
+    assert (sorted(tmp_path.rglob("*")), published(tmp_path)) == before
+
+
+def test_the_empty_plan_never_asks_whether_a_profile_is_marked_deleted(tmp_path, monkeypatch):
+    """Point 7 a: without a planned change nothing is read, so that question is not put either,
+    whether the plan holds notes or not. It is made to raise, and the coder profile is marked, so
+    that asking would be seen."""
+    actions = routes_saved(tmp_path)
+    mark_named_profile_deleted(tmp_path / "root" / "profiles" / "coder")
+    before = (sorted(tmp_path.rglob("*")), published(tmp_path))
+    noted = RoutePlan((), (RouteNote("default", "GET /v1/x", ALREADY_ADMITTED),))
+    asked = []
+
+    def ask(home):
+        asked.append(Path(home))
+        raise OSError(errno.EIO, "Input/output error", str(home))
+
+    monkeypatch.setattr(release_host_actions, "named_profile_is_deleted", ask)
+    for plan in (RoutePlan((), ()), noted):
+        actions.planned_routes = plan
+        assert actions.write_route_entries() is None
+
+    assert asked == []
+    assert (sorted(tmp_path.rglob("*")), published(tmp_path)) == before
+
+
+def test_the_expected_configuration_does_not_ask_whether_a_profile_is_marked_deleted(
+    tmp_path, monkeypatch
+):
+    """Point 8: only the saved copies are read, so the digests that a readback expects stay what
+    the plan gives, whether the coder profile is marked deleted or not. The refusal belongs to the
+    write alone."""
+    actions = routes_saved(tmp_path)
+    mark_named_profile_deleted(tmp_path / "root" / "profiles" / "coder")
+    snapshot = {"config.yaml": sha256(ROUTE_TEXT), "profiles/coder/config.yaml": sha256(CODER_TEXT)}
+
+    def ask(home):
+        raise AssertionError(f"asked about {home}")
+
+    monkeypatch.setattr(release_host_actions, "named_profile_is_deleted", ask)
+
+    assert actions.expected_config("release", snapshot) == {
+        "config.yaml": sha256(WITH_JOBS), "profiles/coder/config.yaml": sha256(WITH_RUNS),
+    }
+    assert actions.expected_config("prev", snapshot) == snapshot
+
+
+@pytest.mark.linux_only
 def test_a_change_that_names_nothing_to_add_or_remove_still_writes_the_saved_copy(
     tmp_path, monkeypatch
 ):
@@ -1149,6 +1367,7 @@ def test_a_change_that_names_nothing_to_add_or_remove_still_writes_the_saved_cop
     assert live.read_bytes() == ROUTE_TEXT
 
 
+@pytest.mark.linux_only
 def test_the_live_file_keeps_the_mode_of_its_saved_copy(tmp_path):
     """Point 7 d: the saved copy is 0640 and the live file 0600 when the write comes; the
     process umask, which would take group access from a file made by name, is 077."""
@@ -1173,6 +1392,7 @@ def test_the_live_file_keeps_the_mode_of_its_saved_copy(tmp_path):
     assert stat.S_IMODE((root / "config.yaml").stat().st_mode) == 0o640
 
 
+@pytest.mark.linux_only
 def test_the_temporary_file_is_private_before_its_first_byte_and_a_stale_one_is_replaced(tmp_path):
     """Point 7 d, with a write that fails after the file is open: the kernel refuses the first
     byte. The temporary file is then 0600 and empty although the umask would make a file by name
@@ -1198,6 +1418,7 @@ def test_the_temporary_file_is_private_before_its_first_byte_and_a_stale_one_is_
     assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
 
 
+@pytest.mark.linux_only
 def test_a_refused_rename_leaves_the_temporary_file_as_a_refused_restore_does(tmp_path, monkeypatch):
     """Point 22: atomic_replace acts as for restore_config. After each refusal the live file is
     as it was, and the temporary file stays beside it, here the whole planned text."""
@@ -1223,6 +1444,7 @@ def test_a_refused_rename_leaves_the_temporary_file_as_a_refused_restore_does(tm
     assert {rel: published(root)[rel] for rel in before} == before
 
 
+@pytest.mark.linux_only
 def test_a_symbolic_link_keeps_its_link_and_its_real_file_is_written(tmp_path):
     """Point 24: as for restore_config, atomic_replace writes the real file and keeps the link."""
     root, real = tmp_path / "root", tmp_path / "elsewhere" / "config.yaml"
@@ -1367,7 +1589,7 @@ def test_route_entries_need_a_save_that_can_be_read(tmp_path, monkeypatch):
     [
         ("unreadable copy", PermissionError, "Permission denied"),
         ("stray file", ValueError, "no configuration file"),
-        ("pipe", OSError, "not a file"),
+        pytest.param("pipe", OSError, "not a file", marks=pytest.mark.linux_only),
         ("no root config", FileNotFoundError, "holds no config.yaml"),
     ],
 )
@@ -1452,6 +1674,7 @@ print(json.dumps(sorted(set(sys.modules) - before)))
 """
 
 
+@pytest.mark.linux_only
 def test_the_route_methods_import_nothing_when_they_run(tmp_path):
     """Point 12, rule K6: once the units stop, the process imports nothing, as the module would
     come from the files of the other version. A fresh interpreter makes this a real check, since

@@ -22,6 +22,7 @@ from hermes_cli.release_host import LiveHostReader
 from hermes_cli.release_host_actions import ReleaseHostActions
 from hermes_cli.release_routes import RouteChange, RoutePlan
 from hermes_cli.release_runner import PLATFORM_UNITS, SANDBOX_TUNNEL_UNIT, run_release
+from hermes_constants import mark_named_profile_deleted
 
 PREV = "prev-sha"
 NEW = "new-sha"
@@ -871,6 +872,7 @@ class RouteHost(RouteFiles, FakeHost):
             (self.actions.root_home / "config.yaml").write_bytes(self.rewrites[self.head])
 
 
+@pytest.mark.linux_only
 def test_a_plan_with_an_added_entry_is_written_after_the_environment_check_and_before_the_start(
     tmp_path, monkeypatch
 ):
@@ -892,6 +894,7 @@ def test_a_plan_with_an_added_entry_is_written_after_the_environment_check_and_b
     ]
 
 
+@pytest.mark.linux_only
 def test_tier2_writes_the_entries_in_each_forward_move_and_the_back_move_takes_them_out(
     tmp_path, monkeypatch
 ):
@@ -915,6 +918,7 @@ def test_tier2_writes_the_entries_in_each_forward_move_and_the_back_move_takes_t
     assert imported_after_stop == set()
 
 
+@pytest.mark.linux_only
 def test_a_start_that_fails_after_the_write_is_restored_to_the_saved_bytes(tmp_path, monkeypatch):
     reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
     host = RouteHost(reader, actions, will_not_start={NEW})
@@ -952,6 +956,7 @@ def test_a_change_that_apply_routes_refuses_takes_the_release_back_with_nothing_
     assert live_files(actions) == saved == {**SAVED, "profiles/coder/config.yaml": coder}
 
 
+@pytest.mark.linux_only
 def test_a_write_that_raises_after_its_first_file_takes_the_release_back(tmp_path, monkeypatch):
     """The coder's file is replaced, then the rename onto the root's config.yaml is refused."""
     reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
@@ -974,6 +979,7 @@ def test_a_write_that_raises_after_its_first_file_takes_the_release_back(tmp_pat
     ]
 
 
+@pytest.mark.linux_only
 @pytest.mark.parametrize(
     "rewrite",
     [WITH_JOBS + b"# another writer\n", ROUTE_TEXT],
@@ -998,6 +1004,7 @@ def test_a_live_file_changed_by_another_writer_after_the_write_fails_the_configu
     assert (result.readbacks[-1].expected, result.readbacks[-1].ok) == (PREV, True)
 
 
+@pytest.mark.linux_only
 def test_a_file_changed_between_the_save_and_the_write_that_the_plan_does_not_name_fails_the_check(
     tmp_path, monkeypatch
 ):
@@ -1061,6 +1068,60 @@ def test_a_planned_file_changed_between_the_save_and_the_write_takes_the_release
     for text in live_files(actions).values():
         assert b"/v1/jobs" not in text and b"/v1/runs" not in text
     assert (result.readbacks[-1].expected, result.readbacks[-1].ok) == (PREV, True)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["a regular file", pytest.param("a symbolic link", marks=pytest.mark.linux_only)],
+)
+def test_a_profile_marked_deleted_between_the_save_and_the_write_takes_the_release_back(
+    tmp_path, monkeypatch, kind
+):
+    """Another process marks the coder profile deleted during the environment sync: after G11 held
+    the live files to the save, before the write. The restore skips a deleted profile, so an entry
+    written into it would stay. The write raises before it writes either planned file, though its
+    first change is for the root home, and the failure rule takes the release back. The release
+    ends failed, not released: the live listing leaves a deleted profile out and the snapshot holds
+    its file, so the readback of PREV cannot hold. The profile's config.yaml, its link and the
+    link's target keep what they held."""
+
+    class DeletedDuringSync(RouteHost):
+        def sync_environment(self):
+            super().sync_environment()
+            mark_named_profile_deleted(self.actions.root_home / "profiles" / "coder")
+
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, RoutePlan((ADD_JOBS, ADD_RUNS), ()))
+    coder = actions.root_home / "profiles" / "coder" / "config.yaml"
+    holder = coder
+    if kind == "a symbolic link":
+        holder = tmp_path / "elsewhere" / "config.yaml"
+        holder.parent.mkdir()
+        holder.write_bytes(CODER_TEXT)
+        coder.unlink()
+        coder.symlink_to(holder)
+    host = DeletedDuringSync(reader, actions)
+
+    result = run_release(host, PINS, 0, MERGES)
+
+    assert result.error == (
+        "RuntimeError: profiles/coder/config.yaml belongs to a profile that is marked deleted"
+    )
+    assert (result.outcome, result.steps, result.restore_errors) == (
+        "failed", ("guards", "stop", "snapshot", "forward", "restore", "readback"), (),
+    )
+    last = result.readbacks[-1]
+    assert (last.expected, [name for name, ok in last.checks.items() if not ok]) == (
+        PREV, ["configuration"],
+    )
+    assert host.calls.count("write routes") == 1
+    assert host.started_on == [PREV]  # no unit started on NEW
+    assert host.live_at_start == [SAVED]  # the only start is the restore's
+    assert live_files(actions) == SAVED
+    assert holder.read_bytes() == CODER_TEXT
+    assert coder.is_symlink() == (kind == "a symbolic link")
+    for text in live_files(actions).values():
+        assert b"/v1/jobs" not in text and b"/v1/runs" not in text
+    assert sorted(tmp_path.rglob("*.release-*")) == []
 
 
 @pytest.mark.parametrize("switch", ["sync_fails", "sync_mismatches", "environment_unreadable"])

@@ -460,6 +460,7 @@ class RouteHost(RouteFiles, FakeHost):
         super().__init__(reader, actions, environment_snapshot=NEW)
 
 
+@pytest.mark.linux_only
 def test_recovery_at_new_with_half_the_entries_written_restores_prev(tmp_path, monkeypatch):
     """The release's write stopped after the coder's file: the rename onto the root's config.yaml
     was refused. The units read back as NEW, so only the configuration tells recovery that NEW
@@ -484,6 +485,7 @@ def test_recovery_at_new_with_half_the_entries_written_restores_prev(tmp_path, m
     assert live_files(actions) == SAVED
 
 
+@pytest.mark.linux_only
 def test_recovery_at_new_keeps_new_when_every_planned_entry_is_written(tmp_path, monkeypatch):
     reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
     actions.write_route_entries()

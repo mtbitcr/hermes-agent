@@ -281,13 +281,16 @@ class ReleaseHostActions:
         The whole save is read and every change checked before the first file is written, and
         each planned live file must still equal its saved copy, by the SHA-256 of its bytes: the
         live file is read for that digest alone, and what is written comes from the saved copy
-        alone, so an edit made after that read is neither found nor kept. Any error raises, so
-        the release is taken back."""
+        alone, so an edit made after that read is neither found nor kept. A profile marked
+        deleted is refused before its file is read, as the restore skips it and could not take a
+        write back. Any error raises, so the release is taken back."""
         if not self.planned_routes.changes:
             return
         planned = self._planned_texts()
         for key, copy, _text in planned:
             live = self.root_home / key
+            if live.parent != self.root_home and named_profile_is_deleted(live.parent):
+                raise RuntimeError(f"{key} belongs to a profile that is marked deleted")
             if not live.is_file() or _sha256(live) != _sha256(copy):
                 raise RuntimeError(
                     f"{key} changed or is missing after the configuration snapshot was saved"
