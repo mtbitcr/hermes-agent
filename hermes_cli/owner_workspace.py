@@ -3893,9 +3893,9 @@ def read_project_snapshot(
         provider_waits = (
             _owner_provider_waits(conn, task_ids) if provider_wait else {}
         )
+        pilot_card = owner_retry_route.pilot_card_id()
         retry_candidates = _owner_provider_held_runs(conn, [
-            task.id for task in tasks
-            if task.id in provider_waits and task.id == os.environ.get("HERMES_OPENAI_RETRY_TASK_ID")
+            task.id for task in tasks if task.id in provider_waits and task.id == pilot_card
         ])
         conn.execute("COMMIT")
 
@@ -3974,7 +3974,7 @@ def read_project_snapshot(
             held = retry_candidates.get(task.id)
             if held is not None and held["id"] == provider_waits[task.id][0]:
                 offer = owner_retry_route.offer(
-                    task, held, revision=state["revision"] if state else 0,
+                    conn, task, held, revision=state["revision"] if state else 0,
                 )
                 if offer is not None:
                     columns[task.status][-1]["retry_route"] = offer.view()
@@ -7930,7 +7930,7 @@ def _retry_provider_wait(
             task = kanban_db.get_task(conn, task_id)
             offer = (
                 owner_retry_route.offer(
-                    task, held, revision=kanban_db.task_event_revision(conn, task_id),
+                    conn, task, held, revision=kanban_db.task_event_revision(conn, task_id),
                 )
                 if task and task.project_id == project_id
                 else None
@@ -7941,7 +7941,7 @@ def _retry_provider_wait(
                 or kanban_db.check_respawn_guard(conn, task_id) != "rate_limit_cooldown"
             ):
                 return "This retry choice is no longer available. Reload this Project and check the work."
-            if not owner_retry_route.openai_ready(offer.previous["assignee"]):
+            if not owner_retry_route.replacement_ready(offer):
                 return "This role needs a valid sign-in for the selected provider. This work is still waiting."
             # The switch record is written with the route, or nothing is retried.
             conn.execute("SAVEPOINT owner_switch_record")
