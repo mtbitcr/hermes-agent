@@ -3486,6 +3486,11 @@ def _pool_text(*rows, **dump) -> str:
     return json.dumps({"version": 1, "providers": {}, "credential_pool": {"anthropic": list(rows)}}, **dump)
 
 
+def _login_text(clock, expires_in_ms: int) -> str:
+    """The shared Claude Code login, in the record shape ``_claude_oauth_record`` takes."""
+    return json.dumps({"claudeAiOauth": {"accessToken": _FIXTURE_KEY, "expiresAt": clock["t"] * 1_000 + expires_in_ms}})
+
+
 # Stores that parse but hold credential data the preview cannot take.
 _INVALID_DATA_STORES = {
     "text_row": lambda clock: _pool_text("text"),
@@ -3520,7 +3525,11 @@ _PREVIEW_RAISES_STORES = {
 }
 
 # Stores by name: what a real writer leaves, a store whose one row is no usable subscription, and the invalid ones.
+# The three "login" names are for the shared Claude Code login ("login_missing" is no file).
 _FIXTURE_STORES = {
+    "login": lambda clock: _login_text(clock, 120_000),
+    "login_expired": lambda clock: _login_text(clock, -1_000),
+    "login_missing": lambda clock: None,
     "healthy": lambda clock: _pool_text(_oauth_row(clock)),
     "healthy_multibyte": lambda clock: _pool_text(_oauth_row(clock, label="標籤-ü-🔑"), ensure_ascii=False),
     "healthy_with_bom": lambda clock: b"\xef\xbb\xbf" + _pool_text(_oauth_row(clock)).encode("utf-8"),
@@ -3543,11 +3552,14 @@ def _store_content(content, clock):
     return build(clock) if build else content
 
 
-def _auth_scene(root: Path, clock, monkeypatch, role_store=None, shared_store=None) -> SimpleNamespace:
-    """The role's home, set up, and its two stores laid out as the preview reads them, all under tmp_path.
+def _auth_scene(root: Path, clock, monkeypatch, role_store=None, shared_store=None, login=None) -> SimpleNamespace:
+    """The role's home, set up, and its stores laid out as the preview reads them, all under tmp_path.
 
     A store is a name of ``_FIXTURE_STORES``, a file's text or bytes, ``_A_DIRECTORY``, or None for no file.
+    With a ``login`` (the shared Claude Code login) the role also names Anthropic in its own config: that is
+    when the preview reads the login.
     """
+    from agent.anthropic_credentials import claude_code_credentials_path
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     for name in _ANTHROPIC_ENV:
@@ -3560,8 +3572,15 @@ def _auth_scene(root: Path, clock, monkeypatch, role_store=None, shared_store=No
             ensure_hermes_home()  # a process sets its home up long before this check: only what the check adds counts
         finally:
             reset_hermes_home_override(token)
-    scene = SimpleNamespace(top=root.parent, role_store=home / "auth.json", shared_store=root / "auth.json")
-    for path, content in ((scene.role_store, role_store), (scene.shared_store, shared_store)):
+    scene = SimpleNamespace(
+        top=root.parent, role_store=home / "auth.json", shared_store=root / "auth.json",
+        login=claude_code_credentials_path(),
+    )
+    scene.by_name = {"role": scene.role_store, "shared": scene.shared_store, "login": scene.login}
+    if login is not None:
+        (home / "config.yaml").write_text("model:\n  provider: anthropic\n", encoding="utf-8")
+        scene.login.parent.mkdir(exist_ok=True)  # where Claude Code keeps it
+    for path, content in ((scene.role_store, role_store), (scene.shared_store, shared_store), (scene.login, login)):
         content = _store_content(content, clock)
         if content is _A_DIRECTORY:
             path.mkdir()
@@ -3587,8 +3606,9 @@ def _disk_state(top: Path, keep=lambda name: True) -> dict:
 
 
 def _watched(name: str) -> bool:
-    """For the tests that run the whole owner operation: ``auth*`` files anywhere, and the role's whole home."""
-    return "auth" in name.rsplit("/", 1)[-1] or f"profiles/{_AUTH_ROLE}" in name
+    """For the tests that run the whole owner operation: ``auth*`` files anywhere, the shared login's directory,
+    and the role's whole home."""
+    return "auth" in name.rsplit("/", 1)[-1] or name.startswith(".claude") or f"profiles/{_AUTH_ROLE}" in name
 
 
 def _assert_disk_unchanged(top: Path, before: dict, keep=lambda name: True) -> None:
@@ -3740,56 +3760,140 @@ def test_a_well_formed_auth_store_gives_the_answer_it_always_gave_and_nothing_is
 
 
 @pytest.mark.parametrize(
-    ("held", "read_locked"),
-    [((), False), (("role",), False), (("shared",), False), (("role", "shared"), False), (("role", "shared"), True)],
-    ids=["no_lock_file", "role_lock_file", "shared_lock_file", "both_lock_files", "both_read_locked_by_another_check"],
+    "login",
+    [
+        "login_missing", b"", "{not json", '{"claudeAiOauth": {"accessToken": "a\x00b"}}', b"\xff\xfe", _A_DIRECTORY,
+        "login_expired",
+    ],
+    ids=["missing", "zero_bytes", "malformed", "nul", "invalid_utf8", "is_a_directory", "expired"],
 )
-def test_a_lock_file_that_no_writer_holds_is_not_contention_and_is_left_alone(
-    root, clock, monkeypatch, caplog, held, read_locked,
+def test_a_shared_login_the_preview_cannot_use_gives_false_and_nothing_is_written(
+    root, clock, monkeypatch, caplog, login,
 ):
-    scene = _auth_scene(root, clock, monkeypatch, "healthy", "healthy")
-    stores = {"role": scene.role_store, "shared": scene.shared_store}
-    for name in held:
-        stores[name].with_suffix(".lock").write_bytes(b"")  # what a finished writer leaves behind
-    with contextlib.ExitStack() as readers:  # another check's probe holds the same lock for the moment it reads
-        for name in held if read_locked else ():
-            readers.enter_context(_hold_writer_lock(stores[name], shared=True))
-        _anthropic_ready_changes_nothing(scene, True, caplog)
-    with contextlib.ExitStack() as writers:  # the check let go: a writer can take each lock now
-        for name in held:
-            writers.enter_context(_hold_writer_lock(stores[name]))
+    scene = _auth_scene(root, clock, monkeypatch, login=login)
+    _anthropic_ready_changes_nothing(scene, False, caplog)
 
 
 @pytest.mark.parametrize(
-    ("role_store", "shared_store", "held"),
+    ("role_store", "shared_store", "held", "read_locked"),
     [
-        ("healthy", None, "role"),
-        ("healthy", "healthy", "role"),
-        (None, "healthy", "role"),
-        (None, "healthy", "shared"),
-        ("healthy", "healthy", "shared"),
+        ("healthy", "healthy", (), False),
+        ("healthy", "healthy", ("role",), False),
+        ("healthy", "healthy", ("shared",), False),
+        ("healthy", "healthy", ("role", "shared"), False),
+        ("healthy", "healthy", ("role", "shared"), True),
+        (None, None, (), False),
+        (None, None, ("login",), False),
+        (None, None, ("login",), True),
+        ("healthy", "healthy", ("role", "shared", "login"), True),
+    ],
+    ids=[
+        "no_lock_file", "role_lock_file", "shared_lock_file", "both_lock_files", "both_read_locked_by_another_check",
+        "login_only_no_lock_file", "login_lock_file", "login_read_locked_by_another_check",
+        "all_three_read_locked_by_another_check",
+    ],
+)
+def test_a_lock_file_that_no_writer_holds_is_not_contention_and_is_left_alone(
+    root, clock, monkeypatch, caplog, role_store, shared_store, held, read_locked,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, shared_store, "login")
+    for name in held:
+        scene.by_name[name].with_suffix(".lock").write_bytes(b"")  # what a finished writer leaves behind
+    with contextlib.ExitStack() as readers:  # another check's probe holds the same lock for the moment it reads
+        for name in held if read_locked else ():
+            readers.enter_context(_hold_writer_lock(scene.by_name[name], shared=True))
+        _anthropic_ready_changes_nothing(scene, True, caplog)
+    with contextlib.ExitStack() as writers:  # the check let go: a writer can take each lock now
+        for name in held:
+            writers.enter_context(_hold_writer_lock(scene.by_name[name]))
+
+
+def _preview_must_not_run(*_args, **_kwargs):
+    pytest.fail("the check reached the preview while a writer holds a lock")
+
+
+def _assert_false_at_once(scene, monkeypatch, caplog) -> None:
+    """While a writer holds a lock: False at once, no waiting, no preview, nothing on disk changes, no key logged."""
+    from hermes_cli import owner_retry_route
+
+    caplog.set_level(logging.DEBUG)
+    before = _disk_state(scene.top)
+    started = time.monotonic()
+    with monkeypatch.context() as no_wait, _not_blocked_for(10):
+        no_wait.setattr(time, "sleep", lambda _seconds: pytest.fail("the check waited for the writer"))
+        no_wait.setattr("agent.credential_pool.preview_runtime_selection", _preview_must_not_run)
+        assert owner_retry_route.anthropic_ready(_AUTH_ROLE) is False
+    assert time.monotonic() - started < 5  # the writer itself gives up after 15 seconds
+    _assert_disk_unchanged(scene.top, before)
+    _assert_no_key_in(caplog.text)
+
+
+@pytest.mark.parametrize(
+    ("role_store", "shared_store", "login", "held"),
+    [
+        ("healthy", None, None, "role"),
+        ("healthy", "healthy", None, "role"),
+        (None, "healthy", None, "role"),
+        (None, "healthy", None, "shared"),
+        ("healthy", "healthy", None, "shared"),
+        (None, None, "login", "login"),
+        ("healthy", None, "login", "login"),
+        ("healthy", "healthy", "login", "login"),
     ],
     ids=[
         "role_store_locked", "role_store_locked_shared_usable", "role_store_missing_but_locked",
         "shared_locked_role_depends_on_it", "shared_locked_role_has_its_own_entry",
+        "login_locked_role_depends_on_it", "login_locked_role_has_its_own_entry", "login_locked_both_stores_healthy",
     ],
 )
 def test_a_locked_auth_store_gives_false_at_once_and_nothing_is_written(
-    root, clock, monkeypatch, caplog, role_store, shared_store, held,
+    root, clock, monkeypatch, caplog, role_store, shared_store, login, held,
 ):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, shared_store, login)
+    with _hold_writer_lock(scene.by_name[held]):
+        _assert_false_at_once(scene, monkeypatch, caplog)
+    _anthropic_ready_changes_nothing(scene, True, caplog)  # the lock was the only reason
+
+
+def test_the_login_locked_by_the_platforms_own_writer_gives_false_at_once_and_nothing_is_written(
+    root, clock, monkeypatch, caplog,
+):
+    from agent.anthropic_credentials import claude_code_credentials_path
+    from hermes_cli.auth import _auth_store_lock
+
+    scene = _auth_scene(root, clock, monkeypatch, login="login")
+    with _auth_store_lock(target_path=claude_code_credentials_path()):  # the lock every refresh of the login holds
+        _assert_false_at_once(scene, monkeypatch, caplog)
+    _anthropic_ready_changes_nothing(scene, True, caplog)  # the lock was the only reason
+
+
+@pytest.mark.parametrize(
+    ("role_store", "login"),
+    [(None, None), (None, "login_missing"), ("healthy", "login_missing")],
+    ids=["nothing_stored_nothing_named", "role_names_anthropic_no_login_file", "role_has_its_own_entry_no_login_file"],
+)
+def test_a_held_login_lock_ends_the_check_before_the_preview_whatever_the_role_has(
+    root, clock, monkeypatch, caplog, role_store, login,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, login=login)
+    scene.login.parent.mkdir(exist_ok=True)  # a first sign-in holds the lock before any login file exists
+    with _hold_writer_lock(scene.login):
+        _assert_false_at_once(scene, monkeypatch, caplog)
+
+
+def test_the_check_asks_the_writer_lock_of_exactly_the_three_stores_it_reads(root, clock, monkeypatch):
     from hermes_cli import owner_retry_route
 
-    scene = _auth_scene(root, clock, monkeypatch, role_store, shared_store)
-    caplog.set_level(logging.DEBUG)
-    with _hold_writer_lock(scene.role_store if held == "role" else scene.shared_store):
-        before = _disk_state(scene.top)
-        started = time.monotonic()
-        with monkeypatch.context() as no_wait, _not_blocked_for(10):
-            no_wait.setattr(time, "sleep", lambda _seconds: pytest.fail("the check waited for the writer"))
-            assert owner_retry_route.anthropic_ready(_AUTH_ROLE) is False
-        assert time.monotonic() - started < 5  # the writer itself gives up after 15 seconds
-        _assert_disk_unchanged(scene.top, before)
-    _anthropic_ready_changes_nothing(scene, True, caplog)  # the lock was the only reason
+    scene = _auth_scene(root, clock, monkeypatch, "healthy", "healthy", "login")
+    asked, real = set(), owner_retry_route._writer_holds
+
+    def record(store):
+        asked.add(Path(store))
+        return real(store)
+
+    monkeypatch.setattr(owner_retry_route, "_writer_holds", record)
+    assert owner_retry_route.anthropic_ready(_AUTH_ROLE) is True
+    assert asked == {scene.role_store, scene.shared_store, scene.login}
 
 
 @pytest.mark.parametrize(
@@ -3813,9 +3917,17 @@ def test_the_default_role_whose_store_is_the_shared_one_gets_the_same_answers(
         _anthropic_ready_changes_nothing(scene, expected, caplog, role="default")
 
 
-def test_a_lock_file_that_cannot_be_opened_gives_false_and_nothing_is_written(root, clock, monkeypatch, caplog):
-    scene = _auth_scene(root, clock, monkeypatch, "healthy")
-    scene.role_store.with_suffix(".lock").symlink_to("auth.lock")  # a link to itself: opening it raises
+@pytest.mark.parametrize(
+    ("role_store", "login", "held"),
+    [("healthy", None, "role"), (None, "login", "login"), ("healthy", "login", "login")],
+    ids=["role_lock_file", "login_lock_file_role_depends_on_it", "login_lock_file_role_has_its_own_entry"],
+)
+def test_a_lock_file_that_cannot_be_opened_gives_false_and_nothing_is_written(
+    root, clock, monkeypatch, caplog, role_store, login, held,
+):
+    scene = _auth_scene(root, clock, monkeypatch, role_store, login=login)
+    lock = scene.by_name[held].with_suffix(".lock")
+    lock.symlink_to(lock.name)  # a link to itself: opening it raises
     _anthropic_ready_changes_nothing(scene, False, caplog)
 
 
@@ -3849,32 +3961,35 @@ def _assert_card_returned(scene, accepted: dict) -> str:
 
 
 @pytest.mark.parametrize(
-    ("role_store", "shared_store", "held"),
+    ("role_store", "shared_store", "login", "held"),
     [
-        (None, None, None),
-        ("{not json", "healthy", None),
-        ("healthy", "{not json", None),
-        (_A_DIRECTORY, None, None),
-        ("number_key", None, None),
-        ("healthy", None, "role"),
-        (None, "healthy", "shared"),
-        ("healthy", "healthy", "shared"),
+        (None, None, None, None),
+        ("{not json", "healthy", None, None),
+        ("healthy", "{not json", None, None),
+        (_A_DIRECTORY, None, None, None),
+        ("number_key", None, None, None),
+        ("healthy", None, None, "role"),
+        (None, "healthy", None, "shared"),
+        ("healthy", "healthy", None, "shared"),
+        (None, None, "login", "login"),
+        ("healthy", None, "login", "login"),
     ],
     ids=[
         "no_store_at_all", "role_malformed_shared_usable", "role_usable_shared_malformed", "role_is_a_directory",
         "role_has_a_number_key", "role_store_locked", "shared_locked_role_depends_on_it",
-        "shared_locked_role_has_its_own_entry",
+        "shared_locked_role_has_its_own_entry", "login_locked_role_depends_on_it",
+        "login_locked_role_has_its_own_entry",
     ],
 )
 def test_the_owner_return_retry_is_refused_by_an_unusable_or_locked_auth_store_until_it_is_fixed(
-    root, owner, clock, monkeypatch, caplog, role_store, shared_store, held,
+    root, owner, clock, monkeypatch, caplog, role_store, shared_store, login, held,
 ):
     scene = _held_scene(root, owner, clock, monkeypatch, "Return Needs Stores", (_AUTH_ROLE, "routine", "openai-codex"))
-    stores = _auth_scene(root, clock, monkeypatch, role_store, shared_store)
+    stores = _auth_scene(root, clock, monkeypatch, role_store, shared_store, login)
     caplog.set_level(logging.DEBUG)
     with contextlib.ExitStack() as writer:
         if held:
-            writer.enter_context(_hold_writer_lock(stores.role_store if held == "role" else stores.shared_store))
+            writer.enter_context(_hold_writer_lock(stores.by_name[held]))
         before = _disk_state(stores.top, _watched)
         refused = _return_retry(owner, scene, monkeypatch, "retry-needs-stores")
         _assert_disk_unchanged(stores.top, before, _watched)
@@ -3895,23 +4010,25 @@ def test_the_owner_return_retry_is_refused_by_an_unusable_or_locked_auth_store_u
 
 
 @pytest.mark.parametrize(
-    ("role_store", "shared_store", "lock_files"),
+    ("role_store", "shared_store", "login", "lock_files"),
     [
-        ("healthy", None, ()),
-        (None, "healthy", ()),
-        ("healthy_multibyte", None, ()),
-        ("healthy", "healthy", ("role", "shared")),
+        ("healthy", None, None, ()),
+        (None, "healthy", None, ()),
+        ("healthy_multibyte", None, None, ()),
+        ("healthy", "healthy", None, ("role", "shared")),
+        (None, None, "login", ()),
+        (None, None, "login", ("login",)),
     ],
-    ids=["role_entry", "shared_entry", "multibyte_text", "lock_files_nobody_holds"],
+    ids=["role_entry", "shared_entry", "multibyte_text", "lock_files_nobody_holds", "login_only", "login_lock_file"],
 )
 def test_the_owner_return_retry_goes_through_on_well_formed_auth_stores_and_writes_none(
-    root, owner, clock, monkeypatch, caplog, role_store, shared_store, lock_files,
+    root, owner, clock, monkeypatch, caplog, role_store, shared_store, login, lock_files,
 ):
     scene = _held_scene(root, owner, clock, monkeypatch, "Return With Stores", (_AUTH_ROLE, "routine", "openai-codex"))
-    stores = _auth_scene(root, clock, monkeypatch, role_store, shared_store)
+    stores = _auth_scene(root, clock, monkeypatch, role_store, shared_store, login)
     caplog.set_level(logging.DEBUG)
     for name in lock_files:
-        (stores.role_store if name == "role" else stores.shared_store).with_suffix(".lock").write_bytes(b"")
+        stores.by_name[name].with_suffix(".lock").write_bytes(b"")
     before = _disk_state(stores.top, _watched)
     accepted = _return_retry(owner, scene, monkeypatch, "retry-with-stores")
     _assert_disk_unchanged(stores.top, before, _watched)

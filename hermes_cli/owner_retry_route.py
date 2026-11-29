@@ -216,7 +216,7 @@ def _store_is_well_formed(store: Path) -> bool:
 
 def anthropic_ready(role: str) -> bool:
     """Read the role's Anthropic subscription: no refresh, no write, no provider request."""
-    from agent.anthropic_credentials import is_claude_code_token_valid
+    from agent.anthropic_credentials import claude_code_credentials_path, is_claude_code_token_valid
     from agent.credential_pool import AUTH_TYPE_OAUTH, preview_runtime_selection
     from hermes_cli import runtime_provider
     from hermes_cli.config import load_config
@@ -225,6 +225,9 @@ def anthropic_ready(role: str) -> bool:
     def subscription() -> str:
         # The preview copies an unparseable store aside, so it reads nothing until both stores pass.
         if not all(not _writer_holds(store) and _store_is_well_formed(store) for store in _auth_stores()):
+            return ""
+        # The preview also reads the shared Claude Code login, and every refresh of it holds the lock beside it.
+        if _writer_holds(claude_code_credentials_path()):
             return ""
         entry, _borrowed = preview_runtime_selection(_ANTHROPIC)
         if entry is None or entry.auth_type != AUTH_TYPE_OAUTH:
