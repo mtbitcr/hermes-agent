@@ -151,6 +151,12 @@ class FakeHost:
 
         return RoutePlan((), ())
 
+    def write_route_entries(self):
+        pass
+
+    def expected_config(self, version, snapshot):
+        return dict(snapshot)
+
     def fetch(self, commit):
         self.note("fetch")
 
@@ -1046,6 +1052,26 @@ def test_run_is_registered(monkeypatch):
     monkeypatch.setattr(release_cmd, "run", lambda: 7)
 
     assert (args.release_command, args.func(args)) == ("run", 7)
+
+
+def test_the_commands_host_hands_the_two_route_members_to_the_actions(tmp_path):
+    """A name that the actions have is theirs, so the write step and the expected configuration
+    of the forward move reach the real actions through the command's host with no change in
+    release_cmd.py. The cutover is past, as it is at the write and at each readback."""
+    from hermes_cli import release_cmd
+
+    actions = release_host_actions.ReleaseHostActions(
+        checkout=tmp_path / "checkout", root_home=tmp_path / "root",
+        units={"gateway": "stand-in-gateway", "serve": "stand-in-serve", "sandbox-tunnel": "stand-in-tunnel"},
+        snapshot_root=tmp_path / "snapshots", health_url="", workspace_container="stand-in-workspace",
+    )
+    host = release_cmd._Host(SimpleNamespace(), actions, TOKEN)  # a reader that has no member
+    host.cut_over = True
+
+    assert host.write_route_entries == actions.write_route_entries
+    assert host.expected_config == actions.expected_config
+    assert host.write_route_entries() is None
+    assert host.expected_config("any version", {"config.yaml": "digest"}) == {"config.yaml": "digest"}
 
 
 @pytest.mark.parametrize(

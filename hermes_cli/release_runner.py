@@ -74,6 +74,16 @@ class ReleaseHost(HostReader, Protocol):
     def restore_config(self) -> None:
         """Put the named configuration snapshot, the one G11 compared, back in place."""
 
+    def write_route_entries(self) -> None:
+        """Write the planned route entries into the live configuration files, each from its saved
+        copy. With no planned change nothing is read or written. Raises when a change cannot be
+        written, and no file is written unless every change was checked and each planned live
+        file still equals its saved copy."""
+
+    def expected_config(self, version: str, snapshot: Mapping[str, str]) -> dict[str, str]:
+        """The digests of the live configuration as a readback of ``version`` expects them: the
+        snapshot's, with the planned entries added for NEW alone. Reads only the saved copies."""
+
     def take_snapshot(self, name: str) -> None:
         """Copy every application database and configuration file, WAL checkpointed first."""
 
@@ -128,9 +138,13 @@ READBACKS: tuple[tuple[str, Callable[[ReleaseHost, str], bool]], ...] = (
     ("R5", lambda host, expected: host.unit_active(SANDBOX_TUNNEL_UNIT)),
     ("R6", lambda host, expected: host.workspace_reads_ok()),
     ("fleet version", lambda host, expected: host.fleet_version() == expected),
-    # After every move the live configuration still equals the named snapshot G11 compared it
-    # with: releases change no configuration, and the restore puts that snapshot back.
-    ("configuration", lambda host, expected: host.live_config() == host.named_config_snapshot()),
+    # After each move the live configuration equals the saved snapshot with the planned entries
+    # for NEW, and the saved snapshot itself for PREV: the restore puts that snapshot back.
+    (
+        "configuration",
+        lambda host, expected: host.live_config()
+        == host.expected_config(expected, host.named_config_snapshot()),
+    ),
     # The platform environment holds the checked-out lock file's packages.
     ("environment", lambda host, expected: host.environment_matches_lock()),
 )
@@ -297,6 +311,7 @@ def _forward(host: ReleaseHost, pins: Pins) -> str:
             f"environment did not hold on {pins.new}: {shown}"
             + (f"; and {more} more" if more > 0 else "")
         )
+    host.write_route_entries()
     host.start_units(PLATFORM_UNITS)
     return pins.new
 

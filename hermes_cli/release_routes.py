@@ -26,8 +26,8 @@ outside the entry lines is the input's, and the gateway reads the planned list f
 
 Both functions only compute. Their result depends only on their arguments; they read no file and
 no environment, make no network or process call and change no global state, and everything they
-need is imported when this module loads (K6). Nothing calls this module yet; the release steps
-that use the plan belong to later cards.
+need is imported when this module loads (K6). Guard G13 reads the plan through release_host.py;
+the forward move of a release writes the planned entries through release_host_actions.py.
 """
 
 from __future__ import annotations
