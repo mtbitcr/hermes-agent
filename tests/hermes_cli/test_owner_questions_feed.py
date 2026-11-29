@@ -1526,11 +1526,13 @@ def test_a_stored_test_file_declaration_that_fails_its_check_is_not_served(owner
     assert asked_git == []
 
 
-def test_an_answer_to_a_test_file_stop_is_not_allowed(owner):
-    """An answer to a test file stop is not allowed whatever it holds and writes nothing, after the two checks that say not_waiting and before the check of the choice."""
+def test_an_answer_to_a_test_file_stop_adds_its_one_file_or_is_recorded_with_its_refusal(owner):
+    """An answer to a test file stop adds its one file and resumes the card while the file still holds, and else is recorded with the sentence of the refusal, adds nothing and leaves the card waiting; the checks before it are those of every stop."""
     project = _project(owner)
     with _board(project) as conn:
+        control = _asked(conn, project, "Asked stop")
         card = _asked_a_file(conn, project, "Needs a check")
+        again = _asked_a_file(conn, project, "Needs the same check")
         designing = _asked_a_file(
             conn, project, "Needs a choice",
             before=lambda each_conn, each_card: kb._append_event(
@@ -1544,16 +1546,23 @@ def test_an_answer_to_a_test_file_stop_is_not_allowed(owner):
                 {"inputs": [{"n": 1, "name": "price list", "type": "csv", "file": "price-list.csv"}]},
             ),
         )
-        control = _asked(conn, project, "Asked stop")
         event_id = _newest_blocked(conn, card)
         right = _stop_ref(owner, card, event_id)
+        right_again = _current_ref(owner, conn, again)
         control_ref = _current_ref(owner, conn, control)
         stranger = dataclasses.replace(owner, profile=owner.profile + "-other")
         wrong = [
             "stop_" + "0" * 32, "", _stop_ref(stranger, card, event_id), _stop_ref(owner, card, event_id + 1), control_ref,
         ]
-        cards = (card, designing, waiting, control)
-        before = ([_record(conn, each) for each in cards], _written(conn))
+        cards = (card, again, designing, waiting, control)
+
+        def held(each: str):
+            return conn.execute("SELECT owned_paths FROM tasks WHERE id = ?", (each,)).fetchone()[0]
+
+        def everything():
+            return ([_record(conn, each) for each in cards], _written(conn), [held(each) for each in cards])
+
+        before = everything()
         assert (before[0][0]["status"], before[0][0]["block_kind"]) == ("blocked", "needs_input")
         for stop_ref in wrong:
             for choice, words in ((1, None), (2, "Please add it."), (None, "Please add it."), (None, None)):
@@ -1563,15 +1572,46 @@ def test_an_answer_to_a_test_file_stop_is_not_allowed(owner):
         # A card that holds design options or waits for a file keeps its own route, whatever it declared last.
         for each in (designing, waiting):
             assert oq.accept_answer(conn, each, _current_ref(owner, conn, each), 1, None, owner=owner) == "not_waiting"
-        assert ([_record(conn, each) for each in cards], _written(conn)) == before
-        # With its own reference the card of the stop is not allowed an answer, whatever the answer holds.
-        for choice in (1, 2, 0, -1, 5, None):
-            for words in (None, "", "Please add it.", "Bitte ergänzen 🙂 — 続けて\nZweite Zeile", "Add it\x00 please", "x" * 1000):
-                assert oq.accept_answer(conn, card, right, choice, words, owner=owner) == "not_allowed"
-                assert ([_record(conn, each) for each in cards], _written(conn)) == before
+        assert everything() == before
+        # The checks of the choice and of the form are those of every stop: no choice is not allowed, and a choice that is not offered is not waiting.
+        for words in (None, "", "Please add it.", "Bitte ergänzen 🙂 — 続けて\nZweite Zeile", "Add it\x00 please", "x" * 1000):
+            assert oq.accept_answer(conn, card, right, None, words, owner=owner) == "not_allowed"
+            for choice in (2, 0, -1, 5):
+                assert oq.accept_answer(conn, card, right, choice, words, owner=owner) == "not_waiting"
+            assert everything() == before
         assert oq.decision_questions(conn, [card], owner)[card]["stop_ref"] == right
+        # The one choice adds the one file the card asked for and resumes the card; the words stay words.
+        added = (
+            f"Owner added one owned path: {_TEST_FILE}, at blob {_AT_BASE[1]} of the card's base. "
+            "Change only that file beyond your earlier work."
+        )
+        assert oq.accept_answer(conn, card, right, 1, "Please add tests/other.py too.", owner=owner) == "resumed"
+        assert held(card) == json.dumps(["hermes_cli/sign_up_form.py", _TEST_FILE])
+        record = _record(conn, card)
+        assert (record["status"], record["unblocked"], [answer["choice"] for answer in record["answers"]]) == ("ready", 1, [1])
+        assert record["comments"] == [("owner", "\n".join([
+            f"The owner answered: {_FILE_QUESTION}", "Choice 1: Add this one check to this work.",
+            "Please add tests/other.py too.", added,
+        ]))]
+        assert oq.accept_answer(conn, card, right, 1, None, owner=owner) == "not_waiting"
+        assert _record(conn, card) == record
+        # The same file for a second card is held by the first now: its answer is recorded with the sentence of the refusal, adds nothing, and the card waits.
+        others = [_record(conn, each) for each in (designing, waiting, control)]
+        assert oq.accept_answer(conn, again, right_again, 1, None, owner=owner) == "recorded"
+        refused = _record(conn, again)
+        assert (refused["status"], refused["block_kind"], refused["unblocked"]) == ("blocked", "needs_input", 0)
+        assert [answer["choice"] for answer in refused["answers"]] == [1]
+        assert refused["comments"] == [("owner", "\n".join([
+            f"The owner answered: {_FILE_QUESTION}", "Choice 1: Add this one check to this work.",
+            atf.SENTENCES["held_by_open_card"],
+        ]))]
+        assert held(again) == before[2][1]
+        assert oq.accept_answer(conn, again, right_again, 1, None, owner=owner) == "not_waiting"
+        assert _record(conn, again) == refused
+        assert [_record(conn, each) for each in (designing, waiting, control)] == others
         # Control: the ordinary question beside it takes its answer as it did.
         assert oq.accept_answer(conn, control, control_ref, 1, None, owner=owner) == "resumed"
-        assert _record(conn, card) == before[0][0]
+        assert held(control) == before[2][4]
     for flags in _ANSWERING:
-        assert _found(owner, card, **flags)["question"]["stop_ref"] == right
+        waiting_on = _found(owner, again, **flags)
+        assert waiting_on is not None and "question" not in waiting_on

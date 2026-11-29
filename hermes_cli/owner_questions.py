@@ -566,6 +566,10 @@ def decision_questions(
     return served
 
 
+class _NothingAdded(Exception):
+    """The path could not be added: the transaction of the answer rolls back and the answer is "not_waiting"."""
+
+
 def accept_answer(
     conn: sqlite3.Connection, task_id: str, stop_ref: str, choice: int | None, words: str | None,
     *, owner: Any,
@@ -590,44 +594,79 @@ def accept_answer(
 
     Returns "resumed", or "recorded" when the card is parked for re-approval
     instead; or "not_waiting" or "not_allowed", and then nothing was
-    written. A stop takes one answer only. Until card F3, a card whose current
-    declaration is the stop ``test_file`` (card F2) takes no answer: after the
-    two checks that say "not_waiting" it gets "not_allowed", whatever the
-    answer holds.
+    written. A stop takes one answer only. The answer to a card whose current
+    declaration is the stop ``test_file`` (card F2) goes through the same
+    checks, and then card F3 checks the file again in this transaction, with
+    the blob and the base the declaration named (git does not run here). When
+    the check passes, ``add_owned_path`` adds the one path to the card's owned
+    paths and records one ``owned_path_added`` event, the comment gets the last
+    line "Owner added one owned path: ..." and the card is resumed; when no
+    path can be added the call returns "not_waiting" and nothing was written.
+    When the check refuses, the answer is recorded and the comment ends with
+    the sentence of the refusal: no path is added, the card is not resumed, the
+    call returns "recorded", the stop counts as answered and the card waits on
+    its ordinary item again.
     """
-    from hermes_cli import kanban_db
+    from hermes_cli import kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
     from hermes_cli.owner_named_inputs import decision_missing_inputs
     from hermes_cli.owner_workspace import _owner_timestamp
 
     now = int(time.time())
-    with kanban_db.write_txn(conn):
-        if decision_missing_inputs(conn, [task_id]).get(task_id) or decision_design_options(conn, [task_id]):
-            return "not_waiting"
-        question = decision_questions(conn, [task_id], owner).get(task_id)
-        if question is None or question["stop_ref"] != stop_ref:
-            return "not_waiting"
-        declared = current_questions(conn, [task_id]).get(task_id)
-        if declared is not None and declared[1].get("stop") == "test_file":
-            return "not_allowed"  # until card F3 acts on the answer, nothing may record it
-        chosen = next((served for served in question["choices"] if served["n"] == choice), None)
-        if choice is not None and chosen is None:
-            return "not_waiting"
-        # The form of the answer: the owner's words when the question requires them, else a choice.
-        if (words if question["words"] == "required" else choice) is None:
-            return "not_allowed"
-        kanban_db._append_event(conn, task_id, ANSWERED_EVENT, {
-            "stop_ref": stop_ref, "choice": choice,
-            "words_length": len(words) if words is not None else 0,
-            "actor": owner.actor, "answered_at": _owner_timestamp(now),
-        })
-        lines = [f"The owner answered: {question['text']}"]
-        if chosen is not None:
-            lines.append(f"Choice {choice}: {chosen['sentence']}")
-        if words is not None:
-            lines.append(words)
-        kanban_db.add_comment(
-            conn, task_id, ANSWER_AUTHOR, "\n".join(lines), operation_key=f"owner_answer:{stop_ref}",
-        )
-        resumed = kanban_db._unblock_task_within_txn(conn, task_id, now)
+    try:
+        with kanban_db.write_txn(conn):
+            if decision_missing_inputs(conn, [task_id]).get(task_id) or decision_design_options(conn, [task_id]):
+                return "not_waiting"
+            question = decision_questions(conn, [task_id], owner).get(task_id)
+            if question is None or question["stop_ref"] != stop_ref:
+                return "not_waiting"
+            declared = current_questions(conn, [task_id]).get(task_id)
+            chosen = next((served for served in question["choices"] if served["n"] == choice), None)
+            if choice is not None and chosen is None:
+                return "not_waiting"
+            # The form of the answer: the owner's words when the question requires them, else a choice.
+            if (words if question["words"] == "required" else choice) is None:
+                return "not_allowed"
+            last, refused = None, False
+            if declared is not None and declared[1].get("stop") == "test_file":
+                path, blob, base = declared[1]["path"], declared[1]["blob"], declared[1]["base"]
+                # Git does not run inside this transaction: the declaration is the one reader of the base.
+                checked = kanban_added_test_file.check_added_test_file(
+                    conn, task_id, path,
+                    read_base_entry=lambda _worktree, base_commit, candidate: (
+                        ("100644", blob) if base_commit == base and candidate == path else None
+                    ),
+                )
+                if not checked.ok:
+                    last, refused = kanban_added_test_file.SENTENCES[checked.code], True
+                elif kanban_owned_path_addition.add_owned_path(
+                    conn, task_id, path, blob=checked.blob, stop_ref=stop_ref,
+                    actor=owner.actor, added_at=_owner_timestamp(now),
+                ):
+                    last = (
+                        f"Owner added one owned path: {path}, at blob {checked.blob} of the card's base. "
+                        "Change only that file beyond your earlier work."
+                    )
+                else:
+                    raise _NothingAdded
+            kanban_db._append_event(conn, task_id, ANSWERED_EVENT, {
+                "stop_ref": stop_ref, "choice": choice,
+                "words_length": len(words) if words is not None else 0,
+                "actor": owner.actor, "answered_at": _owner_timestamp(now),
+            })
+            lines = [f"The owner answered: {question['text']}"]
+            if chosen is not None:
+                lines.append(f"Choice {choice}: {chosen['sentence']}")
+            if words is not None:
+                lines.append(words)
+            if last is not None:
+                lines.append(last)
+            kanban_db.add_comment(
+                conn, task_id, ANSWER_AUTHOR, "\n".join(lines), operation_key=f"owner_answer:{stop_ref}",
+            )
+            if refused:
+                return "recorded"
+            resumed = kanban_db._unblock_task_within_txn(conn, task_id, now)
+    except _NothingAdded:
+        return "not_waiting"
     return "resumed" if resumed else "recorded"
