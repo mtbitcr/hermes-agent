@@ -976,9 +976,10 @@ def _cells_holding(store_file: str, text: str) -> list[tuple[str, str]]:
 def test_a_test_file_stop_records_the_path_as_data_and_holds_the_card(
     board, monkeypatch, tmp_path, fired_hooks,
 ):
-    """Card F2, points 10, 11 and 13: in a real git repository an ordinary, a multibyte and a
-    non-UTF-8 file name are each recorded unchanged as data, with the blob and the base, and
-    the question alone holds the card."""
+    """Card F2, points 10, 11 and 13: in a real git repository an ordinary and a multibyte file
+    name are each recorded unchanged as data, with the blob and the base, and the question
+    alone holds the card. A tracked name that is not UTF-8 text, which card F1 accepts, is
+    refused as ``not_canonical`` (step b' of point 11), and no cell of the board holds it."""
     home = tmp_path / "git home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -1003,7 +1004,7 @@ def test_a_test_file_stop_records_the_path_as_data_and_holds_the_card(
     question = _question_of(500)
     assert len(question) == 500 < len(question.encode("utf-8"))
 
-    for position, (name, choices, words) in enumerate(files, start=1):
+    for position, (name, choices, words) in enumerate(files[:2], start=1):
         task_id, run_id = _file_card(board, workspace=str(work), base=base)
         before = _observed_state(store, task_id)
 
@@ -1045,6 +1046,22 @@ def test_a_test_file_stop_records_the_path_as_data_and_holds_the_card(
         assert current[task_id][1]["path"] == name
         assert _cells_holding(store, name) == [("task_events", "payload")]
 
+    name, choices, words = files[2]
+    task_id, run_id = _file_card(board, workspace=str(work), base=base)
+    before, rows = _observed_state(store, task_id), _card_and_runs(store, task_id)
+    # Control: card F1 accepts the name, so the refusal below is not a missing file.
+    assert atf.check_added_test_file(board, task_id, name).ok is True
+
+    with pytest.raises(ValueError) as refused:
+        _ask(board, task_id, run_id, path=name, question=question, choices=choices, words=words)
+
+    assert str(refused.value) == f"not_canonical: {atf.SENTENCES['not_canonical']}"
+    assert _card_and_runs(store, task_id) == rows
+    assert _observed_state(store, task_id) == before
+    assert board.in_transaction is False
+    assert len(fired_hooks.fired) == 2
+    assert _cells_holding(store, name) == []
+
 
 def test_a_test_file_stop_that_is_refused_writes_nothing(board, monkeypatch, fired_hooks):
     """Card F2, points 7, 11 and 12: each refusal, step by step, gives its exact message and
@@ -1075,9 +1092,11 @@ def test_a_test_file_stop_that_is_refused_writes_nothing(board, monkeypatch, fir
     )
     for path in (None, 7, [TEST_FILE], TEST_FILE.encode()):
         refused("the stop test_file needs the path of one test file", path=path)
+    refused(by_code("not_canonical"), path="tests/hermes_cli/test_\udcff.py")
     refused(by_code("not_test_file"), path="docs/readme.md")
     refused(by_code("not_canonical"), path="tests/../tests/test_sign_up_form.py")
     refused(by_code("not_canonical"), path="")
+    refused(by_code("not_canonical"), path="tests/hermes_cli/test_\x00.py")
     refused(by_code("already_owned"), path=OWNED_FILE)
     assert git.calls == []
 
@@ -1109,8 +1128,9 @@ def test_a_test_file_stop_that_is_refused_writes_nothing(board, monkeypatch, fir
 
 def test_a_run_claimed_from_the_review_lane_gets_review_run(board, monkeypatch, fired_hooks):
     """Card F2, points 11 c and 12: a run claimed from the review lane is refused with
-    ``review_run`` after the path is known to be a string and before the check of the path
-    runs, and nothing is written."""
+    ``review_run`` after the path is known to be a string and UTF-8 text (a path that is not
+    gets ``not_canonical`` first, step b' of point 11) and before the check of the path runs,
+    and nothing is written."""
     task_id, run_id = _file_card(board, in_review=True)
     store = fired_hooks.store = _store_file(board)
     monkeypatch.setattr(
@@ -1123,6 +1143,9 @@ def test_a_run_claimed_from_the_review_lane_gets_review_run(board, monkeypatch, 
     with pytest.raises(ValueError) as refused:
         _ask(board, task_id, run_id, path=None)
     assert str(refused.value) == "the stop test_file needs the path of one test file"
+    with pytest.raises(ValueError) as refused:
+        _ask(board, task_id, run_id, path="tests/hermes_cli/test_\udcff.py")
+    assert str(refused.value) == f"not_canonical: {atf.SENTENCES['not_canonical']}"
     with pytest.raises(ValueError) as refused:
         _ask(board, task_id, run_id)
 

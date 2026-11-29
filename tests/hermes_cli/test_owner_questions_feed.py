@@ -1429,16 +1429,12 @@ async def test_a_test_file_stop_is_served_as_an_ordinary_question(served):
     files = (
         (_TEST_FILE, _FILE_QUESTION),
         ("tests/hermes_cli/test_café_日本語.py", _question_of(500)),
-        ("tests/hermes_cli/test_\udcff.py", _FILE_QUESTION),
     )
     with _board(project) as conn:
         cards = [
-            _asked_a_file(conn, project, f"Needs a check {n}", path=_TEST_FILE if n == 2 else path, question=question)
+            _asked_a_file(conn, project, f"Needs a check {n}", path=path, question=question)
             for n, (path, question) in enumerate(files)
         ]
-        # The record of a name that is not UTF-8 is seeded: the declaration of such a name is held by the test that declares it for real.
-        declared, record = _stored(conn, cards[2])
-        _store(conn, declared, {**record, "path": files[2][0]})
         asked = _asked(conn, project, "Asked stop")
         blocked = {card: _newest_blocked(conn, card) for card in (*cards, asked)}
         stored = {card: _stored(conn, card)[1] for card in cards}

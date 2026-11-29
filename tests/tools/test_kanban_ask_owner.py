@@ -826,6 +826,7 @@ def test_the_tool_gives_the_path_through_and_a_refusal_comes_back_plain(worker, 
     for path, code in (
         ("hermes_cli/sign_up_form_helper.py", "not_test_file"),
         ("./" + TEST_FILE, "not_canonical"),
+        ("tests/hermes_cli/test_\udcff.py", "not_canonical"),
         (OWNED_FILE, "already_owned"),
         (ADDED_LATER, "not_at_base"),
     ):

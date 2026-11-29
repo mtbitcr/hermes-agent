@@ -178,14 +178,6 @@ def _declaration(
     return declared
 
 
-def _append_test_file_declaration(conn: sqlite3.Connection, task_id: str, payload: dict) -> None:
-    """The insert of ``kanban_db._append_event`` with ASCII-only JSON, so a path that is not valid UTF-8 can be stored."""
-    conn.execute(
-        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, ?, ?, ?)",
-        (task_id, DECLARED_EVENT, json.dumps(payload, ensure_ascii=True), int(time.time())),
-    )
-
-
 def declare_owner_question(
     conn: sqlite3.Connection,
     task_id: str,
@@ -223,9 +215,10 @@ def declare_owner_question(
     card: *path* is that file, and the question says in plain words which
     check it is. It ignores *choices* and *words*, and the first step that
     fails ends the call, before anything is written: the run id as above;
-    *path* must be a string; the run must not have been claimed from the
-    review lane (``review_run``); and card F1 must accept the path, which
-    reads git, so before the write transaction (the refusal reads
+    *path* must be a string and text that can be written as UTF-8 (else
+    ``not_canonical``); the run must not have been claimed from the review
+    lane (``review_run``); and card F1 must accept the path, which reads
+    git, so before the write transaction (the refusal reads
     ``<code>: <sentence>``). The transaction then reads the card's
     ``base_commit`` and records it with the path and the file's blob as
     ``path``, ``blob`` and ``base``, as data; the question is the card's
@@ -242,6 +235,11 @@ def declare_owner_question(
     if stop == "test_file":
         if not isinstance(path, str):
             raise ValueError("the stop test_file needs the path of one test file")
+        # No event may hold a name that is not UTF-8 text: a reader of the card would fail on it.
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"not_canonical: {kanban_added_test_file.SENTENCES['not_canonical']}") from None
         if kanban_db.run_claimed_from_review(conn, task_id, expected_run_id):
             raise ValueError(f"review_run: {REVIEW_RUN_SENTENCE}")
         checked = kanban_added_test_file.check_added_test_file(conn, task_id, path)
@@ -256,10 +254,7 @@ def declare_owner_question(
             row = conn.execute("SELECT base_commit FROM tasks WHERE id = ?", (task_id,)).fetchone()
             base = row[0] if row is not None else None
         payload = _declaration(stop, question, choices, words, path, blob, base)
-        if stop == "test_file":
-            _append_test_file_declaration(conn, task_id, payload)
-        else:
-            kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
+        kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
         blocked = kanban_db._block_task_within_txn(
             conn, task_id, reason=payload["question"], kind="needs_input",
             expected_run_id=expected_run_id,
