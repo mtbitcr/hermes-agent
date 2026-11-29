@@ -595,8 +595,9 @@ KANBAN_ASK_OWNER_SCHEMA = {
         "The question has at most 500 characters. Give at most 4 choices, "
         "each one line of at most 160 characters. At a review round limit, "
         "use the stop review_limit, with the summary of the corrections as "
-        "the question. On success your task is held for the owner's "
-        "answer, so end the turn."
+        "the question. Use the stop test_file only when your rule file tells "
+        "you to: give the one test file in path, never in the question. On "
+        "success your task is held for the owner's answer, so end the turn."
     ),
     "parameters": {
         "type": "object",
@@ -638,14 +639,22 @@ KANBAN_ASK_OWNER_SCHEMA = {
             },
             "stop": {
                 "type": "string",
-                "enum": ["question", "review_limit"],
+                "enum": ["question", "review_limit", "test_file"],
                 "description": (
                     "'question' (the default, when you leave it out) is your "
                     "own question. 'review_limit' is for a review round "
                     "limit: give the summary of the corrections as the "
-                    "question."
+                    "question. 'test_file' asks the owner to add one test "
+                    "file of this project to your task: give its path in "
+                    "path, and say in the question, in plain words, which "
+                    "check it is and why the work needs it."
                 ),
             },
+            "path": _prop("string", (
+                "Only with the stop test_file: the path of the one test file, "
+                "relative to the root of the project, e.g. "
+                "'tests/test_example.py'."
+            )),
         },
         "required": ["question", "choices", "words"],
     },
