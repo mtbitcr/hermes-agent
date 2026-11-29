@@ -1026,6 +1026,43 @@ def test_a_file_changed_between_the_save_and_the_write_that_the_plan_does_not_na
     assert (result.readbacks[-1].expected, result.readbacks[-1].ok) == (PREV, True)
 
 
+@pytest.mark.parametrize(
+    "edited", ["config.yaml", "profiles/coder/config.yaml"], ids=["default", "coder"]
+)
+def test_a_planned_file_changed_between_the_save_and_the_write_takes_the_release_back(
+    tmp_path, monkeypatch, edited
+):
+    """Another writer changes a file that the plan names, during the environment sync: after G11
+    held the live files to the save, before the write. The write finds the file differing from its
+    save and raises before it writes anything, so the failure rule puts the saved bytes back. A
+    write over the edit would hide it from the readback, which compares with the same rewrite:
+    that release came out released."""
+
+    class WriterDuringSync(RouteHost):
+        def sync_environment(self):
+            super().sync_environment()
+            live = self.actions.root_home / edited
+            live.write_bytes(live.read_bytes() + b"# another writer\n")
+
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    host = WriterDuringSync(reader, actions)
+
+    result = run_release(host, PINS, 0, MERGES)
+
+    assert (result.outcome, result.steps) == (
+        "restored",
+        ("guards", "stop", "snapshot", "forward", "restore", "readback"),
+    )
+    assert result.error.startswith(f"RuntimeError: {edited} changed or is missing after ")
+    assert host.calls.count("write routes") == 1
+    assert host.started_on == [PREV]  # no unit started on NEW
+    assert host.live_at_start == [SAVED]  # the only start is the restore's
+    assert live_files(actions) == SAVED
+    for text in live_files(actions).values():
+        assert b"/v1/jobs" not in text and b"/v1/runs" not in text
+    assert (result.readbacks[-1].expected, result.readbacks[-1].ok) == (PREV, True)
+
+
 @pytest.mark.parametrize("switch", ["sync_fails", "sync_mismatches", "environment_unreadable"])
 def test_nothing_is_written_when_the_environment_does_not_hold(tmp_path, monkeypatch, switch):
     reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)

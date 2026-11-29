@@ -77,7 +77,8 @@ class ReleaseHost(HostReader, Protocol):
     def write_route_entries(self) -> None:
         """Write the planned route entries into the live configuration files, each from its saved
         copy. With no planned change nothing is read or written. Raises when a change cannot be
-        written, and no file is written unless every change was checked."""
+        written, and no file is written unless every change was checked and each planned live
+        file still equals its saved copy."""
 
     def expected_config(self, version: str, snapshot: Mapping[str, str]) -> dict[str, str]:
         """The digests of the live configuration as a readback of ``version`` expects them: the

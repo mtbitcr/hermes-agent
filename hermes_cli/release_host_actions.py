@@ -277,12 +277,22 @@ class ReleaseHostActions:
 
     def write_route_entries(self) -> None:
         """Write the planned route entries into the live configuration files, each one from its
-        saved copy by one atomic replace; the live file is never read. Without a planned change
-        nothing is read or written. The whole save is read and every change checked before the
-        first file is written; any error raises, so the release is taken back."""
+        saved copy by one atomic replace. Without a planned change nothing is read or written.
+        The whole save is read and every change checked before the first file is written, and
+        each planned live file must still equal its saved copy, by the SHA-256 of its bytes: the
+        live file is read for that digest alone, and what is written comes from the saved copy
+        alone, so an edit made after that read is neither found nor kept. Any error raises, so
+        the release is taken back."""
         if not self.planned_routes.changes:
             return
-        for key, copy, text in self._planned_texts():
+        planned = self._planned_texts()
+        for key, copy, _text in planned:
+            live = self.root_home / key
+            if not live.is_file() or _sha256(live) != _sha256(copy):
+                raise RuntimeError(
+                    f"{key} changed or is missing after the configuration snapshot was saved"
+                )
+        for key, copy, text in planned:
             live = self.root_home / key
             temporary = live.with_name(f".{live.name}.release-routes")
             temporary.unlink(missing_ok=True)
@@ -701,6 +711,11 @@ def _read_config_save(saved: Path) -> list[Path]:
     if saved / "config.yaml" not in files:
         raise FileNotFoundError(f"the configuration snapshot {saved.name} holds no config.yaml")
     return sorted(files)
+
+
+def _sha256(path: Path) -> str:
+    """The SHA-256 of the bytes of a file, as release_host's _digests takes it."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def _answers_ok(url: str) -> bool:

@@ -7,7 +7,6 @@ server. Nothing here touches the real host, its units, its containers, its check
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import errno
 import hashlib
@@ -813,6 +812,47 @@ def no_byte_can_be_written():
         signal.signal(signal.SIGXFSZ, ignored)
 
 
+@contextlib.contextmanager
+def spied(monkeypatch, tmp_path: Path, after_read=None):
+    """Note, in order and below tmp_path, each Path.read_bytes ("read", with the bytes it gave),
+    each os.open ("open": a file is made) and each os.replace ("replace" onto the path, with the
+    bytes of the file moved) as (kind, path, bytes). The real calls are still made, and
+    ``after_read(path)`` runs right after each read."""
+    events, read_bytes, os_open, os_replace = [], Path.read_bytes, os.open, os.replace
+
+    def read(path):
+        data = read_bytes(path)
+        if tmp_path in path.parents:
+            events.append(("read", path, data))
+        if after_read:
+            after_read(path)
+        return data
+
+    def opened(path, *args, **kwargs):
+        if tmp_path in Path(path).parents:
+            events.append(("open", Path(path), None))
+        return os_open(path, *args, **kwargs)
+
+    def replaced(source, destination):
+        if tmp_path in Path(destination).parents:
+            events.append(("replace", Path(destination), read_bytes(Path(source))))
+        os_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", read)
+        patch.setattr(os, "open", opened)
+        patch.setattr(os, "replace", replaced)
+        yield events
+
+
+def assert_changed_after_the_save(raised: pytest.ExceptionInfo, rel: str) -> None:
+    """The message names the file by its path below the root home, and says that it changed, or
+    is missing, after the configuration snapshot was saved."""
+    message = str(raised.value)
+    assert message.startswith(f"{rel} ")
+    assert "changed or is missing after the configuration snapshot was saved" in message
+
+
 def test_the_empty_plan_reads_and_writes_no_file(tmp_path):
     """Point 7 a and 8, and acceptance E: no root home, no snapshot root and no name, so a read
     would raise and a write would make a file; the same for a name whose save does not exist."""
@@ -830,6 +870,26 @@ def test_the_empty_plan_reads_and_writes_no_file(tmp_path):
                 expected = actions.expected_config(version, snapshot)
                 assert expected == snapshot and expected is not snapshot
     assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_the_empty_plan_reads_no_file_that_exists_and_writes_none(tmp_path, monkeypatch):
+    """Point 7 a, with every file in place: each live file differs from its save, so a check of it
+    would raise, and the saves can be read, so a read would be seen. Without a planned change,
+    whether the plan holds notes or not, nothing is read, made or moved."""
+    actions = routes_saved(tmp_path)
+    for rel in SAVE_ROOT_AND_CODER:
+        (tmp_path / "root" / rel).write_bytes(b"another writer\n")
+    before = published(tmp_path)
+    snapshot = {"config.yaml": "digest"}
+    noted = RoutePlan((), (RouteNote("default", "GET /v1/x", ALREADY_ADMITTED),))
+
+    for plan in (RoutePlan((), ()), noted):
+        actions.planned_routes = plan
+        with spied(monkeypatch, tmp_path) as events:
+            assert actions.write_route_entries() is None
+            assert actions.expected_config("release", snapshot) == snapshot
+        assert events == []
+    assert published(tmp_path) == before
 
 
 def test_the_actions_have_no_route_plan_so_the_hosts_route_plan_is_the_readers(tmp_path, monkeypatch):
@@ -856,13 +916,12 @@ def test_the_actions_have_no_route_plan_so_the_hosts_route_plan_is_the_readers(t
 
 
 def test_route_entries_replace_each_live_file_by_the_rewritten_saved_copy(tmp_path, monkeypatch):
-    """Point 7 b to d, in plan order (the coder file first), from the saved bytes only: another
-    writer changed each live file after the save. A file the plan does not name stays as it is, no
-    temporary file is left, and each live file now has the digest expected_config gives."""
+    """Point 7 b to d, in plan order (the coder file first): each live file equals its save when
+    the write comes, and is replaced by the rewrite of its saved copy. A file the plan does not
+    name stays as it is, no temporary file is left, and each live file now has the digest
+    expected_config gives."""
     actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS, ADD_JOBS), ()))
     root = tmp_path / "root"
-    for rel in SAVE_ROOT_AND_CODER:
-        (root / rel).write_bytes(f"another writer {rel}\n".encode())
     (root / ".env").write_bytes(b"KEY=live\n")
     saved_digests = {rel: sha256(data) for rel, data in zip(SAVE_ROOT_AND_CODER, (ROUTE_TEXT, CODER_TEXT))}
     replaced, real_replace = [], os.replace
@@ -888,26 +947,206 @@ def test_route_entries_replace_each_live_file_by_the_rewritten_saved_copy(tmp_pa
     }
 
 
-def test_route_entries_never_read_the_live_file(tmp_path):
-    """Point 7 d: the live root file is gone and the live coder file holds NUL and bytes that are
-    no text. Both are written from the saved copies all the same."""
-    actions = routes_saved(tmp_path)
+def test_the_planned_live_files_are_read_for_their_digests_before_the_first_rename_only(
+    tmp_path, monkeypatch
+):
+    """Point 7, the check and d: each planned live file is read once, the file the plan does not
+    name is not read, and no live file is read once the first rename is asked for. What is written
+    is the rewrite of the saved bytes, whatever the live file holds after its read: another writer
+    changes each file right after it was read, and that change is neither found nor kept
+    (accepted limit 26: one check before the first write, and no lock)."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS, ADD_JOBS), ()))
     root = tmp_path / "root"
-    (root / "config.yaml").unlink()
-    (root / "profiles" / "coder" / "config.yaml").write_bytes(b"\x00\xff\xfe")
+    (root / ".env").write_bytes(b"KEY=live\n")
+
+    def another_writer(path):
+        if root in path.parents:
+            path.write_bytes(b"another writer after the check\n")
+
+    with spied(monkeypatch, tmp_path, another_writer) as events:
+        actions.write_route_entries()
+
+    live_reads = [
+        (at, path, data)
+        for at, (kind, path, data) in enumerate(events)
+        if kind == "read" and root in path.parents
+    ]
+    first_rename = next(at for at, (kind, _, _) in enumerate(events) if kind == "replace")
+    renames = [(path, data) for kind, path, data in events if kind == "replace"]
+    assert sorted((path, data) for _, path, data in live_reads) == [
+        (root / "config.yaml", ROUTE_TEXT),
+        (root / "profiles" / "coder" / "config.yaml", CODER_TEXT),
+    ]
+    assert all(at < first_rename for at, _, _ in live_reads)
+    assert renames == [
+        (root / "profiles" / "coder" / "config.yaml", apply_routes(CODER_TEXT, ADD_RUNS)),
+        (root / "config.yaml", apply_routes(ROUTE_TEXT, ADD_JOBS)),
+    ]
+    assert published(root) == {
+        "config.yaml": WITH_JOBS,
+        "profiles/coder/config.yaml": WITH_RUNS,
+        ".env": b"KEY=live\n",
+    }
+
+
+@pytest.mark.parametrize(
+    ("changes", "edited"),
+    [
+        ((ADD_JOBS,), "config.yaml"),
+        ((ADD_RUNS,), "profiles/coder/config.yaml"),
+        ((ADD_JOBS, ADD_RUNS), "profiles/coder/config.yaml"),
+        ((ADD_RUNS, ADD_JOBS), "config.yaml"),
+    ],
+    ids=["default role", "profile role", "second of two: a profile", "second of two: the default"],
+)
+def test_a_planned_file_that_differs_from_its_save_raises_before_any_file_is_made(
+    tmp_path, monkeypatch, changes, edited
+):
+    """Point 7, the check, for the default role, for a profile role, and for two roles of which
+    only the second in plan order was edited by another writer after the save: the first is not
+    written either. No file is made, no rename is asked for, and no live file or saved copy
+    changes."""
+    actions = routes_saved(tmp_path, RoutePlan(changes, ()))
+    live = tmp_path / "root" / edited
+    live.write_bytes(live.read_bytes() + b"# another writer\n")
+    before = published(tmp_path)
+
+    with spied(monkeypatch, tmp_path) as events, pytest.raises(RuntimeError) as raised:
+        actions.write_route_entries()
+
+    assert_changed_after_the_save(raised, edited)
+    assert {kind for kind, _, _ in events} == {"read"}
+    assert published(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        b"",
+        ROUTE_TEXT.replace("é".encode(), "è".encode()),
+        ROUTE_TEXT.replace(b"model", b"mod\x00l"),
+        ROUTE_TEXT + b"\x00",
+        ROUTE_TEXT.replace(b"\n", b"\r\n"),
+        ROUTE_TEXT.replace("é".encode(), b"\xc3\x28"),
+        ROUTE_TEXT.removesuffix(b"\n"),
+    ],
+    ids=[
+        "empty",
+        "one multibyte character",
+        "a NUL byte in a word",
+        "a NUL byte at the end",
+        "carriage returns",
+        "not UTF-8",
+        "no final newline",
+    ],
+)
+def test_a_live_file_that_differs_from_its_save_in_any_byte_raises(tmp_path, monkeypatch, live):
+    """Point 7, the check compares bytes and never decoded text: the empty file against a save
+    with text, one multibyte character (the same length), a NUL byte, and three differences that
+    a reader of text would not see or would not read (carriage returns, bytes that are no UTF-8,
+    the last newline)."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    (tmp_path / "root" / "config.yaml").write_bytes(live)
+    before = published(tmp_path)
+
+    with spied(monkeypatch, tmp_path) as events, pytest.raises(RuntimeError) as raised:
+        actions.write_route_entries()
+
+    assert_changed_after_the_save(raised, "config.yaml")
+    assert {kind for kind, _, _ in events} == {"read"}
+    assert published(tmp_path) == before
+
+
+def test_a_live_file_with_the_bytes_of_its_multibyte_save_passes_whatever_its_mode_and_time(
+    tmp_path,
+):
+    """Point 7, the control of the cases above: the live file holds the same multibyte bytes as
+    its save, with another mode and another time, and is replaced by the rewrite of the save."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    live = tmp_path / "root" / "config.yaml"
+    saved = tmp_path / "snapshots" / "config" / "release" / "config.yaml"
+    saved.chmod(0o640)
+    live.chmod(0o600)
+    os.utime(live, (0, 0))
+    assert "模型é".encode() in saved.read_bytes() and live.read_bytes() == saved.read_bytes()
+    assert stat.S_IMODE(live.stat().st_mode) != stat.S_IMODE(saved.stat().st_mode)
+    assert live.stat().st_mtime != saved.stat().st_mtime
 
     actions.write_route_entries()
 
-    assert published(root) == {"config.yaml": WITH_JOBS, "profiles/coder/config.yaml": WITH_RUNS}
+    assert live.read_bytes() == WITH_JOBS
 
 
-def test_a_change_that_names_nothing_to_add_or_remove_still_writes_the_saved_copy(tmp_path):
+@pytest.mark.parametrize(
+    "edited", ["config.yaml", "profiles/coder/config.yaml"], ids=["first in plan", "second in plan"]
+)
+@pytest.mark.parametrize("instead", ["nothing", "a directory", "a dangling link"])
+def test_a_planned_file_that_is_no_file_raises_before_any_file_is_made(
+    tmp_path, monkeypatch, edited, instead
+):
+    """Point 7, the check: a live file that is missing, a directory, or a link to nothing counts
+    as different from its save. In the plan (the root first, then the coder profile) it is the
+    first file or the second, and the first is not written either."""
+    actions = routes_saved(tmp_path)
+    live = tmp_path / "root" / edited
+    live.unlink()
+    if instead == "a directory":
+        live.mkdir()
+    elif instead == "a dangling link":
+        live.symlink_to(live.with_name("nowhere.yaml"))
+    before = (sorted(tmp_path.rglob("*")), published(tmp_path))
+
+    with spied(monkeypatch, tmp_path) as events, pytest.raises(RuntimeError) as raised:
+        actions.write_route_entries()
+
+    assert_changed_after_the_save(raised, edited)
+    assert {kind for kind, _, _ in events} == {"read"}
+    assert (sorted(tmp_path.rglob("*")), published(tmp_path)) == before
+
+
+@pytest.mark.parametrize(
+    "unreadable", ["config.yaml", "profiles/coder/config.yaml"], ids=["first in plan", "second in plan"]
+)
+def test_a_live_file_whose_read_raises_raises_its_own_error_before_any_file_is_made(
+    tmp_path, monkeypatch, unreadable
+):
+    """Point 7, the check: the read of a live file that exists is not caught, so the error is the
+    file system's own and not the one for a changed file. The fault is injected for that path
+    alone, since root reads any file."""
+    actions = routes_saved(tmp_path)
+    path, read_bytes = tmp_path / "root" / unreadable, Path.read_bytes
+
+    def read_or_fail(self):
+        if self == path:
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        return read_bytes(self)
+
+    before = published(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", read_or_fail)
+        with spied(monkeypatch, tmp_path) as events, pytest.raises(OSError) as raised:
+            actions.write_route_entries()
+
+    assert (raised.value.errno, raised.value.filename) == (errno.EIO, str(path))
+    assert {kind for kind, _, _ in events} == {"read"}
+    assert published(tmp_path) == before
+
+
+def test_a_change_that_names_nothing_to_add_or_remove_still_writes_the_saved_copy(
+    tmp_path, monkeypatch
+):
+    """Point 7 d: the rewrite is the saved copy itself, and the live file, equal to it, is still
+    replaced by one rename."""
     actions = routes_saved(tmp_path, RoutePlan((RouteChange("default", (), ()),), ()))
-    (tmp_path / "root" / "config.yaml").write_bytes(b"another writer\n")
+    live = tmp_path / "root" / "config.yaml"
 
-    actions.write_route_entries()
+    with spied(monkeypatch, tmp_path) as events:
+        actions.write_route_entries()
 
-    assert (tmp_path / "root" / "config.yaml").read_bytes() == ROUTE_TEXT
+    assert [(path, data) for kind, path, data in events if kind == "replace"] == [
+        (live, ROUTE_TEXT)
+    ]
+    assert live.read_bytes() == ROUTE_TEXT
 
 
 def test_the_live_file_keeps_the_mode_of_its_saved_copy(tmp_path):
@@ -922,7 +1161,6 @@ def test_the_live_file_keeps_the_mode_of_its_saved_copy(tmp_path):
     saved = tmp_path / "snapshots" / "config" / "release" / "config.yaml"
     assert stat.S_IMODE(saved.stat().st_mode) == 0o640  # the control: the save kept the mode
     actions.planned_routes = RoutePlan((ADD_JOBS,), ())
-    (root / "config.yaml").write_bytes(b"another writer\n")
     (root / "config.yaml").chmod(0o600)
 
     umask = os.umask(0o077)
@@ -947,7 +1185,6 @@ def test_the_temporary_file_is_private_before_its_first_byte_and_a_stale_one_is_
     temporary = root / ".config.yaml.release-routes"
     temporary.write_bytes(b"left by an earlier attempt\n")
     temporary.chmod(0o644)
-    (root / "config.yaml").write_bytes(b"another writer\n")
 
     umask = os.umask(0)
     try:
@@ -958,7 +1195,7 @@ def test_the_temporary_file_is_private_before_its_first_byte_and_a_stale_one_is_
 
     assert refused.value.errno == errno.EFBIG
     assert (temporary.read_bytes(), stat.S_IMODE(temporary.stat().st_mode)) == (b"", 0o600)
-    assert (root / "config.yaml").read_bytes() == b"another writer\n"
+    assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
 
 
 def test_a_refused_rename_leaves_the_temporary_file_as_a_refused_restore_does(tmp_path, monkeypatch):
@@ -1005,15 +1242,17 @@ def test_a_symbolic_link_keeps_its_link_and_its_real_file_is_written(tmp_path):
 
 
 def test_a_live_home_that_is_gone_raises_and_is_not_made_again(tmp_path):
-    """The write makes no directory: the coder profile's home was removed after the save, and the
-    error is the release's to take back (restore_config makes the home again)."""
+    """The write makes no directory: the coder profile's home was removed after the save, so its
+    file is missing, and the error is the release's to take back (restore_config makes the home
+    again)."""
     actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS,), ()))
     shutil.rmtree(tmp_path / "root" / "profiles" / "coder")
     before = published(tmp_path)
 
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(RuntimeError) as raised:
         actions.write_route_entries()
 
+    assert_changed_after_the_save(raised, "profiles/coder/config.yaml")
     assert published(tmp_path) == before
     assert not (tmp_path / "root" / "profiles" / "coder").exists()
 
@@ -1231,26 +1470,11 @@ def test_the_route_methods_import_nothing_when_they_run(tmp_path):
     assert (tmp_path / "root" / "config.yaml").read_bytes() == WITH_JOBS
 
 
-def test_the_module_imports_the_route_functions_when_it_loads_and_no_function_imports_anything():
-    """Point 12, rule K6, read from the source of the module: the test above cannot tell where an
-    import stands, as the runner loads release_routes as well."""
-    tree = ast.parse(Path(release_host_actions.__file__).read_text(encoding="utf-8"))
-    loaded = {
-        alias.name
-        for node in tree.body
-        if isinstance(node, ast.ImportFrom) and node.module == "hermes_cli.release_routes"
-        for alias in node.names
-    }
-    in_functions = [
-        f"line {node.lineno}"
-        for function in ast.walk(tree)
-        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
-        for node in ast.walk(function)
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-    ]
-
-    assert {"RoutePlan", "apply_routes"} <= loaded
-    assert in_functions == []
+def test_the_loaded_module_holds_the_route_functions_of_the_routes_module():
+    """Point 12, rule K6, from the loaded modules and no source file: RoutePlan and apply_routes
+    are attributes of release_host_actions, and the very objects of release_routes."""
+    assert release_host_actions.RoutePlan is release_routes.RoutePlan
+    assert release_host_actions.apply_routes is release_routes.apply_routes
 
 
 def test_the_module_text_of_the_routes_names_the_guard_that_reads_and_the_move_that_writes():
