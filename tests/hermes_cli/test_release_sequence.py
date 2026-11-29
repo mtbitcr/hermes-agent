@@ -6,13 +6,21 @@ command runs.
 
 from __future__ import annotations
 
+import errno
+import inspect
+import os
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
 from hermes_cli import release_runner
 from hermes_cli.release_guards import Pins, RecordedMerge
+from hermes_cli.release_host import LiveHostReader
+from hermes_cli.release_host_actions import ReleaseHostActions
+from hermes_cli.release_routes import RouteChange, RoutePlan
 from hermes_cli.release_runner import PLATFORM_UNITS, SANDBOX_TUNNEL_UNIT, run_release
 
 PREV = "prev-sha"
@@ -241,6 +249,12 @@ class FakeHost:
         if self.restore_config_fails:
             raise OSError("the named configuration snapshot could not be copied back")
         self.config = dict(PREV_CONFIG)
+
+    def write_route_entries(self):
+        pass
+
+    def expected_config(self, version, snapshot):
+        return dict(snapshot)
 
     def take_snapshot(self, name):
         if self.snapshot_interrupted:
@@ -741,3 +755,329 @@ def test_no_import_after_stop_with_sync():
     assert result.outcome == "released"
     assert host.calls.count(f"sync {NEW}") == 2  # each forward move synced NEW's lock
     assert imported_after_stop == set()
+
+
+# Card 5: the route entries a release writes in its forward move. Their tests run the runner over
+# a host whose configuration is real: files under a temporary root home, digested by the real
+# reader, saved, written, expected and restored by the real actions.
+ROUTE_TEXT = (
+    "model: 模型é\ngateway:\n  api_server:\n    allowed_routes:\n      - GET /v1/models\n"
+).encode()
+CODER_TEXT = ROUTE_TEXT.replace("模型é".encode(), b"coder")
+ADD_JOBS = RouteChange("default", ("GET /v1/jobs",), ())
+ADD_RUNS = RouteChange("coder", ("POST /v1/runs",), ())
+WITH_JOBS = ROUTE_TEXT + b"      - GET /v1/jobs\n"
+WITH_RUNS = CODER_TEXT + b"      - POST /v1/runs\n"
+SAVED = {"config.yaml": ROUTE_TEXT, "profiles/coder/config.yaml": CODER_TEXT}
+BOTH = RoutePlan((ADD_RUNS, ADD_JOBS), ())  # the coder's change first, then the root's
+TIER2 = (
+    "guards", "stop", "snapshot", "forward", "readback", "back", "readback", "forward", "readback",
+    "start", "readback",
+)
+STAND_INS = {
+    "gateway": "stand-in-gateway", "serve": "stand-in-serve", "sandbox-tunnel": "stand-in-tunnel",
+}
+
+
+def real_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    plan: RoutePlan,
+    *,
+    coder: bytes = CODER_TEXT,
+) -> tuple[LiveHostReader, ReleaseHostActions]:
+    """A root home with a config.yaml and a .env, and a coder profile whose config.yaml is
+    ``coder``. The release saves them as the configuration snapshot ``version`` before its pause,
+    and the actions hold the plan. Returns the reader of the live digests and the actions."""
+    root = tmp_path / "root"
+    (root / "profiles" / "coder").mkdir(parents=True)
+    (root / "config.yaml").write_bytes(ROUTE_TEXT)
+    (root / ".env").write_bytes(b"KEY=1\n")
+    (root / "profiles" / "coder" / "config.yaml").write_bytes(coder)
+    monkeypatch.setenv("HERMES_HOME", str(root))  # the reader finds its root through the process
+    settings = {
+        "checkout": tmp_path / "checkout",
+        "root_home": root,
+        "units": STAND_INS,
+        "snapshot_root": tmp_path / "snapshots",
+    }
+    actions = ReleaseHostActions(**settings, health_url="", workspace_container="stand-in-workspace")
+    actions.save_config_snapshot(version)
+    actions.planned_routes = plan
+    return LiveHostReader(**settings, snapshot_name=version), actions
+
+
+def live_files(actions: ReleaseHostActions) -> dict[str, bytes]:
+    return {rel: (actions.root_home / rel).read_bytes() for rel in SAVED}
+
+
+def refuse_the_first_rename_onto(monkeypatch, destination: Path, seen=lambda: None) -> list:
+    """The first os.replace onto ``destination`` raises PermissionError; later ones go through,
+    so a restore can put the file back. The list gets what ``seen()`` answered at that moment."""
+    refused, real_replace = [], os.replace
+
+    def replace(source, target):
+        if not refused and os.path.realpath(target) == os.path.realpath(destination):
+            refused.append(seen())
+            raise PermissionError(errno.EACCES, "Permission denied", str(target))
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return refused
+
+
+class RouteFiles:
+    """Mixed into a fake host: its configuration is that of real_config. The reader digests the
+    live files, and the actions write the planned entries, expect them and restore the saved
+    copies. Writing the entries is noted in ``calls``."""
+
+    def __init__(self, reader, actions, **setup):
+        super().__init__(**setup)
+        self.reader, self.actions = reader, actions
+
+    def live_config(self):
+        return self.reader.live_config()
+
+    def named_config_snapshot(self):
+        return self.reader.named_config_snapshot()
+
+    def expected_config(self, version, snapshot):
+        return self.actions.expected_config(version, snapshot)
+
+    def write_route_entries(self):
+        self.calls.append("write routes")
+        self.actions.write_route_entries()
+
+    def restore_config(self):
+        super().restore_config()
+        self.actions.restore_config()
+
+
+class RouteHost(RouteFiles, FakeHost):
+    """FakeHost with real configuration files. ``live_at_start`` holds the live config.yaml files
+    as each start of the units finds them. Right after a start on a version in ``rewrites``,
+    another writer replaces the root's config.yaml text by the bytes given for that version."""
+
+    def __init__(self, reader, actions, rewrites=None, **setup):
+        super().__init__(reader, actions, **setup)
+        self.rewrites = rewrites or {}
+        self.live_at_start = []
+
+    def start_units(self, units):
+        self.live_at_start.append(live_files(self.actions))
+        super().start_units(units)
+        if self.head in self.rewrites:
+            (self.actions.root_home / "config.yaml").write_bytes(self.rewrites[self.head])
+
+
+def test_a_plan_with_an_added_entry_is_written_after_the_environment_check_and_before_the_start(
+    tmp_path, monkeypatch
+):
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, RoutePlan((ADD_JOBS,), ()))
+    host = RouteHost(reader, actions)
+
+    result = run_release(host, PINS, 0, MERGES)
+
+    assert (result.outcome, result.steps) == ("released", FORWARD_ONLY)
+    assert live_files(actions) == {**SAVED, "config.yaml": WITH_JOBS}
+    # Both starts, the forward move's and the closing one, find the entry written.
+    assert host.live_at_start == [live_files(actions)] * 2
+    assert host.calls == [
+        "stop", "stop", f"checkout {NEW}", f"sync {NEW}", f"environment check {NEW}",
+        "write routes", "start", f"environment check {NEW}", "start", f"environment check {NEW}",
+    ]
+    assert [(readback.expected, readback.checks["configuration"]) for readback in result.readbacks] == [
+        (NEW, True), (NEW, True),
+    ]
+
+
+def test_tier2_writes_the_entries_in_each_forward_move_and_the_back_move_takes_them_out(
+    tmp_path, monkeypatch
+):
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    host = RouteHost(reader, actions)
+
+    result = run_release(host, PINS, 2, MERGES)
+    imported_after_stop = set(sys.modules) - host.modules_at_stop
+
+    planned = {"config.yaml": WITH_JOBS, "profiles/coder/config.yaml": WITH_RUNS}
+    assert (result.outcome, result.steps) == ("released", TIER2)
+    # The forward move, the back move, the second forward move, then the closing start.
+    assert host.live_at_start == [planned, SAVED, planned, planned]
+    assert host.calls.count("write routes") == 2
+    # The readback after the back move holds against the bare snapshot, the others against it
+    # with the entries.
+    assert [(readback.expected, readback.checks["configuration"]) for readback in result.readbacks] == [
+        (NEW, True), (PREV, True), (NEW, True), (NEW, True),
+    ]
+    assert live_files(actions) == planned
+    assert imported_after_stop == set()
+
+
+def test_a_start_that_fails_after_the_write_is_restored_to_the_saved_bytes(tmp_path, monkeypatch):
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    host = RouteHost(reader, actions, will_not_start={NEW})
+
+    result = run_release(host, PINS, 1, MERGES)
+
+    assert (result.outcome, result.error) == ("restored", f"RuntimeError: units failed to start on {NEW}")
+    assert result.steps == ("guards", "stop", "snapshot", "forward", "restore", "readback")
+    # The failing start found both entries written; the restore's start finds the saved bytes.
+    assert host.live_at_start == [{"config.yaml": WITH_JOBS, "profiles/coder/config.yaml": WITH_RUNS}, SAVED]
+    assert live_files(actions) == SAVED
+    assert [(readback.expected, readback.checks["configuration"]) for readback in result.readbacks] == [
+        (PREV, True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "coder", [b"model: coder\n", CODER_TEXT + b"\x00"], ids=["no route list", "NUL"],
+)
+def test_a_change_that_apply_routes_refuses_takes_the_release_back_with_nothing_written(
+    tmp_path, monkeypatch, coder
+):
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH, coder=coder)
+    saved = live_files(actions)
+    host = RouteHost(reader, actions)
+
+    result = run_release(host, PINS, 1, MERGES)
+
+    assert (result.outcome, result.steps) == (
+        "restored", ("guards", "stop", "snapshot", "forward", "restore", "readback"),
+    )
+    assert result.error.startswith("RoutePlanError:")
+    assert host.calls.count("write routes") == 1
+    assert host.live_at_start == [saved]  # the only start is the restore's
+    assert live_files(actions) == saved == {**SAVED, "profiles/coder/config.yaml": coder}
+
+
+def test_a_write_that_raises_after_its_first_file_takes_the_release_back(tmp_path, monkeypatch):
+    """The coder's file is replaced, then the rename onto the root's config.yaml is refused."""
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    refused = refuse_the_first_rename_onto(
+        monkeypatch, actions.root_home / "config.yaml", lambda: live_files(actions)
+    )
+    host = RouteHost(reader, actions)
+
+    result = run_release(host, PINS, 1, MERGES)
+
+    assert refused == [{"config.yaml": ROUTE_TEXT, "profiles/coder/config.yaml": WITH_RUNS}]
+    assert (result.outcome, result.steps) == (
+        "restored", ("guards", "stop", "snapshot", "forward", "restore", "readback"),
+    )
+    assert result.error.startswith("PermissionError:")
+    assert host.live_at_start == [SAVED]  # no unit started on a half written configuration
+    assert live_files(actions) == SAVED
+    assert [(readback.expected, readback.checks["configuration"]) for readback in result.readbacks] == [
+        (PREV, True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "rewrite",
+    [WITH_JOBS + b"# another writer\n", ROUTE_TEXT],
+    ids=["a line appended after the entry", "the saved text put back"],
+)
+def test_a_live_file_changed_by_another_writer_after_the_write_fails_the_configuration_check(
+    tmp_path, monkeypatch, rewrite
+):
+    """Putting the saved text back leaves the file as the bare snapshot has it, which is no longer
+    what the readback of NEW expects."""
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    host = RouteHost(reader, actions, rewrites={NEW: rewrite})
+
+    result = run_release(host, PINS, 0, MERGES)
+
+    first = result.readbacks[0]
+    assert (first.expected, [name for name, ok in first.checks.items() if not ok]) == (
+        NEW, ["configuration"],
+    )
+    assert (result.outcome, result.steps) == ("restored", RESTORE_AFTER_FORWARD)
+    assert live_files(actions) == SAVED
+    assert (result.readbacks[-1].expected, result.readbacks[-1].ok) == (PREV, True)
+
+
+def test_a_file_changed_between_the_save_and_the_write_that_the_plan_does_not_name_fails_the_check(
+    tmp_path, monkeypatch
+):
+    """Another writer changes the .env after the guards (G11 holds the live files to the save) and
+    before the write. The write neither reads nor touches it, the readback of NEW finds it
+    differing from the snapshot, and the failure rule puts the saved bytes back."""
+
+    class WriterAtCheckout(RouteHost):
+        def checkout(self, commit):
+            super().checkout(commit)
+            (self.actions.root_home / ".env").write_bytes(b"KEY=another writer\n")
+
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, RoutePlan((ADD_JOBS,), ()))
+    host = WriterAtCheckout(reader, actions)
+
+    result = run_release(host, PINS, 0, MERGES)
+
+    first = result.readbacks[0]
+    assert (first.expected, [name for name, ok in first.checks.items() if not ok]) == (
+        NEW, ["configuration"],
+    )
+    assert host.live_at_start[0] == {**SAVED, "config.yaml": WITH_JOBS}  # the entry was written
+    assert (result.outcome, result.steps) == ("restored", RESTORE_AFTER_FORWARD)
+    assert live_files(actions) == SAVED
+    assert (actions.root_home / ".env").read_bytes() == b"KEY=1\n"
+    assert (result.readbacks[-1].expected, result.readbacks[-1].ok) == (PREV, True)
+
+
+@pytest.mark.parametrize("switch", ["sync_fails", "sync_mismatches", "environment_unreadable"])
+def test_nothing_is_written_when_the_environment_does_not_hold(tmp_path, monkeypatch, switch):
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    host = RouteHost(reader, actions, **{switch: {NEW}})
+
+    result = run_release(host, PINS, 1, MERGES)
+
+    assert result.outcome == "restored"
+    assert "write routes" not in host.calls
+    assert host.live_at_start == [SAVED]
+    assert live_files(actions) == SAVED
+    assert not (actions.root_home / ".config.yaml.release-routes").exists()
+
+
+def test_with_the_empty_plan_each_move_takes_its_steps_and_no_file_changes(tmp_path, monkeypatch):
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, RoutePlan((), ()))
+
+    def tree():
+        return {
+            path: (path.read_bytes(), path.stat().st_mode)
+            for path in tmp_path.rglob("*")
+            if path.is_file()
+        }
+
+    before = tree()
+    host = RouteHost(reader, actions)
+
+    result = run_release(host, PINS, 2, MERGES)
+
+    assert (result.outcome, result.steps) == ("released", TIER2)
+    assert host.calls.count("write routes") == 2  # asked at each forward move, and wrote nothing
+    assert host.live_at_start == [SAVED] * 4
+    assert [readback.checks["configuration"] for readback in result.readbacks] == [True] * 4
+    assert tree() == before
+
+
+def test_the_protocol_names_the_two_route_members_with_the_signatures_of_the_actions():
+    """Point 9: ReleaseHost holds write_route_entries and expected_config as points 7 and 8 give
+    them, and the real actions have the same two signatures."""
+
+    def shape(function):
+        signature = inspect.signature(function, eval_str=True)
+        parameters = [(name, held.annotation) for name, held in signature.parameters.items()]
+        return parameters, signature.return_annotation
+
+    bare = inspect.Parameter.empty
+    signatures = {
+        "write_route_entries": ([("self", bare)], None),
+        "expected_config": (
+            [("self", bare), ("version", str), ("snapshot", Mapping[str, str])], dict[str, str],
+        ),
+    }
+    for name, signature in signatures.items():
+        assert shape(getattr(release_runner.ReleaseHost, name)) == signature
+        assert shape(getattr(ReleaseHostActions, name)) == signature

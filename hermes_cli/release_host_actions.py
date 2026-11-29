@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import encodings.idna  # noqa: F401  (K6: sockets load it at their first host name)
+import hashlib
 import http.client
 import json
 import os
@@ -45,6 +46,7 @@ import hermes_cli.build_info  # noqa: F401  (K6: update_receipt loads it for the
 from hermes_cli.backup import _SQLITE_HEADER, _iter_backup_files, _safe_copy_db
 from hermes_cli.managed_uv import resolve_uv
 from hermes_cli.profiles import _PROFILE_ID_RE
+from hermes_cli.release_routes import RoutePlan, apply_routes
 from hermes_cli.release_runner import PLATFORM_UNITS, EnvironmentUnreadable
 from hermes_cli.sqlite_safe_read import has_live_connection, read_header_bytes_preopen
 from hermes_cli.update_receipt import collect_fleet_versions
@@ -130,6 +132,8 @@ class ReleaseHostActions:
         self.extras = tuple(extras)
         # The configuration snapshot this release saved: the one the restore puts back.
         self.config_snapshot = ""
+        # The route entries the forward move writes into the live configuration. Empty: none.
+        self.planned_routes = RoutePlan((), ())
         # The environment snapshot this release took: the one its restore moves back.
         self.environment_snapshot = ""
 
@@ -270,6 +274,62 @@ class ReleaseHostActions:
         for rel in self._config_files():
             if self.root_home / rel not in kept:
                 (self.root_home / rel).unlink(missing_ok=True)  # created after the save
+
+    def write_route_entries(self) -> None:
+        """Write the planned route entries into the live configuration files, each one from its
+        saved copy by one atomic replace; the live file is never read. Without a planned change
+        nothing is read or written. The whole save is read and every change checked before the
+        first file is written; any error raises, so the release is taken back."""
+        if not self.planned_routes.changes:
+            return
+        for key, copy, text in self._planned_texts():
+            live = self.root_home / key
+            temporary = live.with_name(f".{live.name}.release-routes")
+            temporary.unlink(missing_ok=True)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                os.fchmod(handle.fileno(), 0o600)
+                handle.write(text)
+                handle.flush()
+                os.fchmod(handle.fileno(), stat.S_IMODE(copy.stat().st_mode))
+            atomic_replace(temporary, live)
+
+    def expected_config(self, version: str, snapshot: Mapping[str, str]) -> dict[str, str]:
+        """The live configuration digests a readback of ``version`` expects: the snapshot's, and
+        for the saved version each planned file as its rewritten saved copy reads. Only the saved
+        copies are read, and nothing is written."""
+        expected = dict(snapshot)
+        if version == self.config_snapshot and self.planned_routes.changes:
+            for key, _copy, text in self._planned_texts():
+                expected[key] = hashlib.sha256(text).hexdigest()
+        return expected
+
+    def _planned_texts(self) -> list[tuple[str, Path, bytes]]:
+        """Each planned change in plan order as (the live file's path relative to the root home,
+        its saved copy, the saved bytes rewritten by the change). The save is read as in
+        restore_config, and every change is checked before any text is returned."""
+        if not self.config_snapshot:
+            raise RuntimeError("no configuration snapshot was saved")
+        saved = self._named(CONFIG, self.config_snapshot)
+        if not saved.is_dir():
+            raise FileNotFoundError(f"the configuration snapshot {self.config_snapshot} is gone")
+        held = {copy.relative_to(saved).as_posix(): copy for copy in _read_config_save(saved)}
+        checked = []
+        for change in self.planned_routes.changes:
+            if change.role == "default":
+                key = "config.yaml"
+            elif _PROFILE_ID_RE.fullmatch(change.role):
+                key = f"profiles/{change.role}/config.yaml"
+            else:
+                raise ValueError(f"the route plan names the role {change.role!r}, no profile name")
+            if key not in held:
+                raise FileNotFoundError(
+                    f"the configuration snapshot {self.config_snapshot} holds no {key}"
+                )
+            checked.append((key, held[key], change))
+        return [
+            (key, copy, apply_routes(copy.read_bytes(), change)) for key, copy, change in checked
+        ]
 
     # The platform environment (D2, D3).
 

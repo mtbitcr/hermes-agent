@@ -184,6 +184,12 @@ class FakeHost:
             raise self.routes
         return self.routes
 
+    def write_route_entries(self):
+        pass
+
+    def expected_config(self, version, snapshot):
+        return dict(snapshot)
+
     # Neither prepare mode nor a refused release may reach any of these.
     def stop_units(self, units):
         self.writes.append(("stop_units", units))

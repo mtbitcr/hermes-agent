@@ -7,11 +7,16 @@ server. Nothing here touches the real host, its units, its containers, its check
 
 from __future__ import annotations
 
+import ast
 import contextlib
+import errno
+import hashlib
 import http.server
 import json
 import os
+import resource
 import shutil
+import signal
 import socket
 import sqlite3
 import stat
@@ -25,9 +30,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import backup, build_info, release_host_actions
+from hermes_cli import backup, build_info, release_host_actions, release_routes
 from hermes_cli.release_host import LiveHostReader
 from hermes_cli.release_host_actions import ReleaseHostActions
+from hermes_cli.release_routes import (
+    ALREADY_ADMITTED, RouteChange, RouteNote, RoutePlan, RoutePlanError, apply_routes,
+)
 from hermes_cli.release_runner import EnvironmentUnreadable
 from hermes_constants import mark_named_profile_deleted
 
@@ -757,6 +765,505 @@ def test_config_restore_of_a_complete_save_puts_back_every_saved_file(tmp_path):
     assert sorted(published(saved)) == sorted(changed)
     actions.restore_config()
     assert published(tmp_path / "root") == {rel: f"saved {rel}\n".encode() for rel in CONFIG_SET}
+
+
+# Card 5: the route entries a release writes in its forward move. The plain form of a config.yaml
+# with an API route list (release_routes.py), here with multibyte text before it.
+ROUTE_TEXT = (
+    "model: 模型é\ngateway:\n  api_server:\n    allowed_routes:\n      - GET /v1/models\n"
+).encode()
+CODER_TEXT = ROUTE_TEXT.replace("模型é".encode(), b"coder")
+ADD_JOBS = RouteChange("default", ("GET /v1/jobs",), ())
+ADD_RUNS = RouteChange("coder", ("POST /v1/runs",), ())
+WITH_JOBS = ROUTE_TEXT + b"      - GET /v1/jobs\n"
+WITH_RUNS = CODER_TEXT + b"      - POST /v1/runs\n"
+SAVE_ROOT_AND_CODER = ("config.yaml", "profiles/coder/config.yaml")
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def routes_saved(
+    tmp_path: Path, plan: RoutePlan | None = None, *, coder: bytes = CODER_TEXT
+) -> ReleaseHostActions:
+    """Save the root home's config.yaml and the coder profile's, as ROUTE_TEXT and ``coder``, as
+    the release does before its pause, and set the plan: by default one added entry for each."""
+    root = tmp_path / "root"
+    (root / "profiles" / "coder").mkdir(parents=True)
+    (root / "config.yaml").write_bytes(ROUTE_TEXT)
+    (root / "profiles" / "coder" / "config.yaml").write_bytes(coder)
+    actions = make_actions(tmp_path)
+    actions.save_config_snapshot("release")
+    actions.planned_routes = RoutePlan((ADD_JOBS, ADD_RUNS), ()) if plan is None else plan
+    return actions
+
+
+@contextlib.contextmanager
+def no_byte_can_be_written():
+    """The kernel refuses each write that would make a file longer than zero bytes: a file can be
+    made and opened for writing, never filled. Python ignores SIGXFSZ, so the write raises."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    ignored = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, ignored)
+
+
+def test_the_empty_plan_reads_and_writes_no_file(tmp_path):
+    """Point 7 a and 8, and acceptance E: no root home, no snapshot root and no name, so a read
+    would raise and a write would make a file; the same for a name whose save does not exist."""
+    actions = make_actions(tmp_path)
+    assert actions.planned_routes == RoutePlan((), ())
+    before = sorted(tmp_path.rglob("*"))
+    snapshot = {"config.yaml": "digest"}
+
+    for plan in (RoutePlan((), ()), RoutePlan((), (RouteNote("default", "GET /v1/x", ALREADY_ADMITTED),))):
+        actions.planned_routes = plan
+        for name in ("", "gone"):
+            actions.config_snapshot = name
+            assert actions.write_route_entries() is None
+            for version in ("gone", "another version"):
+                expected = actions.expected_config(version, snapshot)
+                assert expected == snapshot and expected is not snapshot
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_the_actions_have_no_route_plan_so_the_hosts_route_plan_is_the_readers(tmp_path, monkeypatch):
+    """The owner's reason for the name planned_routes: release_cmd._Host gives each name that the
+    actions have to the actions, so an attribute route_plan on them would answer guard G13's
+    host.route_plan(prev, new) in place of the reader's method, and before the cutover it would
+    read the pause for it."""
+    from hermes_cli import release_cmd
+
+    reads = []
+    monkeypatch.setattr(release_cmd, "_token", lambda: reads.append("pause") or "stand-in-token")
+    actions = make_actions(tmp_path)
+    reader = LiveHostReader(
+        checkout=tmp_path / "checkout", root_home=tmp_path / "root", units=UNITS,
+        snapshot_root=tmp_path / "snapshots", snapshot_name="NEW",
+    )
+    host = release_cmd._Host(reader, actions, "stand-in-token")
+
+    assert not hasattr(actions, "route_plan")
+    assert actions.planned_routes == RoutePlan((), ())
+    assert callable(LiveHostReader.route_plan)
+    assert host.route_plan == reader.route_plan  # the reader's method, found through the host
+    assert reads == [] and (host.cut_over, host.refused) == (False, False)
+
+
+def test_route_entries_replace_each_live_file_by_the_rewritten_saved_copy(tmp_path, monkeypatch):
+    """Point 7 b to d, in plan order (the coder file first), from the saved bytes only: another
+    writer changed each live file after the save. A file the plan does not name stays as it is, no
+    temporary file is left, and each live file now has the digest expected_config gives."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS, ADD_JOBS), ()))
+    root = tmp_path / "root"
+    for rel in SAVE_ROOT_AND_CODER:
+        (root / rel).write_bytes(f"another writer {rel}\n".encode())
+    (root / ".env").write_bytes(b"KEY=live\n")
+    saved_digests = {rel: sha256(data) for rel, data in zip(SAVE_ROOT_AND_CODER, (ROUTE_TEXT, CODER_TEXT))}
+    replaced, real_replace = [], os.replace
+
+    def replace(src, dst):
+        replaced.append((Path(src), Path(dst)))
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    actions.write_route_entries()
+
+    # One rename for each file, from the temporary file beside it.
+    temporary = ".config.yaml.release-routes"
+    assert replaced == [
+        (root / "profiles" / "coder" / temporary, root / "profiles" / "coder" / "config.yaml"),
+        (root / temporary, root / "config.yaml"),
+    ]
+    assert published(root) == {
+        "config.yaml": WITH_JOBS, "profiles/coder/config.yaml": WITH_RUNS, ".env": b"KEY=live\n",
+    }
+    assert actions.expected_config("release", saved_digests) == {
+        rel: sha256(data) for rel, data in zip(SAVE_ROOT_AND_CODER, (WITH_JOBS, WITH_RUNS))
+    }
+
+
+def test_route_entries_never_read_the_live_file(tmp_path):
+    """Point 7 d: the live root file is gone and the live coder file holds NUL and bytes that are
+    no text. Both are written from the saved copies all the same."""
+    actions = routes_saved(tmp_path)
+    root = tmp_path / "root"
+    (root / "config.yaml").unlink()
+    (root / "profiles" / "coder" / "config.yaml").write_bytes(b"\x00\xff\xfe")
+
+    actions.write_route_entries()
+
+    assert published(root) == {"config.yaml": WITH_JOBS, "profiles/coder/config.yaml": WITH_RUNS}
+
+
+def test_a_change_that_names_nothing_to_add_or_remove_still_writes_the_saved_copy(tmp_path):
+    actions = routes_saved(tmp_path, RoutePlan((RouteChange("default", (), ()),), ()))
+    (tmp_path / "root" / "config.yaml").write_bytes(b"another writer\n")
+
+    actions.write_route_entries()
+
+    assert (tmp_path / "root" / "config.yaml").read_bytes() == ROUTE_TEXT
+
+
+def test_the_live_file_keeps_the_mode_of_its_saved_copy(tmp_path):
+    """Point 7 d: the saved copy is 0640 and the live file 0600 when the write comes; the
+    process umask, which would take group access from a file made by name, is 077."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.yaml").write_bytes(ROUTE_TEXT)
+    (root / "config.yaml").chmod(0o640)
+    actions = make_actions(tmp_path)
+    actions.save_config_snapshot("release")
+    saved = tmp_path / "snapshots" / "config" / "release" / "config.yaml"
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o640  # the control: the save kept the mode
+    actions.planned_routes = RoutePlan((ADD_JOBS,), ())
+    (root / "config.yaml").write_bytes(b"another writer\n")
+    (root / "config.yaml").chmod(0o600)
+
+    umask = os.umask(0o077)
+    try:
+        actions.write_route_entries()
+    finally:
+        os.umask(umask)
+
+    assert (root / "config.yaml").read_bytes() == WITH_JOBS
+    assert stat.S_IMODE((root / "config.yaml").stat().st_mode) == 0o640
+
+
+def test_the_temporary_file_is_private_before_its_first_byte_and_a_stale_one_is_replaced(tmp_path):
+    """Point 7 d, with a write that fails after the file is open: the kernel refuses the first
+    byte. The temporary file is then 0600 and empty although the umask would make a file by name
+    0666, and the live file is as it was. A temporary file left by an earlier attempt, 0644 with
+    old bytes, is not the one written into."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    root = tmp_path / "root"
+    # The saved copy is not 0600, whatever the umask of the process that made it.
+    (tmp_path / "snapshots" / "config" / "release" / "config.yaml").chmod(0o644)
+    temporary = root / ".config.yaml.release-routes"
+    temporary.write_bytes(b"left by an earlier attempt\n")
+    temporary.chmod(0o644)
+    (root / "config.yaml").write_bytes(b"another writer\n")
+
+    umask = os.umask(0)
+    try:
+        with no_byte_can_be_written(), pytest.raises(OSError) as refused:
+            actions.write_route_entries()
+    finally:
+        os.umask(umask)
+
+    assert refused.value.errno == errno.EFBIG
+    assert (temporary.read_bytes(), stat.S_IMODE(temporary.stat().st_mode)) == (b"", 0o600)
+    assert (root / "config.yaml").read_bytes() == b"another writer\n"
+
+
+def test_a_refused_rename_leaves_the_temporary_file_as_a_refused_restore_does(tmp_path, monkeypatch):
+    """Point 22: atomic_replace acts as for restore_config. After each refusal the live file is
+    as it was, and the temporary file stays beside it, here the whole planned text."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    root = tmp_path / "root"
+
+    def refuse(src, dst):
+        raise PermissionError(errno.EACCES, "Permission denied", str(dst))
+
+    before = published(root)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", refuse)
+        with pytest.raises(PermissionError):
+            actions.restore_config()
+        by_restore = set(published(root)) - set(before)
+        with pytest.raises(PermissionError):
+            actions.write_route_entries()
+    by_write = set(published(root)) - set(before) - by_restore
+
+    assert by_restore == {".config.yaml.release-restore"}
+    assert by_write == {".config.yaml.release-routes"}
+    assert published(root)[".config.yaml.release-routes"] == WITH_JOBS
+    assert {rel: published(root)[rel] for rel in before} == before
+
+
+def test_a_symbolic_link_keeps_its_link_and_its_real_file_is_written(tmp_path):
+    """Point 24: as for restore_config, atomic_replace writes the real file and keeps the link."""
+    root, real = tmp_path / "root", tmp_path / "elsewhere" / "config.yaml"
+    real.parent.mkdir()
+    real.write_bytes(ROUTE_TEXT)
+    root.mkdir()
+    (root / "config.yaml").symlink_to(real)
+    actions = make_actions(tmp_path)
+    actions.save_config_snapshot("release")
+    actions.planned_routes = RoutePlan((ADD_JOBS,), ())
+
+    actions.write_route_entries()
+
+    assert (root / "config.yaml").is_symlink() and os.readlink(root / "config.yaml") == str(real)
+    assert real.read_bytes() == WITH_JOBS
+    assert sorted(path.name for path in root.iterdir()) == ["config.yaml"]
+
+
+def test_a_live_home_that_is_gone_raises_and_is_not_made_again(tmp_path):
+    """The write makes no directory: the coder profile's home was removed after the save, and the
+    error is the release's to take back (restore_config makes the home again)."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS,), ()))
+    shutil.rmtree(tmp_path / "root" / "profiles" / "coder")
+    before = published(tmp_path)
+
+    with pytest.raises(FileNotFoundError):
+        actions.write_route_entries()
+
+    assert published(tmp_path) == before
+    assert not (tmp_path / "root" / "profiles" / "coder").exists()
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        "", "Coder", "../escape", "a/b", "coder\n", "x" * 65, "-coder", "Default", "default ",
+        "模型", "coder\x00",
+    ],
+)
+def test_a_role_name_that_is_not_admitted_raises_before_the_first_write(tmp_path, role):
+    """Point 7 c: the first change is for the root home and is fine; the second names a role
+    that is no profile name, so nothing is written for either, in any home."""
+    bad = RouteChange(role, ("GET /v1/runs",), ())
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS, bad), ()))
+    before = published(tmp_path)
+
+    with pytest.raises(ValueError, match="role"):
+        actions.write_route_entries()
+    with pytest.raises(ValueError, match="role"):
+        actions.expected_config("release", {})
+    assert published(tmp_path) == before
+
+
+def test_a_role_whose_file_the_save_does_not_hold_raises_before_the_first_write(tmp_path):
+    """Point 7 c: the profile exists live, and its config.yaml was made after the save."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS, RouteChange("writer", ("GET /v1/x",), ())), ()))
+    (tmp_path / "root" / "profiles" / "writer").mkdir()
+    (tmp_path / "root" / "profiles" / "writer" / "config.yaml").write_bytes(CODER_TEXT)
+    before = published(tmp_path)
+
+    with pytest.raises(FileNotFoundError, match="profiles/writer/config.yaml"):
+        actions.write_route_entries()
+    with pytest.raises(FileNotFoundError, match="profiles/writer/config.yaml"):
+        actions.expected_config("release", {})
+    assert published(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [b"", b"model: coder\n", ROUTE_TEXT + b"\x00", b"\xff\xfe\n", ROUTE_TEXT.replace(b"\n", b"\r\n")],
+    ids=["empty", "no route list", "NUL", "not UTF-8", "carriage returns"],
+)
+def test_a_text_that_apply_routes_refuses_stops_the_write_before_the_first_file(tmp_path, refused):
+    """Point 7 e: the saved coder text is refused, the root's, first in the plan, is fine. Each
+    error raises with no live file changed, and expected_config raises for the same plan."""
+    actions = routes_saved(tmp_path, coder=refused)
+    before = published(tmp_path)
+
+    with pytest.raises(RoutePlanError):
+        actions.write_route_entries()
+    with pytest.raises(RoutePlanError):
+        actions.expected_config("release", {})
+    assert published(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["GET /café", "GET /v1/runs/١", "GET /v1/x\x00", "GET /v1/files:upload"],
+    ids=["multibyte letter", "multibyte digit", "NUL", "colon"],
+)
+def test_an_added_entry_that_apply_routes_refuses_stops_the_write_before_the_first_file(tmp_path, entry):
+    """Point 7 e, the plan's own text: the root's change, first in the plan, is fine; the coder's
+    adds an entry outside condition f. No live file changes, and expected_config raises."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS, RouteChange("coder", (entry,), ())), ()))
+    before = published(tmp_path)
+
+    with pytest.raises(RoutePlanError):
+        actions.write_route_entries()
+    with pytest.raises(RoutePlanError):
+        actions.expected_config("release", {})
+    assert published(tmp_path) == before
+
+
+def test_route_entries_need_a_save_that_can_be_read(tmp_path, monkeypatch):
+    """Point 7 b: no name, a name with no save, a name that is no snapshot name, and a save with
+    an unreadable file (the denial is injected: root reads any file) each raise before a write."""
+    actions = routes_saved(tmp_path)
+    saved = tmp_path / "snapshots" / "config" / "release"
+    before = published(tmp_path)
+    unreadable, read_bytes = saved / "profiles" / "coder" / "config.yaml", Path.read_bytes
+
+    def read_or_deny(path):
+        if path == unreadable:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return read_bytes(path)
+
+    names = (
+        ("", RuntimeError), ("gone", FileNotFoundError), ("../escape", ValueError),
+        ("模型", ValueError), ("release\x00", ValueError), ("release\n", ValueError),
+    )
+    for name, error in names:
+        actions.config_snapshot = name
+        with pytest.raises(error):
+            actions.write_route_entries()
+        if name:
+            with pytest.raises(error):
+                actions.expected_config(name, {})
+    actions.config_snapshot = "release"
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", read_or_deny)
+        with pytest.raises(PermissionError):
+            actions.write_route_entries()
+        with pytest.raises(PermissionError):
+            actions.expected_config("release", {})
+    assert published(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    ("fault", "error", "message"),
+    [
+        ("unreadable copy", PermissionError, "Permission denied"),
+        ("stray file", ValueError, "no configuration file"),
+        ("pipe", OSError, "not a file"),
+        ("no root config", FileNotFoundError, "holds no config.yaml"),
+    ],
+)
+def test_route_entries_need_the_whole_save_to_be_readable(tmp_path, monkeypatch, fault, error, message):
+    """Point 7 b, as restore_config reads the save: the plan names the root's config.yaml only, and
+    the fault is in a file it does not name or in the save as a whole. The denial of the unreadable
+    copy is injected (root reads any file); the pipe is a real one, which is never opened."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    saved = tmp_path / "snapshots" / "config" / "release"
+    (saved / ".env").write_bytes(b"KEY=saved\n")
+    if fault == "stray file":
+        (saved / "notes.txt").write_bytes(b"stray")
+    elif fault == "pipe":
+        (saved / ".env").unlink()
+        os.mkfifo(saved / ".env")
+    elif fault == "no root config":
+        (saved / "config.yaml").unlink()
+    before, read_bytes = published(tmp_path), Path.read_bytes
+
+    def read_or_deny(path):
+        if fault == "unreadable copy" and path == saved / ".env":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return read_bytes(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", read_or_deny)
+        with pytest.raises(error, match=message):
+            actions.write_route_entries()
+        with pytest.raises(error, match=message):
+            actions.expected_config("release", {})
+    assert published(tmp_path) == before
+
+
+def test_expected_config_is_the_saved_snapshot_with_the_planned_entries_for_new_only(tmp_path):
+    """Point 8: a copy of the snapshot; for the saved version alone, the digest of each changed
+    role's rewritten saved copy. It reads no live file (none is left) and writes nothing."""
+    actions = routes_saved(tmp_path)
+    shutil.rmtree(tmp_path / "root")
+    snapshot = {
+        "config.yaml": sha256(ROUTE_TEXT),
+        "profiles/coder/config.yaml": sha256(CODER_TEXT),
+        ".env": sha256(b"KEY=saved\n"),
+    }
+    given, before = dict(snapshot), published(tmp_path)
+
+    expected = actions.expected_config("release", snapshot)
+
+    assert expected == {**snapshot, "config.yaml": sha256(WITH_JOBS), "profiles/coder/config.yaml": sha256(WITH_RUNS)}
+    assert snapshot == given and expected is not snapshot
+    for previous in ("prev", "release ", ""):
+        assert actions.expected_config(previous, snapshot) == snapshot
+    # An empty snapshot is copied empty for another version, and gets just the planned keys for NEW.
+    assert actions.expected_config("prev", {}) == {}
+    assert actions.expected_config("release", {}) == {
+        "config.yaml": sha256(WITH_JOBS), "profiles/coder/config.yaml": sha256(WITH_RUNS),
+    }
+    actions.config_snapshot = ""  # no name saved: no version is the saved one, the plan set or not
+    assert actions.expected_config("release", snapshot) == snapshot
+    assert published(tmp_path) == before
+
+
+# The child makes the actions and the save first, and notes the loaded modules only then, so what
+# differs afterwards is what the two new methods import while they run.
+ROUTE_CHILD = """\
+import json, sys
+from pathlib import Path
+from hermes_cli.release_host_actions import ReleaseHostActions
+from hermes_cli.release_routes import RouteChange, RoutePlan
+
+base = Path(sys.argv[1])
+units = {"gateway": "stand-in-gateway", "serve": "stand-in-serve", "sandbox-tunnel": "stand-in-tunnel"}
+actions = ReleaseHostActions(
+    checkout=base / "checkout", root_home=base / "root", units=units,
+    snapshot_root=base / "snapshots", health_url="", workspace_container="stand-in-workspace",
+)
+actions.save_config_snapshot("release")
+actions.planned_routes = RoutePlan((RouteChange("default", ("GET /v1/jobs",), ()),), ())
+before = set(sys.modules)
+actions.expected_config("release", {})
+actions.write_route_entries()
+print(json.dumps(sorted(set(sys.modules) - before)))
+"""
+
+
+def test_the_route_methods_import_nothing_when_they_run(tmp_path):
+    """Point 12, rule K6: once the units stop, the process imports nothing, as the module would
+    come from the files of the other version. A fresh interpreter makes this a real check, since
+    an earlier test here may have imported what a call would import. It cannot tell where the
+    import of RoutePlan and apply_routes stands, as the runner loads release_routes as well."""
+    (tmp_path / "root").mkdir()
+    (tmp_path / "root" / "config.yaml").write_bytes(ROUTE_TEXT)
+
+    child = subprocess.run(
+        [sys.executable, "-c", ROUTE_CHILD, str(tmp_path)],
+        capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2], timeout=240,
+    )
+
+    assert child.returncode == 0, child.stderr
+    assert json.loads(child.stdout) == []
+    assert (tmp_path / "root" / "config.yaml").read_bytes() == WITH_JOBS
+
+
+def test_the_module_imports_the_route_functions_when_it_loads_and_no_function_imports_anything():
+    """Point 12, rule K6, read from the source of the module: the test above cannot tell where an
+    import stands, as the runner loads release_routes as well."""
+    tree = ast.parse(Path(release_host_actions.__file__).read_text(encoding="utf-8"))
+    loaded = {
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == "hermes_cli.release_routes"
+        for alias in node.names
+    }
+    in_functions = [
+        f"line {node.lineno}"
+        for function in ast.walk(tree)
+        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for node in ast.walk(function)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    ]
+
+    assert {"RoutePlan", "apply_routes"} <= loaded
+    assert in_functions == []
+
+
+def test_the_module_text_of_the_routes_names_the_guard_that_reads_and_the_move_that_writes():
+    """Point 13: the sentence that said nothing calls the module yet is gone, and one sentence names
+    guard G13 through release_host.py as the reader and the forward move as the writer."""
+    text = " ".join(release_routes.__doc__.split())
+
+    assert "Nothing calls this module yet" not in text
+    assert "belong to later cards" not in text
+    assert (
+        "Guard G13 reads the plan through release_host.py; the forward move of a release writes "
+        "the planned entries through release_host_actions.py."
+    ) in text
 
 
 SLOW_SECONDS = 2.5

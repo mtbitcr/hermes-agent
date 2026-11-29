@@ -29,6 +29,10 @@ from hermes_cli.subcommands.release import build_release_parser
 from tests.hermes_cli.test_release_cmd import (
     RECOVERY_CAUSES, SECRET, _printed_outcome, _root_at, _send_fails, _two_homes, _unprivileged,
 )
+from tests.hermes_cli.test_release_sequence import (
+    BOTH, SAVED, WITH_JOBS, WITH_RUNS, RouteFiles, live_files, real_config,
+    refuse_the_first_rename_onto,
+)
 
 
 def _commit(label: str) -> str:
@@ -130,6 +134,12 @@ class FakeHost:
 
     def named_config_snapshot(self):
         return dict(self.saved)
+
+    def write_route_entries(self):
+        pass
+
+    def expected_config(self, version, snapshot):
+        return dict(snapshot)
 
     def route_plan(self, prev, new, *, from_snapshot=False):
         from hermes_cli.release_routes import RoutePlan
@@ -440,6 +450,52 @@ def test_recover_reports_failed_and_never_moves_forward(head):
     assert (result.outcome, host.calls, host.head) == ("failed", RESTORE, PREV)
     assert result.steps[-2:] == ("restore", "readback") and result.readbacks[-1].expected == PREV
     assert not any(readback.ok for readback in result.readbacks)
+
+
+class RouteHost(RouteFiles, FakeHost):
+    """FakeHost, healthy on NEW with its environment's copy of PREV taken, whose configuration is
+    the real files of real_config."""
+
+    def __init__(self, reader, actions):
+        super().__init__(reader, actions, environment_snapshot=NEW)
+
+
+def test_recovery_at_new_with_half_the_entries_written_restores_prev(tmp_path, monkeypatch):
+    """The release's write stopped after the coder's file: the rename onto the root's config.yaml
+    was refused. The units read back as NEW, so only the configuration tells recovery that NEW
+    is not whole."""
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    refused = refuse_the_first_rename_onto(monkeypatch, actions.root_home / "config.yaml")
+    with pytest.raises(PermissionError):
+        actions.write_route_entries()
+    assert refused == [None]
+    assert live_files(actions) == {**SAVED, "profiles/coder/config.yaml": WITH_RUNS}
+    host = RouteHost(reader, actions)
+
+    result = release_runner.recover(host, PINS)
+
+    first = result.readbacks[0]
+    assert (first.expected, [name for name, ok in first.checks.items() if not ok]) == (
+        NEW, ["configuration"],
+    )
+    assert result.steps == ("readback", "restore", "readback")
+    assert (result.readbacks[1].expected, result.readbacks[1].ok) == (PREV, True)
+    assert (result.outcome, host.calls) == ("restored", RESTORE)
+    assert live_files(actions) == SAVED
+
+
+def test_recovery_at_new_keeps_new_when_every_planned_entry_is_written(tmp_path, monkeypatch):
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
+    actions.write_route_entries()
+    host = RouteHost(reader, actions)
+
+    result = release_runner.recover(host, PINS)
+
+    assert (result.outcome, result.steps, host.calls) == ("released", ("readback",), [])
+    assert [(readback.expected, readback.ok) for readback in result.readbacks] == [(NEW, True)]
+    assert live_files(actions) == {
+        "config.yaml": WITH_JOBS, "profiles/coder/config.yaml": WITH_RUNS,
+    }
 
 
 def test_recovery_reads_back_after_its_restore_until_every_check_holds(waits):
