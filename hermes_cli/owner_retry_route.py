@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from hermes_cli import kanban_db, kanban_provider_stops
@@ -159,6 +160,60 @@ def openai_ready(role: str) -> bool:
         return False
 
 
+def _auth_stores() -> "list[Path]":
+    """The auth stores the preview reads in this scope: the role's own, then the shared root's."""
+    from hermes_cli import auth
+
+    shared = auth._global_auth_file_path()
+    return [auth._auth_file_path(), *([shared] if shared else [])]
+
+
+def _writer_holds(store: Path) -> bool:
+    """Whether the writer's advisory lock on ``store`` is held: a lock file that is only there is not."""
+    from hermes_cli import auth
+
+    try:
+        fd = os.open(store.with_suffix(".lock"), os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if auth.fcntl:
+            auth.fcntl.flock(fd, auth.fcntl.LOCK_SH | auth.fcntl.LOCK_NB)
+            auth.fcntl.flock(fd, auth.fcntl.LOCK_UN)
+        elif auth.msvcrt:
+            auth.msvcrt.locking(fd, auth.msvcrt.LK_NBLCK, 1)
+            auth.msvcrt.locking(fd, auth.msvcrt.LK_UNLCK, 1)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _store_is_well_formed(store: Path) -> bool:
+    """Read ``store`` as the preview does, without its repair copy; a store that is not there is fine."""
+    try:
+        raw = json.loads(store.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    pool = raw.get("credential_pool")
+    if pool is not None and not isinstance(pool, dict):
+        return False
+    rows = (pool or {}).get(_ANTHROPIC)
+    if rows is None:
+        return True
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and all(isinstance(row.get(field, ""), str) for field in ("access_token", "source"))
+        for row in rows
+    )
+
+
 def anthropic_ready(role: str) -> bool:
     """Read the role's Anthropic subscription: no refresh, no write, no provider request."""
     from agent.anthropic_credentials import is_claude_code_token_valid
@@ -168,6 +223,9 @@ def anthropic_ready(role: str) -> bool:
     from hermes_cli.model_update_check import _role_value
 
     def subscription() -> str:
+        # The preview copies an unparseable store aside, so it reads nothing until both stores pass.
+        if not all(not _writer_holds(store) and _store_is_well_formed(store) for store in _auth_stores()):
+            return ""
         entry, _borrowed = preview_runtime_selection(_ANTHROPIC)
         if entry is None or entry.auth_type != AUTH_TYPE_OAUTH:
             return ""
@@ -190,7 +248,7 @@ def anthropic_ready(role: str) -> bool:
 
     try:
         return bool(_role_value(role, subscription))
-    except (OSError, RuntimeError, TypeError, ValueError):
+    except (ArithmeticError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
 
