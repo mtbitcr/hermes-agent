@@ -1651,6 +1651,639 @@ def test_expected_config_is_the_saved_snapshot_with_the_planned_entries_for_new_
     assert published(tmp_path) == before
 
 
+# Round 4: where a planned write lands. A live path that is a link, or lies below one, can lead into
+# the rollback snapshot, into another configuration file or onto a staging file, and the write
+# would go through it. The whole plan is checked for that before the first file is made. Each test
+# makes its links first and saves the configuration again after them: the saved copy then holds the
+# bytes of the link's target, the digest check passes, and the collision alone refuses.
+ROLLBACK, OTHER_CONFIG, STAGING, ANOTHER_CHANGE = (
+    "rollback snapshot", "another configuration file", "staging file", "another planned change",
+)
+
+
+def tree_as_it_is(root: Path) -> dict[str, tuple[str | None, bytes | None]]:
+    """Each path below ``root`` with the target it links to, if it is a link, and the bytes it
+    holds, if it is a file. Read it outside spied(): it reads every file."""
+    return {
+        path.relative_to(root).as_posix(): (
+            os.readlink(path) if path.is_symlink() else None,
+            path.read_bytes() if path.is_file() else None,
+        )
+        for path in root.rglob("*")
+    }
+
+
+def link_and_save_again(actions: ReleaseHostActions, live: Path, target: Path) -> None:
+    """Make ``live`` a link to ``target``, then save the configuration again, so that the saved
+    copy of ``live`` holds the bytes of ``target``."""
+    live.unlink()
+    live.symlink_to(target)
+    actions.save_config_snapshot("release")
+
+
+def refused_before_any_file_is_made(
+    monkeypatch, tmp_path: Path, actions: ReleaseHostActions,
+    key: str | tuple[str, ...], kind: str | tuple[str, ...],
+) -> str:
+    """Run the write: it raises RuntimeError, and its message starts with the key (or one of the
+    keys) and names the kind (or one of the kinds), with no absolute path in it. The run only read:
+    each planned live file once, for its digest, and nothing else below the root home; no file was
+    opened, made or moved, and the tree is as it was. Returns the message."""
+    keys = (key,) if isinstance(key, str) else key
+    kinds = (kind,) if isinstance(kind, str) else kind
+    root, before = tmp_path / "root", tree_as_it_is(tmp_path)
+    with spied(monkeypatch, tmp_path) as events, pytest.raises(RuntimeError) as raised:
+        actions.write_route_entries()
+    message = str(raised.value)
+    assert message.startswith(tuple(f"{key} " for key in keys))
+    assert any(kind in message for kind in kinds)
+    assert str(tmp_path) not in message
+    assert {event for event, _, _ in events} == {"read"}
+    live_reads = [path for event, path, _ in events if root in path.parents]
+    assert len(live_reads) == len(actions.planned_routes.changes)
+    assert tree_as_it_is(tmp_path) == before
+    return message
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    "target",
+    ["config/release/config.yaml", "config/earlier/config.yaml", "kept.yaml"],
+    ids=["its own saved copy", "the saved copy of an earlier name", "a file in the snapshot root"],
+)
+def test_a_destination_in_the_rollback_snapshot_is_refused_before_any_file_is_made(
+    tmp_path, monkeypatch, target
+):
+    """The live root config.yaml is a link into the snapshot root, to its own saved copy or to
+    another file below it: writing through the link would change bytes that the rollback puts
+    back, or bytes of another save. Nothing is written, and the files keep their bytes."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    root, snapshots = tmp_path / "root", tmp_path / "snapshots"
+    if target != "config/release/config.yaml":
+        (snapshots / target).parent.mkdir(parents=True, exist_ok=True)
+        (snapshots / target).write_bytes(ROUTE_TEXT)
+    link_and_save_again(actions, root / "config.yaml", snapshots / target)
+
+    refused_before_any_file_is_made(monkeypatch, tmp_path, actions, "config.yaml", ROLLBACK)
+
+    assert (snapshots / target).read_bytes() == ROUTE_TEXT
+    assert (snapshots / "config" / "release" / "config.yaml").read_bytes() == ROUTE_TEXT
+    assert os.readlink(root / "config.yaml") == str(snapshots / target)
+
+
+@pytest.mark.linux_only
+def test_a_destination_in_a_snapshot_root_that_is_a_link_is_refused_by_its_real_path(
+    tmp_path, monkeypatch
+):
+    """The snapshot root is a link to another directory, and the live root config.yaml links to
+    its saved copy by the real path of that directory: the two paths share no prefix, so only their
+    real paths show that the one lies in the other."""
+    (tmp_path / "vault").mkdir()
+    (tmp_path / "snapshots").symlink_to(tmp_path / "vault")
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    saved = tmp_path / "vault" / "config" / "release" / "config.yaml"
+    link_and_save_again(actions, tmp_path / "root" / "config.yaml", saved)
+
+    refused_before_any_file_is_made(monkeypatch, tmp_path, actions, "config.yaml", ROLLBACK)
+
+    assert saved.read_bytes() == ROUTE_TEXT
+
+
+@pytest.mark.linux_only
+def test_a_profile_directory_that_links_into_the_rollback_snapshot_is_refused(
+    tmp_path, monkeypatch
+):
+    """The coder home is a link to the saved copy of that home, so a directory of the path leads
+    into the snapshot root, not the file: the write would change the saved bytes and make its
+    temporary file there. Nothing is written, the link stays, and the saved copy keeps its bytes."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS,), ()))
+    coder = tmp_path / "root" / "profiles" / "coder"
+    saved = tmp_path / "snapshots" / "config" / "release" / "profiles" / "coder"
+    coder.rename(tmp_path / "moved-coder")
+    coder.symlink_to(saved)
+    actions.save_config_snapshot("release")
+
+    refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, "profiles/coder/config.yaml", ROLLBACK
+    )
+
+    assert (saved / "config.yaml").read_bytes() == CODER_TEXT
+    assert os.readlink(coder) == str(saved)
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    "changes",
+    [(ADD_RUNS,), (ADD_JOBS, ADD_RUNS)],
+    ids=["the coder role alone", "with the root role"],
+)
+def test_a_profile_config_that_links_to_the_root_config_is_refused_before_any_file_is_made(
+    tmp_path, monkeypatch, changes
+):
+    """The live coder config.yaml links to the root home's config.yaml: writing through it would
+    change the root role's configuration. Alone, the coder's destination is another key's
+    configuration file. Planned with the root role, both destinations are that one file, and
+    either rule names it."""
+    actions = routes_saved(tmp_path, RoutePlan(changes, ()))
+    root = tmp_path / "root"
+    link_and_save_again(actions, root / "profiles" / "coder" / "config.yaml", root / "config.yaml")
+
+    alone = changes == (ADD_RUNS,)
+    message = refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions,
+        "profiles/coder/config.yaml" if alone else ("config.yaml", "profiles/coder/config.yaml"),
+        OTHER_CONFIG if alone else (OTHER_CONFIG, ANOTHER_CHANGE),
+    )
+
+    assert "config.yaml" in message and "profiles/coder/config.yaml" in message
+    assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    "other",
+    [
+        ".env",
+        "profiles/coder/.env",
+        "profiles/writer/config.yaml",
+        "profiles/writer/.env",
+        "profiles/配置/config.yaml",
+        "profiles/default/config.yaml",
+    ],
+    ids=[
+        ".env of the root home",
+        ".env of the coder home itself",
+        "config.yaml of another role",
+        ".env of another role",
+        "config.yaml of a home that is no profile name, multibyte",
+        "config.yaml of the home named default",
+    ],
+)
+def test_a_config_that_links_to_another_configuration_file_is_refused_before_any_file_is_made(
+    tmp_path, monkeypatch, other
+):
+    """The live coder config.yaml links to a configuration file of another key: the root home's
+    .env, its own home's .env, or a file of another home, listed whatever its name is and whether
+    the gateway serves it or not. The target holds route text, as a saved config.yaml does, so
+    that the plan itself is sound."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS,), ()))
+    root = tmp_path / "root"
+    (root / other).parent.mkdir(parents=True, exist_ok=True)
+    (root / other).write_bytes(CODER_TEXT)
+    link_and_save_again(actions, root / "profiles" / "coder" / "config.yaml", root / other)
+
+    message = refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, "profiles/coder/config.yaml", OTHER_CONFIG
+    )
+
+    assert other in message
+    assert (root / other).read_bytes() == CODER_TEXT
+
+
+@pytest.mark.linux_only
+def test_a_config_that_links_to_the_file_of_a_profile_marked_deleted_is_refused_and_asks_nothing(
+    tmp_path, monkeypatch
+):
+    """The profile homes are listed whether they are marked deleted or not, and none is asked about:
+    the live root config.yaml links to the file of the coder profile, marked deleted after the save.
+    A write through the link would change that profile's file, which the restore does not put
+    back."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    coder = tmp_path / "root" / "profiles" / "coder"
+    link_and_save_again(actions, tmp_path / "root" / "config.yaml", coder / "config.yaml")
+    mark_named_profile_deleted(coder)
+    asked, really_asked = [], release_host_actions.named_profile_is_deleted
+
+    def ask(home):
+        asked.append(Path(home))
+        return really_asked(home)
+
+    monkeypatch.setattr(release_host_actions, "named_profile_is_deleted", ask)
+
+    message = refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, "config.yaml", OTHER_CONFIG
+    )
+
+    assert "profiles/coder/config.yaml" in message
+    assert asked == []
+
+
+def test_a_role_planned_twice_is_refused_before_any_file_is_made(tmp_path, monkeypatch):
+    """Both changes are made from the same saved copy, so the second would replace the first, and
+    the live file is a regular one: the plan alone repeats the destination."""
+    again = RouteChange("coder", ("GET /v1/runs",), ())
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS, again), ()))
+
+    message = refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, "profiles/coder/config.yaml", ANOTHER_CHANGE
+    )
+
+    assert message.count("profiles/coder/config.yaml") == 2
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("planned", ["the alias alone", "the alias and its target"])
+def test_a_profile_directory_that_links_to_another_profile_directory_is_refused(
+    tmp_path, monkeypatch, planned
+):
+    """profiles/alias is a link to profiles/coder, so two roles have one config.yaml. The alias
+    alone would write the coder role's configuration. Planned with the coder, the second change
+    would replace the first, and either rule names the file. The link stays, and so do the bytes."""
+    through_alias = RouteChange("alias", ("GET /v1/runs",), ())
+    alone = planned == "the alias alone"
+    changes = (through_alias,) if alone else (ADD_RUNS, through_alias)
+    actions = routes_saved(tmp_path, RoutePlan(changes, ()))
+    profiles = tmp_path / "root" / "profiles"
+    (profiles / "alias").symlink_to(profiles / "coder")
+    actions.save_config_snapshot("release")
+
+    coder_key, alias_key = "profiles/coder/config.yaml", "profiles/alias/config.yaml"
+    message = refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions,
+        alias_key if alone else (coder_key, alias_key),
+        OTHER_CONFIG if alone else (OTHER_CONFIG, ANOTHER_CHANGE),
+    )
+
+    assert coder_key in message and alias_key in message
+    assert os.readlink(profiles / "alias") == str(profiles / "coder")
+    assert (profiles / "coder" / "config.yaml").read_bytes() == CODER_TEXT
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    ("role", "staging"),
+    [
+        ("default", ".config.yaml.release-routes"),
+        ("default", ".config.yaml.release-restore"),
+        ("coder", "profiles/coder/.config.yaml.release-routes"),
+        ("coder", "profiles/coder/.config.yaml.release-restore"),
+        ("default", "profiles/coder/.config.yaml.release-routes"),
+        ("coder", ".config.yaml.release-restore"),
+        ("default", "..env.release-restore"),
+        ("coder", "profiles/coder/..env.release-routes"),
+    ],
+    ids=[
+        "root, the routes file beside it",
+        "root, the restore file beside it",
+        "coder, the routes file beside it",
+        "coder, the restore file beside it",
+        "root, the routes file of the coder home",
+        "coder, the restore file of the root home",
+        "root, the restore file of its .env",
+        "coder, the routes file of the .env of its home",
+    ],
+)
+def test_a_destination_that_is_a_staging_file_is_refused_before_any_file_is_made(
+    tmp_path, monkeypatch, role, staging
+):
+    """The live file links to a staging file, beside it or in another home, for config.yaml or for
+    .env. The write would remove that file as a stale one and fill it, so the live file would not
+    come from an atomic replace. The staging file holds the save's bytes, keeps them, and the link
+    stays."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS if role == "default" else ADD_RUNS,), ()))
+    root = tmp_path / "root"
+    live = root / ("config.yaml" if role == "default" else "profiles/coder/config.yaml")
+    text = ROUTE_TEXT if role == "default" else CODER_TEXT
+    (root / staging).write_bytes(text)
+    link_and_save_again(actions, live, root / staging)
+
+    refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, live.relative_to(root).as_posix(), STAGING
+    )
+
+    assert (root / staging).read_bytes() == text
+    assert os.readlink(live) == str(root / staging)
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    ("role", "staging", "target"),
+    [
+        ("default", ".config.yaml.release-routes", "elsewhere/chain.yaml"),
+        ("default", ".config.yaml.release-restore", "elsewhere/chain.yaml"),
+        ("coder", "profiles/coder/.config.yaml.release-routes", "elsewhere/chain.yaml"),
+        ("coder", "profiles/coder/.config.yaml.release-restore", "外部é/chain.yaml"),
+        ("default", "profiles/coder/.config.yaml.release-restore", "elsewhere/chain.yaml"),
+        ("default", "..env.release-routes", "elsewhere/chain.yaml"),
+    ],
+    ids=[
+        "root, the routes name beside it",
+        "root, the restore name beside it",
+        "coder, the routes name beside it",
+        "coder, the restore name beside it, the target in a multibyte directory",
+        "root, the restore name of the coder home",
+        "root, the routes name of its .env",
+    ],
+)
+def test_a_staging_name_that_is_itself_a_link_to_an_independent_file_is_refused(
+    tmp_path, monkeypatch, role, staging, target
+):
+    """The live file links to a staging name, and that name is a link to a file T outside the homes
+    and the snapshot root. The live file's real path is T, no staging path, but the write would
+    remove the staging link, make a regular staging file, and rename it onto the live link: T would
+    never be written and the live link would name a staging file. Nothing is written; T, each link
+    of the chain and every other file keep what they were."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS if role == "default" else ADD_RUNS,), ()))
+    root, independent = tmp_path / "root", tmp_path / target
+    live = root / ("config.yaml" if role == "default" else "profiles/coder/config.yaml")
+    text = ROUTE_TEXT if role == "default" else CODER_TEXT
+    independent.parent.mkdir(parents=True)
+    independent.write_bytes(text)
+    (root / staging).symlink_to(independent)
+    link_and_save_again(actions, live, root / staging)
+
+    refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, live.relative_to(root).as_posix(), STAGING
+    )
+
+    assert independent.read_bytes() == text
+    assert os.readlink(root / staging) == str(independent)
+    assert os.readlink(live) == str(root / staging)
+
+
+@pytest.mark.linux_only
+def test_a_collision_in_the_second_change_is_refused_before_the_first_file_is_made(
+    tmp_path, monkeypatch
+):
+    """The root role's change comes first and is sound; the coder role's config.yaml links to the
+    .env of the root home. Nothing is written, for either change: the live root config.yaml holds
+    its saved bytes, and no temporary file exists."""
+    actions = routes_saved(tmp_path)
+    root = tmp_path / "root"
+    (root / ".env").write_bytes(CODER_TEXT)
+    link_and_save_again(actions, root / "profiles" / "coder" / "config.yaml", root / ".env")
+
+    refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, "profiles/coder/config.yaml", OTHER_CONFIG
+    )
+
+    assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
+    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+
+
+@pytest.mark.linux_only
+def test_a_changed_live_file_is_found_before_the_destinations_are_checked(tmp_path):
+    """The checks that were there come first, in the order they had: the root role's config.yaml
+    links to its own saved copy, which would be refused, and the coder role's file was edited after
+    the save. The error is the one for the edited file."""
+    actions = routes_saved(tmp_path)
+    root = tmp_path / "root"
+    saved = tmp_path / "snapshots" / "config" / "release" / "config.yaml"
+    link_and_save_again(actions, root / "config.yaml", saved)
+    coder = root / "profiles" / "coder" / "config.yaml"
+    coder.write_bytes(coder.read_bytes() + b"# another writer\n")
+
+    with pytest.raises(RuntimeError) as raised:
+        actions.write_route_entries()
+
+    assert_changed_after_the_save(raised, "profiles/coder/config.yaml")
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    "base",
+    ["elsewhere/配置", "root/shared", "snapshots-old"],
+    ids=["outside the homes", "inside the root home", "beside the snapshot root, a longer name"],
+)
+def test_links_to_independent_files_are_written_through_and_kept(tmp_path, base):
+    """Point 24 for links whose real files are no configuration file of any home, no staging file
+    and no file of the snapshot root: each real file is written, each link stays as it was, and no
+    temporary file is left. The last base starts with the snapshot root's name and is no part of
+    it, and the first one has a multibyte name."""
+    actions = routes_saved(tmp_path)
+    root = tmp_path / "root"
+    root_target, coder_target = tmp_path / base / "root.yaml", tmp_path / base / "coder.yaml"
+    root_target.parent.mkdir(parents=True)
+    root_target.write_bytes(ROUTE_TEXT)
+    coder_target.write_bytes(CODER_TEXT)
+    link_and_save_again(actions, root / "config.yaml", root_target)
+    link_and_save_again(actions, root / "profiles" / "coder" / "config.yaml", coder_target)
+
+    actions.write_route_entries()
+
+    assert (root_target.read_bytes(), coder_target.read_bytes()) == (WITH_JOBS, WITH_RUNS)
+    assert os.readlink(root / "config.yaml") == str(root_target)
+    assert os.readlink(root / "profiles" / "coder" / "config.yaml") == str(coder_target)
+    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+
+
+@pytest.mark.linux_only
+def test_a_profile_directory_that_links_to_an_independent_directory_is_written_and_kept(tmp_path):
+    """The coder home is a link to a directory of its own outside the root home: its config.yaml
+    is that directory's file, no other key's, so it is written, and the link stays."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS,), ()))
+    coder, moved = tmp_path / "root" / "profiles" / "coder", tmp_path / "elsewhere" / "家"
+    moved.parent.mkdir()
+    coder.rename(moved)
+    coder.symlink_to(moved)
+    actions.save_config_snapshot("release")
+
+    actions.write_route_entries()
+
+    assert (moved / "config.yaml").read_bytes() == WITH_RUNS
+    assert os.readlink(coder) == str(moved)
+    assert sorted(path.name for path in moved.iterdir()) == ["config.yaml"]
+
+
+def test_the_empty_plan_resolves_no_path(tmp_path, monkeypatch):
+    """The destination check is for a plan with a change: with none, whether the plan holds notes
+    or not, no path is resolved, though no root home exists."""
+
+    def no_path_is_resolved(*args, **kwargs):
+        raise AssertionError("a path was resolved")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os.path, "realpath", no_path_is_resolved)
+        actions = make_actions(tmp_path)
+        for plan in (
+            RoutePlan((), ()),
+            RoutePlan((), (RouteNote("default", "GET /v1/x", ALREADY_ADMITTED),)),
+        ):
+            actions.planned_routes = plan
+            assert actions.write_route_entries() is None
+
+
+@contextlib.contextmanager
+def listing_refused(monkeypatch, directory: Path):
+    """Each listing of ``directory`` alone raises EACCES, made by Path.iterdir, os.listdir or
+    os.scandir; every other directory is listed as it is."""
+    iterdir, listdir, scandir = Path.iterdir, os.listdir, os.scandir
+
+    def refuse(path):
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    def is_it(path) -> bool:
+        return isinstance(path, (str, os.PathLike)) and Path(path) == directory
+
+    def iterating(path):
+        return refuse(path) if is_it(path) else iterdir(path)
+
+    def listing(path="."):
+        return refuse(path) if is_it(path) else listdir(path)
+
+    def scanning(path="."):
+        return refuse(path) if is_it(path) else scandir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", iterating)
+        patch.setattr(os, "listdir", listing)
+        patch.setattr(os, "scandir", scanning)
+        yield
+
+
+def test_a_listing_of_the_profile_homes_that_raises_raises_its_own_error_before_any_file_is_made(
+    tmp_path, monkeypatch
+):
+    """The other homes' files are found by listing the profile homes, whatever the plan names: the
+    plan here is for the root home alone, and the listing of the profiles directory, which alone
+    fails, raises its own OSError. The live file was read for its digest, and nothing was made."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    profiles, before = tmp_path / "root" / "profiles", tree_as_it_is(tmp_path)
+
+    with listing_refused(monkeypatch, profiles), spied(monkeypatch, tmp_path) as events:
+        with pytest.raises(OSError) as raised:
+            actions.write_route_entries()
+
+    assert (raised.value.errno, raised.value.filename) == (errno.EACCES, str(profiles))
+    assert {event for event, _, _ in events} == {"read"}
+    assert tree_as_it_is(tmp_path) == before
+
+
+@pytest.mark.linux_only
+def test_a_root_home_with_no_profiles_directory_is_written_and_lists_nothing(tmp_path, monkeypatch):
+    """No directory of profiles, no listing: the listing of that path would raise, and a plan for
+    the root home alone is written."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.yaml").write_bytes(ROUTE_TEXT)
+    actions = make_actions(tmp_path)
+    actions.save_config_snapshot("release")
+    actions.planned_routes = RoutePlan((ADD_JOBS,), ())
+
+    with listing_refused(monkeypatch, root / "profiles"):
+        actions.write_route_entries()
+
+    assert (root / "config.yaml").read_bytes() == WITH_JOBS
+    assert sorted(path.name for path in root.iterdir()) == ["config.yaml"]
+
+
+@pytest.mark.linux_only
+def test_an_empty_profiles_directory_lists_no_home_and_the_plan_is_written(tmp_path):
+    """The directory of profiles exists and holds no home: the root home is the only home, and a
+    plan for it alone is written."""
+    root = tmp_path / "root"
+    (root / "profiles").mkdir(parents=True)
+    (root / "config.yaml").write_bytes(ROUTE_TEXT)
+    actions = make_actions(tmp_path)
+    actions.save_config_snapshot("release")
+    actions.planned_routes = RoutePlan((ADD_JOBS,), ())
+
+    actions.write_route_entries()
+
+    assert (root / "config.yaml").read_bytes() == WITH_JOBS
+    assert sorted(path.name for path in root.iterdir()) == ["config.yaml", "profiles"]
+    assert list((root / "profiles").iterdir()) == []
+
+
+@pytest.mark.linux_only
+def test_a_snapshot_root_inside_the_root_home_refuses_no_regular_file(tmp_path):
+    """The layout of a real host, the snapshot root being release-snapshots in the root home: no
+    live file lies in it, so the plan for regular files is written."""
+    root = tmp_path / "root"
+    (root / "profiles" / "coder").mkdir(parents=True)
+    (root / "config.yaml").write_bytes(ROUTE_TEXT)
+    (root / "profiles" / "coder" / "config.yaml").write_bytes(CODER_TEXT)
+    actions = make_actions(tmp_path, snapshot_root=root / "release-snapshots")
+    actions.save_config_snapshot("release")
+    actions.planned_routes = RoutePlan((ADD_JOBS, ADD_RUNS), ())
+
+    actions.write_route_entries()
+
+    assert (root / "config.yaml").read_bytes() == WITH_JOBS
+    assert (root / "profiles" / "coder" / "config.yaml").read_bytes() == WITH_RUNS
+
+
+@pytest.mark.linux_only
+def test_a_snapshot_root_inside_the_root_home_still_refuses_a_link_to_its_saved_copy(tmp_path):
+    """The same layout: the live root config.yaml links to its own saved copy, which lies in the
+    root home, and the refusal holds. The saved copy and the live file keep what they hold."""
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "config.yaml").write_bytes(ROUTE_TEXT)
+    actions = make_actions(tmp_path, snapshot_root=root / "release-snapshots")
+    actions.save_config_snapshot("release")
+    actions.planned_routes = RoutePlan((ADD_JOBS,), ())
+    saved = root / "release-snapshots" / "config" / "release" / "config.yaml"
+    link_and_save_again(actions, root / "config.yaml", saved)
+    before = tree_as_it_is(tmp_path)
+
+    with pytest.raises(RuntimeError, match=r"^config\.yaml .*rollback snapshot"):
+        actions.write_route_entries()
+
+    assert tree_as_it_is(tmp_path) == before
+    assert saved.read_bytes() == ROUTE_TEXT
+
+
+@pytest.mark.linux_only
+def test_a_root_home_that_is_itself_a_link_is_written_as_a_regular_one(tmp_path):
+    """Each real path comes from the same real root: the link in the root home's own name collides
+    with nothing, and both files are written in the directory it leads to."""
+    (tmp_path / "real-root").mkdir()
+    (tmp_path / "root").symlink_to(tmp_path / "real-root")
+    actions = routes_saved(tmp_path)
+
+    actions.write_route_entries()
+
+    assert (tmp_path / "real-root" / "config.yaml").read_bytes() == WITH_JOBS
+    assert (tmp_path / "real-root" / "profiles" / "coder" / "config.yaml").read_bytes() == WITH_RUNS
+    assert os.readlink(tmp_path / "root") == str(tmp_path / "real-root")
+
+
+@pytest.mark.linux_only
+def test_a_staging_link_that_resolves_to_the_live_file_is_refused_and_nothing_is_made(
+    tmp_path, monkeypatch
+):
+    """A staging name that is a link to the live file reaches the same file as the live path, even
+    when the live path is no link: a release never makes that state, and refusing it is safe. The
+    live file and the link keep what they were, and no file is made."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
+    root = tmp_path / "root"
+    (root / ".config.yaml.release-routes").symlink_to(root / "config.yaml")
+
+    refused_before_any_file_is_made(monkeypatch, tmp_path, actions, "config.yaml", STAGING)
+
+    assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
+    assert not (root / "config.yaml").is_symlink()
+    assert os.readlink(root / ".config.yaml.release-routes") == str(root / "config.yaml")
+    assert sorted(path.name for path in root.iterdir()) == [
+        ".config.yaml.release-routes", "config.yaml", "profiles",
+    ]
+
+
+@pytest.mark.linux_only
+def test_a_stale_staging_link_to_an_unrelated_file_is_replaced_and_that_file_is_kept(tmp_path):
+    """A stale staging link that reaches a file that is no destination collides with nothing: the
+    write removes the link, not the file it named, and the live files are written by their
+    replaces. The unrelated files keep their bytes and no staging file is left in either home."""
+    actions = routes_saved(tmp_path)
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    coder = root / "profiles" / "coder"
+    elsewhere.mkdir()
+    (elsewhere / "unrelated.txt").write_bytes(b"unrelated\n")
+    (elsewhere / "also-unrelated.txt").write_bytes("外部é\n".encode())
+    (root / ".config.yaml.release-routes").symlink_to(elsewhere / "unrelated.txt")
+    (coder / ".config.yaml.release-routes").symlink_to(elsewhere / "also-unrelated.txt")
+
+    actions.write_route_entries()
+
+    assert (root / "config.yaml").read_bytes() == WITH_JOBS
+    assert (coder / "config.yaml").read_bytes() == WITH_RUNS
+    assert (elsewhere / "unrelated.txt").read_bytes() == b"unrelated\n"
+    assert (elsewhere / "also-unrelated.txt").read_bytes() == "外部é\n".encode()
+    assert sorted(path.name for path in root.iterdir()) == ["config.yaml", "profiles"]
+    assert sorted(path.name for path in coder.iterdir()) == ["config.yaml"]
+
+
 # The child makes the actions and the save first, and notes the loaded modules only then, so what
 # differs afterwards is what the two new methods import while they run.
 ROUTE_CHILD = """\
@@ -1691,6 +2324,30 @@ def test_the_route_methods_import_nothing_when_they_run(tmp_path):
     assert child.returncode == 0, child.stderr
     assert json.loads(child.stdout) == []
     assert (tmp_path / "root" / "config.yaml").read_bytes() == WITH_JOBS
+
+
+@pytest.mark.linux_only
+def test_the_destination_check_imports_nothing_when_it_lists_homes_and_resolves_a_link(tmp_path):
+    """Point 12, rule K6, for the branches of the test above that its root home does not reach: the
+    same fresh child, over a root home with a profile directory, whose config.yaml is a link to a
+    file outside it. The check lists the profile homes and resolves that link, and imports
+    nothing."""
+    root, real = tmp_path / "root", tmp_path / "elsewhere" / "config.yaml"
+    (root / "profiles" / "coder").mkdir(parents=True)
+    (root / "profiles" / "coder" / "config.yaml").write_bytes(CODER_TEXT)
+    real.parent.mkdir()
+    real.write_bytes(ROUTE_TEXT)
+    (root / "config.yaml").symlink_to(real)
+
+    child = subprocess.run(
+        [sys.executable, "-c", ROUTE_CHILD, str(tmp_path)],
+        capture_output=True, text=True, cwd=Path(__file__).resolve().parents[2], timeout=240,
+    )
+
+    assert child.returncode == 0, child.stderr
+    assert json.loads(child.stdout) == []
+    assert real.read_bytes() == WITH_JOBS
+    assert os.readlink(root / "config.yaml") == str(real)
 
 
 def test_the_loaded_module_holds_the_route_functions_of_the_routes_module():

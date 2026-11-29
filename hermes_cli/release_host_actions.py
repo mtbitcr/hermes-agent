@@ -283,7 +283,11 @@ class ReleaseHostActions:
         live file is read for that digest alone, and what is written comes from the saved copy
         alone, so an edit made after that read is neither found nor kept. A profile marked
         deleted is refused before its file is read, as the restore skips it and could not take a
-        write back. Any error raises, so the release is taken back."""
+        write back. Before the first file is made the whole plan is also checked by real path: a
+        destination that lies in the rollback snapshot, is another configuration file or a staging
+        file, or repeats another change is refused, as a link in its path can lead there. A link
+        made after that check is not found, as an edit made after the read is not. Any error
+        raises, so the release is taken back."""
         if not self.planned_routes.changes:
             return
         planned = self._planned_texts()
@@ -295,6 +299,7 @@ class ReleaseHostActions:
                 raise RuntimeError(
                     f"{key} changed or is missing after the configuration snapshot was saved"
                 )
+        self._refuse_colliding_destinations(planned)
         for key, copy, text in planned:
             live = self.root_home / key
             temporary = live.with_name(f".{live.name}.release-routes")
@@ -343,6 +348,44 @@ class ReleaseHostActions:
         return [
             (key, copy, apply_routes(copy.read_bytes(), change)) for key, copy, change in checked
         ]
+
+    def _refuse_colliding_destinations(self, planned: list[tuple[str, Path, bytes]]) -> None:
+        """Raise, before any file is made, for a destination of the plan that is not its own file.
+        By real path it lies in the rollback snapshot, is the configuration file of another key,
+        is a staging file of a home, or is the destination of another change. A staging file is
+        taken both at its own place and as the file a link at its name reaches, as the write
+        removes that link and makes a regular file there. No file is opened or read, and no
+        profile is asked about: each entry below profiles is a home, whatever its name and
+        whether it is marked deleted or not."""
+        profiles = self.root_home / "profiles"
+        homes = [self.root_home]
+        if profiles.is_dir():
+            homes += sorted(profiles.iterdir())
+        configuration: dict[str, str] = {}
+        staging: set[str] = set()
+        for home in homes:
+            for name in CONFIG_FILES:
+                key = (home / name).relative_to(self.root_home).as_posix()
+                configuration[key] = os.path.realpath(home / name)
+                for step in ("routes", "restore"):
+                    staged = f".{name}.release-{step}"
+                    staging.add(os.path.join(os.path.realpath(home), staged))
+                    staging.add(os.path.realpath(home / staged))
+        snapshots = Path(os.path.realpath(self.snapshot_root))
+        destinations = [os.path.realpath(self.root_home / key) for key, _copy, _text in planned]
+        for at, (key, _copy, _text) in enumerate(planned):
+            if Path(destinations[at]).is_relative_to(snapshots):
+                raise RuntimeError(f"{key} resolves into the rollback snapshot")
+            for other, real in configuration.items():
+                if other != key and real == destinations[at]:
+                    raise RuntimeError(f"{key} resolves to another configuration file, {other}")
+            if destinations[at] in staging:
+                raise RuntimeError(f"{key} resolves to a staging file of the release")
+            for later, (other, _copy, _text) in enumerate(planned):
+                if later != at and destinations[later] == destinations[at]:
+                    raise RuntimeError(
+                        f"{key} resolves to the same file as another planned change, {other}"
+                    )
 
     # The platform environment (D2, D3).
 
