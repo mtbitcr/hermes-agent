@@ -27,6 +27,7 @@ import http.client
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -62,6 +63,7 @@ STATE, CONFIG, ENVIRONMENT = "state", "config", "env"
 SYNC_EXTRAS = ("all",)
 SYNC_TIMEOUT_SECONDS = 900
 ENVIRONMENT_READ_TIMEOUT_SECONDS = 60
+STAGING_ATTEMPTS = 16
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
 _SNAPSHOT_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*")
@@ -285,9 +287,16 @@ class ReleaseHostActions:
         deleted is refused before its file is read, as the restore skips it and could not take a
         write back. Before the first file is made the whole plan is also checked by real path: a
         destination that lies in the rollback snapshot, is another configuration file or a staging
-        file, or repeats another change is refused, as a link in its path can lead there. A link
-        made after that check is not found, as an edit made after the read is not. Any error
-        raises, so the release is taken back."""
+        file, or repeats another change is refused, as a link in its path can lead there, and so
+        is a planned file whose folder is the rollback snapshot or lies in it. A link made after
+        that check is not found, as an edit made after the read is not.
+
+        Each file is staged under a new random name, ``.NAME.release-routes-`` and 16 hex digits,
+        in the folder of the live file. The staging file is made by an exclusive create, so a name
+        that exists, a link included, is never used: the write never removes, opens or follows a
+        name it did not create in this write. It writes the new text there and replaces the live
+        file with it atomically. A staging file left by an error stays, as nothing is removed.
+        Any error raises, so the release is taken back."""
         if not self.planned_routes.changes:
             return
         planned = self._planned_texts()
@@ -302,15 +311,13 @@ class ReleaseHostActions:
         self._refuse_colliding_destinations(planned)
         for key, copy, text in planned:
             live = self.root_home / key
-            temporary = live.with_name(f".{live.name}.release-routes")
-            temporary.unlink(missing_ok=True)
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            descriptor, staging = _new_staging_file(live.parent, f".{live.name}.release-routes-")
             with os.fdopen(descriptor, "wb") as handle:
                 os.fchmod(handle.fileno(), 0o600)
                 handle.write(text)
                 handle.flush()
                 os.fchmod(handle.fileno(), stat.S_IMODE(copy.stat().st_mode))
-            atomic_replace(temporary, live)
+            atomic_replace(staging, live)
 
     def expected_config(self, version: str, snapshot: Mapping[str, str]) -> dict[str, str]:
         """The live configuration digests a readback of ``version`` expects: the snapshot's, and
@@ -352,11 +359,13 @@ class ReleaseHostActions:
     def _refuse_colliding_destinations(self, planned: list[tuple[str, Path, bytes]]) -> None:
         """Raise, before any file is made, for a destination of the plan that is not its own file.
         By real path it lies in the rollback snapshot, is the configuration file of another key,
-        is a staging file of a home, or is the destination of another change. A staging file is
-        taken both at its own place and as the file a link at its name reaches, as the write
-        removes that link and makes a regular file there. No file is opened or read, and no
-        profile is asked about: each entry below profiles is a home, whatever its name and
-        whether it is marked deleted or not."""
+        is a staging file of a home, or is the destination of another change. The staging names
+        of both writes, ``.NAME.release-routes`` and ``.NAME.release-restore``, are taken as they
+        were in round four: both at their own place and as the file a link at that name reaches.
+        A planned file whose folder is the rollback snapshot or lies in it is refused too, as the
+        write stages in that folder. No file is opened or read, and no profile is asked about:
+        each entry below profiles is a home, whatever its name and whether it is marked deleted
+        or not."""
         profiles = self.root_home / "profiles"
         homes = [self.root_home]
         if profiles.is_dir():
@@ -376,6 +385,8 @@ class ReleaseHostActions:
         for at, (key, _copy, _text) in enumerate(planned):
             if Path(destinations[at]).is_relative_to(snapshots):
                 raise RuntimeError(f"{key} resolves into the rollback snapshot")
+            if Path(os.path.realpath((self.root_home / key).parent)).is_relative_to(snapshots):
+                raise RuntimeError(f"{key} would be staged in the rollback snapshot")
             for other, real in configuration.items():
                 if other != key and real == destinations[at]:
                     raise RuntimeError(f"{key} resolves to another configuration file, {other}")
@@ -713,6 +724,23 @@ def _locked_here(exported: str) -> dict[str, Version]:
         except ValueError:
             raise EnvironmentUnreadable("the lock export could not be read") from None
     return locked
+
+
+def _new_staging_file(folder: Path, stem: str) -> tuple[int, Path]:
+    """Make a new file in ``folder`` named ``stem`` and 16 random hex digits, by an exclusive
+    create with mode 0600, and give back its open descriptor and its path.
+
+    A name that exists is never used, opened or followed, whatever it is, a link included: the
+    next name is drawn, up to STAGING_ATTEMPTS draws in all, and the last one raises
+    FileExistsError with no path in its message. Any other error raises at once. Nothing is
+    removed or renamed."""
+    for _ in range(STAGING_ATTEMPTS):
+        path = folder / (stem + secrets.token_hex(8))
+        try:
+            return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), path
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"no staging name was free after {STAGING_ATTEMPTS} draws")
 
 
 def _copied(source: Path, copy: Path) -> bool:

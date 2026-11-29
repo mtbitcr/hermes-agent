@@ -13,6 +13,8 @@ import hashlib
 import http.server
 import json
 import os
+import re
+import secrets
 import shutil
 import signal
 import socket
@@ -776,6 +778,12 @@ ADD_RUNS = RouteChange("coder", ("POST /v1/runs",), ())
 WITH_JOBS = ROUTE_TEXT + b"      - GET /v1/jobs\n"
 WITH_RUNS = CODER_TEXT + b"      - POST /v1/runs\n"
 SAVE_ROOT_AND_CODER = ("config.yaml", "profiles/coder/config.yaml")
+# The write stages each file under a new random name in the folder of the live file, made by an
+# exclusive create. OLD_NAME is the fixed name that the previous version used; STEM starts each
+# name of the write now, and STAGING_NAME matches one whole name.
+OLD_NAME = ".config.yaml.release-routes"
+STEM = ".config.yaml.release-routes-"
+STAGING_NAME = re.compile(r"\.config\.yaml\.release-routes-[0-9a-f]{16}")
 
 
 def sha256(data: bytes) -> str:
@@ -920,7 +928,7 @@ def test_the_actions_have_no_route_plan_so_the_hosts_route_plan_is_the_readers(t
 def test_route_entries_replace_each_live_file_by_the_rewritten_saved_copy(tmp_path, monkeypatch):
     """Point 7 b to d, in plan order (the coder file first): each live file equals its save when
     the write comes, and is replaced by the rewrite of its saved copy. A file the plan does not
-    name stays as it is, no temporary file is left, and each live file now has the digest
+    name stays as it is, no staging file is left, and each live file now has the digest
     expected_config gives."""
     actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS, ADD_JOBS), ()))
     root = tmp_path / "root"
@@ -935,11 +943,11 @@ def test_route_entries_replace_each_live_file_by_the_rewritten_saved_copy(tmp_pa
     monkeypatch.setattr(os, "replace", replace)
     actions.write_route_entries()
 
-    # One rename for each file, from the temporary file beside it.
-    temporary = ".config.yaml.release-routes"
-    assert replaced == [
-        (root / "profiles" / "coder" / temporary, root / "profiles" / "coder" / "config.yaml"),
-        (root / temporary, root / "config.yaml"),
+    # One rename for each file, from a staging file beside it: its folder and the pattern of its
+    # random name are fixed, its name is not.
+    assert [(src.parent, bool(STAGING_NAME.fullmatch(src.name)), dst) for src, dst in replaced] == [
+        (root / "profiles" / "coder", True, root / "profiles" / "coder" / "config.yaml"),
+        (root, True, root / "config.yaml"),
     ]
     assert published(root) == {
         "config.yaml": WITH_JOBS, "profiles/coder/config.yaml": WITH_RUNS, ".env": b"KEY=live\n",
@@ -1180,7 +1188,7 @@ def test_a_planned_profile_marked_deleted_after_the_save_raises_before_any_file_
     assert {event for event, _, _ in events}.isdisjoint({"open", "replace"})
     assert [path for _, path, _ in events if coder in path.parents] == []
     assert (sorted(tmp_path.rglob("*")), published(tmp_path)) == before
-    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    assert list(tmp_path.rglob(".config.yaml.release-routes*")) == []
     assert (tmp_path / "root" / "config.yaml").read_bytes() == ROUTE_TEXT
     assert target.read_bytes() == CODER_TEXT
     assert (coder / "config.yaml").is_symlink() == (kind == "a symbolic link")
@@ -1213,7 +1221,7 @@ def test_the_same_plan_is_written_when_the_profile_is_not_marked_deleted(
     assert target.read_bytes() == WITH_RUNS
     assert (coder / "config.yaml").is_symlink() == (kind == "a symbolic link")
     assert asked == [coder]
-    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    assert list(tmp_path.rglob(".config.yaml.release-routes*")) == []
 
 
 @pytest.mark.linux_only
@@ -1236,7 +1244,7 @@ def test_a_plan_for_the_root_home_alone_is_written_and_asks_about_no_profile(tmp
     assert asked == []
     assert (tmp_path / "root" / "config.yaml").read_bytes() == WITH_JOBS
     assert (coder / "config.yaml").read_bytes() == CODER_TEXT
-    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    assert list(tmp_path.rglob(".config.yaml.release-routes*")) == []
 
 
 def test_a_planned_profile_marked_deleted_and_removed_is_refused_for_its_deletion(tmp_path):
@@ -1274,7 +1282,7 @@ def test_the_write_refuses_each_record_of_a_deletion_that_the_restore_skips(tmp_
     with pytest.raises(RuntimeError, match=r"^profiles/coder/config\.yaml .*marked deleted"):
         actions.write_route_entries()
 
-    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    assert list(tmp_path.rglob(".config.yaml.release-routes*")) == []
     (root / "config.yaml").write_bytes(b"edited\n")
     (coder / "config.yaml").write_bytes(b"edited\n")
     actions.restore_config()
@@ -1393,35 +1401,40 @@ def test_the_live_file_keeps_the_mode_of_its_saved_copy(tmp_path):
 
 
 @pytest.mark.linux_only
-def test_the_temporary_file_is_private_before_its_first_byte_and_a_stale_one_is_replaced(tmp_path):
+def test_the_staging_file_is_private_before_its_first_byte_and_a_stale_one_is_left_alone(tmp_path):
     """Point 7 d, with a write that fails after the file is open: the kernel refuses the first
-    byte. The temporary file is then 0600 and empty although the umask would make a file by name
-    0666, and the live file is as it was. A temporary file left by an earlier attempt, 0644 with
-    old bytes, is not the one written into."""
+    byte. Exactly one new file of the write's name pattern is then beside the live file, 0600 and
+    empty although the umask would make a file by name 0666, and the live file is as it was. A
+    file that an earlier version left at the old fixed name, 0644 with old bytes, is neither
+    written into nor removed."""
     actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
     root = tmp_path / "root"
     # The saved copy is not 0600, whatever the umask of the process that made it.
     (tmp_path / "snapshots" / "config" / "release" / "config.yaml").chmod(0o644)
-    temporary = root / ".config.yaml.release-routes"
-    temporary.write_bytes(b"left by an earlier attempt\n")
-    temporary.chmod(0o644)
+    stale = root / OLD_NAME
+    stale.write_bytes(b"left by an earlier attempt\n")
+    stale.chmod(0o644)
+    before = set(root.iterdir())
 
-    umask = os.umask(0)
-    try:
-        with no_byte_can_be_written(), pytest.raises(OSError) as refused:
-            actions.write_route_entries()
-    finally:
-        os.umask(umask)
+    with umask(0), no_byte_can_be_written(), pytest.raises(OSError) as refused:
+        actions.write_route_entries()
 
     assert refused.value.errno == errno.EFBIG
-    assert (temporary.read_bytes(), stat.S_IMODE(temporary.stat().st_mode)) == (b"", 0o600)
+    made = sorted(set(root.iterdir()) - before)
+    assert len(made) == 1 and STAGING_NAME.fullmatch(made[0].name), made
+    assert (made[0].read_bytes(), stat.S_IMODE(made[0].stat().st_mode)) == (b"", 0o600)
     assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
+    assert (stale.read_bytes(), stat.S_IMODE(stale.stat().st_mode)) == (
+        b"left by an earlier attempt\n", 0o644,
+    )
+    assert set(root.iterdir()) == before | {made[0]}
 
 
 @pytest.mark.linux_only
-def test_a_refused_rename_leaves_the_temporary_file_as_a_refused_restore_does(tmp_path, monkeypatch):
+def test_a_refused_rename_leaves_the_staging_file_as_a_refused_restore_does(tmp_path, monkeypatch):
     """Point 22: atomic_replace acts as for restore_config. After each refusal the live file is
-    as it was, and the temporary file stays beside it, here the whole planned text."""
+    as it was, and the staging file stays beside it: the restore's under its fixed name, the
+    write's under a random one, here the whole planned text."""
     actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS,), ()))
     root = tmp_path / "root"
 
@@ -1439,8 +1452,8 @@ def test_a_refused_rename_leaves_the_temporary_file_as_a_refused_restore_does(tm
     by_write = set(published(root)) - set(before) - by_restore
 
     assert by_restore == {".config.yaml.release-restore"}
-    assert by_write == {".config.yaml.release-routes"}
-    assert published(root)[".config.yaml.release-routes"] == WITH_JOBS
+    assert len(by_write) == 1 and STAGING_NAME.fullmatch(next(iter(by_write))), by_write
+    assert published(root)[next(iter(by_write))] == WITH_JOBS
     assert {rel: published(root)[rel] for rel in before} == before
 
 
@@ -1937,9 +1950,9 @@ def test_a_destination_that_is_a_staging_file_is_refused_before_any_file_is_made
     tmp_path, monkeypatch, role, staging
 ):
     """The live file links to a staging file, beside it or in another home, for config.yaml or for
-    .env. The write would remove that file as a stale one and fill it, so the live file would not
-    come from an atomic replace. The staging file holds the save's bytes, keeps them, and the link
-    stays."""
+    .env. The check of round four stays: the planned destination would be a staging path, so it is
+    refused before any file is made. The staging file holds the save's bytes, keeps them, and the
+    link stays."""
     actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS if role == "default" else ADD_RUNS,), ()))
     root = tmp_path / "root"
     live = root / ("config.yaml" if role == "default" else "profiles/coder/config.yaml")
@@ -1979,10 +1992,9 @@ def test_a_staging_name_that_is_itself_a_link_to_an_independent_file_is_refused(
     tmp_path, monkeypatch, role, staging, target
 ):
     """The live file links to a staging name, and that name is a link to a file T outside the homes
-    and the snapshot root. The live file's real path is T, no staging path, but the write would
-    remove the staging link, make a regular staging file, and rename it onto the live link: T would
-    never be written and the live link would name a staging file. Nothing is written; T, each link
-    of the chain and every other file keep what they were."""
+    and the snapshot root. The live file's real path is T, no staging path, but the name it links
+    to is a staging name: the check of round four stays and refuses it. Nothing is written; T, each
+    link of the chain and every other file keep what they were."""
     actions = routes_saved(tmp_path, RoutePlan((ADD_JOBS if role == "default" else ADD_RUNS,), ()))
     root, independent = tmp_path / "root", tmp_path / target
     live = root / ("config.yaml" if role == "default" else "profiles/coder/config.yaml")
@@ -2018,7 +2030,7 @@ def test_a_collision_in_the_second_change_is_refused_before_the_first_file_is_ma
     )
 
     assert (root / "config.yaml").read_bytes() == ROUTE_TEXT
-    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    assert list(tmp_path.rglob(".config.yaml.release-routes*")) == []
 
 
 @pytest.mark.linux_only
@@ -2064,7 +2076,7 @@ def test_links_to_independent_files_are_written_through_and_kept(tmp_path, base)
     assert (root_target.read_bytes(), coder_target.read_bytes()) == (WITH_JOBS, WITH_RUNS)
     assert os.readlink(root / "config.yaml") == str(root_target)
     assert os.readlink(root / "profiles" / "coder" / "config.yaml") == str(coder_target)
-    assert list(tmp_path.rglob(".config.yaml.release-routes")) == []
+    assert list(tmp_path.rglob(".config.yaml.release-routes*")) == []
 
 
 @pytest.mark.linux_only
@@ -2261,18 +2273,19 @@ def test_a_staging_link_that_resolves_to_the_live_file_is_refused_and_nothing_is
 
 
 @pytest.mark.linux_only
-def test_a_stale_staging_link_to_an_unrelated_file_is_replaced_and_that_file_is_kept(tmp_path):
-    """A stale staging link that reaches a file that is no destination collides with nothing: the
-    write removes the link, not the file it named, and the live files are written by their
-    replaces. The unrelated files keep their bytes and no staging file is left in either home."""
+def test_a_stale_staging_link_to_an_unrelated_file_is_left_alone_and_that_file_is_kept(tmp_path):
+    """A link at the old fixed staging name that reaches a file that is no destination collides
+    with nothing: the write neither removes nor opens nor follows it, and the live files are
+    written by their replaces. Both links keep their targets, the unrelated files keep their
+    bytes, and no staging file is left in either home."""
     actions = routes_saved(tmp_path)
     root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
     coder = root / "profiles" / "coder"
     elsewhere.mkdir()
     (elsewhere / "unrelated.txt").write_bytes(b"unrelated\n")
     (elsewhere / "also-unrelated.txt").write_bytes("外部é\n".encode())
-    (root / ".config.yaml.release-routes").symlink_to(elsewhere / "unrelated.txt")
-    (coder / ".config.yaml.release-routes").symlink_to(elsewhere / "also-unrelated.txt")
+    (root / OLD_NAME).symlink_to(elsewhere / "unrelated.txt")
+    (coder / OLD_NAME).symlink_to(elsewhere / "also-unrelated.txt")
 
     actions.write_route_entries()
 
@@ -2280,8 +2293,579 @@ def test_a_stale_staging_link_to_an_unrelated_file_is_replaced_and_that_file_is_
     assert (coder / "config.yaml").read_bytes() == WITH_RUNS
     assert (elsewhere / "unrelated.txt").read_bytes() == b"unrelated\n"
     assert (elsewhere / "also-unrelated.txt").read_bytes() == "外部é\n".encode()
-    assert sorted(path.name for path in root.iterdir()) == ["config.yaml", "profiles"]
-    assert sorted(path.name for path in coder.iterdir()) == ["config.yaml"]
+    assert os.readlink(root / OLD_NAME) == str(elsewhere / "unrelated.txt")
+    assert os.readlink(coder / OLD_NAME) == str(elsewhere / "also-unrelated.txt")
+    assert sorted(path.name for path in root.iterdir()) == [OLD_NAME, "config.yaml", "profiles"]
+    assert sorted(path.name for path in coder.iterdir()) == [OLD_NAME, "config.yaml"]
+
+
+# Round 5: where the write stages. Each file is made under a new random name in the folder of the
+# live file, by an exclusive create, and the write never unlinks, opens or follows a name that it
+# did not create. So a link that leads to the old fixed name, and a record that the previous
+# version left there, keep what they are, and a name that is taken is never used. The bytes of the
+# other files are multibyte and hold a NUL, so that any copy or rewrite of them shows.
+PLACEHOLDER = "占位 placeholder é\x00 end\n".encode()
+FOREIGN = "foreign 外部é\x00 bytes\n".encode()
+ROLES = {
+    "the root role": (ADD_JOBS, "config.yaml", WITH_JOBS),
+    "the coder role": (ADD_RUNS, "profiles/coder/config.yaml", WITH_RUNS),
+}
+# Where the finding's link X lies, as (the home below the root home, the name of X, whether the home
+# is marked deleted): a home of None is the planned home itself. X links to the old staging name.
+LINK_PLACES = {
+    "config.yaml of an unplanned served profile": ("profiles/other", "config.yaml", False),
+    "config.yaml of a profile marked deleted": ("profiles/gone", "config.yaml", True),
+    ".env of the planned home": (None, ".env", False),
+    ".env of another home": ("profiles/other", ".env", False),
+    "config.yaml of a home that is no profile name": ("profiles/配置é", "config.yaml", False),
+}
+A_FILE, A_CONFIG_LINK, A_DANGLING_LINK, AN_INDEPENDENT_LINK, A_DIRECTORY = (
+    "a regular file, mode 0644", "a link to the config.yaml of the other home", "a dangling link",
+    "a link to an independent file", "a directory holding a file",
+)
+KINDS = (A_FILE, A_CONFIG_LINK, A_DANGLING_LINK, AN_INDEPENDENT_LINK, A_DIRECTORY)
+
+
+def one_role_planned(
+    tmp_path: Path, role: str, *homes: str
+) -> tuple[ReleaseHostActions, Path, bytes]:
+    """The save of the root and coder configuration with the plan for ``role`` alone, after the
+    folders ``homes`` below the root home were made. Returns the actions, the planned live file and
+    the text it is planned to hold."""
+    change, key, text = ROLES[role]
+    for home in homes:
+        (tmp_path / "root" / home).mkdir(parents=True)
+    return routes_saved(tmp_path, RoutePlan((change,), ())), tmp_path / "root" / key, text
+
+
+def finding_layout(
+    tmp_path: Path, role: str, place: str
+) -> tuple[ReleaseHostActions, Path, Path, Path, bytes]:
+    """The finding's layout: a link X at ``place`` leads to S, the old staging name beside the file
+    planned for ``role``, and S is a regular file of placeholder bytes. The configuration is saved
+    again after the links. Returns (actions, S, X, the planned live file, its planned text)."""
+    home, name, deleted = LINK_PLACES[place]
+    actions, live, text = one_role_planned(tmp_path, role, *([home] if home else []))
+    staged = live.with_name(OLD_NAME)
+    staged.write_bytes(PLACEHOLDER)
+    link = (live.parent if home is None else tmp_path / "root" / home) / name
+    link.symlink_to(staged)
+    if deleted:
+        mark_named_profile_deleted(link.parent)
+    actions.save_config_snapshot("release")
+    return actions, staged, link, live, text
+
+
+def modes_as_they_are(root: Path) -> dict[str, tuple[int, str | None, bytes | None]]:
+    """Each path below ``root`` as (its own mode with its file type, the target it links to if it is
+    a link, the bytes it holds if it is a file or a link to one). Read it outside spied()."""
+    seen = {}
+    for path in root.rglob("*"):
+        own = os.lstat(path).st_mode
+        seen[path.relative_to(root).as_posix()] = (
+            own,
+            os.readlink(path) if stat.S_ISLNK(own) else None,
+            path.read_bytes() if path.is_file() else None,
+        )
+    return seen
+
+
+def changed_paths(before: dict, after: dict) -> set[str]:
+    return {rel for rel in before.keys() | after.keys() if before.get(rel) != after.get(rel)}
+
+
+def occupy(tmp_path: Path, taken: Path, kind: str) -> None:
+    """Make the name ``taken`` as ``kind``. The links lead to the config.yaml of the other of the
+    root home and the coder home, to a name that does not exist in a folder that does, or to an
+    independent file, all below tmp_path."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(exist_ok=True)
+    root = tmp_path / "root"
+    other = root / ("profiles/coder/config.yaml" if taken.parent == root else "config.yaml")
+    if kind == A_FILE:
+        taken.write_bytes(FOREIGN)
+        taken.chmod(0o644)
+    elif kind == A_CONFIG_LINK:
+        taken.symlink_to(other)
+    elif kind == A_DANGLING_LINK:
+        taken.symlink_to(elsewhere / "missing.yaml")
+    elif kind == AN_INDEPENDENT_LINK:
+        (elsewhere / "independent.yaml").write_bytes(FOREIGN)
+        taken.symlink_to(elsewhere / "independent.yaml")
+    else:
+        taken.mkdir()
+        (taken / "inner.txt").write_bytes(FOREIGN)
+
+
+@contextlib.contextmanager
+def drawing(monkeypatch, *tokens: str):
+    """Within the block secrets.token_hex gives ``tokens`` in turn, and the last one again when they
+    are used up. Yields the list of the sizes it was asked for, one for each draw."""
+    asked: list[int | None] = []
+
+    def draw(nbytes=None):
+        asked.append(nbytes)
+        return tokens[min(len(asked), len(tokens)) - 1]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(secrets, "token_hex", draw)
+        yield asked
+
+
+@contextlib.contextmanager
+def contract_spied(monkeypatch, tmp_path: Path, *, cross_device: bool = False):
+    """Note, below tmp_path, each os.open as (path, flags), each os.replace as (source, destination,
+    the bytes of the source at that moment), and each call that removes or renames a name as (which
+    call, its arguments as text): os.unlink, os.remove, os.rmdir, os.rename, Path.unlink,
+    Path.rename and shutil.rmtree. The real calls are still made, except that each os.replace raises
+    EXDEV first when ``cross_device`` is set."""
+    calls = SimpleNamespace(opens=[], replaces=[], removals=[])
+    os_open, os_replace = os.open, os.replace
+
+    def opened(path, flags, *args, **kwargs):
+        if tmp_path in Path(path).parents:
+            calls.opens.append((Path(path), flags))
+        return os_open(path, flags, *args, **kwargs)
+
+    def replaced(source, destination, *args, **kwargs):
+        if tmp_path in Path(destination).parents:
+            calls.replaces.append((Path(source), Path(destination), Path(source).read_bytes()))
+        if cross_device:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return os_replace(source, destination, *args, **kwargs)
+
+    def removing(name, function):
+        def call(*args, **kwargs):
+            calls.removals.append((name, tuple(str(arg) for arg in args)))
+            return function(*args, **kwargs)
+
+        return call
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", opened)
+        patch.setattr(os, "replace", replaced)
+        for owner, name, label in (
+            (os, "unlink", "os.unlink"), (os, "remove", "os.remove"), (os, "rmdir", "os.rmdir"),
+            (os, "rename", "os.rename"), (Path, "unlink", "Path.unlink"),
+            (Path, "rename", "Path.rename"), (shutil, "rmtree", "shutil.rmtree"),
+        ):
+            patch.setattr(owner, name, removing(label, getattr(owner, name)))
+        yield calls
+
+
+def assert_the_staging_contract(calls, lives: list[Path], texts: list[bytes]) -> None:
+    """For each live file in plan order the write made one file by an exclusive create, in the folder
+    of the live file and with the stem of its name, and moved it, holding exactly the planned text,
+    onto the live file, or onto the real file that a link there leads to. Every create below the
+    homes was exclusive, and no name was removed or renamed."""
+    assert calls.removals == []
+    assert all(flags & os.O_CREAT and flags & os.O_EXCL for _made, flags in calls.opens)
+    assert len(calls.opens) == len(calls.replaces) == len(lives)
+    for (made, _flags), (source, destination, moved), live, text in zip(
+        calls.opens, calls.replaces, lives, texts
+    ):
+        assert source == made
+        assert made.parent == live.parent and made.name.startswith(f".{live.name}.release-routes-")
+        assert STAGING_NAME.fullmatch(made.name)
+        assert destination == (Path(os.path.realpath(live)) if live.is_symlink() else live)
+        assert moved == text
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("role", list(ROLES))
+@pytest.mark.parametrize("place", list(LINK_PLACES))
+def test_a_link_to_the_old_staging_name_is_not_followed_and_its_target_is_kept(
+    tmp_path, role, place
+):
+    """The finding's layouts: a link X leads to S, the old fixed staging name beside the file
+    planned for ``role``. Each place of X passes the checks of round four, as the planned
+    destination resolves to itself. The write stages under a new name, so S is neither removed nor
+    replaced: the planned file gets its text, S keeps its bytes, X still links to it, and no other
+    path changes or is made."""
+    actions, staged, link, live, text = finding_layout(tmp_path, role, place)
+    before = modes_as_they_are(tmp_path)
+
+    actions.write_route_entries()
+
+    assert live.read_bytes() == text
+    assert staged.is_file() and not staged.is_symlink() and staged.read_bytes() == PLACEHOLDER
+    assert os.readlink(link) == str(staged)
+    assert changed_paths(before, modes_as_they_are(tmp_path)) == {live.relative_to(tmp_path).as_posix()}
+    assert list(tmp_path.rglob(STEM + "*")) == []
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("role", list(ROLES))
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_record_at_the_old_staging_name_is_left_exactly_as_it_was(tmp_path, role, kind):
+    """A record that the previous version left at the old fixed name beside the planned file is not
+    removed, opened, followed or filled, whatever it is: its type, mode, link target and bytes stay,
+    nothing is made behind a dangling link, and the planned file gets its text."""
+    actions, live, text = one_role_planned(tmp_path, role)
+    occupy(tmp_path, live.with_name(OLD_NAME), kind)
+    before = modes_as_they_are(tmp_path)
+
+    actions.write_route_entries()
+
+    assert live.read_bytes() == text
+    assert not (tmp_path / "elsewhere" / "missing.yaml").exists()
+    assert changed_paths(before, modes_as_they_are(tmp_path)) == {live.relative_to(tmp_path).as_posix()}
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("role", list(ROLES))
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_drawn_name_that_is_taken_is_never_used_and_the_next_draw_is_made(
+    tmp_path, monkeypatch, role, kind
+):
+    """The first name drawn exists, as ``kind``: the exclusive create never uses it, whether it
+    is a file, a directory or a link, and the second draw is made. The taken name keeps what it
+    is, the planned file gets its text, and the second name is gone, moved onto the live file."""
+    actions, live, text = one_role_planned(tmp_path, role)
+    first, second = "0123456789abcdef", "fedcba9876543210"
+    occupy(tmp_path, live.with_name(STEM + first), kind)
+    before = modes_as_they_are(tmp_path)
+
+    with drawing(monkeypatch, first, second) as asked:
+        actions.write_route_entries()
+
+    assert asked == [8, 8]
+    assert live.read_bytes() == text
+    assert not (tmp_path / "elsewhere" / "missing.yaml").exists()
+    assert changed_paths(before, modes_as_they_are(tmp_path)) == {live.relative_to(tmp_path).as_posix()}
+
+
+@pytest.mark.linux_only
+def test_the_last_draw_that_is_allowed_is_used_when_every_one_before_it_is_taken(
+    tmp_path, monkeypatch
+):
+    """All draws but the last name a file that exists: the last one is free, and it is used. The
+    taken files keep what they are, and the planned file gets its text."""
+    actions, live, text = one_role_planned(tmp_path, "the root role")
+    attempts = release_host_actions.STAGING_ATTEMPTS
+    taken = [f"{number:016x}" for number in range(attempts - 1)]
+    for token in taken:
+        occupy(tmp_path, live.with_name(STEM + token), A_FILE)
+    before = modes_as_they_are(tmp_path)
+
+    with drawing(monkeypatch, *taken, "f" * 16) as asked:
+        actions.write_route_entries()
+
+    assert asked == [8] * attempts
+    assert live.read_bytes() == text
+    assert changed_paths(before, modes_as_they_are(tmp_path)) == {live.relative_to(tmp_path).as_posix()}
+
+
+@pytest.mark.linux_only
+def test_when_every_draw_is_taken_the_write_raises_after_the_set_number_of_draws(
+    tmp_path, monkeypatch
+):
+    """Every draw names the same file, which exists: after exactly STAGING_ATTEMPTS draws the write
+    raises FileExistsError, with a message that names no path. The taken file, the live file and
+    every other path are as they were, and nothing was made."""
+    actions, live, _text = one_role_planned(tmp_path, "the root role")
+    token = "0123456789abcdef"
+    occupy(tmp_path, live.with_name(STEM + token), A_FILE)
+    before = modes_as_they_are(tmp_path)
+
+    with drawing(monkeypatch, token) as asked, pytest.raises(FileExistsError) as raised:
+        actions.write_route_entries()
+
+    assert asked == [8] * release_host_actions.STAGING_ATTEMPTS
+    assert str(tmp_path) not in str(raised.value) and raised.value.filename is None
+    assert modes_as_they_are(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PermissionError(errno.EACCES, "Permission denied"),
+        OSError(errno.ENOSPC, "No space left on device"),
+        OSError(errno.EROFS, "Read-only file system"),
+    ],
+    ids=["EACCES", "ENOSPC", "EROFS"],
+)
+def test_an_error_of_the_create_that_is_no_taken_name_raises_at_the_first_draw(
+    tmp_path, monkeypatch, error
+):
+    """Only a name that exists is drawn again. Any other error of the create raises as it is, at the
+    first draw, and nothing is made."""
+    actions, _live, _text = one_role_planned(tmp_path, "the root role")
+    before = tree_as_it_is(tmp_path)
+
+    def refuse(path, flags, mode=0o777, **kwargs):
+        raise error
+
+    with drawing(monkeypatch, "0123456789abcdef") as asked, monkeypatch.context() as patch:
+        patch.setattr(os, "open", refuse)
+        with pytest.raises(OSError) as raised:
+            actions.write_route_entries()
+
+    assert raised.value is error
+    assert asked == [8]
+    assert tree_as_it_is(tmp_path) == before
+
+
+def test_a_draw_that_raises_makes_the_write_raise_before_any_file_is_made(tmp_path, monkeypatch):
+    """The source of the random name fails: its error raises as it is, the live file is as it was,
+    and no file is made."""
+    actions, _live, _text = one_role_planned(tmp_path, "the root role")
+    before = tree_as_it_is(tmp_path)
+
+    def no_randomness(nbytes=None):
+        raise OSError(errno.EIO, "no source of randomness")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(secrets, "token_hex", no_randomness)
+        with pytest.raises(OSError) as raised:
+            actions.write_route_entries()
+
+    assert raised.value.errno == errno.EIO
+    assert tree_as_it_is(tmp_path) == before
+
+
+@pytest.mark.linux_only
+def test_two_writes_stage_under_different_names_and_the_second_leaves_the_first_ones_file(
+    tmp_path, monkeypatch
+):
+    """The first write fails after its staging file was made, as the kernel refuses its first byte,
+    and leaves that file. The second write draws another name: it neither removes nor fills the
+    first file, and its own file is moved onto the live file."""
+    actions, live, text = one_role_planned(tmp_path, "the root role")
+    before = set(live.parent.iterdir())
+    with no_byte_can_be_written(), pytest.raises(OSError):
+        actions.write_route_entries()
+    (first,) = set(live.parent.iterdir()) - before
+    assert STAGING_NAME.fullmatch(first.name), first
+    left = (first.read_bytes(), os.lstat(first).st_mode)
+
+    with contract_spied(monkeypatch, tmp_path) as calls:
+        actions.write_route_entries()
+
+    ((second, _flags),) = calls.opens
+    assert second != first and STAGING_NAME.fullmatch(second.name)
+    assert live.read_bytes() == text
+    assert (first.read_bytes(), os.lstat(first).st_mode) == left
+    assert set(live.parent.iterdir()) == before | {first}
+
+
+@pytest.mark.linux_only
+def test_the_staging_helper_makes_a_private_empty_file_below_the_folder_with_the_stem(tmp_path):
+    """The helper gives the descriptor of a new file and its path: below the folder, the stem and 16
+    hexadecimal digits, mode 0600 whatever the umask, and empty until it is written."""
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    with umask(0):
+        descriptor, path = release_host_actions._new_staging_file(folder, STEM)
+    assert (path.parent, bool(STAGING_NAME.fullmatch(path.name))) == (folder, True)
+    assert (path.read_bytes(), stat.S_IMODE(path.stat().st_mode)) == (b"", 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(FOREIGN)
+    assert path.read_bytes() == FOREIGN
+    assert list(folder.iterdir()) == [path]
+
+
+def test_the_staging_helper_takes_an_empty_stem_and_a_multibyte_folder(tmp_path):
+    """An empty stem gives a name of the 16 digits alone, and a folder with a multibyte name holds
+    the file."""
+    folder = tmp_path / "配置é"
+    folder.mkdir()
+
+    descriptor, path = release_host_actions._new_staging_file(folder, "")
+    os.close(descriptor)
+
+    assert path.parent == folder and re.fullmatch(r"[0-9a-f]{16}", path.name)
+    assert list(folder.iterdir()) == [path] and path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("attempts", [-3, 0, 1, 3])
+def test_the_staging_helper_draws_as_often_as_the_constant_says_and_raises_when_all_are_taken(
+    tmp_path, monkeypatch, attempts
+):
+    """The constant is read when the helper runs: a negative number and zero allow no draw at all,
+    one and three allow that many, and each ends in FileExistsError when the name drawn is taken. The
+    taken file keeps its bytes, nothing is made, and the message names no path."""
+    token = "0123456789abcdef"
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    (folder / (STEM + token)).write_bytes(FOREIGN)
+    monkeypatch.setattr(release_host_actions, "STAGING_ATTEMPTS", attempts)
+
+    with drawing(monkeypatch, token) as asked, pytest.raises(FileExistsError) as raised:
+        release_host_actions._new_staging_file(folder, STEM)
+
+    assert asked == [8] * max(attempts, 0)
+    assert str(tmp_path) not in str(raised.value) and raised.value.filename is None
+    assert [path.name for path in folder.iterdir()] == [STEM + token]
+    assert (folder / (STEM + token)).read_bytes() == FOREIGN
+
+
+@pytest.mark.parametrize(
+    ("kind", "error"),
+    [
+        ("missing", FileNotFoundError),
+        pytest.param("a regular file", NotADirectoryError, marks=pytest.mark.linux_only),
+    ],
+)
+def test_the_staging_helper_does_not_draw_again_for_an_error_that_is_no_taken_name(
+    tmp_path, monkeypatch, kind, error
+):
+    """A folder that is missing, or is a file, raises its own error at the first draw, and nothing
+    is made."""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    folder = parent / "folder"
+    if kind != "missing":
+        folder.write_bytes(FOREIGN)
+
+    with drawing(monkeypatch, "0123456789abcdef") as asked, pytest.raises(error):
+        release_host_actions._new_staging_file(folder, STEM)
+
+    assert asked == [8]
+    assert [path.name for path in parent.iterdir()] == ([] if kind == "missing" else ["folder"])
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("role", list(ROLES))
+@pytest.mark.parametrize("place", list(LINK_PLACES))
+def test_the_write_keeps_its_contract_over_the_findings_layouts(
+    tmp_path, monkeypatch, role, place
+):
+    """The contract of the write, seen by spying over the finding's layouts: one exclusive create of
+    a new name in the folder of the live file, the moved file holding the planned text, and no name
+    removed or renamed."""
+    actions, _staged, _link, live, text = finding_layout(tmp_path, role, place)
+
+    with contract_spied(monkeypatch, tmp_path) as calls:
+        actions.write_route_entries()
+
+    assert_the_staging_contract(calls, [live], [text])
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("role", list(ROLES))
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_write_keeps_its_contract_beside_a_record_of_the_old_name(
+    tmp_path, monkeypatch, role, kind
+):
+    """The same contract with a record of the old fixed name beside the planned file, of each kind."""
+    actions, live, text = one_role_planned(tmp_path, role)
+    occupy(tmp_path, live.with_name(OLD_NAME), kind)
+
+    with contract_spied(monkeypatch, tmp_path) as calls:
+        actions.write_route_entries()
+
+    assert_the_staging_contract(calls, [live], [text])
+
+
+@pytest.mark.linux_only
+def test_the_write_keeps_its_contract_for_both_roles_in_plan_order(tmp_path, monkeypatch):
+    """The same contract for a plan of two changes: one create and one replace for each, in plan
+    order, and no name removed or renamed."""
+    actions = routes_saved(tmp_path)
+    root = tmp_path / "root"
+
+    with contract_spied(monkeypatch, tmp_path) as calls:
+        actions.write_route_entries()
+
+    assert_the_staging_contract(
+        calls, [root / "config.yaml", root / "profiles" / "coder" / "config.yaml"],
+        [WITH_JOBS, WITH_RUNS],
+    )
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("live_kind", ["a regular file", "a link to an independent file"])
+def test_a_cross_device_replace_removes_only_the_staging_file_of_the_write(
+    tmp_path, monkeypatch, live_kind
+):
+    """The rename is refused with EXDEV, so atomic_replace copies the staging file over the real
+    file and unlinks the staging file. That unlink is the only call that removes a name, and its
+    name is the write's own. The real file holds the planned text, a link at the live path stays,
+    and no other path changes."""
+    actions, live, text = one_role_planned(tmp_path, "the root role")
+    real = live
+    if live_kind != "a regular file":
+        real = tmp_path / "elsewhere" / "independent.yaml"
+        real.parent.mkdir()
+        real.write_bytes(ROUTE_TEXT)
+        link_and_save_again(actions, live, real)
+    before = modes_as_they_are(tmp_path)
+
+    with contract_spied(monkeypatch, tmp_path, cross_device=True) as calls:
+        actions.write_route_entries()
+
+    ((made, _flags),) = calls.opens
+    assert STAGING_NAME.fullmatch(made.name) and made.parent == live.parent
+    assert calls.removals == [("os.unlink", (str(made),))]
+    assert real.read_bytes() == text
+    assert live.is_symlink() == (real != live)
+    assert not live.is_symlink() or os.readlink(live) == str(real)
+    assert changed_paths(before, modes_as_they_are(tmp_path)) == {
+        live.relative_to(tmp_path).as_posix(), real.relative_to(tmp_path).as_posix(),
+    }
+
+
+LINKED_HOMES = {
+    "a folder inside the snapshot root": "snapshots/profile-home",
+    "a folder among the saved copies of an earlier name": "snapshots/config/earlier/profiles/coder",
+    "the snapshot root itself": "snapshots",
+    "a multibyte folder inside the snapshot root": "snapshots/配置é-home",
+}
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("place", list(LINKED_HOMES))
+def test_a_planned_folder_that_leads_into_the_rollback_snapshot_is_refused_before_any_file_is_made(
+    tmp_path, monkeypatch, place
+):
+    """The coder home is a link to a folder in the snapshot root, or to the root itself, and the
+    config.yaml seen through it is a link to an independent file: the planned destination resolves
+    outside the snapshot, so only the folder shows that the staging file would be made in the
+    snapshot. Nothing is made, the links stay, and the independent file keeps its bytes."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS,), ()))
+    coder, folder = tmp_path / "root" / "profiles" / "coder", tmp_path / LINKED_HOMES[place]
+    independent = tmp_path / "elsewhere" / "independent.yaml"
+    independent.parent.mkdir()
+    independent.write_bytes(CODER_TEXT)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "config.yaml").symlink_to(independent)
+    coder.rename(tmp_path / "moved-coder")
+    coder.symlink_to(folder)
+    actions.save_config_snapshot("release")
+
+    refused_before_any_file_is_made(
+        monkeypatch, tmp_path, actions, "profiles/coder/config.yaml", "the rollback snapshot"
+    )
+
+    assert independent.read_bytes() == CODER_TEXT
+    assert os.readlink(coder) == str(folder)
+    assert os.readlink(folder / "config.yaml") == str(independent)
+
+
+@pytest.mark.linux_only
+def test_a_planned_folder_beside_the_snapshot_root_with_a_longer_name_is_written_through(tmp_path):
+    """The folder check compares paths by their parts, not by their first characters: the coder
+    home is a link to a folder of snapshots-old, which starts with the snapshot root's name and lies
+    beside it, and its config.yaml is a link to an independent file. The file is written, both
+    links stay, and the folder holds the link alone."""
+    actions = routes_saved(tmp_path, RoutePlan((ADD_RUNS,), ()))
+    coder, folder = tmp_path / "root" / "profiles" / "coder", tmp_path / "snapshots-old" / "家"
+    independent = tmp_path / "elsewhere" / "independent.yaml"
+    independent.parent.mkdir()
+    independent.write_bytes(CODER_TEXT)
+    folder.mkdir(parents=True)
+    (folder / "config.yaml").symlink_to(independent)
+    coder.rename(tmp_path / "moved-coder")
+    coder.symlink_to(folder)
+    actions.save_config_snapshot("release")
+
+    actions.write_route_entries()
+
+    assert independent.read_bytes() == WITH_RUNS
+    assert os.readlink(coder) == str(folder)
+    assert os.readlink(folder / "config.yaml") == str(independent)
+    assert [path.name for path in folder.iterdir()] == ["config.yaml"]
 
 
 # The child makes the actions and the save first, and notes the loaded modules only then, so what

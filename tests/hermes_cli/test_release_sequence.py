@@ -1124,6 +1124,43 @@ def test_a_profile_marked_deleted_between_the_save_and_the_write_takes_the_relea
     assert sorted(tmp_path.rglob("*.release-*")) == []
 
 
+# The old fixed staging name beside the root home's config.yaml, and the placeholder bytes that a
+# file there holds, multibyte and with a NUL so that a copy or a rewrite of them shows.
+OLD_STAGING = ".config.yaml.release-routes"
+PLACEHOLDER = "占位 placeholder é\x00 end\n".encode()
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("profile", ["a profile marked deleted", "a served profile"])
+def test_a_link_to_the_old_staging_name_in_another_home_keeps_its_target_through_a_release(
+    tmp_path, monkeypatch, profile
+):
+    """The finding, through the real sequence: the config.yaml of another home links to the old
+    fixed staging name beside the root home's config.yaml, which the plan names. The write stages
+    under a new name, so the file that the link leads to is neither removed nor replaced: the
+    release is released, the root home's config.yaml holds the entry, the link keeps its target and
+    the target its bytes. As a release does, the configuration is saved after the link and, for the
+    profile that is marked deleted, after the mark."""
+    reader, actions = real_config(tmp_path, monkeypatch, NEW, RoutePlan((ADD_JOBS,), ()))
+    root = actions.root_home
+    staged, other = root / OLD_STAGING, root / "profiles" / "other"
+    staged.write_bytes(PLACEHOLDER)
+    other.mkdir()
+    (other / "config.yaml").symlink_to(staged)
+    if profile == "a profile marked deleted":
+        mark_named_profile_deleted(other)
+    actions.save_config_snapshot(NEW)
+    host = RouteHost(reader, actions)
+
+    result = run_release(host, PINS, 0, MERGES)
+
+    assert (result.outcome, result.steps) == ("released", FORWARD_ONLY)
+    assert live_files(actions) == {**SAVED, "config.yaml": WITH_JOBS}
+    assert staged.is_file() and not staged.is_symlink() and staged.read_bytes() == PLACEHOLDER
+    assert os.readlink(other / "config.yaml") == str(staged)
+    assert sorted(tmp_path.rglob(OLD_STAGING + "-*")) == []
+
+
 @pytest.mark.parametrize("switch", ["sync_fails", "sync_mismatches", "environment_unreadable"])
 def test_nothing_is_written_when_the_environment_does_not_hold(tmp_path, monkeypatch, switch):
     reader, actions = real_config(tmp_path, monkeypatch, NEW, BOTH)
@@ -1135,7 +1172,7 @@ def test_nothing_is_written_when_the_environment_does_not_hold(tmp_path, monkeyp
     assert "write routes" not in host.calls
     assert host.live_at_start == [SAVED]
     assert live_files(actions) == SAVED
-    assert not (actions.root_home / ".config.yaml.release-routes").exists()
+    assert sorted(tmp_path.rglob(OLD_STAGING + "*")) == []
 
 
 def test_with_the_empty_plan_each_move_takes_its_steps_and_no_file_changes(tmp_path, monkeypatch):
