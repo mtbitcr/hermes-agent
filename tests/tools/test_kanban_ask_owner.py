@@ -23,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from hermes_cli import kanban_added_test_file as atf
 from hermes_cli.owner_questions import (
     MAX_CHOICE_LENGTH,
     MAX_CHOICES,
@@ -685,13 +686,13 @@ def _descriptions_of(schema):
     return " ".join(found).lower()
 
 
-def test_the_schema_names_the_four_parameters_and_no_other():
+def test_the_schema_names_the_five_parameters_and_no_other():
     schema = _schema()
 
     assert schema["name"] == TOOL
     parameters = schema["parameters"]
     properties = parameters["properties"]
-    assert set(properties) == {"question", "choices", "words", "stop"}
+    assert set(properties) == {"question", "choices", "words", "stop", "path"}
     assert "task_id" not in properties and "board" not in properties
     assert set(parameters["required"]) == {"question", "choices", "words"}
     assert properties["question"]["type"] == "string"
@@ -769,3 +770,126 @@ def test_a_saved_toolset_list_still_recovers_the_kanban_toolset(platform):
     assert {"terminal", "web", "kanban"} <= enabled
     offered = {name for toolset in enabled for name in resolve_toolset(toolset)}
     assert {"kanban_complete", "kanban_block", TOOL} <= offered
+
+
+# ---------------------------------------------------------------------------
+# Card F2: the stop test_file, through the registry, on the worker's own card
+# ---------------------------------------------------------------------------
+
+TEST_FILE = "tests/hermes_cli/test_sign_up_form.py"
+OWNED_FILE = "tests/hermes_cli/test_owned_form.py"
+ADDED_LATER = "tests/hermes_cli/test_added_later.py"
+FILE_QUESTION = (
+    "Raphael wants to add the check of the sign up form to this work, "
+    "because the form cannot be shown without it. May it?"
+)
+FILE_CHOICES = [{"n": 1, "sentence": "Add this one check to this work."}]
+FILE_KEYS = ["object", "schema_version", "stop", "question", "choices", "words", "path", "blob", "base"]
+BASE = "c0ffee" + "0" * 34
+AT_BASE = ("100644", "ab" * 20)
+WORKSPACE = "/work/tree"
+# What a model sends: the schema asks for choices and words on every call.
+ASK_FILE = {
+    "stop": "test_file", "question": FILE_QUESTION, "choices": CHOICES, "words": "required", "path": TEST_FILE,
+}
+
+
+def test_the_tool_gives_the_path_through_and_a_refusal_comes_back_plain(worker, monkeypatch):
+    """The tool gives the path through to the declaration of the stop test_file, a refusal comes back as its code and its sentence, and the schema offers the stop and the path in the words of the facts."""
+    from hermes_cli import kanban_db as kb
+
+    # The exact env of a dispatcher's worker: its own board pinned, its card named, its profile home under the root.
+    assert os.environ["HERMES_KANBAN_DB"] == str(worker.stores["own-board"])
+    assert os.environ["HERMES_KANBAN_BOARD"] == "own-board"
+    assert os.environ["HERMES_KANBAN_TASK"] == worker.mine.id
+    assert os.environ["HERMES_HOME"] == str(worker.profile_home)
+    assert worker.profile_home.parent == worker.root / "profiles"
+    conn = kb.connect(board="own-board")
+    try:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET owned_paths = ?, base_commit = ?, workspace_path = ? WHERE id = ?",
+                (json.dumps(["hermes_cli/sign_up_form.py", OWNED_FILE]), BASE, WORKSPACE, worker.mine.id),
+            )
+    finally:
+        conn.close()
+    reads = []
+
+    def read_base_entry(worktree, base_commit, path):
+        reads.append((worktree, base_commit, path))
+        return None if path == ADDED_LATER else AT_BASE
+
+    monkeypatch.setattr(atf, "_git_read_base_entry", read_base_entry)
+    before = _every_row(worker.stores)
+
+    # A path the closed list refuses comes back as its code and its sentence, and nothing is written.
+    for path, code in (
+        ("hermes_cli/sign_up_form_helper.py", "not_test_file"),
+        ("./" + TEST_FILE, "not_canonical"),
+        ("tests/hermes_cli/test_\udcff.py", "not_canonical"),
+        (OWNED_FILE, "already_owned"),
+        (ADDED_LATER, "not_at_base"),
+    ):
+        assert _dispatch(TOOL, {**ASK_FILE, "path": path}) == {"error": f"{TOOL}: {code}: {atf.SENTENCES[code]}"}
+        assert _every_row(worker.stores) == before
+    # No path with the stop test_file is refused; a stop that is not offered names the three stops; a path with another stop is refused.
+    no_path = {name: value for name, value in ASK_FILE.items() if name != "path"}
+    assert _dispatch(TOOL, no_path) == {"error": f"{TOOL}: the stop test_file needs the path of one test file"}
+    assert _dispatch(TOOL, {**ASK, "stop": "pause"}) == {
+        "error": f'{TOOL}: stop must be "question", "review_limit" or "test_file"',
+    }
+    assert _dispatch(TOOL, {**ASK, "path": TEST_FILE}) == {"error": f"{TOOL}: the path is only for the stop test_file"}
+    assert _every_row(worker.stores) == before
+    assert reads == [(WORKSPACE, BASE, ADDED_LATER)]
+
+    out = _dispatch(TOOL, ASK_FILE)
+
+    assert out == {"ok": True, "task_id": worker.mine.id, "status": "blocked", "block_kind": "needs_input"}
+    assert reads == [(WORKSPACE, BASE, ADDED_LATER), (WORKSPACE, BASE, TEST_FILE)]
+    after = _every_row(worker.stores)
+    assert {slug: after[slug] for slug in ("default", "other-board")} == {
+        slug: before[slug] for slug in ("default", "other-board")
+    }
+    cards, declarations = _board_state(worker.stores)["own-board"]
+    assert cards == sorted([(worker.mine.id, "blocked", "needs_input"), (worker.sibling.id, "running", None)])
+    ((declared_on, stored),) = declarations
+    payload = json.loads(stored)
+    assert declared_on == worker.mine.id
+    assert list(payload) == FILE_KEYS
+    # The worker's own choices and words are ignored; the path, the blob and the base are data.
+    assert payload == {
+        "object": "hermes.owner_workspace.owner_question",
+        "schema_version": 1,
+        "stop": "test_file",
+        "question": FILE_QUESTION,
+        "choices": FILE_CHOICES,
+        "words": "optional",
+        "path": TEST_FILE,
+        "blob": AT_BASE[1],
+        "base": BASE,
+    }
+    assert not (worker.profile_home / "kanban").exists()
+
+    schema = _schema()
+    properties = schema["parameters"]["properties"]
+    assert properties["stop"]["enum"] == ["question", "review_limit", "test_file"]
+    assert properties["stop"]["description"] == (
+        "'question' (the default, when you leave it out) is your own question. "
+        "'review_limit' is for a review round limit: give the summary of the "
+        "corrections as the question. "
+        "'test_file' asks the owner to add one test file of this project to your "
+        "task: give its path in path, and say in the question, in plain words, which "
+        "check it is and why the work needs it."
+    )
+    assert properties["path"]["type"] == "string"
+    assert properties["path"]["description"] == (
+        "Only with the stop test_file: the path of the one test file, relative to the "
+        "root of the project, e.g. 'tests/test_example.py'."
+    )
+    assert schema["parameters"]["required"] == ["question", "choices", "words"]
+    sentence = (
+        "Use the stop test_file only when your rule file tells you to: give the one "
+        "test file in path, never in the question."
+    )
+    assert schema["description"].count(sentence) == 1
+    assert f"with the summary of the corrections as the question. {sentence} On success" in schema["description"]

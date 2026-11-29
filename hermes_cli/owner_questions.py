@@ -5,7 +5,10 @@ its own card (owner answer plan, decisions S1 to S3 and card P1): the
 question in plain words, 0 to 4 choices of one line each, and whether the
 owner's own words are optional or required in the answer. A reviewer at its
 review limit records its summary of its corrections as the question instead,
-and the platform fixes that stop's two choices.
+and the platform fixes that stop's two choices. A builder whose work needs one
+more test file records its plain question and the path of that file (card
+F2): the platform checks the path with card F1, fixes the one choice, and
+records the path, the blob and the base as data, never as text.
 
 :func:`declare_owner_question` records the question once, as the task event
 ``owner_question_declared`` (no schema migration), in the same write
@@ -39,9 +42,10 @@ OBJECT = "hermes.owner_workspace.owner_question"
 SCHEMA_VERSION = 1
 # The task event that records a card's question (S1).
 DECLARED_EVENT = "owner_question_declared"
-# The stops a worker declares: its own question, or a reviewer at its review
-# limit (S3). A stop without a declaration is the reader's to serve (S4, S5).
-STOPS = ("question", "review_limit")
+# The stops a worker declares: its own question, a reviewer at its review
+# limit (S3), or a builder that asks for one test file (card F2). A stop
+# without a declaration is the reader's to serve (S4, S5).
+STOPS = ("question", "review_limit", "test_file")
 # Whether the owner's answer may or must hold the owner's own words (S1).
 WORDS = ("optional", "required")
 # The longest question and the longest choice, in code points (S2).
@@ -54,6 +58,12 @@ WORDS_LIMIT = 1000
 REVIEW_LIMIT_CHOICES = (
     "Repair it once more with the reviewer's corrections.",
     "Stop this work and release nothing.",
+)
+# The one choice of a test file stop, fixed by the platform too (card F2).
+TEST_FILE_CHOICES = ("Add this one check to this work.",)
+# The sentence of the refusal ``review_run``, the one code of card F2 that card F1 does not give.
+REVIEW_RUN_SENTENCE = (
+    "This work is in a review, so no check can be added to it and the work needs a replacement as before."
 )
 # The task event that records the owner's answer to one stop, and the author of
 # the comment that gives the answer to the worker (card P3).
@@ -91,20 +101,52 @@ def _plain_text(value: Any, what: str, *, limit: int, sentence: bool) -> str:
     return value
 
 
-def _declaration(stop: Any, question: Any, choices: Any, words: Any) -> dict:
+def _object_id(value: Any) -> bool:
+    """Whether *value* is a git object name of 40 lower-case hexadecimal characters (SHA-1)."""
+    return (
+        isinstance(value, str) and len(value) == 40
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def _file_keys(path: Any, blob: Any, base: Any) -> dict:
+    """The three keys a test file stop adds to the payload, or ``ValueError`` (card F2).
+
+    The path must come back from ``normalize_owned_paths`` as it is. The blob
+    and the base are 40 lower-case hexadecimal characters each: a SHA-256
+    repository is not supported, and its stop is refused.
+    """
+    from hermes_cli import kanban_db
+
+    try:
+        canonical = kanban_db.normalize_owned_paths([path]) == [path]
+    except ValueError:
+        canonical = False
+    if not canonical:
+        raise ValueError("the path must be one canonical path relative to the root of the project")
+    if not (_object_id(blob) and _object_id(base)):
+        raise ValueError("the blob and the base must each be 40 lower-case hexadecimal characters")
+    return {"path": path, "blob": blob, "base": base}
+
+
+def _declaration(
+    stop: Any, question: Any, choices: Any, words: Any,
+    path: Any = None, blob: Any = None, base: Any = None,
+) -> dict:
     """The S1 payload of a worker's question, or ``ValueError`` (S2, S3).
 
     A review limit stop ignores the worker's *choices* and *words*: it offers
     exactly :data:`REVIEW_LIMIT_CHOICES`, and the owner's words are optional.
+    A test file stop does the same with :data:`TEST_FILE_CHOICES` (card F2),
+    and it alone holds *path*, *blob* and *base*, as three more keys after the
+    six; the other stops leave them out.
     """
     if stop not in STOPS:
-        raise ValueError('stop must be "question" or "review_limit"')
+        raise ValueError('stop must be "question", "review_limit" or "test_file"')
     question = _plain_text(question, "the question", limit=MAX_QUESTION_LENGTH, sentence=False)
-    if stop == "review_limit":
-        choices = [
-            {"n": n, "sentence": sentence}
-            for n, sentence in enumerate(REVIEW_LIMIT_CHOICES, start=1)
-        ]
+    if stop in ("review_limit", "test_file"):
+        fixed = REVIEW_LIMIT_CHOICES if stop == "review_limit" else TEST_FILE_CHOICES
+        choices = [{"n": n, "sentence": sentence} for n, sentence in enumerate(fixed, start=1)]
         words = "optional"
     else:
         if not isinstance(choices, list) or len(choices) > MAX_CHOICES:
@@ -123,7 +165,7 @@ def _declaration(stop: Any, question: Any, choices: Any, words: Any) -> dict:
         if not choices and words != "required":
             raise ValueError('a question with no choices must have words "required"')
         choices = [{"n": choice["n"], "sentence": choice["sentence"]} for choice in choices]
-    return {
+    declared = {
         "object": OBJECT,
         "schema_version": SCHEMA_VERSION,
         "stop": stop,
@@ -131,6 +173,9 @@ def _declaration(stop: Any, question: Any, choices: Any, words: Any) -> dict:
         "choices": choices,
         "words": words,
     }
+    if stop == "test_file":
+        declared.update(_file_keys(path, blob, base))
+    return declared
 
 
 def declare_owner_question(
@@ -143,6 +188,7 @@ def declare_owner_question(
     *,
     board: str,
     expected_run_id: int,
+    path: Any = None,
 ) -> None:
     """Record the worker's question on *task_id* and hold the card for the owner.
 
@@ -157,22 +203,57 @@ def declare_owner_question(
     *expected_run_id* is required: the worker's run id from its dispatcher, a
     whole number of at least 1. Anything else, None or a bool included, is
     refused before the transaction opens, so a card that no worker claimed, or
-    that a newer run claimed, is never held. *stop* is "question" or
-    "review_limit"; *choices* is a list of 0 to 4 ``{"n", "sentence"}``
-    numbered from 1 in order; *words* is "optional" or "required". A card held
-    now cannot declare; once it was resumed it may declare again. A refused
-    run id, text or shape, or a card that cannot be held, raises
-    ``ValueError`` with a plain message, and then nothing was written.
+    that a newer run claimed, is never held. *stop* is "question",
+    "review_limit" or "test_file"; *choices* is a list of 0 to 4 ``{"n",
+    "sentence"}`` numbered from 1 in order; *words* is "optional" or
+    "required". A card held now cannot declare; once it was resumed it may
+    declare again. A refused run id, text or shape, or a card that cannot be
+    held, raises ``ValueError`` with a plain message, and then nothing was
+    written.
+
+    The stop "test_file" (card F2) asks the owner to add one test file to the
+    card: *path* is that file, and the question says in plain words which
+    check it is. It ignores *choices* and *words*, and the first step that
+    fails ends the call, before anything is written: the run id as above;
+    *path* must be a string and text that can be written as UTF-8 (else
+    ``not_canonical``); the run must not have been claimed from the review
+    lane (``review_run``); and card F1 must accept the path, which reads
+    git, so before the write transaction (the refusal reads
+    ``<code>: <sentence>``). The transaction then reads the card's
+    ``base_commit`` and records it with the path and the file's blob as
+    ``path``, ``blob`` and ``base``, as data; the question is the card's
+    reason and holds no path. A *path* with any other stop is refused.
     """
-    from hermes_cli import kanban_db
+    from hermes_cli import kanban_added_test_file, kanban_db
 
     if type(expected_run_id) is not int or expected_run_id < 1:
         raise ValueError(
             "the worker's run id is required: the whole number of at least 1 "
             "its dispatcher gave it"
         )
+    blob = None
+    if stop == "test_file":
+        if not isinstance(path, str):
+            raise ValueError("the stop test_file needs the path of one test file")
+        # No event may hold a name that is not UTF-8 text: a reader of the card would fail on it.
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"not_canonical: {kanban_added_test_file.SENTENCES['not_canonical']}") from None
+        if kanban_db.run_claimed_from_review(conn, task_id, expected_run_id):
+            raise ValueError(f"review_run: {REVIEW_RUN_SENTENCE}")
+        checked = kanban_added_test_file.check_added_test_file(conn, task_id, path)
+        if not checked.ok:
+            raise ValueError(f"{checked.code}: {kanban_added_test_file.SENTENCES[checked.code]}")
+        blob = checked.blob
+    elif path is not None and stop in STOPS:
+        raise ValueError("the path is only for the stop test_file")
     with kanban_db.write_txn(conn):
-        payload = _declaration(stop, question, choices, words)
+        base = None
+        if stop == "test_file":
+            row = conn.execute("SELECT base_commit FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            base = row[0] if row is not None else None
+        payload = _declaration(stop, question, choices, words, path, blob, base)
         kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
         blocked = kanban_db._block_task_within_txn(
             conn, task_id, reason=payload["question"], kind="needs_input",
@@ -258,17 +339,32 @@ def _stop_ref(profile: str, task_id: str, blocked_event_id: int) -> str:
 
 
 def _served_declaration(payload: Any) -> dict | None:
-    """*payload* when the S2 and S3 checks still pass on it as declared, else None."""
+    """*payload* when the S2 and S3 checks still pass on it as declared, else None.
+
+    A test file stop (card F2) passes again only with its path, blob and base
+    as :func:`_file_keys` takes them, after the six keys and in the order it
+    was declared in, and with its schema version and its choice number as
+    whole numbers: ``true`` and ``1.0`` are equal to 1 but are not 1. Git is
+    not asked: the check was made once, when it was declared.
+    """
     if not isinstance(payload, dict) or payload.get("object") != OBJECT:
         return None
     try:
         checked = _declaration(
             payload.get("stop"), payload.get("question"), payload.get("choices"),
-            payload.get("words"),
+            payload.get("words"), payload.get("path"), payload.get("blob"), payload.get("base"),
         )
     except ValueError:
         return None
-    return payload if checked == payload else None
+    if checked != payload:
+        return None
+    if checked["stop"] == "test_file" and (
+        list(checked) != list(payload)
+        or type(payload["schema_version"]) is not int
+        or type(payload["choices"][0]["n"]) is not int
+    ):
+        return None
+    return payload
 
 
 def _answered(conn: sqlite3.Connection, task_ids: list[str], profile: str) -> dict[str, set[str]]:
@@ -386,10 +482,13 @@ def decision_questions(
     the caller already found to hold no missing named input and no design
     options. A card that waits on the owner now (``task_owner_waits``) and
     whose current declaration passes S2 and S3 again is served as that
-    declaration. A card whose current declaration fails them is left out, and
-    its item stays today's. A card with no current declaration is a plain
-    stop (S4): the question is the text ``owner_stop_reason`` gives, there
-    are no choices and the owner's words are required. A card that stopped
+    declaration; a test file stop (card F2) is served as an ordinary
+    question: the stop ``question``, its question, its one fixed choice,
+    optional words, and nothing of its path, blob or base. A card whose
+    current declaration fails them is left out, and its item stays today's.
+    A card with no current declaration is a plain stop (S4): the question is
+    the text ``owner_stop_reason`` gives, there are no choices and the
+    owner's words are required. A card that stopped
     briefly (:func:`brief_stops`, card P5) is served as the stop
     :data:`BRIEF_STOP`: the fixed :data:`BRIEF_TEXT`, the one choice
     :data:`BRIEF_CHOICES` and optional words, whatever the card declared
@@ -439,6 +538,8 @@ def decision_questions(
             if payload is None:
                 continue
             stop, text = payload["stop"], payload["question"]
+            if stop == "test_file":
+                stop = "question"  # the owner sees an ordinary question; the path, blob and base stay unserved (card F2)
             choices, words = payload["choices"], payload["words"]
         else:
             stop, text = "plain", owner_stop_reason(wait["reason"])
@@ -489,7 +590,10 @@ def accept_answer(
 
     Returns "resumed", or "recorded" when the card is parked for re-approval
     instead; or "not_waiting" or "not_allowed", and then nothing was
-    written. A stop takes one answer only.
+    written. A stop takes one answer only. Until card F3, a card whose current
+    declaration is the stop ``test_file`` (card F2) takes no answer: after the
+    two checks that say "not_waiting" it gets "not_allowed", whatever the
+    answer holds.
     """
     from hermes_cli import kanban_db
     from hermes_cli.owner_design_choices import decision_design_options
@@ -503,6 +607,9 @@ def accept_answer(
         question = decision_questions(conn, [task_id], owner).get(task_id)
         if question is None or question["stop_ref"] != stop_ref:
             return "not_waiting"
+        declared = current_questions(conn, [task_id]).get(task_id)
+        if declared is not None and declared[1].get("stop") == "test_file":
+            return "not_allowed"  # until card F3 acts on the answer, nothing may record it
         chosen = next((served for served in question["choices"] if served["n"] == choice), None)
         if choice is not None and chosen is None:
             return "not_waiting"

@@ -16,12 +16,16 @@ board's own store, independent of the connection that wrote.
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from hermes_cli import kanban_added_test_file as atf
 from hermes_cli import kanban_db as kb
 from hermes_cli import owner_questions as oq
 from hermes_cli.owner_text import check_owner_text
@@ -860,3 +864,341 @@ def test_a_run_id_that_is_not_a_whole_number_of_at_least_1_writes_nothing(
     assert board.in_transaction is False
     assert fired_hooks.fired == []
     assert oq.current_questions(board, [task_id]) == {}
+
+
+# ---------------------------------------------------------------------------
+# Card F2: the stop test_file asks the owner to add one test file to the card.
+# The platform checks the path once, with the check of card F1, and records the
+# path, the blob and the base as data of the declaration, never as text.
+# ---------------------------------------------------------------------------
+
+TEST_FILE = "tests/hermes_cli/test_sign_up_form.py"
+OWNED_FILE = "tests/hermes_cli/test_owned_form.py"
+FILE_QUESTION = (
+    "Raphael wants to add the check of the sign up form to this work, "
+    "because the form cannot be shown without it. May it?"
+)
+FILE_CHOICES = [{"n": 1, "sentence": "Add this one check to this work."}]
+FILE_KEYS = [
+    "object", "schema_version", "stop", "question", "choices", "words", "path", "blob", "base",
+]
+REVIEW_RUN_SENTENCE = (
+    "This work is in a review, so no check can be added to it and the work needs a replacement as before."
+)
+BASE_COMMIT = "c0ffee" + "0" * 34
+AT_BASE = ("100644", "ab" * 20)
+
+
+def _file_card(
+    conn, *, workspace="/work/tree", base=BASE_COMMIT, owned=("hermes_cli/sign_up_form.py",),
+    in_review=False,
+) -> tuple[str, int]:
+    """(card, run) of a builder's card that a worker claimed (or a reviewer, from the
+    review lane), with the scope, checkout and base the check of a test file reads."""
+    task_id = kb.create_task(conn, title="sign up form", assignee="builder")
+    claimed = kb.claim_task(conn, task_id)
+    assert claimed is not None and claimed.status == "running"
+    if in_review:
+        kb.request_review(conn, task_id, summary="ready", expected_run_id=claimed.current_run_id)
+        claimed = kb.claim_review_task(conn, task_id)
+        assert claimed is not None and claimed.status == "running"
+        assert kb.run_claimed_from_review(conn, task_id, claimed.current_run_id) is True
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET owned_paths = ?, workspace_path = ?, base_commit = ? WHERE id = ?",
+            (json.dumps(list(owned)), workspace, base, task_id),
+        )
+    return task_id, claimed.current_run_id
+
+
+def _git_reads(monkeypatch, conn):
+    """Stand in for git's read of the base: each ask, and whether *conn* was in a
+    transaction for it, are in ``calls``; ``entry`` is the answer."""
+    seen = SimpleNamespace(calls=[], entry=AT_BASE)
+
+    def read(worktree, base_commit, path):
+        seen.calls.append((worktree, base_commit, path, conn.in_transaction))
+        return seen.entry
+
+    monkeypatch.setattr(atf, "_git_read_base_entry", read)
+    return seen
+
+
+def _ask(conn, task_id, run_id, **given):
+    """The worker's call for the stop test_file, with *given* in place of any part of it."""
+    ask = {
+        "stop": "test_file", "question": FILE_QUESTION, "choices": None, "words": None,
+        "path": TEST_FILE, "board": kb.DEFAULT_BOARD, "expected_run_id": run_id,
+    }
+    return oq.declare_owner_question(conn, task_id, **{**ask, **given})
+
+
+def _git(work: Path, *args: str, stdin: bytes | None = None) -> str:
+    """The output of one git command in *work*, run with no user or system configuration."""
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+        GIT_AUTHOR_NAME="A U Thor", GIT_AUTHOR_EMAIL="author@example.invalid",
+        GIT_COMMITTER_NAME="C O Mitter", GIT_COMMITTER_EMAIL="committer@example.invalid",
+    )
+    done = subprocess.run(
+        ["git", "-C", str(work), *args], env=env, input=stdin, capture_output=True,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.decode().strip()
+
+
+def _cells_holding(store_file: str, text: str) -> list[tuple[str, str]]:
+    """(table, column) of every text cell of the board that holds *text*, as it was
+    typed or as JSON writes it, read by a second, read-only connection."""
+    wanted = {text, json.dumps(text)[1:-1]}
+    observer = sqlite3.connect(Path(store_file).as_uri() + "?mode=ro", uri=True)
+    try:
+        tables = [
+            name for (name,) in observer.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        found = []
+        for table in tables:
+            cursor = observer.execute(f'SELECT * FROM "{table}"')
+            columns = [column[0] for column in cursor.description]
+            for row in cursor:
+                found += [
+                    (table, column) for column, value in zip(columns, row)
+                    if isinstance(value, str) and any(piece in value for piece in wanted)
+                ]
+        return found
+    finally:
+        observer.close()
+
+
+def test_a_test_file_stop_records_the_path_as_data_and_holds_the_card(
+    board, monkeypatch, tmp_path, fired_hooks,
+):
+    """Card F2, points 10, 11 and 13: in a real git repository an ordinary and a multibyte file
+    name are each recorded unchanged as data, with the blob and the base, and the question
+    alone holds the card. A tracked name that is not UTF-8 text, which card F1 accepts, is
+    refused as ``not_canonical`` (step b' of point 11), and no cell of the board holds it."""
+    home = tmp_path / "git home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / "xdg"))
+    work = tmp_path / "work tree"
+    work.mkdir()
+    files = (
+        (TEST_FILE, None, None),
+        ("tests/hermes_cli/test_café_日本語.py", _choices(2), "required"),
+        ("tests/hermes_cli/test_\udcff.py", _choices(4), "optional"),
+    )
+    _git(work, "init", "-q")
+    for position, (name, _, _) in enumerate(files, start=1):
+        blob = _git(work, "hash-object", "-w", "--stdin", stdin=f"check {position}\n".encode())
+        _git(work, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+    tree = _git(work, "write-tree")
+    base = _git(work, "commit-tree", tree, "-m", "base")
+    head = _git(work, "commit-tree", tree, "-p", base, "-m", "later work")
+    _git(work, "update-ref", "HEAD", head)
+    assert base != head  # the card's base is its own, not what the checkout has now
+    store = fired_hooks.store = _store_file(board)
+    question = _question_of(500)
+    assert len(question) == 500 < len(question.encode("utf-8"))
+
+    for position, (name, choices, words) in enumerate(files[:2], start=1):
+        task_id, run_id = _file_card(board, workspace=str(work), base=base)
+        before = _observed_state(store, task_id)
+
+        _ask(board, task_id, run_id, path=name, question=question, choices=choices, words=words)
+
+        (declared,) = [e for e in kb.list_events(board, task_id) if e.kind == oq.DECLARED_EVENT]
+        (blocked,) = [e for e in kb.list_events(board, task_id) if e.kind == "blocked"]
+        assert list(declared.payload) == FILE_KEYS
+        assert declared.payload == {
+            "object": "hermes.owner_workspace.owner_question",
+            "schema_version": 1,
+            "stop": "test_file",
+            "question": question,
+            "choices": FILE_CHOICES,
+            "words": "optional",
+            "path": name,
+            "blob": _git(work, "rev-parse", f"{base}:{name}"),
+            "base": base,
+        }
+        assert declared.run_id is None and declared.id < blocked.id
+        assert _observed_state(store, task_id) == {
+            **before,
+            "status": "blocked",
+            "block_kind": "needs_input",
+            "declarations": 1,
+            "events": before["events"] + 2,  # the declaration and the hold's "blocked"
+            "open_runs": 0,
+        }
+        assert blocked.payload["reason"] == question
+        assert blocked.payload["kind"] == "needs_input"
+        owned = board.execute("SELECT owned_paths FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+        assert owned == json.dumps(["hermes_cli/sign_up_form.py"])  # the file is not added to the card
+        assert len(fired_hooks.fired) == position
+        fields, status_seen = fired_hooks.fired[-1]
+        assert status_seen == "blocked"
+        assert (fields["task_id"], fields["run_id"], fields["reason"]) == (task_id, run_id, question)
+        current = oq.current_questions(board, [task_id])
+        assert current == {task_id: (blocked.id, declared.payload)}
+        assert current[task_id][1]["path"] == name
+        assert _cells_holding(store, name) == [("task_events", "payload")]
+
+    name, choices, words = files[2]
+    task_id, run_id = _file_card(board, workspace=str(work), base=base)
+    before, rows = _observed_state(store, task_id), _card_and_runs(store, task_id)
+    # Control: card F1 accepts the name, so the refusal below is not a missing file.
+    assert atf.check_added_test_file(board, task_id, name).ok is True
+
+    with pytest.raises(ValueError) as refused:
+        _ask(board, task_id, run_id, path=name, question=question, choices=choices, words=words)
+
+    assert str(refused.value) == f"not_canonical: {atf.SENTENCES['not_canonical']}"
+    assert _card_and_runs(store, task_id) == rows
+    assert _observed_state(store, task_id) == before
+    assert board.in_transaction is False
+    assert len(fired_hooks.fired) == 2
+    assert _cells_holding(store, name) == []
+
+
+def test_a_test_file_stop_that_is_refused_writes_nothing(board, monkeypatch, fired_hooks):
+    """Card F2, points 7, 11 and 12: each refusal, step by step, gives its exact message and
+    leaves no event, no hold and the card running."""
+    task_id, run_id = _file_card(board, owned=("hermes_cli/sign_up_form.py", OWNED_FILE))
+    store = fired_hooks.store = _store_file(board)
+    git = _git_reads(monkeypatch, board)
+    before, rows = _observed_state(store, task_id), _card_and_runs(store, task_id)
+    assert before["status"] == "running" and before["declarations"] == 0
+
+    def refused(message, **given):
+        with pytest.raises(ValueError) as refusal:
+            _ask(board, task_id, run_id, **given)
+        assert str(refusal.value) == message
+        assert _card_and_runs(store, task_id) == rows
+        assert _observed_state(store, task_id) == before
+        assert board.in_transaction is False
+        assert fired_hooks.fired == []
+
+    def by_code(code):
+        return f"{code}: {atf.SENTENCES[code]}"
+
+    # Refused before git is asked.
+    refused('stop must be "question", "review_limit" or "test_file"', stop="plan")
+    refused(
+        "the worker's run id is required: the whole number of at least 1 its dispatcher gave it",
+        expected_run_id=None, path=7,
+    )
+    for path in (None, 7, [TEST_FILE], TEST_FILE.encode()):
+        refused("the stop test_file needs the path of one test file", path=path)
+    refused(by_code("not_canonical"), path="tests/hermes_cli/test_\udcff.py")
+    refused(by_code("not_test_file"), path="docs/readme.md")
+    refused(by_code("not_canonical"), path="tests/../tests/test_sign_up_form.py")
+    refused(by_code("not_canonical"), path="")
+    refused(by_code("not_canonical"), path="tests/hermes_cli/test_\x00.py")
+    refused(by_code("already_owned"), path=OWNED_FILE)
+    assert git.calls == []
+
+    # Refused after git answered, outside the transaction, or by the transaction.
+    for entry in (None, ("120000", "ab" * 20)):
+        git.entry = entry
+        refused(by_code("not_at_base"))
+    # A blob name of 64 characters (a SHA-256 repository) passes card F1 and is refused by the declaration.
+    git.entry = ("100644", "ab" * 32)
+    refused("the blob and the base must each be 40 lower-case hexadecimal characters")
+    git.entry = AT_BASE
+    not_plain = (
+        "the question must be 1 to 500 characters in plain words, "
+        "with no path, web address, id, secret or model name"
+    )
+    refused(not_plain, question=f"Should Raphael wait for {task_id} to finish first?")
+    refused(not_plain, question="May Raphael add the check\x00 of the form to this work?")
+    refused(not_plain, question="")
+    refused(not_plain, question=_question_of(501))
+    refused(not_plain, question=f"May Raphael add {TEST_FILE} to this work?")
+    refused(
+        f"task {task_id!r} cannot wait for the owner's answer: "
+        "it is not running, or this run is not its current run",
+        expected_run_id=run_id + 1,
+    )
+    assert git.calls == [("/work/tree", BASE_COMMIT, TEST_FILE, False)] * 9
+    assert oq.current_questions(board, [task_id]) == {}
+
+
+def test_a_run_claimed_from_the_review_lane_gets_review_run(board, monkeypatch, fired_hooks):
+    """Card F2, points 11 c and 12: a run claimed from the review lane is refused with
+    ``review_run`` after the path is known to be a string and UTF-8 text (a path that is not
+    gets ``not_canonical`` first, step b' of point 11) and before the check of the path runs,
+    and nothing is written."""
+    task_id, run_id = _file_card(board, in_review=True)
+    store = fired_hooks.store = _store_file(board)
+    monkeypatch.setattr(
+        atf, "check_added_test_file",
+        lambda *asked, **keywords: pytest.fail("the check of the path must not run"),
+    )
+    before, rows = _observed_state(store, task_id), _card_and_runs(store, task_id)
+    assert before["status"] == "running" and before["declarations"] == 0
+
+    with pytest.raises(ValueError) as refused:
+        _ask(board, task_id, run_id, path=None)
+    assert str(refused.value) == "the stop test_file needs the path of one test file"
+    with pytest.raises(ValueError) as refused:
+        _ask(board, task_id, run_id, path="tests/hermes_cli/test_\udcff.py")
+    assert str(refused.value) == f"not_canonical: {atf.SENTENCES['not_canonical']}"
+    with pytest.raises(ValueError) as refused:
+        _ask(board, task_id, run_id)
+
+    assert str(refused.value) == f"review_run: {REVIEW_RUN_SENTENCE}"
+    assert _card_and_runs(store, task_id) == rows
+    assert _observed_state(store, task_id) == before
+    assert board.in_transaction is False
+    assert fired_hooks.fired == []
+    assert oq.current_questions(board, [task_id]) == {}
+
+
+def test_a_path_with_another_stop_is_refused(board, monkeypatch, fired_hooks):
+    """Card F2, point 9: the stops question and review_limit refuse a path that is not None,
+    and nothing is written."""
+    task_id, run_id = _running_card(board)
+    store = fired_hooks.store = _store_file(board)
+    git = _git_reads(monkeypatch, board)
+    before, rows = _observed_state(store, task_id), _card_and_runs(store, task_id)
+    assert before["status"] == "running" and before["declarations"] == 0
+
+    for stop, choices, words in (
+        ("question", _choices(2), "optional"), ("review_limit", None, None),
+    ):
+        for path in (TEST_FILE, "", 7, [TEST_FILE]):
+            with pytest.raises(ValueError) as refused:
+                _ask(
+                    board, task_id, run_id,
+                    stop=stop, question=QUESTION, choices=choices, words=words, path=path,
+                )
+            assert str(refused.value) == "the path is only for the stop test_file"
+            assert _card_and_runs(store, task_id) == rows
+            assert _observed_state(store, task_id) == before
+            assert board.in_transaction is False
+            assert fired_hooks.fired == []
+    assert git.calls == []
+    assert oq.current_questions(board, [task_id]) == {}
+
+
+def test_the_fixed_choice_and_the_review_run_sentence_pass_the_owner_text_policy(
+    board, monkeypatch,
+):
+    """Card F2, points 10 and 12: the sentence of the one fixed choice and the sentence of
+    ``review_run``, as the platform gives them, are plain owner text already."""
+    _git_reads(monkeypatch, board)
+    task_id, run_id = _file_card(board)
+    _ask(board, task_id, run_id)
+    (choice,) = _declared_payloads(board, task_id)[0]["choices"]
+    review_id, review_run = _file_card(board, in_review=True)
+    with pytest.raises(ValueError) as refused:
+        _ask(board, review_id, review_run)
+
+    code, separator, sentence = str(refused.value).partition(": ")
+    assert choice == FILE_CHOICES[0]
+    assert (code, separator, sentence) == ("review_run", ": ", REVIEW_RUN_SENTENCE)
+    for text in (choice["sentence"], sentence):
+        assert check_owner_text(text, "planner_prose") == text
