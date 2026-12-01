@@ -3888,7 +3888,8 @@ def _run_job_script(
     if not path.is_file():
         return False, f"Script path is not a file: {path}"
 
-    script_timeout = _get_script_timeout()
+    from cron.owner_manual import owner_manual_script_limits
+    script_timeout, inherited_fds = owner_manual_script_limits(_get_script_timeout())
 
     # Pick an interpreter by extension.  Bash for .sh/.bash, Python for
     # everything else.  We deliberately do NOT honour the file's own
@@ -3933,6 +3934,8 @@ def _run_job_script(
                 "encoding": "utf-8",
                 "errors": "replace",
             }
+        if inherited_fds:
+            popen_kwargs["pass_fds"] = inherited_fds
         env = build_subprocess_env()
         env.update(env_overlay)
         # Scheduled runs inherit a PATH led by the venv bin dir; a shell may lack it.
@@ -7380,7 +7383,7 @@ def tick(
             # Record the attempt before executor dispatch. Recovery classifies
             # abandoned records as unknown; it never automatically retries them.
             try:
-                execution = create_execution(job_id, source="builtin")
+                execution = create_execution(job_id, source="builtin", scheduled_instant=job.get("next_run_at"))
                 dispatched_job = dict(job, execution_id=execution["id"])
                 _ctx = contextvars.copy_context()
             except Exception as execution_err:

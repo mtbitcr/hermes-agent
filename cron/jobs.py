@@ -271,7 +271,7 @@ def _jobs_lock_file() -> Path:
 
 
 @contextlib.contextmanager
-def _jobs_lock():
+def _jobs_lock(*, require_file: bool = False):
     """Serialize a load_jobs→modify→save_jobs critical section.
 
     Combines the in-process threading lock (cheap mutual exclusion between
@@ -288,10 +288,13 @@ def _jobs_lock():
 
     Nested calls in the same thread reuse the held lock so legacy callers that
     invoke save_jobs() inside a broader mutation section don't deadlock or try
-    to reacquire the advisory file lock.
+    to reacquire the advisory file lock. Owner manual admission requires the
+    cross-process file lock because it must exclude dispatch in another process.
     """
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
+        if require_file and not _jobs_lock_state.file_locked:
+            raise OSError("Cron jobs file lock is unavailable")
         _jobs_lock_state.depth = depth + 1
         try:
             yield
@@ -301,6 +304,7 @@ def _jobs_lock():
 
     with _jobs_file_lock:
         _jobs_lock_state.depth = 1
+        _jobs_lock_state.file_locked = False
         # Stamp of jobs.json as of this section's load_jobs() (#80703's
         # fast-path, credit @JoaoMarcos44): lets _save_jobs_unlocked skip the
         # shrink-merge parse when the file provably hasn't changed since this
@@ -332,6 +336,7 @@ def _jobs_lock():
                     while True:
                         try:
                             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            _jobs_lock_state.file_locked = True
                             break
                         except (OSError, IOError):
                             if time.monotonic() >= _deadline:
@@ -352,12 +357,15 @@ def _jobs_lock():
                             time.sleep(0.1)
                 elif msvcrt is not None:
                     getattr(msvcrt, "locking")(lock_fd.fileno(), getattr(msvcrt, "LK_LOCK"), 1)
+                    _jobs_lock_state.file_locked = True
             except (OSError, IOError) as e:
                 # Never let a locking failure take down cron writes — fall back to
                 # in-process-only protection (still held via _jobs_file_lock).
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only", e)
             try:
+                if require_file and not _jobs_lock_state.file_locked:
+                    raise OSError("Cron jobs file lock is unavailable")
                 yield
             finally:
                 if lock_fd is not None:
@@ -372,6 +380,7 @@ def _jobs_lock():
                         lock_fd.close()
         finally:
             _jobs_lock_state.depth = 0
+            _jobs_lock_state.file_locked = False
             _jobs_lock_state.load_stamp = None
 
 
@@ -1361,8 +1370,8 @@ def _parse_jobs_file(jobs_file: Path) -> Tuple[Any, bool]:
         return json.loads(raw, strict=False), True
 
 
-def load_jobs() -> List[Dict[str, Any]]:
-    """Load all jobs from storage."""
+def load_jobs(*, repair: bool = True) -> List[Dict[str, Any]]:
+    """Load all jobs from storage. Only normal scheduler reads can repair the file."""
     jobs_file = _current_cron_store().jobs_file
     ensure_dirs()
     # Stamp BEFORE reading (fail-safe direction — see _record_load_stamp):
@@ -1382,6 +1391,8 @@ def load_jobs() -> List[Dict[str, Any]]:
         logger.error("Failed to auto-repair jobs.json: %s", e)
         raise RuntimeError(f"Cron database corrupted and unrepairable: {e}") from e
 
+    if not repair and (_strict_retry or not isinstance(data, dict)):
+        raise ValueError("Cron job store needs repair")
     # Validate the top-level JSON shape: accept a dict (expected) or a bare
     # list (auto-repair). Anything else (str/number/null) is corruption that
     # would otherwise raise an uncaught AttributeError on ``.get()`` and take
@@ -2383,19 +2394,22 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
 
 def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
     """Schedule a job to run on the next scheduler tick. Accepts a job ID or name."""
-    job = resolve_job_ref(job_id)
-    if not job:
-        return None
-    return update_job(
-        job["id"],
-        {
-            "enabled": True,
-            "state": "scheduled",
-            "paused_at": None,
-            "paused_reason": None,
-            "next_run_at": _hermes_now().isoformat(),
-        },
-    )
+    from cron.executions import active_owner_manual_jobs
+
+    with _jobs_lock():
+        job = resolve_job_ref(job_id)
+        if not job or job["id"] in active_owner_manual_jobs():
+            return None
+        return update_job(
+            job["id"],
+            {
+                "enabled": True,
+                "state": "scheduled",
+                "paused_at": None,
+                "paused_reason": None,
+                "next_run_at": _hermes_now().isoformat(),
+            },
+        )
 
 
 def remove_job(job_id: str) -> bool:
@@ -3038,10 +3052,15 @@ def advance_next_runs(job_ids) -> int:
     rather than advancing a prefix — acceptable given the sub-10ms window,
     and identical to the per-job form once the batch completes.
     """
+    from cron.executions import active_owner_manual_jobs
+
     ids = set(job_ids)
     if not ids:
         return 0
     with _jobs_lock():
+        ids.difference_update(active_owner_manual_jobs())
+        if not ids:
+            return 0
         jobs = load_jobs()
         now = _hermes_now().isoformat()
         advanced = 0
@@ -3142,7 +3161,11 @@ def _claim_job_for_fire_locked(
     completing doesn't wedge the job forever — after the TTL another fire can
     reclaim it.
     """
+    from cron.executions import active_owner_manual_jobs
+
     with _jobs_lock():
+        if job_id in active_owner_manual_jobs():
+            return False
         jobs = load_jobs()
         for job in jobs:
             if job["id"] != job_id:
@@ -3328,8 +3351,11 @@ def get_due_jobs() -> List[Dict[str, Any]]:
 
 def _get_due_jobs_locked() -> List[Dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
+    from cron.executions import active_owner_manual_jobs
+
     now = _hermes_now()
     raw_jobs = load_jobs()
+    manual_job_ids = active_owner_manual_jobs() if raw_jobs else set()
     needs_save = False
     intentionally_removed: Set[str] = set()
 
@@ -3438,6 +3464,9 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
         jobs = [j for j in jobs if any(rj.get("id") == j.get("id") for rj in raw_jobs)]
 
     for job in jobs:
+        # An active manual attempt must not consume or re-anchor a scheduled slot.
+        if job.get("id") in manual_job_ids:
+            continue
         # Per-job containment (structural guard): one malformed or
         # unexpected job record must never abort the whole scan. The id /
         # schedule / timestamp normalizations above repair the known shapes;
