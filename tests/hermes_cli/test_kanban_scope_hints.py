@@ -2362,7 +2362,7 @@ def test_the_skip_list_splits_lines_the_way_the_ci_check_does(dormant_repo):
     assert set(_rows_8(report)) == {"tests/test_skipped.py", "tests/test_clean.py", "tests/test_both.py"}
 
 
-def test_a_list_link_that_leaves_the_worktree_is_not_followed_but_a_link_inside_it_is(dormant_repo, tmp_path):
+def test_a_list_link_that_leaves_the_worktree_is_not_followed_and_is_unreadable_but_a_link_inside_it_is_followed(dormant_repo, tmp_path):
     outside = tmp_path / "outside"
     _write(outside / "skips.txt", "tests/test_skipped.py\ntests/test_both.py\n")
     _write(outside / "modules.json", '{"agent/dormant_mod.py": "d", "tests/test_both.py": "d"}')
@@ -2370,21 +2370,22 @@ def test_a_list_link_that_leaves_the_worktree_is_not_followed_but_a_link_inside_
         (dormant_repo / rel).unlink()
         (dormant_repo / rel).symlink_to(target)
     report = _rule_8(dormant_repo, "tests/test_skipped.py", "tests/test_both.py", "agent/dormant_mod.py")
-    assert _rows_8(report) == {} and report.unreadable == () and report.counts[8] == 0
+    assert _rows_8(report) == {} and report.unreadable == (SKIPS, MODULES) and report.counts[8] == 0
     _write(dormant_repo / "kept" / "skips.txt", "tests/test_skipped.py\n")
     (dormant_repo / SKIPS).unlink()
     (dormant_repo / SKIPS).symlink_to("../kept/skips.txt")
-    assert _rows_8(_rule_8(dormant_repo, "tests/test_skipped.py")) == {"tests/test_skipped.py": (SKIPS,)}
+    report = _rule_8(dormant_repo, "tests/test_skipped.py")
+    assert _rows_8(report) == {"tests/test_skipped.py": (SKIPS,)} and report.unreadable == (MODULES,)
 
 
-def test_a_tests_folder_that_is_a_link_out_of_the_worktree_gives_no_list(tmp_path):
+def test_a_tests_folder_that_is_a_link_out_of_the_worktree_makes_both_lists_unreadable(tmp_path):
     root = tmp_path / "linked_tests"
     _write(root / ".git" / "config", "")
     _write(root / "agent" / "dormant_mod.py", "x = 1\n")
     _write(tmp_path / "away" / "fork_freeze" / "dormant_modules.json", '{"agent/dormant_mod.py": "d"}')
     (root / "tests").symlink_to(tmp_path / "away", target_is_directory=True)
     report = hints.find_hints(root, ["agent/dormant_mod.py"])
-    assert _rows_8(report) == {} and report.unreadable == ()
+    assert _rows_8(report) == {} and report.unreadable == (SKIPS, MODULES)
 
 
 def test_a_dangling_list_link_is_missing_and_a_looping_one_is_unreadable(dormant_repo):
@@ -2438,3 +2439,162 @@ def test_the_script_help_describes_rule_8_and_the_file_input_and_keeps_its_argum
     with pytest.raises(SystemExit) as no_path:
         script.main([])
     assert no_path.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Rule 8 list loader: command-level cases for non-regular list targets and links that leave the checkout
+# ---------------------------------------------------------------------------
+
+OWNED_8 = ["tests/test_both.py", "agent/dormant_mod.py", "tests/test_skipped.py"]
+# The list that is broken, and the rows the other list still gives for OWNED_8.
+BROKEN_LIST = pytest.mark.parametrize("broken, survivors", [
+    (SKIPS, {"tests/test_both.py": (MODULES,), "agent/dormant_mod.py": (MODULES,)}),
+    (MODULES, {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}),
+])
+
+
+def _run_cli(root: Path, *owned: str) -> subprocess.CompletedProcess:
+    args = [sys.executable, str(SCRIPT), "--root", str(root)] + [a for p in owned for a in ("--owned", p)]
+    try:
+        return subprocess.run(args, env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the command did not terminate")
+
+
+def _assert_cli_report(run, rows: dict[str, tuple[str, ...]], unreadable: tuple[str, ...]) -> None:
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    rule_8 = [line for line in lines if f"\t{LABEL_8}" in line]
+    assert sorted(rule_8) == sorted(f"{path}\t{LABEL_8}{', '.join(lists)})" for path, lists in rows.items())
+    assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{rel}" for rel in sorted(unreadable)]
+    if unreadable:
+        assert lines[-1] == f"# unreadable: {len(unreadable)}" and lines[-2] == COUNT_8 + str(len(rows))
+    else:
+        assert lines[-1] == COUNT_8 + str(len(rows))
+
+
+def _replace_with_link(root: Path, rel: str, target) -> None:
+    (root / rel).unlink()
+    (root / rel).symlink_to(target)
+
+
+def _move_folder_out_and_link(root: Path, rel: str, away: Path) -> None:
+    shutil.move(str(root / rel), str(away))
+    (root / rel).symlink_to(away, target_is_directory=True)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need os.mkfifo")
+@BROKEN_LIST
+def test_cli_a_list_that_is_a_named_pipe_is_unreadable_and_the_other_list_still_matches(dormant_repo, broken, survivors):
+    (dormant_repo / broken).unlink()
+    os.mkfifo(dormant_repo / broken)
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named pipes need os.mkfifo")
+@BROKEN_LIST
+def test_cli_a_list_link_to_a_named_pipe_inside_the_checkout_is_unreadable(dormant_repo, broken, survivors):
+    os.mkfifo(dormant_repo / "pipe")
+    _replace_with_link(dormant_repo, broken, "../" * (len(Path(broken).parts) - 1) + "pipe")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@BROKEN_LIST
+@pytest.mark.parametrize("outside_name", ["outside.txt", "d\u00f6rmant_\u65e5\u672c.txt"])
+def test_cli_a_list_link_to_an_existing_file_outside_the_checkout_is_unreadable(dormant_repo, tmp_path, broken, survivors, outside_name):
+    text = (dormant_repo / broken).read_text(encoding="utf-8")
+    _write(tmp_path / outside_name, text)
+    _replace_with_link(dormant_repo, broken, tmp_path / outside_name)
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@BROKEN_LIST
+def test_cli_a_list_link_to_a_missing_target_outside_the_checkout_is_unreadable(dormant_repo, tmp_path, broken, survivors):
+    _replace_with_link(dormant_repo, broken, tmp_path / "nowhere_outside.txt")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+def test_cli_a_folder_link_above_the_module_list_that_leaves_the_checkout_makes_it_unreadable(dormant_repo, tmp_path):
+    _move_folder_out_and_link(dormant_repo, "tests/fork_freeze", tmp_path / "away")
+    assert (tmp_path / "away" / "dormant_modules.json").is_file()
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8),
+        {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}, (MODULES,))
+
+
+def test_cli_a_tests_folder_link_that_leaves_the_checkout_makes_both_lists_unreadable(dormant_repo, tmp_path):
+    _move_folder_out_and_link(dormant_repo, "tests", tmp_path / "away")
+    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES))
+
+
+@BROKEN_LIST
+def test_cli_a_chain_that_leaves_the_checkout_and_comes_back_through_absolute_links_is_unreadable(dormant_repo, tmp_path, broken, survivors):
+    text = (dormant_repo / broken).read_text(encoding="utf-8")
+    _write(dormant_repo / "kept" / "list", text)
+    (tmp_path / "hop").symlink_to(dormant_repo / "kept" / "list")
+    _replace_with_link(dormant_repo, broken, tmp_path / "hop")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@BROKEN_LIST
+def test_cli_a_chain_that_leaves_through_dot_dot_and_comes_back_by_name_is_unreadable(dormant_repo, broken, survivors):
+    text = (dormant_repo / broken).read_text(encoding="utf-8")
+    _write(dormant_repo / "kept" / "list", text)
+    depth = len(Path(broken).parts)
+    _replace_with_link(dormant_repo, broken, "../" * depth + f"{dormant_repo.name}/kept/list")
+    assert (dormant_repo / broken).resolve() == (dormant_repo / "kept" / "list").resolve()
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+def test_cli_a_folder_link_chain_above_the_module_list_that_leaves_and_comes_back_is_unreadable(dormant_repo, tmp_path):
+    shutil.move(str(dormant_repo / "tests" / "fork_freeze"), str(dormant_repo / "kept_dir"))
+    (tmp_path / "hop_dir").symlink_to(dormant_repo / "kept_dir", target_is_directory=True)
+    (dormant_repo / "tests" / "fork_freeze").symlink_to(tmp_path / "hop_dir", target_is_directory=True)
+    assert (dormant_repo / MODULES).is_file()
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8),
+        {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}, (MODULES,))
+
+
+def test_cli_links_that_stay_inside_the_checkout_are_followed_hop_by_hop(dormant_repo, tmp_path):
+    skips_text = (dormant_repo / SKIPS).read_text(encoding="utf-8")
+    _write(dormant_repo / "kept" / "skips.txt", skips_text)
+    (dormant_repo / "kept" / "step.txt").symlink_to("skips.txt")
+    _replace_with_link(dormant_repo, SKIPS, dormant_repo / "kept" / "step.txt")
+    shutil.move(str(dormant_repo / "tests" / "fork_freeze"), str(dormant_repo / "kept" / "freeze"))
+    (dormant_repo / "tests" / "fork_freeze").symlink_to("../kept/freeze", target_is_directory=True)
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8),
+        {"tests/test_both.py": (SKIPS, MODULES), "agent/dormant_mod.py": (MODULES,), "tests/test_skipped.py": (SKIPS,)}, ())
+
+
+@BROKEN_LIST
+def test_cli_a_missing_list_and_a_dangling_link_that_stays_inside_the_checkout_are_empty_and_not_unreadable(dormant_repo, broken, survivors):
+    (dormant_repo / broken).unlink()
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, ())
+    (dormant_repo / broken).symlink_to("nowhere_inside.txt")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, ())
+
+
+def test_cli_a_missing_folder_above_a_list_and_a_file_where_the_folder_should_be_leave_that_list_empty(dormant_repo):
+    shutil.rmtree(dormant_repo / "tests" / "fork_freeze")
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8), {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}, ())
+    (dormant_repo / "tests" / "fork_freeze").write_text("not a folder", encoding="utf-8")
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8), {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}, ())
+
+
+def test_cli_an_empty_list_has_no_entries_and_is_not_unreadable(dormant_repo):
+    (dormant_repo / SKIPS).write_bytes(b"")
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8), {"tests/test_both.py": (MODULES,), "agent/dormant_mod.py": (MODULES,)}, ())
+
+
+def test_cli_refusing_a_list_link_changes_no_file_inside_or_outside_the_checkout(dormant_repo, tmp_path):
+    _write(tmp_path / "outside.txt", "tests/test_skipped.py\n")
+    _replace_with_link(dormant_repo, SKIPS, tmp_path / "outside.txt")
+    snapshot = _snapshot(dormant_repo)
+    before = _snapshot(tmp_path)
+    _run_cli(dormant_repo, *OWNED_8)
+    assert _snapshot(dormant_repo) == snapshot and _snapshot(tmp_path) == before

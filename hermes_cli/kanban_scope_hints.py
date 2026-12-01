@@ -53,9 +53,9 @@ rule 8, the owned files that are on a dormant list:
    entry matches when its resolved path is the file, the file is under ``tests/`` and its name matches
    ``test_*.py``, as ``scripts/ci/check_dormant_changed.py`` reads it; ``tests/fork_freeze/dormant_modules.json``:
    a JSON object, the file's path is one of its keys, no value is read). A file on both lists is one row
-   and counts once. A list that is missing has no entries, and one reached through a link that leaves the
-   checkout is not followed (also no entries); a list that is there but cannot be read or parsed is
-   listed in ``Report.unreadable`` like any unreadable file. The two lists are read only when a file is
+   and counts once. A list that is missing has no entries; a list that is there but cannot be read or parsed
+   (also: not a regular file, such as a pipe, or reached through a link that leaves the checkout at any hop,
+   parent folders included) is listed in ``Report.unreadable`` like any unreadable file and is never opened. The two lists are read only when a file is
    owned by name. Nothing is written. The count of rule 8 counts these rows.
 
 An owned folder owns every file in it, for every rule; ``.`` owns the whole repository
@@ -74,11 +74,13 @@ from __future__ import annotations
 
 import ast
 import codecs
+import errno
 import json
 import keyword
 import mmap
 import os
 import re
+import stat
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
@@ -164,17 +166,56 @@ def _normalize_owned(root: Path, owned: Iterable[str]) -> list[tuple[str, bool]]
     return result
 
 
+_MAX_LIST_HOPS = 40
+
+
+def _confined_regular_file(root: Path, rel: str) -> Path:
+    """The regular file the list *rel* is in the checkout *root*, found component by component: each link is
+    resolved one hop at a time and the walk must stay inside *root* after every hop. Raises ``FileNotFoundError``
+    or ``NotADirectoryError`` when nothing is there (a dangling link whose walk stayed inside included), and
+    another ``OSError`` for a list that is there but is refused (it leaves *root*, loops, or is not a regular file)."""
+    current, pending, hops = root, list(reversed(Path(rel).parts)), 0
+    last = None
+    while pending:
+        name = pending.pop()
+        if name == ".":
+            continue
+        if name == "..":
+            current = current.parent
+            if not current.is_relative_to(root):
+                raise PermissionError(errno.EACCES, "the list link leaves the checkout", rel)
+            continue
+        candidate = current / name
+        last = candidate.lstat()
+        if not stat.S_ISLNK(last.st_mode):
+            current = candidate
+            continue
+        hops += 1
+        if hops > _MAX_LIST_HOPS:
+            raise OSError(errno.ELOOP, "too many list links", rel)
+        target = Path(os.readlink(candidate))
+        if target.is_absolute():
+            if not target.is_relative_to(root):
+                raise PermissionError(errno.EACCES, "the list link leaves the checkout", rel)
+            current, parts = root, target.relative_to(root).parts
+        else:
+            parts = target.parts
+        pending.extend(reversed(parts))
+    if last is None or not stat.S_ISREG(last.st_mode) or current == root:
+        raise OSError(errno.EINVAL, "the list is not a regular file", rel)
+    return current
+
+
 def _load_list(root: Path, rel: str, parse) -> tuple[frozenset[str], bool]:
     """The entries of the list *rel* in the checkout as ``parse(text)`` gives them, and whether the list could be
-    read: a missing list, or one reached through a link that leaves *root*, has no entries and counts as read."""
+    read: a missing list has no entries and counts as read; a list that is there but is refused (a link that
+    leaves *root* at any hop, a loop, a file that is not a regular one such as a pipe) or cannot be read is not."""
     try:
-        real = (root / rel).resolve(strict=True)
+        real = _confined_regular_file(root, rel)
     except (FileNotFoundError, NotADirectoryError):
         return frozenset(), True
-    except (OSError, RuntimeError):
+    except OSError:
         return frozenset(), False
-    if not real.is_relative_to(root):
-        return frozenset(), True
     try:
         return frozenset(parse(real.read_bytes().decode("utf-8"))), True
     except (OSError, ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
