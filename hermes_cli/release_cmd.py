@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from agent import estop
-from hermes_cli import release_guards, release_ledger, release_runner, release_unit
+from hermes_cli import release_guards, release_host_actions, release_ledger, release_runner, release_unit
 from hermes_cli.config import (
     DEFAULT_CONFIG,
     _ENV_REF_RE,
@@ -348,7 +348,9 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
             if failed:
                 refusals.append(_guards_failed(failed))
             if not refusals:  # from the snapshot saved above: the bytes the write reads
-                actions.planned_routes = reader.route_plan(pins.prev, pins.new, from_snapshot=True)
+                actions.planned_routes = _snapshot_plan(
+                    get_default_hermes_root(), settings, reader, pins
+                )
             # The publication refuses an owner's pause written since that read, too.
             if not refusals and not _pause(reason, token):
                 refusals.append("the platform is already paused")
@@ -869,8 +871,9 @@ def _recover(batch_id: int) -> int:
         saved = _saved(root, settings, pins.new)
         try:
             if saved:  # without its snapshot the release wrote no entry: the plan stays empty
-                actions.planned_routes = reader.route_plan(pins.prev, pins.new, from_snapshot=True)
-        except Exception as error:  # the entries are not guessed: no host step, a person decides
+                actions.planned_routes = _snapshot_plan(root, settings, reader, pins)
+        except (Exception, KeyboardInterrupt) as error:
+            # the entries are not guessed: no host step, a person decides
             print(
                 "The route plan could not be read from the snapshot"
                 f" ({type(error).__name__}: {error})."
@@ -1190,6 +1193,28 @@ def _saved(root: Path, settings: dict[str, Any], new: str) -> bool:
     except (OSError, ValueError):  # no proof: the configuration is compared as before
         pass
     return True
+
+
+def _snapshot_plan(
+    root: Path, settings: dict[str, Any], reader: LiveHostReader, pins: Pins
+) -> RoutePlan:
+    """NEW's route plan after a strict read of its snapshot: the reader takes a bad save as empty."""
+    saved = _snapshot_root(root, settings) / "config" / pins.new
+    files = release_host_actions._read_config_save(saved)
+    try:
+        profiles = sorted((saved / "profiles").iterdir())
+    except FileNotFoundError:
+        profiles = []
+    for profile in profiles:
+        config = profile / "config.yaml"
+        try:
+            os.lstat(config)  # the walk lists nothing for a folder with no file in it
+        except FileNotFoundError:
+            continue
+        if config not in files:
+            where = f"profiles/{profile.name}/config.yaml"
+            raise OSError(f"the configuration snapshot {saved.name} holds {where}, not a file")
+    return reader.route_plan(pins.prev, pins.new, from_snapshot=True)
 
 
 def _record() -> tuple[list[dict[str, Any]], str | None, int | None]:
