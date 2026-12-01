@@ -93,6 +93,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from hermes_cli import kanban_owned_file_grant
 from hermes_cli import kanban_provider_stops as _provider_stops
 from hermes_cli.gitlock import clear_stale_index_lock
 from hermes_cli.kanban_archived_followups import archive_recorded_review_followups
@@ -32048,11 +32049,11 @@ def _materialize_remote_worktree_handoff(
                 ]
                 if not staged_paths:
                     raise WorktreeScopeError("patch attachment produced no staged changes")
-                outside = [
-                    path
-                    for path in staged_paths
-                    if not _path_is_owned(path, task.owned_paths)
-                ]
+                outside = kanban_owned_file_grant.outside_paths(
+                    staged_paths,
+                    task.owned_paths,
+                    kanban_owned_file_grant.granted_files(conn, task_id),
+                )
                 if outside:
                     preview = ", ".join(outside[:8])
                     raise WorktreeScopeError(
@@ -33316,7 +33317,9 @@ def _verify_scoped_worktree_completion(
         for item in raw_names.split(b"\0")
         if item
     ]
-    outside = [path for path in changed_paths if not _path_is_owned(path, owned_paths)]
+    outside = kanban_owned_file_grant.outside_paths(
+        changed_paths, owned_paths, kanban_owned_file_grant.granted_files(conn, task_id)
+    )
     if outside:
         preview = ", ".join(outside[:8])
         suffix = " …" if len(outside) > 8 else ""
