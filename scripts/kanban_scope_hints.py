@@ -5,10 +5,14 @@ Run it before the card is created, so the proposer can own those files from the 
 It only reads files inside the repository; see ``hermes_cli/kanban_scope_hints.py``.
 
 Prints one line per file (``path``, a tab, every rule that matched; files containing a
---key value first), then one ``# rule N (...): count`` line per rule, rules 1 to 7. Rule 7 lists each call of a
+--key value first), then one ``# rule N (...): count`` line per rule, rules 1 to 8. Rule 7 lists each call of a
 function named by ``--symbol NAME`` (repeatable): the plain name ``NAME(...)`` or an attribute that
 ends in NAME (``x.NAME(...)``), one row per call with the file, the symbol and the line; no name is
-resolved. With no symbol its count is 0.
+resolved. With no symbol its count is 0. Rule 8 (dormant list) lists each owned file named by PATH or
+``--owned`` that is on ``tests/fork_dormant_skips.txt`` (a ``test_*.py`` file under ``tests/``) or is a key of
+``tests/fork_freeze/dormant_modules.json``, one row naming each list that matched; a folder, and ``.``,
+gives no row, and the file need not exist. A list that is missing has no entries; a list that cannot be
+read or parsed is named in an ``unreadable`` line.
 
 An owned folder owns every file in it, for every rule; ``--owned .`` owns the whole
 repository (no hints, all counts zero). There is no file size limit. A file with a NUL byte
@@ -43,8 +47,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("paths", nargs="*", metavar="PATH", help="a path the card will own")
-    ap.add_argument("--owned", action="append", default=[], metavar="PATH", help="a path the card will own (repeatable)")
+    ap.add_argument("paths", nargs="*", metavar="PATH", help="a path the card will own; a file named here is also checked against the dormant lists (rule 8)")
+    ap.add_argument("--owned", action="append", default=[], metavar="PATH", help="a path the card will own (repeatable); a file named here is also checked against the dormant lists (rule 8)")
     ap.add_argument("--key", action="append", default=[], metavar="VALUE", help="a key the card will change (repeatable)")
     ap.add_argument("--symbol", action="append", default=[], metavar="NAME", help="a function whose callers to list (repeatable)")
     ap.add_argument("--root", default=None, help="repository root (default: the repository root of the current directory)")
