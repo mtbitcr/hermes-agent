@@ -8,13 +8,16 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from hermes_cli import kanban_db, kanban_provider_stops
 from plugins.dashboard_auth.raphael_workspace import model_policy
 
 
-_PROVIDER = "openai-codex"
+_OPENAI = "openai-codex"
+_ANTHROPIC = "anthropic"
+_ALTERNATE = {_ANTHROPIC: _OPENAI, _OPENAI: _ANTHROPIC}
 _PIN_COLUMNS = (
     "assignee", "provider_override", "model_override", "reasoning_effort",
     "execution_tier", "model_policy_lock",
@@ -31,11 +34,15 @@ class RetryRoute:
     replacement: dict
 
     def view(self) -> dict:
-        return {
+        view = {
             "token": self.token,
             "model": self.replacement["model"],
             "effort": self.replacement["reasoning_effort"],
         }
+        # Older Workspace versions read three keys, so only the new direction adds one.
+        if self.replacement["provider"] == _ANTHROPIC:
+            view["provider"] = _ANTHROPIC
+        return view
 
 
 def resolve_retry_authority(value: Any) -> "dict[str, Any] | None":
@@ -70,13 +77,26 @@ def resolve_retry_authority(value: Any) -> "dict[str, Any] | None":
         "payload": payload,
     }
 
-def offer(task: kanban_db.Task, held: sqlite3.Row, *, revision: int) -> RetryRoute | None:
+def pilot_card_id() -> str | None:
+    """The one card the settings name for an alternate retry, exactly as set."""
+    if "HERMES_ALTERNATE_RETRY_TASK_ID" in os.environ:
+        return os.environ["HERMES_ALTERNATE_RETRY_TASK_ID"]
+    return os.environ.get("HERMES_OPENAI_RETRY_TASK_ID")
+
+
+def offer(
+    conn: sqlite3.Connection, task: kanban_db.Task, held: sqlite3.Row, *, revision: int,
+) -> RetryRoute | None:
     role, tier = task.assignee, task.execution_tier
+    source = task.provider_override or ""
+    provider = _ALTERNATE.get(source)
     # The gateway enables one approved card. The policy lock alone is insufficient.
+    # The old setting enables the OpenAI direction only.
     if (
-        task.id != os.environ.get("HERMES_OPENAI_RETRY_TASK_ID")
+        provider is None
+        or task.id != pilot_card_id()
+        or (provider == _ANTHROPIC and "HERMES_ALTERNATE_RETRY_TASK_ID" not in os.environ)
         or task.status != "ready"
-        or task.provider_override != "anthropic"
         or not task.model_policy_lock
         or any(value is not None for value in (task.claim_lock, task.current_run_id, task.worker_pid))
         or held["task_id"] != task.id
@@ -86,23 +106,34 @@ def offer(task: kanban_db.Task, held: sqlite3.Row, *, revision: int) -> RetryRou
     if kanban_db.task_policy_lock_error(previous):
         return None
     metadata = kanban_provider_stops._metadata(held["metadata"])
-    if kanban_provider_stops._recorded_for(metadata) != (True, "anthropic"):
+    if kanban_provider_stops._recorded_for(metadata) != (True, source):
         return None
 
     # Model policy stays the authority for both role-wide and task-only routes.
     try:
-        assignment = model_policy.task_assignment_for(role, _PROVIDER, tier)
+        if provider == _ANTHROPIC:
+            # Only a role with a role-wide route on the source provider goes back; others raise ValueError.
+            model_policy.assignment_for(role, source)
+        assignment = model_policy.task_assignment_for(role, provider, tier)
+        effort = assignment.reasoning_effort
+        if provider == _ANTHROPIC:
+            row = conn.execute(
+                "SELECT pinned_effort FROM tasks WHERE id = ?", (task.id,),
+            ).fetchone()
+            if row is None:
+                return None
+            if row[0] is not None:
+                effort = row[0]
         lock = model_policy.mint_policy_lock(
-            role, _PROVIDER, assignment.model, assignment.reasoning_effort, tier,
-            owner_retry=True,
+            role, provider, assignment.model, effort, tier, owner_retry=True,
         )
-    except ValueError:
+    except (ValueError, sqlite3.Error):
         return None
     replacement = {
         "assignee": role,
-        "provider": _PROVIDER,
+        "provider": provider,
         "model": assignment.model,
-        "reasoning_effort": assignment.reasoning_effort,
+        "reasoning_effort": effort,
         "execution_tier": tier,
         "model_policy_lock": lock,
     }
@@ -119,7 +150,7 @@ def openai_ready(role: str) -> bool:
     from hermes_cli.model_update_check import _role_value, _runtime_token
 
     try:
-        token = _role_value(role, lambda: _runtime_token(_PROVIDER))
+        token = _role_value(role, lambda: _runtime_token(_OPENAI))
         expires_at = _decode_jwt_claims(token).get("exp")
         return (
             type(expires_at) in (int, float)
@@ -127,6 +158,110 @@ def openai_ready(role: str) -> bool:
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         return False
+
+
+def _auth_stores() -> "list[Path]":
+    """The auth stores the preview reads in this scope: the role's own, then the shared root's."""
+    from hermes_cli import auth
+
+    shared = auth._global_auth_file_path()
+    return [auth._auth_file_path(), *([shared] if shared else [])]
+
+
+def _writer_holds(store: Path) -> bool:
+    """Whether the writer's advisory lock on ``store`` is held: a lock file that is only there is not."""
+    from hermes_cli import auth
+
+    try:
+        fd = os.open(store.with_suffix(".lock"), os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if auth.fcntl:
+            auth.fcntl.flock(fd, auth.fcntl.LOCK_SH | auth.fcntl.LOCK_NB)
+            auth.fcntl.flock(fd, auth.fcntl.LOCK_UN)
+        elif auth.msvcrt:
+            auth.msvcrt.locking(fd, auth.msvcrt.LK_NBLCK, 1)
+            auth.msvcrt.locking(fd, auth.msvcrt.LK_UNLCK, 1)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def _store_is_well_formed(store: Path) -> bool:
+    """Read ``store`` as the preview does, without its repair copy; a store that is not there is fine."""
+    try:
+        raw = json.loads(store.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    pool = raw.get("credential_pool")
+    if pool is not None and not isinstance(pool, dict):
+        return False
+    rows = (pool or {}).get(_ANTHROPIC)
+    if rows is None:
+        return True
+    return isinstance(rows, list) and all(
+        isinstance(row, dict) and all(isinstance(row.get(field, ""), str) for field in ("access_token", "source"))
+        for row in rows
+    )
+
+
+def anthropic_ready(role: str) -> bool:
+    """Read the role's Anthropic subscription: no refresh, no write, no provider request."""
+    from agent.anthropic_credentials import claude_code_credentials_path, is_claude_code_token_valid
+    from agent.credential_pool import AUTH_TYPE_OAUTH, preview_runtime_selection
+    from hermes_cli import runtime_provider
+    from hermes_cli.config import load_config
+    from hermes_cli.model_update_check import _role_value
+
+    def subscription() -> str:
+        # The preview copies an unparseable store aside, so it reads nothing until both stores pass.
+        if not all(not _writer_holds(store) and _store_is_well_formed(store) for store in _auth_stores()):
+            return ""
+        # The preview also reads the shared Claude Code login, and every refresh of it holds the lock beside it.
+        if _writer_holds(claude_code_credentials_path()):
+            return ""
+        entry, _borrowed = preview_runtime_selection(_ANTHROPIC)
+        if entry is None or entry.auth_type != AUTH_TYPE_OAUTH:
+            return ""
+        expiry = entry.expires_at_ms
+        if type(expiry) not in (int, float) or not 0 < expiry < math.inf:
+            return ""
+        if not is_claude_code_token_valid({"expiresAt": expiry}):
+            return ""
+        base_url = runtime_provider._pool_entry_base_url(entry)
+        if not isinstance(base_url, str):
+            return ""
+        model = load_config().get("model")
+        model_cfg = model if isinstance(model, dict) else {}
+        _mode, endpoint = runtime_provider._pool_entry_mode_and_url(
+            _ANTHROPIC, entry, model_cfg, None, base_url.rstrip("/"),
+        )
+        if endpoint != runtime_provider._ANTHROPIC_DEFAULT_BASE_URL:
+            return ""
+        return str(runtime_provider._pool_entry_api_key(entry) or "").strip()
+
+    try:
+        return bool(_role_value(role, subscription))
+    except (ArithmeticError, AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def replacement_ready(route: RetryRoute) -> bool:
+    """Check the sign-in of the replacement's own provider, in the replacement role's scope."""
+    provider = route.replacement["provider"]
+    role = route.replacement["assignee"]
+    if provider == _OPENAI:
+        return openai_ready(role)
+    return provider == _ANTHROPIC and anthropic_ready(role)
 
 
 def keep_switch(conn: sqlite3.Connection, task_id: str, route: RetryRoute, held_run_id: int) -> None:
