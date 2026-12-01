@@ -54,8 +54,9 @@ rule 8, the owned files that are on a dormant list:
    ``test_*.py``, as ``scripts/ci/check_dormant_changed.py`` reads it; ``tests/fork_freeze/dormant_modules.json``:
    a JSON object, the file's path is one of its keys, no value is read). A file on both lists is one row
    and counts once. A list that is missing has no entries; a list that is there but cannot be read or parsed
-   (also: not a regular file, such as a pipe, or reached through a link that leaves the checkout at any hop,
-   parent folders included) is listed in ``Report.unreadable`` like any unreadable file and is never opened. The two lists are read only when a file is
+   (also: not a regular file, such as a folder, a pipe or a device, or a link or, on Windows, a reparse point anywhere on its
+   path from the checkout root, parent folders included: no link is followed or resolved, even one that stays inside the
+   checkout) is listed in ``Report.unreadable`` like any unreadable file. The two lists are read only when a file is
    owned by name. Nothing is written. The count of rule 8 counts these rows.
 
 An owned folder owns every file in it, for every rule; ``.`` owns the whole repository
@@ -166,59 +167,43 @@ def _normalize_owned(root: Path, owned: Iterable[str]) -> list[tuple[str, bool]]
     return result
 
 
-_MAX_LIST_HOPS = 40
+def _is_redirect(st) -> bool:
+    """Whether the ``lstat`` result *st* is a symbolic link or, on Windows, anything with a reparse point (a junction included)."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _confined_regular_file(root: Path, rel: str) -> Path:
-    """The regular file the list *rel* is in the checkout *root*, found component by component: each link is
-    resolved one hop at a time and the walk must stay inside *root* after every hop. Raises ``FileNotFoundError``
-    or ``NotADirectoryError`` when nothing is there (a dangling link whose walk stayed inside included), and
-    another ``OSError`` for a list that is there but is refused (it leaves *root*, loops, or is not a regular file)."""
-    current, pending, hops = root, list(reversed(Path(rel).parts)), 0
-    last = None
-    while pending:
-        name = pending.pop()
-        if name == ".":
-            continue
-        if name == "..":
-            current = current.parent
-            if not current.is_relative_to(root):
-                raise PermissionError(errno.EACCES, "the list link leaves the checkout", rel)
-            continue
-        candidate = current / name
-        last = candidate.lstat()
-        if not stat.S_ISLNK(last.st_mode):
-            current = candidate
-            continue
-        hops += 1
-        if hops > _MAX_LIST_HOPS:
-            raise OSError(errno.ELOOP, "too many list links", rel)
-        target = Path(os.readlink(candidate))
-        if target.is_absolute():
-            if not target.is_relative_to(root):
-                raise PermissionError(errno.EACCES, "the list link leaves the checkout", rel)
-            current, parts = root, target.relative_to(root).parts
-        else:
-            parts = target.parts
-        pending.extend(reversed(parts))
-    if last is None or not stat.S_ISREG(last.st_mode) or current == root:
+def _read_list_file(root: Path, rel: str) -> bytes:
+    """The bytes of the list *rel* in the checkout *root*. No link is followed or resolved: each component below *root* is
+    checked with ``os.lstat`` and must not be a redirect, and the open refuses a link where the platform can. Raises
+    ``FileNotFoundError`` or ``NotADirectoryError`` when a component is not there, and another ``OSError`` for a list
+    that is there but is refused (a redirect on the path, not a regular file) or cannot be read."""
+    path = root
+    for name in PurePosixPath(rel).parts:
+        path = path / name
+        if _is_redirect(st := os.lstat(path)):
+            raise OSError(errno.EMLINK, "a link or redirect on the path of the list", rel)
+    if not stat.S_ISREG(st.st_mode):
         raise OSError(errno.EINVAL, "the list is not a regular file", rel)
-    return current
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "the list is not a regular file", rel)
+        return handle.read()
 
 
 def _load_list(root: Path, rel: str, parse) -> tuple[frozenset[str], bool]:
     """The entries of the list *rel* in the checkout as ``parse(text)`` gives them, and whether the list could be
-    read: a missing list has no entries and counts as read; a list that is there but is refused (a link that
-    leaves *root* at any hop, a loop, a file that is not a regular one such as a pipe) or cannot be read is not."""
+    read: a missing list has no entries and counts as read; a list that is there but is refused (a link or redirect
+    anywhere on its path, a folder, a pipe or another file that is not a regular one) or cannot be read is not."""
     try:
-        real = _confined_regular_file(root, rel)
+        data = _read_list_file(root, rel)
     except (FileNotFoundError, NotADirectoryError):
         return frozenset(), True
     except OSError:
         return frozenset(), False
     try:
-        return frozenset(parse(real.read_bytes().decode("utf-8"))), True
-    except (OSError, ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        return frozenset(parse(data.decode("utf-8"))), True
+    except (ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
         return frozenset(), False
 
 
