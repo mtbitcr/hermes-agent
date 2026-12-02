@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 
@@ -9,7 +10,7 @@ import pytest
 import yaml
 
 from hermes_cli import kanban_db, owner_portfolio_review as portfolio, owner_project_review as review
-from hermes_cli import owner_project_summary as summary, projects_db
+from hermes_cli import owner_project_review_refusal as refusal, owner_project_summary as summary, projects_db
 from tests.hermes_cli.test_owner_portfolio_review import _waiting_pair
 from tests.hermes_cli.test_owner_project_review_result import NOW, _quiet_project, _suggestion, root  # noqa: F401
 
@@ -174,3 +175,210 @@ def test_the_gateway_readers_follow_the_portfolio_limits(root, monkeypatch):
     )
     assert view is not None
     assert view["priorities"] == [line]
+
+
+# --- A claim that cites a reference outside the frozen input names its item and class ---
+
+EVIDENCE = "review_class_evidence_invalid"
+COVERAGE = "review_class_coverage_invalid"
+REASON = "a reference was outside the frozen input"
+REJECTED = "tasks:Quokka-ghost-7731"
+KNOWN = "sug-known-1"
+OTHER = "task-other-2"
+LEAD_IN = "Your last result for this date was refused: "
+
+
+def _sources(*, suggestions=(KNOWN,), tasks=(OTHER,), decisions=()):
+    return {
+        "suggestions": [{"id": item} for item in suggestions], "decisions": list(decisions),
+        "tasks": [{"id": item} for item in tasks], "earlier_reviews": [], "proposals": [],
+    }
+
+
+def _claim(item=KNOWN, cls="current", evidence=None):
+    return {"item": item, "class": cls, "evidence": [f"suggestions:{KNOWN}"] if evidence is None else evidence}
+
+
+def _refuse(claims, sources=None):
+    with pytest.raises(review.ReviewRefused) as caught:
+        refusal.claim_coverage(sources or _sources(), claims, review._REVIEW_CLASSES, review.ReviewRefused)
+    return caught.value
+
+
+def test_valid_evidence_is_accepted_and_empty_evidence_too():
+    for evidence in ([f"suggestions:{KNOWN}"], [f"tasks:{OTHER}", f"suggestions:{KNOWN}"], []):
+        expected, by_item, references = refusal.claim_coverage(
+            _sources(), [_claim(evidence=evidence)], review._REVIEW_CLASSES, review.ReviewRefused)
+        assert expected == {KNOWN} and set(by_item) == {KNOWN}
+        assert f"suggestions:{KNOWN}" in references
+
+
+@pytest.mark.parametrize("evidence", [
+    [REJECTED], [f"suggestions:{KNOWN}", REJECTED], [REJECTED, f"suggestions:{KNOWN}"],
+    ["tasks:Quokka\x00ghost"], ["tasks:Quokka-ghost-é中"], [""], [f"suggestions:{OTHER}"],
+])
+def test_a_reference_outside_the_input_is_refused_with_item_class_and_fixed_reason(evidence):
+    exc = _refuse([_claim(evidence=evidence)])
+    assert exc.code == EVIDENCE
+    assert exc.detail == {"item": KNOWN, "class": "current", "reason": REASON}
+    for ref in evidence:
+        assert not ref or ref not in repr(exc.detail)
+    assert refusal.refusal_tokens(exc.code, exc.detail) == ""
+
+
+def test_the_named_refusal_keeps_each_accepted_class():
+    for cls in sorted(review._REVIEW_CLASSES):
+        assert _refuse([_claim(cls=cls, evidence=[REJECTED])]).detail["class"] == cls
+
+
+def test_an_unknown_item_gets_the_generic_empty_detail():
+    for item in ("Invented-marker-item", "", "sug-known-1 ", "\x00", "café-中", OTHER + "x"):
+        exc = _refuse([_claim(item=item, evidence=[REJECTED])])
+        assert (exc.code, exc.detail) == (EVIDENCE, {})
+        assert not item or item not in str(exc.detail)
+
+
+def test_the_missing_item_coverage_refusal_is_unchanged():
+    exc = _refuse([])
+    assert (exc.code, exc.detail) == (COVERAGE, {"missing": [KNOWN], "extra": [], "extra_other": 0})
+    exc = _refuse([_claim(), _claim(item=OTHER)])
+    assert (exc.code, exc.detail) == (COVERAGE, {"missing": [], "extra": [OTHER], "extra_other": 0})
+    exc = _refuse([_claim(), _claim(item="Invented-marker-item")], _sources(tasks=()))
+    assert (exc.code, exc.detail) == (COVERAGE, {"missing": [], "extra": [], "extra_other": 1})
+    assert refusal.refusal_tokens(exc.code, exc.detail) == "missing=none extra=none extra_other=1"
+
+
+@pytest.mark.parametrize("claims", ["not a list", {"item": KNOWN}, None, 5])
+def test_a_claim_list_that_is_no_list_keeps_its_own_refusal(claims):
+    exc = _refuse(claims)
+    assert (exc.code, exc.detail) == ("review_class_list_invalid", {})
+
+
+
+@pytest.mark.parametrize("claims", [
+    [None], ["text"], [[KNOWN, "current", [REJECTED]]],
+    [{"item": KNOWN, "class": "current"}],
+    [{"item": KNOWN, "evidence": [REJECTED]}],
+    [{"class": "current", "evidence": [REJECTED]}],
+    [{"item": KNOWN, "class": "current", "evidence": [REJECTED], "note": "Quokka"}],
+    [_claim(item=7, evidence=[REJECTED])],
+    [_claim(item=None, evidence=[REJECTED])],
+    [_claim(cls="unknown class", evidence=[REJECTED])],
+    [_claim(cls=3, evidence=[REJECTED])],
+    [_claim(cls=["current"], evidence=[REJECTED])],
+    [_claim(cls=None, evidence=[REJECTED])],
+    [_claim(evidence=REJECTED)],
+    [_claim(evidence=(REJECTED,))],
+    [_claim(evidence={REJECTED: 1})],
+    [_claim(evidence=None) | {"evidence": None}],
+    [_claim(evidence=[REJECTED, 5])],
+    [_claim(evidence=[REJECTED, -1])],
+    [_claim(evidence=[REJECTED, None])],
+    [_claim(evidence=[REJECTED, [f"suggestions:{KNOWN}"]])],
+    [_claim(evidence=[b"tasks:x", REJECTED])],
+])
+def test_other_invalid_claims_keep_the_generic_empty_detail(claims):
+    exc = _refuse(claims)
+    assert (exc.code, exc.detail) == (EVIDENCE, {})
+
+
+def test_an_item_that_was_already_claimed_gets_no_named_detail():
+    exc = _refuse([_claim(), _claim(evidence=[REJECTED])])
+    assert (exc.code, exc.detail) == (EVIDENCE, {})
+    exc = _refuse([_claim(evidence=[REJECTED]), _claim(evidence=[REJECTED])])
+    assert (exc.code, exc.detail) == (EVIDENCE, {"item": KNOWN, "class": "current", "reason": REASON})
+    exc = _refuse([_claim(), _claim(item=OTHER), _claim(item=OTHER, evidence=[REJECTED])], _sources())
+    assert (exc.code, exc.detail) == (EVIDENCE, {})
+
+
+def test_the_first_invalid_claim_decides_the_refusal_in_the_old_order():
+    exc = _refuse([_claim(cls="unknown class"), _claim(evidence=[REJECTED])])
+    assert exc.detail == {}
+    exc = _refuse([_claim(evidence=[REJECTED]), _claim(cls="unknown class")])
+    assert exc.detail == {"item": KNOWN, "class": "current", "reason": REASON}
+    exc = _refuse([_claim(evidence=[REJECTED]), "text"])
+    assert exc.detail["item"] == KNOWN
+
+
+def test_a_decision_wait_item_and_a_multibyte_item_are_named_when_expected():
+    sources = _sources(suggestions=("café-中",), decisions=[{"task_id": "wait-1"}])
+    exc = _refuse([_claim(item="café-中", evidence=[REJECTED])], sources)
+    assert exc.detail == {"item": "café-中", "class": "current", "reason": REASON}
+    record = refusal.refusal_record(DAY, exc.code, exc.detail)
+    assert record.isascii() and json.loads(record)["detail"] == exc.detail
+    exc = _refuse([_claim(item="wait-1", cls="stale", evidence=[REJECTED])], sources)
+    assert exc.detail == {"item": "wait-1", "class": "stale", "reason": REASON}
+
+
+def test_the_retry_sentence_names_the_item_class_and_reason_only():
+    detail = {"item": KNOWN, "class": "current", "reason": REASON}
+    sentence = refusal.refusal_sentences(EVIDENCE, detail)
+    assert sentence.startswith(f"The result was refused ({EVIDENCE}).")
+    assert f"Item {KNOWN}, class current: {REASON}. Cite only references from the input." in sentence
+    assert sentence.endswith(refusal._STILL_RUNNING)
+    assert sentence != refusal.refusal_sentences(EVIDENCE, {})
+    line = refusal.refusal_line({"last_refusal": refusal.refusal_record(DAY, EVIDENCE, detail)}, DAY)
+    assert line == LEAD_IN + sentence
+    assert refusal.refusal_line({"last_refusal": refusal.refusal_record(DAY, EVIDENCE, detail)}, "2026-11-10") == ""
+
+
+def test_a_refusal_saved_by_the_previous_version_still_reads_as_the_generic_sentence():
+    generic = refusal._SENTENCES[EVIDENCE]
+    old = json.dumps({"date": DAY, "code": EVIDENCE, "detail": {}}, separators=(",", ":"))
+    line = refusal.refusal_line({"last_refusal": old}, DAY)
+    assert line == f"{LEAD_IN}The result was refused ({EVIDENCE}). {generic} {refusal._STILL_RUNNING}"
+    assert refusal.refusal_sentences(EVIDENCE, None) == refusal.refusal_sentences(EVIDENCE, {})
+
+
+@pytest.mark.parametrize("detail", [
+    {"item": KNOWN}, {"item": KNOWN, "class": "current"},
+    {"item": KNOWN, "class": "current", "reason": "another reason"},
+    {"item": KNOWN, "class": "current", "reason": REASON, "extra": REJECTED},
+    {"item": 5, "class": "current", "reason": REASON}, {"item": KNOWN, "class": None, "reason": REASON},
+    {"item": None, "class": "current", "reason": REASON}, {"item": [KNOWN], "class": {}, "reason": REASON},
+    {"item": "café\x00", "class": "current", "reason": REASON}, {"item": "", "class": "", "reason": REASON},
+])
+def test_a_stored_detail_of_another_shape_reads_as_the_generic_sentence_and_never_raises(detail):
+    generic = refusal.refusal_sentences(EVIDENCE, {})
+    stored = json.dumps({"date": DAY, "code": EVIDENCE, "detail": detail})
+    assert refusal.refusal_sentences(EVIDENCE, detail) == generic
+    assert refusal.refusal_line({"last_refusal": stored}, DAY) in ("", LEAD_IN + generic)
+
+
+def test_the_named_detail_is_not_read_under_another_code():
+    detail = {"item": KNOWN, "class": "current", "reason": REASON}
+    assert refusal.refusal_sentences(COVERAGE, detail) == refusal.refusal_sentences(COVERAGE, {})
+    assert refusal.refusal_tokens(COVERAGE, detail) == ""
+
+
+def test_a_refused_outside_reference_is_stored_logged_and_told_without_the_reference(root, monkeypatch, caplog):
+    project = _quiet_project(root)
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    _comment_on_work(project)
+    with _project_board(project) as board:
+        suggestion = _suggestion(board, project)
+    assert review.review_tick(NOW) == 1
+    value = _payload()
+    value["classification"] = [{"item": suggestion, "class": "current", "evidence": [REJECTED]}]
+    _complete(_review_task(project)["id"], {"project_review": value})
+    with caplog.at_level(logging.DEBUG):
+        assert review.review_tick(NOW + 1) == 0
+    detail = {"item": suggestion, "class": "current", "reason": REASON}
+    with projects_db.connect_closing(root / "projects.db") as registry:
+        stored = registry.execute(
+            "SELECT last_refusal FROM project_review_state WHERE project_id=?", (project.id,)).fetchone()[0]
+    assert json.loads(stored) == {"date": DAY, "code": EVIDENCE, "detail": detail}
+    assert "Quokka" not in stored and REJECTED not in stored
+    [line] = [text for text in caplog.text.splitlines() if "refused Project" in text]
+    assert f"({EVIDENCE})" in line
+    assert "Quokka" not in caplog.text and REJECTED not in caplog.text
+    assert review.review_tick(NOW + 3600) == 0
+    monkeypatch.setattr(time, "time", lambda: NOW + 1 + 3600)
+    assert review.review_tick(NOW + 1 + 3600) == 1
+    with _summaries() as board:
+        body = board.execute(
+            "SELECT body FROM tasks WHERE idempotency_key=?", (f"project-review:{project.id}:{DAY}:1",)).fetchone()[0]
+    [retry] = [text for text in body.splitlines() if "refused" in text]
+    assert retry == LEAD_IN + refusal.refusal_sentences(EVIDENCE, detail)
+    assert suggestion in retry and "current" in retry
+    assert "Quokka" not in body and REJECTED not in body
