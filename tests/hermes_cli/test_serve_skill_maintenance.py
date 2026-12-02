@@ -1,9 +1,20 @@
 """Exercise the real periodic maintenance loop with isolated on-disk state."""
 import asyncio
 import json
+import time
 from contextlib import suppress
 
 import pytest
+
+
+async def _wait_until(predicate, timeout=15.0, interval=0.02):
+    """Poll until predicate() is truthy or the deadline passes; return the last value."""
+    deadline = time.monotonic() + timeout
+    while True:
+        value = predicate()
+        if value or time.monotonic() >= deadline:
+            return value
+        await asyncio.sleep(interval)
 
 
 @pytest.mark.asyncio
@@ -70,20 +81,21 @@ async def test_serve_timer_runs_due_curator_once_and_honors_pause(tmp_path, monk
     try:
         await asyncio.sleep(.15)
         assert load_state()["run_count"] == 0
-        set_paused(False)
         # Active turns must suppress maintenance even with a zero idle threshold.
+        # Register the running session before unpausing so no tick can slip in between.
         import tui_gateway.server as gateway
         with gateway._sessions_lock:
             gateway._sessions['maintenance-test'] = {"running": True}
         try:
+            set_paused(False)
             await asyncio.sleep(.15)
             assert load_state()["run_count"] == 0
         finally:
             with gateway._sessions_lock:
                 gateway._sessions.pop('maintenance-test', None)
-        async with asyncio.timeout(8):
-            while load_state()["run_count"] == 0:
-                await asyncio.sleep(.02)
+        assert await _wait_until(lambda: load_state()["run_count"] != 0), "timer never ran the curator"
+        await _wait_until(
+            lambda: "consolidation off" in (load_state().get("last_run_summary") or ""))
         await asyncio.sleep(.15)
         state = json.loads((tmp_path / "skills" / ".curator_state").read_text())
         assert state["run_count"] == 1

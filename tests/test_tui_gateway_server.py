@@ -7592,7 +7592,9 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
             turns.append(prompt)
             if "proc_batch_1" in prompt:
                 nested_started.set()
-                if not release_nested.wait(timeout=5):
+                # Backstop only: the test body sets release_nested in its finally, so this
+                # must outlast the body's own waits even on a loaded runner.
+                if not release_nested.wait(timeout=60):
                     raise TimeoutError("notification turn was not released")
             return {"final_response": "", "messages": []}
 
@@ -7625,8 +7627,8 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
     try:
         server._run_prompt_submit("rid-a", "sid_a", session, "session-a-turn")
 
-        assert nested_started.wait(timeout=5)
-        threads[0].join(timeout=5)
+        assert nested_started.wait(timeout=15)
+        threads[0].join(timeout=15)
         assert not threads[0].is_alive()
         # Membership, not order: the completion_queue is process-global, and
         # notification pollers leaked by earlier session.init tests in this
@@ -7637,13 +7639,13 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
         # with a deadline (an event may be transiently held by a poller
         # mid-cycle) and assert exactly {batch_2, batch_3} come back.
         queued: dict = {}
-        deadline = time.time() + 5.0
-        while time.time() < deadline and set(queued) != {
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and set(queued) != {
             "proc_batch_2",
             "proc_batch_3",
         }:
             try:
-                evt = isolated_queue.get(timeout=0.1)
+                evt = isolated_queue.get(timeout=0.02)
             except _queue_mod.Empty:
                 continue
             queued[evt["session_id"]] = evt
@@ -7651,7 +7653,7 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
     finally:
         release_nested.set()
         for thread in threads:
-            thread.join(timeout=5)
+            thread.join(timeout=15)
         server._sessions.pop("sid_a", None)
         while not isolated_queue.empty():
             isolated_queue.get_nowait()
