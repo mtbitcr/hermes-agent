@@ -1907,3 +1907,631 @@ def test_no_production_code_builds_seams_outside_default_seams():
 
     assert builders == {("hermes_cli/model_update_check.py", "default_seams")}
     assert importers <= {"hermes_cli/model_update_check.py"}
+
+
+# ---------------------------------------------------------------------------
+# Effort agreement: every proven Codex account's one live list, read before any
+# predecessor can pass, must agree on the efforts a destination advertises.
+# Sign-ins and the list request are the real ones down to the HTTP boundary.
+# ---------------------------------------------------------------------------
+
+SOL_OLD = "gpt-6-sol"
+SOL_NEWER = "gpt-6.3-sol"
+ALL_LEVELS = ("low", "medium", "high", "xhigh", "max")
+LOW_TO_HIGH = ("low", "medium", "high")
+# Text only the raw catalog response carries; it must never be written.
+RAW = "raw-catalog-text-never-written"
+
+
+def _bearer(account):
+    """A placeholder bearer shaped like the Codex OAuth token: it carries ``account`` as its account id."""
+    import base64
+
+    claims = {"https://api.openai.com/auth": {"chatgpt_account_id": account}}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"placeholder-head.{payload}.placeholder-signature"
+
+
+def _row(slug, *levels, **extra):
+    """One row of the live Codex catalog; each level as the backend sends it, raw text beside it."""
+    row = {"slug": slug, "priority": 1, "description": RAW, **extra}
+    if levels:
+        row["supported_reasoning_levels"] = [{"effort": level, "description": RAW} for level in levels]
+    return row
+
+
+def _codex_run(world, monkeypatch, routes, accounts, catalogs, *, argv=(), capabilities=None, capability_row=None):
+    """One real run on Codex accounts: each role's own pool account and its live list over HTTP.
+
+    ``accounts`` maps a role to its placeholder bearer; ``catalogs`` maps a
+    bearer to the rows its list answers, or to an error its request raises,
+    echoing the request's headers as a careless backend would. Capability rows
+    are the fake's (``capabilities``) unless ``capability_row`` replaces that
+    reader. Returns the receipt, the fake (probes) and the timeline of list
+    requests and probes.
+    """
+    import httpx
+
+    from agent import credential_pool
+
+    muc = _muc()
+    scoped = {world.root.name if role == DEFAULT else role: bearer for role, bearer in accounts.items()}
+    _scoped_values(monkeypatch, credential_pool, "preview_runtime_selection",
+                   lambda scope: (SimpleNamespace(runtime_api_key=scoped.get(scope), access_token=""), False))
+    timeline = []
+
+    def get(url, headers=None, timeout=None):
+        bearer = headers["Authorization"].removeprefix("Bearer ")
+        timeline.append(("list", bearer))
+        answer = catalogs[bearer]
+        if isinstance(answer, Exception):
+            raise type(answer)(f"{answer} {LEAK} {headers}")
+        return httpx.Response(200, json={"models": answer})
+
+    monkeypatch.setattr(httpx, "get", get)
+    fake = Fake(routes=routes, lists={}, capabilities=capabilities)
+    seams = fake.seams(muc)
+
+    def probe(provider, model, sign_in, effort, question):
+        timeline.append(("probe", model))
+        return seams.probe(provider, model, sign_in, effort, question)
+
+    receipt = _command(world, replace(seams, sign_ins=muc._role_sign_ins, account_models=muc._account_model_ids,
+                                      capabilities=capability_row or seams.capabilities, probe=probe), *argv)
+    return receipt, fake, timeline
+
+
+def _asked(timeline):
+    return sorted(bearer for kind, bearer in timeline if kind == "list")
+
+
+def _results(receipt):
+    return [(checked["from_model"], checked["to_model"], checked["result"]) for checked in receipt["candidates"]]
+
+
+def _spy_agreement(monkeypatch):
+    """Every set of facts the comparison is given."""
+    muc = _muc()
+    decided = []
+    agreement = muc._agreement
+    monkeypatch.setattr(muc, "_agreement", lambda facts: decided.append(facts) or agreement(facts))
+    return decided
+
+
+@pytest.mark.parametrize("first,second", [(SOL, SOL_OLD), (SOL_OLD, SOL)], ids=["newer-first", "older-first"])
+def test_conflicting_destination_files_nothing_in_either_predecessor_order(world, monkeypatch, first, second):
+    """Each predecessor's own account advertises its role's effort; only the two lists together disagree."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", first, "high", "routine"),
+                (BUSINESS, "openai-codex", second, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(first, *ALL_LEVELS), _row(SOL_NEW, *ALL_LEVELS)],
+                  y: [_row(second, *ALL_LEVELS), _row(SOL_NEW, *LOW_TO_HIGH)]},
+    )
+
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == []
+    assert _results(receipt) == [(first, SOL_NEW, "efforts_disagree"), (second, SOL_NEW, "efforts_disagree")]
+    assert fake.probe_calls == []
+    # A plain reason, in the receipt's own reason field and in each refused candidate's.
+    assert "disagree" in receipt["reason"]
+    assert all("disagree" in checked["compatibility"]["reason"] for checked in receipt["candidates"])
+    # The receipt keeps its keys and schema version; a refusal keeps the transport gate's compatibility keys.
+    assert sorted(receipt) == ["boards_read", "budget", "candidates", "error", "filed", "models", "month",
+                               "practice", "practice_role", "reason", "result", "schema_version", "unread_roles"]
+    assert receipt["schema_version"] == 1
+    assert all(sorted(checked["compatibility"]) == ["context", "effort", "efforts", "reason"]
+               for checked in receipt["candidates"])
+    assert _asked(timeline) == sorted([x, y])
+
+
+def test_duplicate_visible_rows_in_one_response_that_disagree_refuse_the_destination(world, monkeypatch):
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL, *ALL_LEVELS), _row(SOL_NEW, *ALL_LEVELS), _row(SOL_NEW, *LOW_TO_HIGH)]},
+    )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "efforts_disagree")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == []
+    assert fake.probe_calls == [] and _asked(timeline) == [x]
+
+
+def test_matching_sets_in_different_orders_agree_and_file_on_the_project_board(world, monkeypatch):
+    """Under the dispatcher's env pinned to the planning board, the suggestion reaches the project's board."""
+    decided = _spy_agreement(monkeypatch)
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    boards = _board_files(world.root)
+    assert world.env["HERMES_KANBAN_BOARD"] == "planning" and world.env["HERMES_KANBAN_TASK"] == world.card
+    before, files = _count(boards), _files(world.root)
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "max", "routine"),
+                (BUSINESS, "openai-codex", SOL_OLD, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={
+            x: [_row(SOL), _row(SOL_NEW, "max", "high", "low", "xhigh", "medium"),
+                _row(SOL_NEW, "Low", " MEDIUM ", "high", "xhigh", "max")],
+            y: [_row(SOL_OLD), _row(SOL_NEW, "xhigh", "low", "max", "medium", "high"),
+                # A hidden row is not a visible one and is never compared.
+                _row(SOL_NEW, "low", visibility="hide")],
+        },
+    )
+
+    assert receipt["result"] == "filed"
+    assert _results(receipt) == [(SOL, SOL_NEW, "passed")]
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [
+        _update("openai-codex", SOL, SOL_NEW)
+    ]
+    after = _count(boards)
+    # The receipt is the production proof that every board was read; the counts are read independently.
+    assert set(boards) == {"default", "planning", "shop", "garden"}
+    assert sorted(receipt["boards_read"]) == sorted(boards)
+    assert {board: (after[board][0] - before[board][0], after[board][1] - before[board][1]) for board in boards} == {
+        "default": (0, 0), "planning": (0, 1), "shop": (1, 0), "garden": (0, 0),
+    }
+    # Both lists were read before the first probe; the one decision saw both.
+    first_probe = timeline.index(("probe", SOL_NEW))
+    assert _asked(timeline[:first_probe]) == sorted([x, y]) and _asked(timeline) == sorted([x, y])
+    assert decided == [[(ALL_LEVELS, ALL_LEVELS), (ALL_LEVELS,)]]
+    # No effort record or other file was written, backfilled or migrated.
+    assert _files(world.root) == files and model_policy.read_model_updates() == ()
+
+
+def test_agreed_set_rejects_only_the_predecessor_whose_effort_is_missing(world, monkeypatch):
+    decided = _spy_agreement(monkeypatch)
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "max", "routine"),
+                (BUSINESS, "openai-codex", SOL_OLD, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(SOL_NEW, *LOW_TO_HIGH)],
+                  y: [_row(SOL_OLD), _row(SOL_NEW, "high", "medium", "low")]},
+    )
+
+    # The transport accepts max for the new version; only the agreed set lacks it.
+    assert _results(receipt) == [(SOL, SOL_NEW, "effort_not_offered"), (SOL_OLD, SOL_NEW, "passed")]
+    refused = receipt["candidates"][0]["compatibility"]
+    assert refused["effort"] is False and refused["efforts"] == ["max"] and "max" in refused["reason"]
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [
+        _update("openai-codex", SOL_OLD, SOL_NEW)
+    ]
+    assert [call[1] for call in fake.probe_calls] == [SOL_NEW]
+    # Decided once for the provider and destination and reused for both predecessors,
+    # from normalized facts only: no sign-in, account, bearer or raw text reaches it.
+    assert decided == [[(LOW_TO_HIGH,), (LOW_TO_HIGH,)]]
+    assert not any(text in repr(decided) for text in (x, y, "acct-placeholder", RAW, "codex"))
+
+
+@pytest.mark.parametrize("effort,result", [("high", "passed"), ("max", "effort_not_offered")])
+def test_rows_without_levels_neither_veto_nor_rescue_the_agreed_set(world, monkeypatch, effort, result):
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, effort, "routine"),
+                (BUSINESS, "openai-codex", SOL, effort, "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(SOL_NEW, *LOW_TO_HIGH)],
+                  y: [_row(SOL), _row(SOL_NEW), _row(SOL_NEW, supported_reasoning_levels=[]),
+                      _row(SOL_NEW, "turbo")]},
+    )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, result)]
+    assert receipt["result"] == ("filed" if result == "passed" else "nothing_filed")
+    assert len(_suggestions(world)) == int(result == "passed")
+    assert _asked(timeline) == sorted([x, y])
+
+
+@pytest.mark.parametrize("effort,result", [("max", "passed"), ("minimal", "effort_unsupported")],
+                         ids=["name-rule-accepts", "name-rule-refuses"])
+def test_no_row_with_levels_leaves_the_existing_name_rule(world, monkeypatch, effort, result):
+    """No visible row advertises a level, so the efforts come from the route's name rule as before."""
+    decided = _spy_agreement(monkeypatch)
+    x = _bearer("acct-placeholder-x")
+    _catalog(monkeypatch, {SOL, SOL_NEW}, {SOL: 272_000, SOL_NEW: 272_000})
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, effort, "routine")],
+        accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL), _row(SOL_NEW), _row(SOL_NEW, supported_reasoning_levels=[])]},
+        capability_row=_muc()._capability_row,
+    )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, result)]
+    assert len(_suggestions(world)) == int(result == "passed")
+    assert decided == [[((), ())]]
+
+
+@pytest.mark.parametrize("advertised", [(), ALL_LEVELS], ids=["readable-rows-without-levels", "readable-rows-agree"])
+def test_unreadable_applicable_list_never_turns_into_a_pass(world, monkeypatch, advertised):
+    """The older model's own list cannot be read; it is not a list without levels."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                (BUSINESS, "openai-codex", SOL_OLD, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(SOL_NEW, *advertised)], y: OSError("list down")},
+    )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "efforts_unproven")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    assert [entry["result"] for entry in receipt["models"]] == ["candidates", "list_unreadable"]
+    assert receipt["candidates"][0]["compatibility"]["reason"] in receipt["reason"]
+    # The failed request was made once and not repeated.
+    assert _asked(timeline) == sorted([x, y])
+
+
+def test_unreadable_list_of_a_predecessors_own_account_is_still_not_listed(world, monkeypatch):
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                (BUSINESS, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(SOL_NEW)], y: OSError("list down")},
+    )
+
+    (checked,) = receipt["candidates"]
+    assert checked["result"] == "not_listed" and sorted(checked["account"].values()) == [False, True]
+    assert receipt["result"] == "nothing_filed" and fake.probe_calls == []
+    assert _asked(timeline) == sorted([x, y])
+
+
+def test_one_live_list_request_per_distinct_proven_account_in_a_real_run(world, monkeypatch):
+    """Both predecessors use both accounts; the failing account's request is made once and not repeated."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                (PLANNER, "openai-codex", SOL_OLD, "high", "routine"),
+                (BUSINESS, "openai-codex", SOL, "high", "routine"),
+                (DESIGNER, "openai-codex", SOL_OLD, "high", "routine")],
+        accounts={DEFAULT: x, PLANNER: x, BUSINESS: y, DESIGNER: y},
+        catalogs={x: [_row(SOL_OLD), _row(SOL_NEW, *ALL_LEVELS)], y: OSError("list down")},
+    )
+
+    asked = [bearer for kind, bearer in timeline if kind == "list"]
+    assert (asked.count(x), asked.count(y), len(asked)) == (1, 1, 2)
+    assert _results(receipt) == [(SOL, SOL_NEW, "not_listed"), (SOL_OLD, SOL_NEW, "not_listed")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+
+
+# Mixed proof: predecessor A (SOL_OLD) has one role, on account X; predecessor B (SOL) is shared by a role
+# on account Y and a role whose sign-in is unavailable. Per order: (A's role, B's role on Y, B's other role).
+_MIXED_ORDERS = {"A-first": (DEFAULT, DESIGNER, BUSINESS), "B-first": (BUSINESS, DEFAULT, DESIGNER)}
+
+
+def _mixed_run(world, monkeypatch, order, y_answer, **kwargs):
+    """A and B through the command, Y answering ``y_answer``: the receipt, the fake and the timeline."""
+    a, b, unavailable = _MIXED_ORDERS[order]
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    return _codex_run(
+        world, monkeypatch,
+        routes=[(a, "openai-codex", SOL_OLD, "high", "routine"),
+                (b, "openai-codex", SOL, "high", "routine"),
+                (unavailable, "openai-codex", SOL, "high", "routine")],
+        accounts={a: x, b: y},
+        catalogs={x: [_row(SOL_OLD, *ALL_LEVELS), _row(SOL_NEW, *ALL_LEVELS)], y: y_answer},
+        **kwargs,
+    )
+
+
+def _mixed_holds(receipt, timeline, order):
+    """Each proven account was asked once, and B stays out exactly as before."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    asked = [bearer for kind, bearer in timeline if kind == "list"]
+    assert (asked.count(x), asked.count(y), len(asked)) == (1, 1, 2)
+    assert [checked["from_model"] for checked in receipt["candidates"]] == [SOL_OLD]
+    models = [entry["model"] for entry in receipt["models"]]
+    if order == "A-first" and receipt["filed"] is not None:
+        # As before, a run ends at its one filing: A filed first, so B's entry is never reached.
+        assert models == [SOL_OLD]
+        return
+    assert models == ([SOL_OLD, SOL] if order == "A-first" else [SOL, SOL_OLD])
+    # B's entry is the unproven one it was: its unavailable role, and no account or candidate of its own.
+    (entry,) = [entry for entry in receipt["models"] if entry["model"] == SOL]
+    assert sorted(entry) == ["model", "provider", "reason", "result", "role", "roles"]
+    assert (entry["result"], entry["role"]) == ("sign_in_unproven", _MIXED_ORDERS[order][2])
+
+
+@pytest.mark.parametrize("order", list(_MIXED_ORDERS))
+def test_conflicting_list_of_a_proven_account_beside_an_unproven_role_refuses_the_destination(world, monkeypatch,
+                                                                                               order):
+    """B cannot be offered anything, yet its proven account's list still joins the one decision."""
+    receipt, fake, timeline = _mixed_run(world, monkeypatch, order,
+                                         [_row(SOL, *ALL_LEVELS), _row(SOL_NEW, *LOW_TO_HIGH)])
+
+    assert _results(receipt) == [(SOL_OLD, SOL_NEW, "efforts_disagree")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    assert "The account lists disagree on which efforts the new version accepts" in receipt["reason"]
+    _mixed_holds(receipt, timeline, order)
+
+
+@pytest.mark.parametrize("order", list(_MIXED_ORDERS))
+def test_failed_list_of_a_proven_account_beside_an_unproven_role_files_nothing(world, monkeypatch, order):
+    """The failed request is not a list without levels; its raw text reaches no receipt, board or log."""
+    with _every_log_record() as records:
+        receipt, fake, timeline = _mixed_run(world, monkeypatch, order, OSError("list down"))
+
+    assert _results(receipt) == [(SOL_OLD, SOL_NEW, "efforts_unproven")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    assert "An account list could not be read, so the efforts the new version accepts are not proven." in (
+        receipt["reason"])
+    assert any("account list could not be read" in str(record.msg) for record in records)
+    written = [_raw_text(records), json.dumps(receipt), _dump(world)]
+    for excluded in ("list down", LEAK, "Bearer", "acct-placeholder",
+                     _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")):
+        assert not any(excluded in text for text in written), excluded
+    _mixed_holds(receipt, timeline, order)
+
+
+@pytest.mark.parametrize("order", list(_MIXED_ORDERS))
+@pytest.mark.parametrize("capability,result", [(None, "passed"), ((True, 100_000), "context_smaller")],
+                         ids=["transport-compatible", "transport-incompatible"])
+def test_matching_list_of_a_proven_account_beside_an_unproven_role_leaves_the_other_predecessor_as_before(
+        world, monkeypatch, order, capability, result):
+    """Y agrees with X: A still files only through the existing checks, transport compatibility included."""
+    decided = _spy_agreement(monkeypatch)
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _mixed_run(world, monkeypatch, order,
+                                         [_row(SOL, *ALL_LEVELS), _row(SOL_NEW, *reversed(ALL_LEVELS))],
+                                         capabilities={SOL_NEW: capability} if capability else None)
+
+    assert _results(receipt) == [(SOL_OLD, SOL_NEW, result)]
+    assert decided == [[(ALL_LEVELS,), (ALL_LEVELS,)]]
+    if result == "passed":
+        assert receipt["result"] == "filed"
+        assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [
+            _update("openai-codex", SOL_OLD, SOL_NEW)
+        ]
+        # A is probed on its own account only: B's sign-in stands in for no other role.
+        assert [call[2].value for call in fake.probe_calls] == [x]
+    else:
+        assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    _mixed_holds(receipt, timeline, order)
+
+
+@pytest.mark.parametrize("refused_first", ["not_listed", "rejected_before"])
+def test_known_disagreement_stays_in_the_receipt_reason_when_another_check_refuses_first(world, monkeypatch,
+                                                                                          refused_first):
+    """One response's two visible rows disagree; the account check or a past rejection still gives the outcome."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    past = _update("openai-codex", SOL, SOL_NEW, "2026-09")
+    if refused_first == "rejected_before":
+        _past_suggestion(world, "shop", past, "rejected")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                (BUSINESS, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(SOL_NEW, *ALL_LEVELS), _row(SOL_NEW, *LOW_TO_HIGH)],
+                  # Readable; it omits the destination unless only the past rejection is under test.
+                  y: [_row(SOL)] + ([_row(SOL_NEW, *ALL_LEVELS)] if refused_first == "rejected_before" else [])},
+    )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, refused_first)]
+    # The candidate's own record keeps the known disagreement beside the other check's result.
+    assert receipt["candidates"][0]["compatibility"] == {
+        "effort": None, "context": None, "efforts": ["high"],
+        "reason": "The account lists disagree on which efforts the new version accepts, so it is not offered."}
+    assert receipt["result"] == "nothing_filed" and fake.probe_calls == []
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == (
+        [past] if refused_first == "rejected_before" else [])
+    assert receipt["reason"].startswith("No newer version passed all three checks.")
+    assert "The account lists disagree on which efforts the new version accepts" in receipt["reason"]
+    assert _asked(timeline) == sorted([x, y])
+
+
+@pytest.mark.parametrize("ending", ["filed", "catalog_refresh_failed", "budget_spent"])
+@pytest.mark.parametrize("refused_first", ["not_listed", "rejected_before"])
+def test_known_disagreement_stays_on_its_destination_however_the_run_ends(world, monkeypatch, refused_first, ending):
+    """The higher version's rows disagree and another check refuses it first; the lower version ends the run."""
+    muc = _muc()
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    past = _update("openai-codex", SOL, SOL_NEWER, "2026-09")
+    held = [past] if refused_first == "rejected_before" else []
+    if held:
+        _past_suggestion(world, "shop", past, "rejected")
+    if ending == "catalog_refresh_failed":
+        # The run's one catalog refresh, which only the lower version reaches, fails.
+        built = Fake.seams
+        monkeypatch.setattr(Fake, "seams",
+                            lambda fake, module: replace(built(fake, module), refresh_catalog=lambda: False))
+    others = []
+
+    def another_run_files_first(provider, model):
+        # Past this run's budget check and before its filing, a second run of the card, as in the
+        # one-offer tests, files the card's one suggestion.
+        if not others:
+            others.append(_command(world, Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                                               lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}).seams(muc)))
+        return muc.Capability(reasoning=True, context_window=200_000, efforts=EFFORTS)
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                (BUSINESS, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        # x's two visible rows of the higher version disagree; both lists agree on the lower one.
+        catalogs={x: [_row(SOL), _row(SOL_NEWER, *ALL_LEVELS), _row(SOL_NEWER, *LOW_TO_HIGH),
+                      _row(SOL_NEW, *ALL_LEVELS)],
+                  # Readable; it omits the higher version unless only the past rejection is under test.
+                  y: [_row(SOL), _row(SOL_NEW, *ALL_LEVELS)]
+                  + ([_row(SOL_NEWER, *ALL_LEVELS)] if refused_first == "rejected_before" else [])},
+        capability_row=another_run_files_first if ending == "budget_spent" else None,
+    )
+
+    # The higher version keeps the result of the check that refused it first, and its own plain disagreement.
+    assert receipt["candidates"][0]["compatibility"] == {
+        "effort": None, "context": None, "efforts": ["high"],
+        "reason": "The account lists disagree on which efforts the new version accepts, so it is not offered."}
+    subjects = [row["recommendation_subject_id"] for row in _suggestions(world)]
+    probed = [model for kind, model in timeline if kind == "probe"]
+    # The run ends exactly as before; only the lower version is probed, once per account.
+    if ending == "filed":
+        assert _results(receipt) == [(SOL, SOL_NEWER, refused_first), (SOL, SOL_NEW, "passed")]
+        assert (receipt["result"], receipt["reason"]) == ("filed", "One suggestion was filed.")
+        assert receipt["filed"]["subject_id"] == _update("openai-codex", SOL, SOL_NEW)
+        assert subjects == held + [_update("openai-codex", SOL, SOL_NEW)] and probed == [SOL_NEW, SOL_NEW]
+    elif ending == "catalog_refresh_failed":
+        assert _results(receipt) == [(SOL, SOL_NEWER, refused_first)]
+        assert (receipt["result"], receipt["reason"], receipt["filed"]) == (
+            "nothing_filed", CATALOG_NOT_REFRESHED, None)
+        assert subjects == held and probed == []
+    else:
+        assert _results(receipt) == [(SOL, SOL_NEWER, refused_first), (SOL, SOL_NEW, "budget_spent")]
+        assert (receipt["result"], receipt["reason"], receipt["filed"]) == (
+            "nothing_filed", "Another run of this planning card filed its one suggestion first.", None)
+        # The other run's suggestion stays the card's only one: no second suggestion.
+        assert [other["result"] for other in others] == ["filed"]
+        assert subjects == held + [_update("anthropic", OPUS, OPUS_NEW)] and probed == [SOL_NEW, SOL_NEW]
+    assert _asked(timeline) == sorted([x, y])
+
+
+@pytest.mark.parametrize("conflicting,agreeing", [(SOL_NEWER, SOL_NEW), (SOL_NEW, SOL_NEWER)],
+                         ids=["conflict-on-the-higher", "conflict-on-the-lower"])
+def test_of_two_unlisted_destinations_only_the_one_that_disagrees_carries_the_reason(world, monkeypatch,
+                                                                                    conflicting, agreeing):
+    """A readable list omits both new versions; only the one whose rows disagree says so in its own record."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                (BUSINESS, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(conflicting, *ALL_LEVELS), _row(conflicting, *LOW_TO_HIGH),
+                      _row(agreeing, *ALL_LEVELS)],
+                  y: [_row(SOL)]},
+    )
+
+    disagree = "The account lists disagree on which efforts the new version accepts, so it is not offered."
+    assert _results(receipt) == [(SOL, SOL_NEWER, "not_listed"), (SOL, SOL_NEW, "not_listed")]
+    assert {checked["to_model"]: checked["compatibility"] for checked in receipt["candidates"]} == {
+        conflicting: {"effort": None, "context": None, "efforts": ["high"], "reason": disagree},
+        agreeing: {"effort": None, "context": None},
+    }
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    # The receipt's own reason stays as before, whichever version disagrees.
+    assert receipt["reason"] == "No newer version passed all three checks. " + disagree
+    assert _asked(timeline) == sorted([x, y])
+
+
+@pytest.mark.parametrize("capability,result", [((True, 200_000, frozenset(LOW_TO_HIGH)), "effort_unsupported"),
+                                               ((True, 100_000), "context_smaller"),
+                                               ((None, None), "capability_unknown")])
+def test_agreement_never_bypasses_the_transport_compatibility_gate(world, monkeypatch, capability, result):
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "max", "routine")],
+        accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL), _row(SOL_NEW, *ALL_LEVELS), _row(SOL_NEW, *reversed(ALL_LEVELS))]},
+        capabilities={SOL_NEW: capability},
+    )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, result)]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+
+
+def test_effort_agreement_writes_no_credential_account_id_raw_response_or_raw_error(world, monkeypatch):
+    accounts = {DEFAULT: "acct-placeholder-x", BUSINESS: "acct-placeholder-y", DESIGNER: "acct-placeholder-z"}
+    bearers = {role: _bearer(account) for role, account in accounts.items()}
+    x, y, z = bearers[DEFAULT], bearers[BUSINESS], bearers[DESIGNER]
+
+    with _every_log_record() as records:
+        receipt, fake, timeline = _codex_run(
+            world, monkeypatch,
+            routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                    (BUSINESS, "openai-codex", SOL_OLD, "high", "routine"),
+                    (DESIGNER, "openai-codex", SOL, "high", "routine")],
+            accounts=bearers,
+            catalogs={x: [_row(SOL), _row(SOL_NEW, *ALL_LEVELS)], y: [_row(SOL_OLD), _row(SOL_NEW, *LOW_TO_HIGH)],
+                      z: RuntimeError("catalog refused")},
+        )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "not_listed"), (SOL_OLD, SOL_NEW, "efforts_disagree")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == []
+    # The capture works: the check's own type-only line is there.
+    assert any("account list could not be read" in str(record.msg) for record in records)
+    written = [_raw_text(records), json.dumps(receipt), _dump(world)]
+    for excluded in (*bearers.values(), *accounts.values(), RAW, LEAK, "catalog refused", "Bearer"):
+        assert not any(excluded in text for text in written), excluded
+
+
+def test_practice_run_never_compares_advertised_efforts(world, monkeypatch):
+    """The practice model's own rows disagree; a practice run files it as before."""
+    decided = _spy_agreement(monkeypatch)
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL, *ALL_LEVELS), _row(SOL, *LOW_TO_HIGH)]},
+        argv=("--practice", DEFAULT),
+    )
+
+    assert receipt["result"] == "filed" and _results(receipt) == [(SOL, SOL, "passed")]
+    assert decided == [] and _asked(timeline) == [x]
+
+
+def test_anthropic_run_never_compares_advertised_efforts(world, monkeypatch):
+    decided = _spy_agreement(monkeypatch)
+    fake = Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine"), (BUSINESS, "anthropic", SONNET, "high", "routine")],
+                lists={("anthropic", "gateway"): [OPUS, OPUS_NEW, OPUS_NEW, SONNET, SONNET_NEW]},
+                capabilities={OPUS_NEW: (True, 200_000, frozenset(LOW_TO_HIGH))})
+
+    receipt = _command(world, fake.seams(_muc()))
+
+    # Checked and filed one model after another, exactly as before.
+    assert _results(receipt) == [(OPUS, OPUS_NEW, "effort_unsupported"), (SONNET, SONNET_NEW, "passed")]
+    assert receipt["result"] == "filed" and decided == []
+    assert fake.list_calls == [("anthropic", "gateway")]
+
+
+@pytest.mark.parametrize("effort,result", [("max", "passed"), ("minimal", "effort_unsupported")],
+                         ids=["name-rule-accepts", "name-rule-refuses"])
+def test_previous_version_account_list_of_ids_only_keeps_the_name_rule(world, monkeypatch, effort, result):
+    """A seam answering a plain tuple of ids, as before (and as the board tool's tests do), advertises no level."""
+    decided = _spy_agreement(monkeypatch)
+    muc = _muc()
+    _catalog(monkeypatch, {SOL, SOL_NEW}, {SOL: 272_000, SOL_NEW: 272_000})
+    fake = Fake(routes=[(DEFAULT, "openai-codex", SOL, effort, "routine")],
+                lists={("openai-codex", "codex"): (SOL, SOL_NEW, SOL_NEW)})
+
+    receipt = _command(world, replace(fake.seams(muc), capabilities=muc._capability_row))
+
+    assert _results(receipt) == [(SOL, SOL_NEW, result)]
+    assert decided == [[()]] and fake.list_calls == [("openai-codex", "codex")]
+
+
+def test_agreement_compares_only_nonempty_normalized_sets():
+    muc = _muc()
+
+    assert muc._agreement([]) == ("unadvertised", None)
+    assert muc._agreement([(), ((),)]) == ("unadvertised", None)
+    assert muc._agreement([(("high", "low"),), (("low", "high"),)]) == ("agreed", frozenset({"low", "high"}))
+    assert muc._agreement([(("low", "high"),), (("low", "high"), ())]) == ("agreed", frozenset({"low", "high"}))
+    assert muc._agreement([(("low", "high"), ("low",))])[0] == "efforts_disagree"
+    assert muc._agreement([None, (("low", "high"),)]) == ("efforts_unproven", None)
+    assert muc._agreement([None, ((),)]) == ("efforts_unproven", None)
+    # Two nonempty sets that differ refuse the destination even where a list is unreadable.
+    assert muc._agreement([None, (("low",), ("high",))]) == ("efforts_disagree", None)
