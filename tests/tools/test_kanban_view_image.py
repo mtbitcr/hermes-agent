@@ -731,38 +731,69 @@ def unconditional(s: str, start: int, end: int, *, before: bool = True, floor: i
     return not CONDITION.search((lead if before else "") + " " + s[end:].split(";", 1)[0]) and not (before and MODAL.search(lead))
 
 
-def stated(sentences: list, pattern: str, what: str, after: str = "") -> None:
+def stated(sentences: list, pattern: str, what: str, after: str = "", required: bool = False) -> None:
     """Some sentence matches the pattern, whose first word is the action; the action is neither negated nor conditional
-    nor merely permitted. With `after`, its clause starts where the `after` directive ends in the same sentence."""
+    nor merely permitted. With `after`, its clause starts where the `after` directive ends in the same sentence.
+    With `required`, the clause also carries no negation or 'need not' style weakening, before or after the action."""
     for s in sentences:
         for m in re.finditer(pattern, s):
             prior = [p.end() for p in re.finditer(after, s) if p.end() <= m.start()] if after else []
-            if not negated(s, m.start()) and unconditional(s, m.start(), m.end(), floor=max(prior, default=0)):
+            floor = max(prior, default=0)
+            clause = lead_of(s, m.start(), floor) + " " + s[m.end():].split(";", 1)[0]
+            weakened = required and (NEGATION.search(clause) or WEAKENED.search(clause))
+            if not negated(s, m.start()) and not weakened and unconditional(s, m.start(), m.end(), floor=floor):
                 return
     raise AssertionError(f"guidance: {what} is missing, negated, conditional or optional")
 
 
+WEAKENED = re.compile(r"\b(?:need not|unnecessary|nonessential|skippable)\b")
+
+
 def check_view_once_and_record(text: str) -> None:
     sentences = guidance(text)
-    view = r"\bview (?:each|every) usable screenshot (?:just |only )?once\b"
+    view = (r"\b(?:view|look at|inspect|check|open|examine|review) (?:each|every) usable screenshot "
+            r"(?:just |only )?(?:once|one time|a single time)\b")
     stated(sentences, view, "viewing each usable screenshot once")
-    stated(sentences, r"\brecord\b[^;.]{0,40}\bobservation\b[^;.]{0,30}\bpage\b[^;.]{0,10}\bwidth\b",
-           "recording the observation for its page and width", after=view)
+    record = r"\brecord\b[^;.]{0,40}\bobservation\b[^;.]{0,30}\bpage\b[^;.]{0,10}\bwidth\b"
+    stated(sentences, record, "recording the observation for its page and width", after=view, required=True)
+
+
+NO_REOPEN = r"(?:rather than|instead of|without|\bnot|\bnever|\bavoid|n't)\s+(?:ever\s+)?$"
 
 
 def check_reuse_not_reopen(text: str) -> None:
     sentences = guidance(text)
-    stated(sentences, r"\buse (?:that|the|this) recorded observation\b[^;.]{0,30}\b(?:(?:rather than|instead of) reopen(?:ing)?|without reopening)\b",
-           "using the recorded observation without reopening")
+    reuse = r"\buse (?:that|the|this) recorded observation\b"
+    for i, s in enumerate(sentences):
+        for m in re.finditer(reuse, s):
+            if negated(s, m.start()) or not unconditional(s, m.start(), m.end()):
+                continue
+            same = [(s, r) for r in re.finditer(r"\breopen\w*", s[m.end():m.end() + 40])]
+            nxt = [(sentences[i + 1], r) for r in re.finditer(r"\breopen\w*", sentences[i + 1])][:1] if i + 1 < len(sentences) else []
+            for t, r in same + nxt:
+                offset = m.end() if t is s else 0
+                start = offset + r.start()
+                if re.search(NO_REOPEN, t[:start]) and unconditional(t, start, offset + r.end()):
+                    break
+            else:
+                continue
+            break
+        else:
+            continue
+        break
+    else:
+        raise AssertionError("guidance: using the recorded observation without reopening, in one clause or in the "
+                             "adjacent sentence, is missing, negated, conditional or optional")
     for s in sentences:
         for m in re.finditer(r"\breopen", s):
-            assert re.search(r"(?:rather than|instead of|without|\bnot|\bnever|\bavoid|n't)\s+(?:ever\s+)?$", s[:m.start()]), \
-                "guidance: reopening is allowed"
+            assert re.search(NO_REOPEN, s[:m.start()]), "guidance: reopening is allowed"
 
 
 RECOVER = r"recover (?:the|that) view"
 REPLACE = r"(?:take|capture|make) a (?:replacement|new) screenshot"
 VIEW_FAILS = r"\b(?:if|when|whenever)\b[^;.,]{0,40}?\bviews?\b[^;.,]{0,30}?\bfail(?:s|ed)?\b"
+AFTER_FAILURE = r"\s*(?:[,:]\s*)?(?:then\s*,?\s*)?(?:either\s+)?"  # the trigger clause ends right after the failure
+RETRIED = re.compile(r"\b(?:again|twice|repeatedly|still|second|third|retr\w+|attempts?|once more|more than once|consecutive\w*)\b")
 COUNTING = r"(?:count|counts|counted|counting|treat\w*|credit\w*|accept\w*)"
 
 
@@ -771,8 +802,10 @@ def check_failed_view_is_recovered_and_not_coverage(text: str) -> None:
     for s in sentences:
         for m in re.finditer(rf"(?P<one>{RECOVER}|{REPLACE})\s*,?\s*or\s+(?P<other>{RECOVER}|{REPLACE})", s):
             kinds = {bool(re.fullmatch(RECOVER, m["one"])), bool(re.fullmatch(RECOVER, m["other"]))}
-            trigger = re.search(VIEW_FAILS, s[:m.start()])
-            if kinds == {True, False} and trigger and not NEGATION.search(s[trigger.start():m.start()]) \
+            triggers = list(re.finditer(VIEW_FAILS, s[:m.start()]))
+            trigger = triggers[-1] if triggers else None
+            if kinds == {True, False} and trigger and re.fullmatch(AFTER_FAILURE, s[trigger.end():m.start()]) \
+                    and not RETRIED.search(trigger.group()) and not NEGATION.search(s[trigger.start():m.start()]) \
                     and not MODAL.search(s[trigger.start():m.start()]) and not MODAL.search(lead_of(s, m.start())) \
                     and not negated(s, m.start("one")) and not negated(s, m.start("other")) \
                     and unconditional(s, m.start(), m.end(), before=False):
@@ -792,8 +825,8 @@ def check_failed_view_is_recovered_and_not_coverage(text: str) -> None:
             assert negated(s, m.start("v")), "guidance: a failed view counts as coverage"
 
 
-FULL_COVERAGE = (r"(?:once|only after|after|when)\s+(?:every|each|all) requested page (?:has|have) been "
-                 r"(?:checked|viewed|inspected) (?:at|on|in) (?:every|each|all) requested width\b")
+FULL_COVERAGE = (r"(?:once|only after|after|when)\s+(?:every|each|all) requested pages? (?:has|have) been "
+                 r"(?:checked|viewed|inspected) (?:at|on|in) (?:every|each|all) requested widths?\b")
 OFFER_DIRECTIVE = (r"\bmake the offer\b|\b(?:publish|send|present|share|post|give|offer)\b[^;.]{0,30}\boptions?\b|"
                    r"\boffer (?:sooner|earlier|early|now|first|immediately)\b")
 
@@ -917,6 +950,17 @@ POSITIVE_CONTROLS = [
     ("view-only-once", [("view each usable screenshot once", "view each usable screenshot only once")]),
     ("view-only-once-with-a-multibyte-and-nul-note", [("view each usable screenshot once", "view each usable screenshot only once"),
                                                        ("Nothing is stored", "画像\x00 Nothing is stored")]),
+    ("look-at-each-usable-screenshot-once", [("view each usable screenshot once", "look at each usable screenshot once")]),
+    ("inspect-each-usable-screenshot-one-time", [("view each usable screenshot once", "inspect each usable screenshot one time")]),
+    ("open-every-usable-screenshot-a-single-time", [("view each usable screenshot once", "open every usable screenshot a single time")]),
+    ("check-each-usable-screenshot-only-once", [("view each usable screenshot once", "check each usable screenshot only once")]),
+    ("reuse-and-no-reopen-as-two-sentences", [(f"{REUSE}.", "use that recorded observation. Do not reopen the image.")]),
+    ("reuse-and-never-reopen-as-two-sentences", [(f"{REUSE}.", "use that recorded observation. Never reopen the image.")]),
+    ("reuse-and-no-reopen-in-one-clause", [(REUSE, "use that recorded observation and do not reopen the image")]),
+    ("all-requested-widths", [("every requested width", "all requested widths")]),
+    ("all-requested-pages-and-widths", [("every requested page has", "all requested pages have"),
+                                       ("every requested width", "all requested widths")]),
+    ("each-requested-pages-at-each-width", [("every requested page", "each requested page"), ("every requested width", "each requested width")]),
 ]
 
 
@@ -1009,6 +1053,42 @@ NEGATIVE_CONTROLS = [
      [("If a view fails", "If a view has not failed")]),
     ("a-failed-view-is-no-coverage-only-if-the-owner-is-not-waiting", check_failed_view_is_recovered_and_not_coverage,
      [("a failed view does not count", "if the owner is not waiting, a failed view does not count")]),
+    ("recording-has-no-need", check_view_once_and_record,
+     [("and record the observation", "and there is no need to record the observation")]),
+    ("recording-need-not-happen", check_view_once_and_record,
+     [("and record the observation", "and you need not record the observation")]),
+    ("recording-is-not-required-after", check_view_once_and_record,
+     [("record the observation for its page and width", "record the observation for its page and width, which is not required")]),
+    ("recording-has-no-requirement-after", check_view_once_and_record,
+     [("record the observation for its page and width", "record the observation for its page and width, with no requirement")]),
+    ("recording-is-optional-after", check_view_once_and_record,
+     [("record the observation for its page and width", "record the observation for its page and width, which is optional")]),
+    ("recording-is-unnecessary-after", check_view_once_and_record,
+     [("record the observation for its page and width", "record the observation for its page and width, which is unnecessary")]),
+    *[(f"recovery-only-when-a-view-fails-{tag}", check_failed_view_is_recovered_and_not_coverage,
+       [("If a view fails,", f"If a view fails {qualifier},")])
+      for tag, qualifier in [("twice", "twice"), ("again", "again"), ("repeatedly", "repeatedly"), ("a-second-time", "a second time"),
+                             ("more-than-once", "more than once"), ("after-three-attempts", "after three attempts"),
+                             ("and-the-retry-fails", "and the retry fails")]],
+    ("view-each-usable-screenshot-twice", check_view_once_and_record,
+     [("view each usable screenshot once", "view each usable screenshot twice")]),
+    ("look-at-each-usable-screenshot-as-often-as-needed", check_view_once_and_record,
+     [("view each usable screenshot once", "look at each usable screenshot as often as needed")]),
+    ("view-each-usable-screenshot-as-often-as-needed", check_view_once_and_record,
+     [("view each usable screenshot once", "view each usable screenshot as often as needed")]),
+    ("reopen-the-image-whenever-you-need-it", check_reuse_not_reopen, [(REUSE, "reopen the image whenever you need it")]),
+    ("you-may-reopen-the-image", check_reuse_not_reopen, [(f"{REUSE}.", "use that recorded observation. You may reopen the image.")]),
+    ("you-may-reopen-the-image-in-the-clause", check_reuse_not_reopen, [(REUSE, "use that recorded observation, and you may reopen the image")]),
+    ("no-reopen-sentence-is-conditional", check_reuse_not_reopen,
+     [(f"{REUSE}.", "use that recorded observation. Do not reopen the image unless you need it.")]),
+    ("reuse-without-any-no-reopen-instruction", check_reuse_not_reopen,
+     [(f"{REUSE}. If a view fails", "use that recorded observation. If a view fails")]),
+    ("one-requested-width-is-not-every-width", check_offer_comes_after_full_coverage,
+     [("at every requested width", "at one requested width")]),
+    ("any-requested-page-is-not-every-page", check_offer_comes_after_full_coverage,
+     [("every requested page", "any requested page")]),
+    ("the-first-requested-width-is-not-full-coverage", check_offer_comes_after_full_coverage,
+     [("every requested page has been checked at every requested width", "the first requested width has been checked")]),
 ]
 
 
