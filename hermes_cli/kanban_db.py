@@ -19245,6 +19245,8 @@ def _claimer_id() -> str:
 
 _RESPONSIBILITY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
 _OWNED_PATH_FORBIDDEN_RE = re.compile(r"[\\:*?\[\]\x00-\x1f\x7f]")
+# The Workspace's Next.js route folder: "[slug]" is admitted as a literal, non-final component.
+_OWNED_PATH_LITERAL_SLUG_RE = re.compile(r"(?:^|(?<=/))\[slug\](?=/)")
 _MAX_OWNED_PATHS = 64
 _MAX_OWNED_PATH_LENGTH = 512
 _MAX_RECEIPT_CHANGED_PATHS = 256
@@ -19305,7 +19307,9 @@ def normalize_owned_paths(value: Optional[Iterable[str]]) -> Optional[list[str]]
         if path == ".":
             canonical = path
         else:
-            if path.startswith("/") or _OWNED_PATH_FORBIDDEN_RE.search(path):
+            if path.startswith("/") or _OWNED_PATH_FORBIDDEN_RE.search(
+                _OWNED_PATH_LITERAL_SLUG_RE.sub("", path)
+            ):
                 raise ValueError(
                     f"owned_paths[{index}] must be a literal relative POSIX path"
                 )
@@ -33115,7 +33119,11 @@ def release_run_sandbox_orphan_cleanup(
 def _path_is_owned(path: str, owned_paths: list[str]) -> bool:
     if "." in owned_paths:
         return True
-    return any(path == owner or path.startswith(f"{owner}/") for owner in owned_paths)
+    # An entry that holds the literal "[slug]" folder owns that one file, never a path below it.
+    return any(
+        path == owner or ("[" not in owner and path.startswith(f"{owner}/"))
+        for owner in owned_paths
+    )
 
 
 def _mutating_parent_head_receipts(
