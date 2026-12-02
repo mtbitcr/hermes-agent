@@ -245,8 +245,10 @@ def run_release(
             expected = MOVES[move](host, pins)
             _require(_read_back(host, expected, steps, readbacks, reads, started=True))
         # The last move already brought both units up on NEW, so this start changes nothing on a
-        # healthy host; it closes the sequence the way the plan lays it out.
+        # healthy host; it closes the sequence the way the plan lays it out, after the same proof
+        # as every other start.
         steps.append("start")
+        _prove_start(host, pins.new)
         host.start_units(PLATFORM_UNITS)
         _require(_read_back(host, pins.new, steps, readbacks, reads, started=True))
     except BaseException as failure:
@@ -336,7 +338,7 @@ def _forward(host: ReleaseHost, pins: Pins) -> str:
     NEW's lock file is synced into the environment before the start, and an environment that
     does not match it fails the move before any unit runs NEW, naming the packages that differ;
     one that cannot be compared fails it too, with its reason. With a job script move, the units
-    start only once a fresh read finds the checkout at NEW, the version of the script in place.
+    start only once the shared proof (_prove_start) holds for NEW after the last write.
     """
     host.stop_units(PLATFORM_UNITS)
     # The reviewed job script is written, its transaction record first, before the checkout
@@ -359,7 +361,7 @@ def _forward(host: ReleaseHost, pins: Pins) -> str:
             + (f"; and {more} more" if more > 0 else "")
         )
     host.write_route_entries()
-    _prove_checkout(host, pins.new)
+    _prove_start(host, pins.new)
     host.start_units(PLATFORM_UNITS)
     return pins.new
 
@@ -372,28 +374,50 @@ def _prove_checkout(host: ReleaseHost, version: str) -> None:
         raise ReadbackFailed(f"the checkout is at {head}, not {version}: no unit starts")
 
 
+def _prove_start(host: ReleaseHost, version: str) -> None:
+    """The one proof every start of the units takes with a job script move, right before the
+    start and after the last write: a fresh read finds the checkout at ``version``, and the job
+    script in the state that version needs (JobScriptMove.holds): on NEW, the published file, its
+    rollback evidence and its receipt; on PREV, the baseline and the receipt the move began from.
+    A proof that fails, or a read that raises, fails the step before any start. Without a move
+    nothing is read."""
+    if isinstance(host, _WithJobScript):
+        _prove_checkout(host, version)
+        if not host.job_script.holds(version):
+            raise ReadbackFailed(f"the job script does not hold on {version}: no unit starts")
+
+
 def _checkout_prev(host: ReleaseHost, pins: Pins) -> None:
     host.checkout(pins.prev)
 
 
 def _restore_job_script(host: ReleaseHost, pins: Pins) -> None:
     """Put the job script's baseline back before PREV starts, when the release has a move: only
-    once a fresh read finds the checkout at PREV, whose script the baseline is."""
+    once a fresh read finds the checkout at PREV, whose script the baseline is. The proof of PREV
+    follows it, right before the start."""
     if isinstance(host, _WithJobScript):
         _prove_checkout(host, pins.prev)
         host.job_script.restore()
 
 
-# Going back brings both units up on PREV, its environment, its configuration and its job script;
-# a restore takes the same steps.
+def _prove_prev(host: ReleaseHost, pins: Pins) -> None:
+    """The shared proof before the units start on PREV, after the job script's restore."""
+    _prove_start(host, pins.prev)
+
+
+# Going back brings both units up on PREV, its environment, its configuration and its job script,
+# proved right before the start; a restore takes the same steps.
 BACK_STEPS: tuple[Callable[[ReleaseHost, Pins], None], ...] = (
     lambda host, pins: host.stop_units(PLATFORM_UNITS),
     _checkout_prev,
     lambda host, pins: host.restore_environment(),
     lambda host, pins: host.restore_config(),
     _restore_job_script,
+    _prove_prev,
     lambda host, pins: host.start_units(PLATFORM_UNITS),
 )
+# The steps whose failure means the job script's rollback did not go through, or was not proved.
+_SCRIPT_STEPS = frozenset({_restore_job_script, _prove_prev})
 
 
 def _back(host: ReleaseHost, pins: Pins) -> str:
@@ -408,10 +432,12 @@ def _restore(host: ReleaseHost, pins: Pins) -> tuple[tuple[str, ...], bool, bool
     the last, the start of the units, went through, and whether the job script's rollback did.
 
     Only the restore contains its own failures, so the readback of PREV after it always runs.
-    With a job script move, the units start on PREV only once its rollback went through: PREV
-    never starts with NEW's script, and a restore whose rollback failed is never restored. The
-    rollback itself waits for the checkout of PREV: after a checkout that failed, PREV's script
-    is not put back and no unit starts, so NEW's checkout never starts with PREV's script.
+    With a job script move, the units start on PREV only once its rollback went through and the
+    shared proof of PREV held right after it: PREV never starts with a script state nothing
+    proves, and a restore whose rollback failed or was not proved is never restored, whatever a
+    later readback finds. The rollback itself waits for the checkout of PREV: after a checkout
+    that failed, PREV's script is not put back and no unit starts, so NEW's checkout never starts
+    with PREV's script.
     """
     errors: list[str] = []
     started = False
@@ -422,8 +448,13 @@ def _restore(host: ReleaseHost, pins: Pins) -> tuple[tuple[str, ...], bool, bool
             errors.append("the job script was not restored: the checkout of PREV failed")
             failed.add(step)
             continue
+        if step is _prove_prev and _restore_job_script in failed:
+            continue  # nothing was restored to prove; the start below is skipped too
         if step is BACK_STEPS[-1] and _restore_job_script in failed:
             errors.append("the units were not started on PREV: the job script was not restored")
+            continue
+        if step is BACK_STEPS[-1] and _prove_prev in failed:
+            errors.append("the units were not started on PREV: the job script's restore was not proved")
             continue
         try:
             step(host, pins)
@@ -432,7 +463,7 @@ def _restore(host: ReleaseHost, pins: Pins) -> tuple[tuple[str, ...], bool, bool
             failed.add(step)
         else:
             started = step is BACK_STEPS[-1]  # the last step starts the units
-    return tuple(errors), started, _restore_job_script not in failed
+    return tuple(errors), started, failed.isdisjoint(_SCRIPT_STEPS)
 
 
 MOVES: dict[str, Callable[[ReleaseHost, Pins], str]] = {"forward": _forward, "back": _back}

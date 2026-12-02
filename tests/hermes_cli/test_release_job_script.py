@@ -1566,3 +1566,182 @@ def test_a_recovery_under_a_custom_snapshot_root_refuses_a_move_before_any_host_
     assert code == 1 and host.calls == [] and estop.is_engaged()
     assert recovered._batch(batch_id)["outcome"] == "failed"
     assert "a job script move needs the default snapshot root" in out
+
+
+# Review round 5: with a script move, every start of the units follows one shared proof, made after
+# the last write: the checkout and that version's script state, with its receipt and NEW's rollback
+# evidence (JobScriptMove.holds). A failed proof skips the start, and a restore whose proof failed
+# stays failed whatever a later readback finds.
+
+PUBLISHED = (REVIEWED, 0o700, os.geteuid(), os.getegid())
+
+
+def _unreadable(monkeypatch, name: str, *, once: bool = False) -> None:
+    """From now on, each read of the private or destination file ``name`` fails with an I/O error,
+    or only the next one with ``once``; every other file still reads."""
+    real, left = jobs._read_all, [1 if once else -1]
+
+    def read_all(fd):
+        if left[0] and os.readlink(f"/proc/self/fd/{fd}").endswith(f"/{name}"):
+            left[0] -= 1
+            raise OSError(errno.EIO, "synthetic read failure")
+        return real(fd)
+
+    monkeypatch.setattr(jobs, "_read_all", read_all)
+
+
+def _after_the_restore(monkeypatch, *, once: bool = False) -> None:
+    """Once the first restore of the script has written its receipt, its last write, the restored
+    file becomes unreadable (``once``: for one read)."""
+    real = jobs._set_receipt
+
+    def receipt(evidence, transaction, *, only_from=None):
+        real(evidence, transaction, only_from=only_from)
+        if only_from is not None:  # the restore's receipt
+            monkeypatch.setattr(jobs, "_set_receipt", real)
+            _unreadable(monkeypatch, jobs.FILE, once=once)
+
+    monkeypatch.setattr(jobs, "_set_receipt", receipt)
+
+
+class RouteHookHost(StopHookHost):
+    """StopHookHost whose route writes, the last write of each forward move, run the hook of their
+    number too."""
+
+    routes = 0
+
+    def write_route_entries(self):
+        self.routes += 1
+        self._hook(f"routes {self.routes}")
+
+
+def _noted(events: list, name: str, real):
+    def noted(move, *args):
+        events.append((name, *args))
+        return real(move, *args)
+
+    return noted
+
+
+def test_the_registered_tier_2_release_proves_each_start_after_its_last_write(run_home, repo, monkeypatch):
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    events: list[tuple] = []
+
+    class Noted(CommandHost):
+        def write_route_entries(self):
+            events.append(("routes",))
+
+        def start_units(self, units):
+            events.append(("start", self.head))
+            super().start_units(units)
+
+    prior, host = _state(run_home), Noted(run_home, repo, pins)
+    for name in ("install", "restore", "holds"):
+        monkeypatch.setattr(jobs.JobScriptMove, name, _noted(events, name, getattr(jobs.JobScriptMove, name)))
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host, tier=2)
+
+    assert code == 0 and _batches()[0]["state"] == "released"
+    assert host.starts == [(pins.new, PUBLISHED), (pins.prev, prior), (pins.new, PUBLISHED), (pins.new, PUBLISHED)]
+    # Each start right after its own version's proof, which follows the last write; each readback
+    # reads the state once more.
+    forward = [("install",), ("routes",), ("holds", pins.new), ("start", pins.new), ("holds", pins.new)]
+    back = [("restore",), ("holds", pins.prev), ("start", pins.prev), ("holds", pins.prev)]
+    closing = [("holds", pins.new), ("start", pins.new), ("holds", pins.new)]
+    assert events == forward + back + forward + closing
+
+
+@pytest.mark.parametrize("read", ["published-file", "rollback-copy"])
+@pytest.mark.parametrize("when", ["first-forward", "second-forward", "closing-start"])
+def test_the_registered_release_never_starts_new_on_a_script_state_it_cannot_prove(
+    run_home, repo, monkeypatch, capsys, when, read
+):
+    from agent import estop
+
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    prior, host = _state(run_home), RouteHookHost(run_home, repo, pins)
+    name = jobs.FILE if read == "published-file" else f"{pins.new}.prior"
+    if when == "closing-start":  # once the forward move read back, before the closing start
+        real = release_runner._read_back
+
+        def read_back(*args, **kwargs):
+            readback = real(*args, **kwargs)
+            monkeypatch.setattr(release_runner, "_read_back", real)
+            _unreadable(monkeypatch, name)
+            return readback
+
+        monkeypatch.setattr(release_runner, "_read_back", read_back)
+    else:  # once the route entries, the forward move's last write, are written
+        number = 1 if when == "first-forward" else 2
+        host.hooks[f"routes {number}"] = lambda: _unreadable(monkeypatch, name)
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host, tier=2 if when == "second-forward" else 1)
+
+    out = capsys.readouterr().out
+    assert code == 1 and estop.is_engaged() and _batches()[0]["state"] == "failed"
+    assert host.starts == {  # no start of NEW after the fault, and PREV never starts on an unproved restore
+        "first-forward": [],
+        "second-forward": [(pins.new, PUBLISHED), (pins.prev, prior)],
+        "closing-start": [(pins.new, PUBLISHED)],
+    }[when]
+    assert _state(run_home) == PUBLISHED  # the published file is kept for a person
+    assert "the units were not started on PREV: the job script was not restored" in out
+    assert _sha(REVIEWED) not in out and _sha(OLD) not in out
+
+
+@pytest.mark.parametrize("path", ["tier-2-back", "automatic-rollback", "recover", "run-resumes-recovery"])
+def test_prev_never_starts_once_its_restored_script_cannot_be_proved(run_home, repo, monkeypatch, capsys, path):
+    from agent import estop
+
+    if path in ("recover", "run-resumes-recovery"):
+        batch_id = recovered._stopped_midway()
+        recovered._snapshots(run_home, f"config/{recovered.NEW}")
+        prior = _installed_for_recovery(run_home)
+        host = _tree_host(_batch_trees(repo, {}, INSTALL), recovered.NEW)  # NEW does not read back
+        _after_the_restore(monkeypatch)
+
+        code = recovered._command(monkeypatch, host, "recover" if path == "recover" else "run", str(batch_id))
+
+        assert host.calls == recovered.RESTORE[:-1]  # the units never start
+        outcome = recovered._batch(batch_id)["outcome"]
+    else:
+        pins = _versions(repo, {}, INSTALL)
+        _prior_file(run_home)
+        _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+        prior, host = _state(run_home), CommandHost(run_home, repo, pins)
+        if path == "automatic-rollback":
+            host.unhealthy = {pins.new}
+        _after_the_restore(monkeypatch)
+
+        code = _run_command(monkeypatch, run_home, repo, pins, host, tier=2 if path == "tier-2-back" else 1)
+
+        assert host.starts == [(pins.new, PUBLISHED)]  # PREV never starts
+        outcome = _batches()[0]["state"]
+    out = capsys.readouterr().out
+    assert code == 1 and estop.is_engaged() and outcome == "failed"
+    assert _state(run_home) == prior  # the prior file is back in place, but nothing proves it
+    assert "the units were not started on PREV" in out
+    assert _sha(REVIEWED) not in out and _sha(OLD) not in out
+
+
+def test_a_restore_whose_proof_failed_is_never_restored_by_a_later_readback(run_home, repo, monkeypatch, capsys):
+    from agent import estop
+
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    prior, host = _state(run_home), CommandHost(run_home, repo, pins)
+    host.unhealthy = {pins.new}
+    _after_the_restore(monkeypatch, once=True)  # only the proof's read fails; the readback's holds
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host)
+
+    out = capsys.readouterr().out
+    assert code == 1 and estop.is_engaged() and _batches()[0]["state"] == "failed"
+    assert host.starts == [(pins.new, PUBLISHED)] and _state(run_home) == prior
+    assert f"Readback 2 of 2, expecting {pins.prev}: held" in out
+    assert "the units were not started on PREV: the job script's restore was not proved" in out
