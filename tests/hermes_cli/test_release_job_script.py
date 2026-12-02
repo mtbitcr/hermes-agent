@@ -158,7 +158,7 @@ def _plan(repo: Path, pins: Pins) -> jobs.JobScriptPlan:
 
 def _recovery(root: Path, repo: Path, pins: Pins):
     """The move a recovery of ``pins`` takes over: the trees decide first, then its record."""
-    return jobs.recovery(root, pins.new, _plan(repo, pins))
+    return jobs.recovery(root, pins.new, _plan(repo, pins), root / "release-snapshots")
 
 
 def _bind(root: Path, repo: Path, pins: Pins, snapshot_root: Path | None = None):
@@ -383,7 +383,7 @@ def test_a_recovery_with_no_record_asks_no_folder_of_the_home(root, repo, tmp_pa
     script is recovered as before, whatever the home's folders are."""
     root.chmod(0o777)
     try:
-        assert jobs.recovery(root, "0" * 40, jobs.NO_MOVE) is None
+        assert jobs.recovery(root, "0" * 40, jobs.NO_MOVE, tmp_path / "custom") is None
     finally:
         root.chmod(0o755)
 
@@ -1063,10 +1063,12 @@ def _batch_trees(repo: Path, prev_files: dict, new_files: dict) -> tuple[Path, d
     return repo, {recovered.PREV: pins.prev, recovered.NEW: pins.new}
 
 
-def _tree_host(trees: tuple[Path, dict], *unhealthy: str, head: str = recovered.NEW) -> TreeHost:
+def _tree_host(
+    trees: tuple[Path, dict], *unhealthy: str, head: str = recovered.NEW, kind: type = TreeHost
+) -> TreeHost:
     """A host the release left midway, as recovered._midway, whose batch trees are ``trees``."""
     repo, commits = trees
-    return TreeHost(
+    return kind(
         head=head, running=None, active={release_runner.SANDBOX_TUNNEL_UNIT}, unhealthy=set(unhealthy),
         environment_snapshot=recovered.NEW, repo=repo, commits=commits,
     )
@@ -1364,3 +1366,203 @@ def test_the_release_identity_is_looked_up_behind_one_capability_check():
         jobs._release_identity(WithoutIdentity)
     assert jobs._release_identity(WithIdentity) == (1000, 100)
     assert jobs._release_identity() == (os.geteuid(), os.getegid())
+
+
+# Review round 4: the checkout of PREV proved before its script and its start (bb95183b), a move
+# that never began proved against its binding before PREV starts (663a0f9f), and the default
+# snapshot root required of every recovery of a move, as of its release (712243b0).
+
+
+class CheckoutFailsHost(CommandHost):
+    """CommandHost whose checkout of PREV fails with an I/O error, once ``failure`` broke the
+    forward move after its checkout to NEW: the environment sync, or NEW's readback."""
+
+    def __init__(self, root: Path, repo: Path, pins: Pins, failure: str) -> None:
+        super().__init__(root, repo, pins)
+        self.failure = failure
+        if failure == "readback":
+            self.unhealthy = {pins.new}
+
+    def sync_environment(self):
+        if self.failure == "sync":
+            raise RuntimeError("synthetic environment sync failure")
+
+    def checkout(self, commit):
+        if commit == self.pins.prev:
+            raise OSError(errno.EIO, "synthetic checkout failure")
+        super().checkout(commit)
+
+
+class CheckoutFailsTreeHost(TreeHost):
+    """TreeHost whose checkout of PREV fails with an I/O error, noted like any checkout."""
+
+    def checkout(self, commit):
+        if commit == recovered.PREV:
+            self.calls.append(f"checkout {commit}")
+            raise OSError(errno.EIO, "synthetic checkout failure")
+        super().checkout(commit)
+
+
+class CheckoutStaysTreeHost(TreeHost):
+    """TreeHost whose checkout of PREV goes through without moving: the checkout stays at NEW."""
+
+    def checkout(self, commit):
+        self.calls.append(f"checkout {commit}")
+        if commit != recovered.PREV:
+            self.head = commit
+
+
+@pytest.mark.parametrize("failure", ["sync", "readback"])
+def test_the_registered_release_never_starts_a_checkout_with_the_other_versions_script(
+    run_home, repo, monkeypatch, capsys, failure
+):
+    from agent import estop
+
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    host = CheckoutFailsHost(run_home, repo, pins, failure)
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host)
+
+    published = (REVIEWED, 0o700, os.geteuid(), os.getegid())
+    out = capsys.readouterr().out
+    assert code == 1 and estop.is_engaged() and _batches()[0]["state"] == "failed"
+    assert host.head == pins.new and _state(run_home) == published  # NEW's checkout keeps NEW's script
+    assert host.starts == ([] if failure == "sync" else [(pins.new, published)])  # never PREV's script
+    assert "the job script was not restored: the checkout of PREV failed" in out
+    assert "the units were not started on PREV: the job script was not restored" in out
+    assert _sha(REVIEWED) not in out and _sha(OLD) not in out
+
+
+class StuckCheckoutHost(CommandHost):
+    """CommandHost whose checkout to NEW goes through without moving: the checkout stays at PREV."""
+
+    def checkout(self, commit):
+        if commit != self.pins.new:
+            super().checkout(commit)
+
+
+def test_the_registered_release_starts_nothing_on_a_checkout_that_did_not_reach_new(run_home, repo, monkeypatch):
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    prior, host = _state(run_home), StuckCheckoutHost(run_home, repo, pins)
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host)
+
+    assert code == release_unit.RESTORED_EXIT_STATUS and _batches()[0]["outcome"] == "restored"
+    assert host.starts == [(pins.prev, prior)]  # PREV's checkout never starts with NEW's script
+    assert _state(run_home) == prior
+
+
+def test_a_release_without_a_script_move_keeps_its_restore_after_a_failed_checkout(run_home, repo, monkeypatch):
+    pins = _versions(repo, {}, {"other.txt": b"change"})
+    _prior_file(run_home)
+    prior = _state(run_home)
+    host = CheckoutFailsHost(run_home, repo, pins, "sync")
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host)
+
+    assert code == 1 and _batches()[0]["state"] == "failed"
+    assert host.starts == [(pins.new, prior)]  # as before: the restore takes every step
+
+
+@pytest.mark.parametrize("command", ["recover", "run"])
+@pytest.mark.parametrize("checkout", ["fails", "stays-at-new"])
+def test_a_recovery_whose_checkout_of_prev_is_not_proved_keeps_news_script_and_starts_nothing(
+    command_home, repo, monkeypatch, capsys, checkout, command
+):
+    from agent import estop
+
+    batch_id = recovered._stopped_midway()
+    recovered._snapshots(command_home, f"config/{recovered.NEW}")
+    _installed_for_recovery(command_home)
+    published = _state(command_home)
+    kind = CheckoutFailsTreeHost if checkout == "fails" else CheckoutStaysTreeHost
+    host = _tree_host(_batch_trees(repo, {}, INSTALL), recovered.NEW, kind=kind)
+
+    code = recovered._command(monkeypatch, host, command, str(batch_id))
+
+    out = capsys.readouterr().out
+    assert code == 1 and estop.is_engaged() and recovered._batch(batch_id)["outcome"] == "failed"
+    assert host.calls == recovered.RESTORE[:-1]  # the units never start
+    assert host.head == recovered.NEW and _state(command_home) == published  # NEW's script stays
+    reason = {
+        "fails": "the job script was not restored: the checkout of PREV failed",
+        "stays-at-new": f"the checkout is at {recovered.NEW}, not {recovered.PREV}: no unit starts",
+    }[checkout]
+    assert reason in out and "the units were not started on PREV: the job script was not restored" in out
+
+
+@pytest.mark.parametrize("fault", ["read-error", "drift", "receipt"])
+def test_the_registered_release_proves_a_move_that_never_began_before_prev_starts(
+    run_home, repo, monkeypatch, capsys, fault
+):
+    from agent import estop
+
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    prior, host = _state(run_home), StopHookHost(run_home, repo, pins)
+    real = jobs._read_all
+
+    def unreadable(fd):  # the live job script can no longer be read; the evidence still can
+        if os.readlink(f"/proc/self/fd/{fd}").endswith(f"/{jobs.FILE}"):
+            raise OSError(errno.EIO, "synthetic read failure of the job script")
+        return real(fd)
+
+    def damaged_receipt():
+        receipt = _evidence(run_home) / "receipt.json"
+        receipt.write_bytes(b"damaged")
+        receipt.chmod(0o600)
+
+    faults = {
+        "read-error": lambda: monkeypatch.setattr(jobs, "_read_all", unreadable),
+        "drift": lambda: _destination(run_home).write_bytes(OTHER),
+        "receipt": damaged_receipt,
+    }
+    host.hooks["stop 1"] = faults[fault]  # after the first unit stop, before the forward move
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host)
+
+    out = capsys.readouterr().out
+    assert code == 1 and estop.is_engaged() and _batches()[0]["state"] == "failed"
+    assert host.starts == []  # PREV never starts on a script state that nothing proves
+    assert _listing(run_home) == ["authorization.json", *(["receipt.json"] if fault == "receipt" else [])]
+    assert _state(run_home)[0] == (OTHER if fault == "drift" else OLD) and _state(run_home)[1:] == prior[1:]
+    assert "the units were not started on PREV: the job script was not restored" in out
+    assert _sha(REVIEWED) not in out and _sha(OLD) not in out
+
+
+@pytest.mark.parametrize("command", ["recover", "run"])
+@pytest.mark.parametrize("batch", ["move", "no-move"])
+def test_a_recovery_under_a_custom_snapshot_root_refuses_a_move_before_any_host_step(
+    command_home, repo, monkeypatch, tmp_path, capsys, batch, command
+):
+    from agent import estop
+
+    batch_id = recovered._stopped_midway()
+    custom = tmp_path / "elsewhere"
+    recovered._snapshots(custom, f"config/{recovered.NEW}")  # an otherwise valid configuration snapshot
+    settings = {**recovered.SETTINGS, "snapshot_dir": str(custom / "release-snapshots")}
+    (command_home / "config.yaml").write_text(yaml.safe_dump({"release": settings}))
+    if batch == "move":  # the move's transaction, below the default snapshot root
+        _installed_for_recovery(command_home)
+    else:
+        _prior_file(command_home)
+    before = _state(command_home)
+    new_files = INSTALL if batch == "move" else {"other.txt": b"x"}
+    host = _tree_host(_batch_trees(repo, {}, new_files), recovered.NEW)
+
+    code = recovered._command(monkeypatch, host, command, str(batch_id))
+
+    out = capsys.readouterr().out
+    assert _state(command_home) == before
+    if batch == "no-move":  # the trees ask for nothing: the recovery is as before
+        assert code == release_unit.RESTORED_EXIT_STATUS and host.calls == recovered.RESTORE
+        assert recovered._batch(batch_id)["outcome"] == "restored"
+        return
+    assert code == 1 and host.calls == [] and estop.is_engaged()
+    assert recovered._batch(batch_id)["outcome"] == "failed"
+    assert "a job script move needs the default snapshot root" in out

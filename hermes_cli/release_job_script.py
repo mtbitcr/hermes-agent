@@ -192,23 +192,24 @@ def bind(root: Path, new: str, plan: JobScriptPlan, snapshot_root: Path) -> JobS
     baseline or the file's shape does not allow the move; nothing is written."""
     if plan.action == "none":
         return None
-    if Path(snapshot_root) != Path(root) / EVIDENCE[0]:
-        raise JobScriptRefused("a job script move needs the default snapshot root")
+    _default_root(root, snapshot_root)
     move = JobScriptMove(Path(root), new, plan)
     move.baseline, move.target, move.receipt = move._checked()
     return move
 
 
-def recovery(root: Path, new: str, plan: JobScriptPlan) -> JobScriptMove | None:
+def recovery(root: Path, new: str, plan: JobScriptPlan, snapshot_root: Path) -> JobScriptMove | None:
     """The move the release of NEW made, for its recovery. ``plan`` is read_plan's answer for the
     batch's accepted PREV and NEW trees, so the trees alone decide whether the batch moved the
-    script. A batch with no move is None, and no job evidence is read at all. A batch with a move
-    needs this move's transaction record: a record that is missing, incomplete, unreadable or
-    another move's refuses, and the file is kept. Recovery only reverses or keeps the move; it
-    never moves forward. Writes nothing."""
+    script. A batch with no move is None, and no job evidence is read at all, whatever the
+    snapshot root. A batch with a move needs the default snapshot root, as its release did, and
+    this move's transaction record: a custom root, or a record that is missing, incomplete,
+    unreadable or another move's, refuses before any host step, and the file is kept. Recovery
+    only reverses or keeps the move; it never moves forward. Writes nothing."""
     _full_commit(new)
     if plan.action == "none":
         return None
+    _default_root(root, snapshot_root)
     with _Dirs(Path(root)) as dirs:
         evidence = dirs.evidence(create=False)
         found = None if evidence is None else _Transaction.load(evidence, new)
@@ -219,6 +220,13 @@ def recovery(root: Path, new: str, plan: JobScriptPlan) -> JobScriptMove | None:
     move = JobScriptMove(Path(root), new, plan, recovering=True)
     move.baseline, move.target, move.receipt = found.baseline, found.target, found.previous_receipt
     return move
+
+
+def _default_root(root: Path, snapshot_root: Path) -> None:
+    """A move keeps its evidence below the default snapshot root alone, which backups exclude;
+    the configured snapshot root must be that one, in the release and in every recovery."""
+    if Path(snapshot_root) != Path(root) / EVIDENCE[0]:
+        raise JobScriptRefused("a job script move needs the default snapshot root")
 
 
 @dataclass(frozen=True)
@@ -281,8 +289,9 @@ class JobScriptMove:
     """The one private file transaction of a release, applied, reversed and read back.
 
     The move a release binds begins once its first forward pass has flushed the attempt marker.
-    Before that, nothing of it is written, so a back step or a readback needs no evidence of it.
-    Once it began, and for the move a recovery takes over, every pass and every readback needs
+    Before that, nothing of it is written, so a back step or a readback needs no evidence of it,
+    only a fresh proof that the live entry and the effective receipt are still the ones it was
+    bound to. Once it began, and for the move a recovery takes over, every pass and every readback needs
     this move's transaction record: evidence lost after the move began is never read as a move
     that never began, and the transaction is never begun anew.
     """
@@ -301,11 +310,11 @@ class JobScriptMove:
         from. A bound move that never began holds only for another version, with the baseline and
         receipt it was bound to; once it began, evidence that cannot prove either state refuses."""
         with _Dirs(self.root) as dirs:
+            if not self.began:  # the bound move never began: nothing of it was written
+                return version != self.new and self._as_bound(dirs)
             evidence = dirs.evidence(create=False)
             current, identity, _data = _read_entry(dirs.destination())
             receipt = None if evidence is None else _receipt(evidence)
-            if not self.began:  # the bound move never began: nothing of it was written
-                return version != self.new and current == self.baseline and receipt == self.receipt
             found = self._transaction(evidence)
             if version == self.new:
                 if found.baseline.present:
@@ -361,12 +370,17 @@ class JobScriptMove:
     def restore(self) -> None:
         """Put the baseline back before the units start on PREV: the prior bytes and metadata, or
         the prior absence, and the receipt the transaction began from. A bound move that never
-        began wrote nothing and has nothing to put back. Once it began, its transaction must
-        prove both states: only the entry it published is replaced or removed, and any other
-        entry, or evidence that went missing, is kept and the restore fails."""
-        if not self.began:
-            return  # the bound move never began: nothing of it was written
+        began wrote nothing and has nothing to put back, but its rollback holds only once a fresh
+        read proves the live entry and the effective receipt are still the ones it was bound to:
+        a read that fails or finds another state fails the restore, and PREV does not start.
+        Once it began, its transaction must prove both states: only the entry it published is
+        replaced or removed, and any other entry, or evidence that went missing, is kept and the
+        restore fails."""
         with _Dirs(self.root) as dirs:
+            if not self.began:  # the bound move never began: nothing of it was written
+                if not self._as_bound(dirs):
+                    raise JobScriptRefused("the job script is not the state its release was bound to; it is kept")
+                return
             evidence = dirs.evidence(create=False)
             found = self._transaction(evidence)
             destination = dirs.destination()
@@ -457,6 +471,15 @@ class JobScriptMove:
         if (found.action, found.install_sha256, found.baseline, found.target, found.previous_receipt) != bound:
             raise JobScriptRefused(_NOT_THIS_MOVE)
         return found
+
+    def _as_bound(self, dirs: _Dirs) -> bool:
+        """Whether the live entry and the effective receipt, read afresh, are the baseline and the
+        receipt this move was bound to: the proof of a move that never began, shared by its
+        rollback and its readback. A read that fails raises; nothing is written."""
+        evidence = dirs.evidence(create=False)
+        current, _identity, _data = _read_entry(dirs.destination())
+        receipt = None if evidence is None else _receipt(evidence)
+        return current == self.baseline and receipt == self.receipt
 
 
 # The private evidence.

@@ -888,8 +888,12 @@ def _recover(batch_id: int) -> int:
             )
             outcome = "failed"
         else:
-            try:  # the trees decide the batch's job script move; its own record, where it stopped
-                job_script = release_job_script.recovery(root, pins.new, _job_script_plan(reader, pins))
+            # The trees decide the batch's job script move. A move needs the default snapshot root,
+            # as its release did, and its own record, where it stopped.
+            try:
+                job_script = release_job_script.recovery(
+                    root, pins.new, _job_script_plan(reader, pins), _snapshot_root(root, settings)
+                )
             except (Exception, KeyboardInterrupt) as error:
                 # its prior or published file is not identified: it is kept, a person decides
                 print(f"The job script record could not be read ({type(error).__name__}: {error}).")
