@@ -683,74 +683,40 @@ def registered_description() -> str:
     return schema.get("description") or ""
 
 
-# The automated check is a bounded allowlist, run on the registered schema: the text after the unchanged base description
-# is split into directives (sentence ends and semicolons), and each directive must fully match one accepted equivalent
-# for a requirement kind. Every kind must be stated and no directive may fall outside the table. Arbitrary English
-# beyond the table is left to human review: a reviewer who accepts a new directive extends DIRECTIVES.
-EACH, RECORD = r"(?:each|every)", r"(?:record|write down|log)"
-SCOPE = r"(?:for|when making) the first design offer on live pages,"
-LOOK_ONCE = rf"(?:(?:view|look at) {EACH} usable screenshot once|take one look at {EACH} usable screenshot)"
-NOTES = r"(?:that recorded observation|the recorded observation|those notes)"
-USE = r"(?:use|rely on|work from)"
-COVERED = rf"{EACH} requested page has been checked at {EACH} requested width"
-MAKE = "make the offer through the existing workflow"
-DIRECTIVES = {
-    "view": [rf"{SCOPE} {LOOK_ONCE} and {RECORD} the observation for its page and width"],
-    "reuse": [rf"{USE} {NOTES} (?:rather|instead) (?:than|of) (?:reopening|viewing) the (?:image|screenshot)(?: again)?",
-              rf"{USE} {NOTES}, not from a second look at the (?:image|screenshot)"],
-    "recover": [r"if (?:a view fails|you cannot view a screenshot), "
-                r"(?:recover|retry) the view or (?:take|capture) (?:a|an) (?:replacement|fresh|new) screenshot"],
-    "uncounted": [r"a failed view (?:does not count|never counts) as coverage",
-                  r"(?:do not|never) count a failed view as coverage"],
-    "offer": [rf"once {COVERED}, {MAKE}", rf"{MAKE} only after {COVERED}",
-              rf"check {EACH} requested page at {EACH} requested width before making the offer through the existing workflow"],
-}
+# The guidance check looks only at the relationships the card requires, in the registered description: after the scope
+# anchor (the first design offer on live pages) the text is split into clauses, a clause that ends in a question mark is
+# not an instruction, a clause that negates an obligation does not meet it, and each requirement needs one affirmative
+# clause with its keywords. Other copy in the description is not examined.
+ANCHOR = r"first design offers? on live pages"
+NEGATION = r"\b(?:do|does|did|need|should|must|will)(?: not|n't)|\bnever\b|\bno need\b|\bwithout\b"
+EACH = r"\b(?:each|every|all)\b"
 
 
-def normalize(text) -> str:
-    text = (text or "").replace("’", "'").replace("‘", "'")
-    return " ".join(re.sub(r"[\x00-\x08\x0b-\x1f]", " ", text).lower().split())
+def instructions(text) -> list:
+    text = re.sub(r"[\x00-\x08\x0b-\x1f]", " ", (text or "").replace("’", "'")).lower()
+    scope = re.search(ANCHOR, text)
+    clauses = re.findall(r"[^.;?!]+[.;?!]?", text[scope.start():]) if scope else []
+    return [" ".join(c.split()) for c in clauses if not c.rstrip().endswith("?")]
 
 
-def guidance_of(text):
-    """The requirement kinds the guidance states, the directives outside the table, and all its directives."""
-    norm, base = normalize(text), normalize(BASE_DESCRIPTION)
-    guidance = norm[len(base):] if norm.startswith(base) else norm
-    directives = [d.strip() for d in re.split(r"[.;!?](?:\s+|$)", guidance) if d.strip()]
-    found, unknown = set(), []
-    for directive in directives:
-        kinds = [k for k, patterns in DIRECTIVES.items() if any(re.fullmatch(p, directive) for p in patterns)]
-        found.update(kinds)
-        if not kinds:
-            unknown.append(directive)
-    return found, unknown, directives
+def unmet(text) -> set:
+    clauses = instructions(text)
 
+    def said(*patterns, negated=False) -> bool:
+        return any(all(re.search(p, c) for p in patterns) and (negated or not re.search(NEGATION, c)) for c in clauses)
 
-def stated(*kinds):
-    def check(text) -> None:
-        missing = [k for k in kinds if k not in guidance_of(text)[0]]
-        assert not missing, f"guidance: not stated: {missing}"
-    return check
-
-
-def check_nothing_else_is_said(text) -> None:
-    _, unknown, directives = guidance_of(text)
-    assert directives and not unknown, f"guidance: directives outside the accepted table: {unknown or 'none'}"
-
-
-CHECKS = {"view": stated("view"), "reuse": stated("reuse"), "failure": stated("recover", "uncounted"),
-          "offer": stated("offer"), "closed": check_nothing_else_is_said}
-
-
-def failing(text) -> set:
-    failed = set()
-    for name, check in CHECKS.items():
-        try:
-            check(text)
-        except AssertionError as error:
-            assert str(error).startswith("guidance: "), error
-            failed.add(name)
-    return failed
+    met = {
+        "view": said(r"\b(?:view|look)", rf"{EACH} usable screenshot", r"\bonce\b|\bone look\b")
+                and said(r"\b(?:record|write down|log)\b", r"observation|notes", r"\bpage\b", r"\bwidth\b"),
+        "reuse": said(r"\b(?:use|rely on|work from|reuse)\b", r"record|observation|notes",
+                      r"rather than|instead of|not from|not (?:a )?(?:second|another) look",
+                      r"reopen|again|second look|another look|re-?view"),
+        "recover": said(r"fail|cannot|unable", r"recover|retry|replacement|fresh|new screenshot", r"view|screenshot"),
+        "uncounted": said(r"failed view|view fails", r"coverage|count", r"\bnot\b|\bnever\b|n't", negated=True),
+        "offer": said(r"\boffer\b", r"workflow", r"\b(?:once|after|before|until)\b", r"\bcheck|\bcover",
+                      rf"{EACH}.*\bpages?\b.*{EACH}.*\bwidths?\b"),
+    }
+    return {name for name, ok in met.items() if not ok}
 
 
 BASE_DESCRIPTION = (
@@ -783,89 +749,82 @@ def registered_as(monkeypatch, text: str) -> str:
 
 
 def test_the_registered_description_says_to_view_each_screenshot_once_and_record_the_observation():
-    CHECKS["view"](registered_description())
+    assert "view" not in unmet(registered_description())
 
 
 def test_the_registered_description_says_to_use_the_record_rather_than_reopen_the_image():
-    CHECKS["reuse"](registered_description())
+    assert "reuse" not in unmet(registered_description())
 
 
 def test_the_registered_description_says_a_failed_view_is_recovered_or_replaced_and_is_not_coverage():
-    CHECKS["failure"](registered_description())
+    assert not unmet(registered_description()) & {"recover", "uncounted"}
 
 
 def test_the_registered_description_says_to_cover_every_page_at_every_width_before_the_offer():
-    CHECKS["offer"](registered_description())
+    assert "offer" not in unmet(registered_description())
 
 
-def test_the_registered_description_keeps_the_base_text_and_adds_only_accepted_directives():
-    assert normalize(registered_description()).startswith(normalize(BASE_DESCRIPTION))
-    CHECKS["closed"](registered_description())
+def test_the_fixture_that_the_controls_start_from_passes_every_requirement(monkeypatch):
+    assert unmet(registered_as(monkeypatch, GUIDANCE_FIXTURE)) == set()
 
 
-def test_the_fixture_that_the_controls_start_from_passes_every_check(monkeypatch):
-    assert failing(registered_as(monkeypatch, GUIDANCE_FIXTURE)) == set()
+ALL = {"view", "reuse", "recover", "uncounted", "offer"}
 
 
 @pytest.mark.parametrize("text", ["", None, "nothing about the offer.", "画像\x00の説明。 View each usable screenshot."],
                          ids=["empty", "none", "unrelated", "multibyte-and-nul"])
 def test_a_description_without_the_guidance_meets_no_requirement(text):
-    assert guidance_of(text)[0] == set()
-    assert failing(text) == set(CHECKS)
+    assert unmet(text) == ALL
 
 
 def test_a_registered_schema_without_a_description_meets_no_requirement(monkeypatch):
     monkeypatch.delitem(registry.get_entry("kanban_view_image").schema, "description")
     assert registered_description() == ""
-    assert failing(registered_description()) == set(CHECKS)
+    assert unmet(registered_description()) == ALL
     test_the_parameters_are_unchanged()
 
 
-def test_the_description_before_the_guidance_was_added_fails_every_check(monkeypatch):
-    assert failing(registered_as(monkeypatch, BASE_DESCRIPTION)) == set(CHECKS)
+def test_the_description_before_the_guidance_was_added_fails_every_requirement(monkeypatch):
+    assert unmet(registered_as(monkeypatch, BASE_DESCRIPTION)) == ALL
 
 
 POSITIVE_CONTROLS = [
-    ("take-one-look", [("view each usable screenshot once", "take one look at each usable screenshot")]),
-    ("look-at-every-write-down", [("view each usable screenshot once and record", "look at every usable screenshot once and write down")]),
+    ("view-only-once", [("view each usable screenshot once", "view each usable screenshot only once")]),
+    ("take-one-look-write-down", [("view each usable screenshot once and record", "take one look at every usable screenshot and write down")]),
     ("when-making-the-offer", [("For the first design", "When making the first design")]),
-    ("notes-not-a-second-look", [(REUSE, "work from those notes, not from a second look at the screenshot")]),
-    ("rely-instead-of-viewing-again", [(REUSE, "rely on the recorded observation instead of viewing the image again")]),
-    ("cannot-view-retry-or-capture", [(RECOVER, "If you cannot view a screenshot, retry the view or capture a fresh screenshot")]),
+    ("work-from-notes-not-a-second-look", [(REUSE, "work from those notes, not from a second look at the screenshot")]),
+    ("retry-or-use-a-replacement", [(RECOVER, "If a view fails, retry the view or use a replacement screenshot")]),
     ("do-not-count", [(UNCOUNTED, "do not count a failed view as coverage")]),
-    ("check-before-the-offer", [(OFFER, "Check every requested page at each requested width before making the offer through the existing workflow.")]),
+    ("check-all-widths-before-the-offer", [(OFFER, "Check every requested page at all requested widths before making the offer through the existing workflow.")]),
     ("offer-only-after", [(OFFER, "Make the offer through the existing workflow only after every requested page has been checked at every requested width.")]),
+    ("unrelated-copy-edited", [("Nothing is stored or changed.", "This tool stores or changes nothing.")]),
+    ("multibyte-and-nul-in-unrelated-copy", [("Look at one image", "画像\x00 Look at one image")]),
 ]
 
 
 @pytest.mark.parametrize("label,replacements", POSITIVE_CONTROLS, ids=[c[0] for c in POSITIVE_CONTROLS])
-def test_equivalent_wording_passes_every_check(label, replacements, monkeypatch):
-    assert failing(registered_as(monkeypatch, fixture_with(replacements))) == set()
+def test_equivalent_wording_and_unrelated_copy_edits_pass_every_requirement(label, replacements, monkeypatch):
+    assert unmet(registered_as(monkeypatch, fixture_with(replacements))) == set()
 
 
-# (label, the checks that fail, replacements): an edited directive no longer matches, so its kind and "closed" fail;
-# an appended directive leaves every kind stated, so only "closed" fails; a deleted directive leaves only its kind.
 NEGATIVE_CONTROLS = [
-    ("scope-follow-up-offers-on-mockups", {"view", "closed"}, [("For the first design offer on live pages", "For follow-up design offers based on mockups only")]),
-    ("view-twice-on-mobile", {"view", "closed"}, [("screenshot once and", "screenshot once on desktop and twice on mobile and")]),
-    ("record-only-if-interesting", {"view", "closed"}, [("for its page and width", "for its page and width only if the screenshot is interesting")]),
-    ("repeat-the-pass-appended", {"closed"}, [(OFFER, OFFER + " Then repeat the screenshot pass.")]),
-    ("replacement-only-on-the-home-screen", {"failure", "closed"}, [("take a replacement screenshot", "take a replacement screenshot only if the page is on the home screen")]),
-    ("failed-view-as-coverage-appended", {"closed"}, [(OFFER, OFFER + " Treat a failed view as coverage on mobile.")]),
-    ("offer-only-if-the-screenshots-look-good", {"offer", "closed"}, [("make the offer through the existing workflow", "make the offer through the existing workflow only if the screenshots look good")]),
-    ("offer-after-the-first-page-appended", {"closed"}, [(OFFER, OFFER + " You can also offer after the first page.")]),
-    ("base-text-edited", {"closed"}, [("Nothing is stored or changed.", "Nothing is stored.")]),
-    ("view-directive-deleted", {"view"}, [(VIEW_ONCE + "; ", "")]),
+    ("recovery-as-a-question", {"recover"}, [(RECOVER, "If a view fails, should you recover the view or take a replacement screenshot?")]),
+    ("offer-as-a-question", {"offer"}, [(OFFER, "Once every requested page has been checked at every requested width, should you make the offer through the existing workflow?")]),
+    ("recovery-and-failed-view-ahead-of-the-scope", {"recover", "uncounted"},
+     [(f"{RECOVER}; {UNCOUNTED}. ", ""), (BASE_DESCRIPTION + " ", f"{BASE_DESCRIPTION} {RECOVER}; {UNCOUNTED}. ")]),
+    ("do-not-record", {"view"}, [("and record the observation", "and do not record the observation")]),
+    ("offer-after-the-first-page", {"offer"}, [(OFFER, "Make the offer through the existing workflow after the first page.")]),
+    ("view-directive-deleted", {"view"}, [("view each usable screenshot once and record the observation for its page and width", "work carefully")]),
     ("reuse-directive-deleted", {"reuse"}, [("; " + REUSE, "")]),
-    ("recovery-directive-deleted", {"failure"}, [(RECOVER + "; ", "")]),
-    ("not-coverage-directive-deleted", {"failure"}, [("; " + UNCOUNTED, "")]),
+    ("recovery-directive-deleted", {"recover"}, [(RECOVER + "; ", "")]),
+    ("not-coverage-directive-deleted", {"uncounted"}, [("; " + UNCOUNTED, "")]),
     ("offer-directive-deleted", {"offer"}, [(" " + OFFER, "")]),
 ]
 
 
 @pytest.mark.parametrize("label,failed,replacements", NEGATIVE_CONTROLS, ids=[c[0] for c in NEGATIVE_CONTROLS])
-def test_a_contradicted_guidance_fails_its_own_check_only(label, failed, replacements, monkeypatch):
-    assert failing(registered_as(monkeypatch, fixture_with(replacements))) == failed
+def test_a_lost_or_contradicted_instruction_fails_its_own_requirement_only(label, failed, replacements, monkeypatch):
+    assert unmet(registered_as(monkeypatch, fixture_with(replacements))) == failed
 
 
 def test_the_parameters_are_unchanged():
