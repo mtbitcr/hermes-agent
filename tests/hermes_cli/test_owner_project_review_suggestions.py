@@ -3,6 +3,7 @@
 import contextlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -2119,3 +2120,91 @@ def test_owner_rule_4_a_changed_required_proof_within_the_cap_of_three_is_stale_
     _commented(world)
 
     _stale_then_further_review(world, caplog, "review_delivery_state_changed")
+
+
+def _pending_delivered(board, project):
+    """A pending suggestion with a delivered card made from it, and the accepted catering card left undelivered."""
+    pending = _suggestion(board, project, "Print the visitor badges", "badges")
+    card = kanban_db.create_task(board, title="Print the visitor badges", project_id=project.id,
+                                 made_from_recommendation=pending)
+    assert kanban_db.complete_task(board, card, summary="The badges are printed.")
+    return {"pending": pending, "pending_card": card}
+
+
+def _published_class(instruction, decision, suggestion):
+    """The class and evidence the published step 5 asks for an ``decision`` suggestion with a live closure, read from
+    the instruction text alone: the sentence of step 5 about a live closure that names the decision (or none)."""
+    step5 = instruction.split(" 5. ", 1)[1].split(" 6. ", 1)[0]
+    sentences = re.split(r"(?<=\.)\s+", step5)
+    named = [i for i, text in enumerate(sentences) if "live closure" in text and decision in text]
+    anonymous = [i for i, text in enumerate(sentences) if "live closure" in text
+                 and not {"accepted", "pending"} & set(re.findall(r"[a-z]+", text.lower()))]
+    [index] = (named or anonymous)[:1] or pytest.fail(f"step 5 says nothing of a live closure of a {decision} suggestion")
+    window = " ".join(sentences[index:index + 2])
+    asked = re.findall(r"\b(answered|superseded)\b", sentences[index])
+    [reference] = re.findall(r"suggestions:<id>", window)[:1] or pytest.fail("step 5 gives no suggestion reference")
+    return asked[0], [reference.replace("<id>", suggestion)]
+
+
+def _two_dates(world, subject, *, first, decision):
+    """Day one saves a brief and the closure; day two answers as its published instruction asks."""
+    claims = {tid: ("answered", [f"suggestions:{tid}"]) for tid in (world.get("pending"),) if tid}
+    claims.update(first)
+    closure = _closure(world) if subject == world["linked"] else {
+        "recommendation_id": subject, "card_id": world["pending_card"], "reason": "The badges are printed.",
+        "evidence": [f"suggestions:{subject}", f"tasks:{world['pending_card']}"]}
+    _complete(world, _result(world, classes=claims, closures=[closure]))
+    assert _harvested(world) is None
+    assert _briefs(world) == 1
+    [(_, card, _, _, first_date)] = [row for row in _closure_rows(world) if row[0] == subject]
+    assert first_date == "2026-11-10"
+    assert _live_closures(world) == 1
+
+    later = _next_review(world)
+    sources, _cut = review._frozen_sources(_published(later))
+    [suggestion] = [item for item in sources["suggestions"] if item["id"] == subject]
+    assert (suggestion["decision"], suggestion["closure"]["undone_at"]) == (decision, None)
+    assert card not in {item["id"] for item in sources["tasks"]}
+    asked, evidence = _published_class(_instruction(_published(later)), decision, subject)
+    claims = {tid: ("answered", [f"suggestions:{tid}"]) for tid in (world["accepted"], world["linked"], world["rejected"],
+                                                                   world.get("pending")) if tid}
+    claims[subject] = (asked, evidence)
+    _complete({**world, "review_task": later}, _result(world, classes=claims))
+    assert _harvested_at(world, NOW + 86401) is None
+    assert _briefs(world) == 2
+    assert _closure_rows(world) == [(subject, card, "done", "project-review", "2026-11-10")]
+    assert _live_closures(world) == 1
+    return asked, _stored_classes_on(world, "2026-11-11")[subject]
+
+
+def _stored_classes_on(world, review_date):
+    with projects_db.connect_closing(world["root"] / "projects.db") as registry:
+        stored = registry.execute(
+            "SELECT classification FROM project_review_briefs WHERE project_id=? AND review_date=?",
+            (world["project"].id, review_date)).fetchone()[0]
+    return {item["item"]: (item["class"], item["evidence"]) for item in json.loads(stored)}
+
+
+def test_the_later_review_asks_answered_with_its_suggestion_reference_for_an_accepted_suggestion_with_a_live_closure(
+    closure_world,
+):
+    """Two Vienna dates: the first closes the catering suggestion, the second finds its done card past the cursor."""
+    world = closure_world
+    linked = world["linked"]
+    first = {linked: ("answered", [f"suggestions:{linked}"])}
+    asked, stored = _two_dates(world, linked, first=first, decision="accepted")
+
+    assert asked == "answered"
+    assert stored == ("answered", [f"suggestions:{linked}"])
+
+
+def test_the_later_review_still_asks_superseded_with_its_suggestion_reference_for_a_pending_suggestion_with_a_live_closure(
+    root, ctx,
+):
+    world = _world(root, ctx, _pending_delivered, closure=True, link_delivered=False)
+    pending = world["pending"]
+    first = {pending: ("superseded", [f"tasks:{world['pending_card']}"])}
+    asked, stored = _two_dates(world, pending, first=first, decision="pending")
+
+    assert asked == "superseded"
+    assert stored == ("superseded", [f"suggestions:{pending}"])

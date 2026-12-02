@@ -134,7 +134,8 @@ Review one Project for its owner. Use no tool except kanban_show and kanban_comp
    The kernel settles a delivered or archived item and keeps every other earlier item open.
    Evidence references use tasks:<id>, suggestions:<id>, decisions:event:<event_id>, or decisions:wait:<task_id>.
    The kernel also resolves approved plan replacements. Their evidence uses proposals:<id> from this input.
-   A live closure makes its suggestion superseded. Use suggestions:<id> as its evidence.
+   For an accepted suggestion with a live closure, ask for answered with suggestions:<id> as its evidence.
+   For a pending suggestion with a live closure, ask for superseded with suggestions:<id> as its evidence.
 6. Return null for owner_decision and needs_you. The kernel names the existing owner waits.
 7. Propose at most three closures. Each has exactly recommendation_id, card_id, reason, and evidence.
 """ + f"   The reason has at most {_CLOSURE_REASON_LIMIT} characters." + """ Evidence must name suggestions:<id> and tasks:<id> from this input.
