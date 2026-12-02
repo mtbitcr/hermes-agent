@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import json
 import os
 import sqlite3
@@ -1381,3 +1382,95 @@ def test_a_stored_review_with_an_unfinished_closure_is_finished_after_the_projec
     assert [t.status for t in _review_tasks(root, archived=True)] == ["archived"]
     assert _rows(root / "projects.db", accepted) == []
     assert _rows(root / "projects.db", _BRIEFS, (garden["project_id"],)) == [("2026-11-13", 0)]
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The steward of a paused, completed Project.
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _lifecycle(root: Path, owner, project: dict, action: str, monkeypatch) -> dict:
+    """One owner lifecycle action on the Project, authorized as the owner kernel requires."""
+    revision = next(
+        item["lifecycle_revision"] for item in ow.list_committed_projects(owner, lifecycle_revision=True)
+        if str(item["project_id"]) == project["project_id"]
+    )
+    kwargs = {
+        "idempotency_key": f"lifecycle-{action}-{revision}", "project_id": project["project_id"],
+        "expected_revision": revision, "action": action,
+    }
+    payload = dict(inspect.signature(ow.set_project_archived).bind(owner, **kwargs).arguments)
+    payload.pop("ctx")
+    ctx = ow.OwnerContext(
+        actor=owner.actor, profile=owner.profile, session=owner.session,
+        authority=ow.OwnerProposalAuthority(
+            actor=owner.actor, profile=owner.profile, session=owner.session,
+            conversation="raphael-owner-" + "a" * 32, response_id="resp_" + "b" * 32,
+            operation="owner_project_lifecycle", idempotency_key=kwargs["idempotency_key"],
+            payload_digest=ow._digest(payload),
+        ),
+    )
+    monkeypatch.setattr(ow, "_confirm", lambda *_args, **_kwargs: {"approved": True})
+    return ow.set_project_archived(ctx, **kwargs)
+
+
+def _execution(project: dict) -> tuple:
+    execution = ow.project_steward_snapshot(project_id=project["project_id"])["execution"]
+    return execution["state"], execution["paused"]
+
+
+def test_a_paused_completed_project_shows_paused_and_is_reviewed_once_after_resume(root, owner, monkeypatch):
+    cards = [*_CARDS, "Print the name tags"]
+    with _written_at(_at(2026, 11, 12, 9)):
+        garden = _project(root, owner, "Garden Plan", cards)
+    _switch_on(root, garden["project_id"])
+    ops = _ops()
+    assert ops.review_tick(now=_at(2026, 11, 13, 7)) == 1
+    [morning] = _review_tasks(root)
+    _finish(root, morning.id, _result("Book the meeting room is planned for today."))
+    assert ops.review_tick(now=_at(2026, 11, 13, 7, 5)) == 0
+    for hour, title in zip((10, 11, 12, 13), cards):
+        with _written_at(_at(2026, 11, 13, hour)):
+            _complete_cards(root, garden, [title])
+    settings = (root / "config.yaml").read_bytes()
+    before = _state(root, garden)
+    assert _execution(garden) == ("complete", False)
+
+    assert _lifecycle(root, owner, garden, "pause", monkeypatch)["execution_paused"] is True
+
+    assert _execution(garden) == ("paused", True)
+    assert kanban_db.read_board_metadata(garden["board"])["dispatch_paused_by_owner"] is True
+    assert ops.review_tick(now=_at(2026, 11, 14, 7)) == 0
+    assert [t.id for t in _review_tasks(root, archived=True)] == [morning.id]
+    assert _budget(root, "2026-11-14") == (0, 0)
+    assert _state(root, garden) == before
+
+    assert _lifecycle(root, owner, garden, "resume", monkeypatch)["execution_paused"] is False
+
+    assert _execution(garden) == ("complete", False)
+    assert ops.review_tick(now=_at(2026, 11, 14, 7, 5)) == 1
+    [task] = _review_tasks(root)
+    assert task.idempotency_key == f"{CREATOR}:{garden['project_id']}:2026-11-14:0"
+    assert _budget(root, "2026-11-14") == (1, 0)
+    assert ops.review_tick(now=_at(2026, 11, 14, 7, 10)) == 0
+    assert [t.id for t in _review_tasks(root)] == [task.id]
+    assert (root / "config.yaml").read_bytes() == settings
+
+
+def test_a_paused_project_with_no_approved_work_keeps_its_state(root, owner, monkeypatch):
+    shed = _project(root, owner, "Garden Shed")
+    assert _execution(shed) == ("waiting_for_approval", False)
+
+    _lifecycle(root, owner, shed, "pause", monkeypatch)
+
+    assert _execution(shed) == ("waiting_for_approval", False)
+
+
+def test_a_paused_project_with_open_work_stays_paused(root, owner, monkeypatch):
+    shed = _project(root, owner, "Garden Shed", ["Paint the shed", "Fix the door"])
+    _complete_cards(root, shed, ["Paint the shed"])
+    assert _execution(shed)[0] not in ("complete", "paused")
+
+    _lifecycle(root, owner, shed, "pause", monkeypatch)
+
+    assert _execution(shed) == ("paused", True)
