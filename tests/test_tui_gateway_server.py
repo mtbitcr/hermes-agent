@@ -7580,6 +7580,7 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
     threads = []
     nested_started = threading.Event()
     release_nested = threading.Event()
+    release_expired = threading.Event()
     turns = []
 
     def _recording_thread(*args, **kwargs):
@@ -7593,8 +7594,10 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
             if "proc_batch_1" in prompt:
                 nested_started.set()
                 # Backstop only: the test body sets release_nested in its finally, so this
-                # must outlast the body's own waits even on a loaded runner.
+                # must outlast the body's own waits even on a loaded runner. The gateway
+                # swallows worker exceptions, so expiry is signalled via release_expired.
                 if not release_nested.wait(timeout=60):
+                    release_expired.set()
                     raise TimeoutError("notification turn was not released")
             return {"final_response": "", "messages": []}
 
@@ -7660,6 +7663,9 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
         for event in events:
             process_registry._completion_consumed.discard(event["session_id"])
             process_registry._poll_observed.discard(event["session_id"])
+    assert not release_expired.is_set(), "notification turn was never released before its 60s backstop expired"
+    stuck = [thread.name for thread in threads if thread.is_alive()]
+    assert not stuck, f"worker threads still alive after bounded join: {stuck}"
 
 
 def test_run_prompt_submit_delivers_completion_owned_through_compression_lineage(

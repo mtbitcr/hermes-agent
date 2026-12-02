@@ -17,6 +17,39 @@ async def _wait_until(predicate, timeout=15.0, interval=0.02):
         await asyncio.sleep(interval)
 
 
+class _SweepTracker:
+    """Counts real maintenance sweeps; sweeps run one at a time, so completed <= started."""
+
+    def __init__(self):
+        self.started = 0
+        self.completed = 0
+
+
+def _track_sweeps(monkeypatch):
+    import hermes_cli.web_server_sessions as sessions
+
+    tracker = _SweepTracker()
+    real_sweep = sessions._maybe_run_skill_maintenance
+
+    def _tracked(*args, **kwargs):
+        tracker.started += 1
+        try:
+            return real_sweep(*args, **kwargs)
+        finally:
+            tracker.completed += 1
+
+    monkeypatch.setattr(sessions, "_maybe_run_skill_maintenance", _tracked)
+    return tracker
+
+
+async def _wait_for_fresh_sweep(tracker, started_before, situation, timeout=15.0):
+    """Require a sweep that began after `started_before` was sampled to have completed."""
+    target = started_before + 1
+    assert await _wait_until(lambda: tracker.completed >= target, timeout=timeout), (
+        f"no fresh maintenance sweep completed within {timeout}s {situation} "
+        f"(started={tracker.started}, completed={tracker.completed}, needed completed>={target})")
+
+
 @pytest.mark.asyncio
 async def test_removed_sessions_keep_profile_idle_watermark(tmp_path, monkeypatch):
     import time
@@ -77,9 +110,10 @@ async def test_serve_timer_runs_due_curator_once_and_honors_pause(tmp_path, monk
     from hermes_cli.web_server_sessions import _auto_archive_ticker_loop
 
     save_state({"last_run_at": "2020-01-01T00:00:00+00:00", "run_count": 0, "paused": True})
+    tracker = _track_sweeps(monkeypatch)
     task = asyncio.create_task(_auto_archive_ticker_loop(interval_s=.02, initial_delay_s=0))
     try:
-        await asyncio.sleep(.15)
+        await _wait_for_fresh_sweep(tracker, 0, "while the curator was paused")
         assert load_state()["run_count"] == 0
         # Active turns must suppress maintenance even with a zero idle threshold.
         # Register the running session before unpausing so no tick can slip in between.
@@ -88,15 +122,17 @@ async def test_serve_timer_runs_due_curator_once_and_honors_pause(tmp_path, monk
             gateway._sessions['maintenance-test'] = {"running": True}
         try:
             set_paused(False)
-            await asyncio.sleep(.15)
+            await _wait_for_fresh_sweep(
+                tracker, tracker.started, "while a registered turn was running")
             assert load_state()["run_count"] == 0
         finally:
             with gateway._sessions_lock:
                 gateway._sessions.pop('maintenance-test', None)
         assert await _wait_until(lambda: load_state()["run_count"] != 0), "timer never ran the curator"
-        await _wait_until(
-            lambda: "consolidation off" in (load_state().get("last_run_summary") or ""))
-        await asyncio.sleep(.15)
+        assert await _wait_until(
+            lambda: "consolidation off" in (load_state().get("last_run_summary") or "")
+        ), "curator never saved its final summary within 15s"
+        await _wait_for_fresh_sweep(tracker, tracker.started, "after the first curator run finished")
         state = json.loads((tmp_path / "skills" / ".curator_state").read_text())
         assert state["run_count"] == 1
         assert "consolidation off" in state["last_run_summary"]
