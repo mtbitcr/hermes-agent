@@ -686,59 +686,99 @@ def registered_description() -> str:
 VERB = r"(?:checked|inspected|viewed|reviewed|examined|covered)"
 NEGATION = re.compile(r"\b(?:not|never|no)\b|n't")
 DESIGN_OFFER_START = "for the first design offer on live pages"
-LIMIT_OR_NUMBER = re.compile(r"\d|\b(?:limit|cap|budget|quota|at most|no more than|up to|maximum)\b")
+# A word that makes an action conditional, optional or excepted. It is searched in the clause of the action with the
+# matched directive cut out, so the "if a view fails" trigger itself is not an exception.
+CONDITION = re.compile(
+    r"\b(?:if|when|whenever|unless|except|only|optional\w*|convenien\w*|time|possible|permits?|allows?|may|might|can|could|"
+    r"prefer\w*|ideally|provided|otherwise|but|though|although|or|skip\w*|ignor\w*|instead|continu\w*|proceed\w*)\b")
+# What may not be attached to the offer directive or to its coverage prerequisite.
+ESCAPE = re.compile(
+    r"\b(?:or|unless|except|if|when|whenever|until|without|but|although|though|even|otherwise|instead|as soon as|sooner|"
+    r"early|first|one|single|partial|any|after|before|owner|waiting|available)\b")
+# A sentence of the guidance, other than the offer sentence, that publishes or offers, or that says less coverage is enough.
+PREMATURE = re.compile(
+    r"\b(?:publish|release|submit|present|share|send|post|propose|offer) (?:the|an?|your|them|it|options?|designs?)\b"
+    r"|\boffer (?:sooner|early|first|now|right away|immediately)\b"
+    r"|\b(?:as soon as|right away|immediately|sooner|early|preliminary|enough|suffices?|sufficient|without waiting)\b")
+LIMIT_WORD = (r"(?:at most|no more than|not more than|up to|maxim(?:um|a)(?: of)?|max|limit(?:ed|s)?(?: of| to)?|"
+              r"cap(?:ped|s)?(?: at| of| on)?|budget(?: of)?|quota(?: of)?)")
+LIMIT_UNIT = r"(?:image|view|screenshot|call|look|open|invocation)s?(?: calls?)?"
+CALL_LIMIT = re.compile(rf"\b{LIMIT_WORD}\W+(?:\w+\W+){{0,3}}?{LIMIT_UNIT}\b|\b{LIMIT_UNIT}\W+(?:\w+\W+){{0,3}}?{LIMIT_WORD}\b")
 # Each relationship is a small pattern that is searched in one clause of the guidance paragraph, so equivalent words
 # (every/each, take/capture/make, reopen/reopening, rather than/instead of) are accepted. The last field says whether the
-# clause states a prohibition.
+# clause states a prohibition; the fifth says whether the rest of the clause must be free of a condition or exception.
 DESIGN_OFFER_RELATIONSHIPS = [
     ("view_once_and_record",
      r"\b(?:view|inspect) (?:each|every) usable screenshot once(?:,| and| and then)? record\w* "
-     r"(?:the|its|an?) observation for (?:its|each|the) page and width", False),
+     r"(?:the|its|an?) observation for (?:its|each|the) page and width", False, True),
     ("reuse_not_reopen",
      r"\b(?:use|reuse) (?:that|the|this) recorded observation (?:rather than|instead of|without) reopen(?:ing)? "
-     r"the image", False),
+     r"the image", False, False),
     ("recover_on_failed_view",
-     r"\bif a view fails, recover the view or (?:take|capture|make) a replacement screenshot", False),
+     r"\bif a view fails, recover the view or (?:take|capture|make) a replacement screenshot", False, True),
     ("failed_view_not_coverage",
-     r"\ba failed view (?:(?:does not|doesn't|must not) count|never counts?) as coverage", True),
+     r"\ba failed view (?:(?:does not|doesn't|must not) count|never counts?) as coverage", True, True),
 ]
 DESIGN_OFFER_COVERAGE_PREREQUISITE = re.compile(
-    rf"^once (?:every|each) requested page (?:has|have) been {VERB} at (?:every|each) requested width\b")
+    rf"\bonce (?:every|each) requested page (?:has|have) been {VERB} at (?:every|each) requested width\b")
 DESIGN_OFFER_STEP = re.compile(r"\bmake the offer through the existing workflow\b")
-DESIGN_OFFER_NAMES = [name for name, _, _ in DESIGN_OFFER_RELATIONSHIPS] + ["coverage_before_offer"]
+DESIGN_OFFER_NAMES = [name for name, _, _, _ in DESIGN_OFFER_RELATIONSHIPS] + ["coverage_before_offer"]
 
 
 def normalize(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-# The checks cover the explicit guidance paragraph only: view once, record for page and width, reuse, recover, and the
-# page-by-width prerequisite before the offer. They do not classify the rest of the description. Review of the complete
-# model-facing description checks for other contradictory prose.
-def design_offer_clauses(text: str) -> dict:
+def design_offer_guidance(text: str) -> str:
     assert text.count(DESIGN_OFFER_START) == 1, "design offer guidance missing or repeated"
     guidance = text[text.index(DESIGN_OFFER_START):]
     assert guidance.endswith("."), "design offer guidance does not end with a sentence"
+    return guidance
+
+
+# The checks cover the explicit guidance paragraph only: view once, record for page and width, reuse, recover, and the
+# page-by-width prerequisite for the offer, with what governs each action. They do not classify the rest of the
+# description. Review of the complete model-facing description checks for other contradictory prose.
+def design_offer_clauses(text: str) -> dict:
+    guidance = design_offer_guidance(text)
+    sentences = re.split(r"(?<=\.) ", guidance)
     clauses = [c for s in guidance[:-1].split(". ") for c in s.split("; ")]
     found = {}
-    for name, pattern, prohibition in DESIGN_OFFER_RELATIONSHIPS:
-        hits = [c for c in clauses if re.search(pattern, c) and bool(NEGATION.search(c)) == prohibition]
+    for name, pattern, prohibition, unconditional in DESIGN_OFFER_RELATIONSHIPS:
+        hits = [(c, m) for c in clauses for m in [re.search(pattern, c)]
+                if m and bool(NEGATION.search(c)) == prohibition]
         assert hits, f"design offer guidance: {name} missing"
-        found[name] = hits[0]
-    offer_sentences = [s for s in re.split(r"(?<=\.) ", guidance) if DESIGN_OFFER_STEP.search(s)]
+        clause, match = hits[0]
+        if unconditional:
+            rest = clause[:match.start()] + " " + clause[match.end():]
+            assert not CONDITION.search(rest), f"design offer guidance: {name} is conditional or has an exception"
+        found[name] = clause
+    assert all(NEGATION.search(c) for c in clauses if re.search(r"\bfailed view\b", c)), \
+        "design offer guidance: failed_view_not_coverage is contradicted"
+    offer_sentences = [s for s in sentences if DESIGN_OFFER_STEP.search(s)]
     assert len(offer_sentences) == 1, "design offer guidance: coverage_before_offer missing"
-    prerequisite, step = DESIGN_OFFER_COVERAGE_PREREQUISITE.search(offer_sentences[0]), \
-        DESIGN_OFFER_STEP.search(offer_sentences[0])
-    assert prerequisite and prerequisite.end() <= step.start(), "design offer guidance: coverage_before_offer missing"
-    found["coverage_before_offer"] = offer_sentences[0]
-    assert len(re.findall(r"\boffer", guidance)) == 2, "design offer guidance: an offer is allowed before coverage"
-    assert not LIMIT_OR_NUMBER.search(guidance), "design offer guidance: a call limit is set"
+    sentence = offer_sentences[0]
+    prerequisite, step = DESIGN_OFFER_COVERAGE_PREREQUISITE.search(sentence), DESIGN_OFFER_STEP.search(sentence)
+    assert prerequisite, "design offer guidance: coverage_before_offer missing"
+    assert not NEGATION.search(sentence), "design offer guidance: the offer is negated"
+    (_, first_end), (second_start, second_end) = sorted([prerequisite.span(), step.span()])
+    rest = sentence[:prerequisite.start() if prerequisite.start() < step.start() else step.start()] + " " \
+        + sentence[first_end:second_start] + " " + sentence[second_end:]
+    assert not ESCAPE.search(rest), "design offer guidance: coverage_before_offer has an alternative"
+    others = [s for s in sentences if s is not sentence]
+    assert not any(PREMATURE.search(s) or re.search(r"\bmake the offer\b", s) for s in others), \
+        "design offer guidance: an offer is allowed before coverage"
+    found["coverage_before_offer"] = sentence
     return found
 
 
 def assert_design_offer_clauses(text: str, *names: str) -> None:
     found = design_offer_clauses(text)
     assert set(names) <= set(found)
+
+
+def assert_no_call_limit(text: str) -> None:
+    assert not CALL_LIMIT.search(design_offer_guidance(text)), "design offer guidance: a call limit is set"
 
 
 def test_the_registered_description_says_to_view_each_screenshot_once_and_record_the_observation():
@@ -809,6 +849,10 @@ EQUIVALENT_WORDING = [
     ("examined", [("has been checked", "has been examined")]),
     ("covered", [("has been checked", "has been covered")]),
     ("failed-view-never-counts", [("does not count as coverage", "never counts as coverage")]),
+    ("once-prerequisite-after-the-offer-directive", [(OFFER_SENTENCE, "Make the offer through the existing workflow once "
+                                                                       "every requested page has been checked at every requested width.")]),
+    ("once-prerequisite-before-the-offer-directive-with-each", [(OFFER_SENTENCE, "Make the offer through the existing workflow once "
+                                                                                 "each requested page has been viewed at each requested width.")]),
     ("all-equivalents-together", [("every requested width", "each requested width"),
                                   ("take a replacement screenshot", "capture a replacement screenshot"),
                                   ("rather than reopening", "instead of reopening"),
@@ -825,6 +869,10 @@ UNRELATED_COPY = [
     ("multibyte-introduction-sentence", [("Nothing is stored or changed. ",
                                           "Nothing is stored or changed. 画像は JPEG で表示されます。 ")]),
     ("nul-introduction-sentence", [("Nothing is stored or changed.", "Nothing is\x00 stored or changed.")]),
+    ("offer-is-for-the-owner", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} The offer is for the owner.")]),
+    ("offer-is-for-the-owner-before-the-prerequisite", [(OFFER_SENTENCE, f"The offer is for the owner. {OFFER_SENTENCE}")]),
+    ("notes-to-1-sentence", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Keep notes to 1 sentence.")]),
+    ("notes-to-1-sentence-between-clauses", [("image. If a view fails", "image. Keep notes to 1 sentence. If a view fails")]),
     ("unrelated-sentence-in-guidance", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Keep each note short.")]),
     ("unrelated-sentence-between-guidance-clauses",
      [("image. If a view fails", "image. Keep each note short. If a view fails")]),
@@ -840,25 +888,64 @@ def test_equivalent_wording_and_unrelated_copy_pass_the_same_assertions_on_the_r
 
 
 CONTRADICTIONS = [
-    ("offer-before-coverage", [(OFFER_SENTENCE, "Make the offer through the existing workflow once every "
-                                               "requested page has been checked at every requested width.")],
-     "coverage_before_offer missing"),
-    ("offer-and-coverage-swapped", [(OFFER_SENTENCE, "Make the offer, once every requested page has been "
-                                                     "checked at every requested width, and then stop.")],
+    ("offer-negated", [("make the offer through", "do not make the offer through")], "offer is negated"),
+    ("offer-never", [("make the offer through", "never make the offer through")], "offer is negated"),
+    ("offer-or-the-owner-is-waiting", [("at every requested width, make", "at every requested width or the owner is "
+                                                                          "waiting, make")], "coverage_before_offer"),
+    ("offer-as-soon-as-the-first-screenshot", [("at every requested width, make", "at every requested width or as soon as "
+                                                                                  "the first screenshot is available, make")],
+     "coverage_before_offer"),
+    ("offer-unless-covered", [("make the offer through the existing workflow.", "make the offer through the existing "
+                                                                                 "workflow, unless the owner is waiting.")],
+     "coverage_before_offer"),
+    ("offer-after-one-page-at-one-width", [(OFFER_SENTENCE, "Make the offer through the existing workflow after checking "
+                                                            "one page at one width.")], "coverage_before_offer missing"),
+    ("offer-without-a-prerequisite", [(OFFER_SENTENCE, "Make the offer through the existing workflow.")],
      "coverage_before_offer missing"),
     ("coverage-by-page-only", [("every requested page has been checked at every requested width",
                                 "every requested page has been checked")], "coverage_before_offer missing"),
     ("one-width-is-enough", [("at every requested width", "at one requested width")],
      "coverage_before_offer missing"),
+    ("publish-before-the-final-coverage-sentence",
+     [(OFFER_SENTENCE, f"Publish the options as soon as the first screenshot is available. {OFFER_SENTENCE}")],
+     "an offer is allowed before coverage"),
+    ("publish-between-guidance-clauses",
+     [("image. If a view fails", "image. Publish the options as soon as the first screenshot is available. "
+                                 "If a view fails")],
+     "an offer is allowed before coverage"),
     ("early-offer-inside-the-guidance",
      [(OFFER_SENTENCE, f"For a quick preliminary offer, checking one page at one width is enough. {OFFER_SENTENCE}")],
      "an offer is allowed before coverage"),
     ("early-offer-after-the-guidance", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Offer sooner if the owner is waiting.")],
      "an offer is allowed before coverage"),
+    ("second-offer-directive", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Make the offer to the owner.")],
+     "an offer is allowed before coverage"),
     ("failed-view-counts", [("a failed view does not count as coverage", "a failed view counts as coverage")],
-     "failed_view_not_coverage missing"),
+     "failed_view_not_coverage"),
+    ("failed-view-unless-the-owner-is-waiting",
+     [("a failed view does not count as coverage", "a failed view does not count as coverage unless the owner is waiting")],
+     "failed_view_not_coverage"),
+    ("failed-view-counts-in-another-sentence", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} A failed view counts as coverage.")],
+     "failed_view_not_coverage"),
     ("no-recovery", [("recover the view or take a replacement screenshot", "continue without it")],
      "recover_on_failed_view missing"),
+    ("replacement-when-convenient", [("take a replacement screenshot;", "take a replacement screenshot when convenient;")],
+     "recover_on_failed_view"),
+    ("replacement-if-convenient-inside", [("recover the view or take a replacement screenshot",
+                                           "recover the view or, if convenient, take a replacement screenshot")],
+     "recover_on_failed_view"),
+    ("recovery-or-skip", [("take a replacement screenshot;", "take a replacement screenshot or skip it;")],
+     "recover_on_failed_view"),
+    ("recovery-negated", [("recover the view", "do not recover the view")], "recover_on_failed_view"),
+    ("observation-conditional-on-time", [("record the observation for its page and width;",
+                                          "record the observation for its page and width if time allows;")],
+     "view_once_and_record"),
+    ("observation-optional", [("and record the observation", "and optionally record the observation")],
+     "view_once_and_record"),
+    ("observation-when-convenient", [("for its page and width;", "for its page and width when convenient;")],
+     "view_once_and_record"),
+    ("observation-unless", [("for its page and width;", "for its page and width unless the owner is waiting;")],
+     "view_once_and_record"),
     ("observation-not-recorded", [("and record the observation for its page and width",
                                    "and do not record the observation for its page and width")],
      "view_once_and_record missing"),
@@ -869,8 +956,6 @@ CONTRADICTIONS = [
     ("reopen-instead-of-record", [("use that recorded observation rather than reopening the image",
                                    "reopen the image rather than use that recorded observation")],
      "reuse_not_reopen missing"),
-    ("call-limit-added", [(OFFER_SENTENCE, f"Use at most 3 views per page. {OFFER_SENTENCE}")],
-     "a call limit is set"),
 ]
 
 
@@ -904,7 +989,7 @@ def test_a_description_without_the_complete_guidance_fails_the_check(text):
         design_offer_clauses(text)
 
 
-def test_the_registered_description_sets_no_call_limit_and_the_parameters_are_unchanged():
+def test_the_parameters_are_unchanged():
     schema = registry.get_schema("kanban_view_image")
     params = schema["parameters"]
     assert params["type"] == "object"
@@ -912,7 +997,56 @@ def test_the_registered_description_sets_no_call_limit_and_the_parameters_are_un
     assert params["properties"]["attachment_id"] == {
         "type": "integer", "minimum": 1, "description": "The id of the task attachment to look at."}
     assert params["required"] == ["attachment_id"]
-    design_offer_clauses(registered_description())
+
+
+def test_the_registered_description_sets_no_call_limit():
+    assert_no_call_limit(registered_description())
+
+
+CALL_LIMITS = [
+    ("at-most-5-image-calls", "Make at most 5 image calls per page."),
+    ("no-more-than-n-views", "View no more than N views per page."),
+    ("no-more-than-five-views", "Use no more than five views."),
+    ("limit-of-3-calls", "There is a limit of 3 calls."),
+    ("limit-calls-to", "Limit calls to three per task."),
+    ("cap-on-screenshots", "Put a cap on screenshots viewed."),
+    ("calls-are-capped", "Image calls are capped at four."),
+    ("budget-of-views", "Keep a budget of 6 views."),
+    ("up-to-views", "Open up to 8 images."),
+]
+
+
+@pytest.mark.parametrize("label,sentence", CALL_LIMITS, ids=[c[0] for c in CALL_LIMITS])
+def test_a_call_limit_directive_in_the_guidance_fails_the_check_on_the_registered_schema(monkeypatch, label, sentence):
+    patch_registered_description(monkeypatch, [(OFFER_SENTENCE, f"{sentence} {OFFER_SENTENCE}")])
+    with pytest.raises(AssertionError, match="a call limit is set"):
+        assert_no_call_limit(registered_description())
+
+
+@pytest.mark.parametrize("label,replacements", EQUIVALENT_WORDING + UNRELATED_COPY,
+                         ids=[v[0] for v in EQUIVALENT_WORDING + UNRELATED_COPY])
+def test_equivalent_wording_and_unrelated_copy_set_no_call_limit_on_the_registered_schema(
+        monkeypatch, label, replacements):
+    patch_registered_description(monkeypatch, replacements)
+    assert_no_call_limit(registered_description())
+
+
+def test_the_call_limit_check_passes_the_guidance_alone():
+    assert_no_call_limit(GUIDANCE_ONLY)
+
+
+@pytest.mark.parametrize("text", ["", "nothing about calls.", GUIDANCE_ONLY + " " + GUIDANCE_ONLY],
+                         ids=["empty", "no-guidance", "guidance-repeated"])
+def test_the_call_limit_check_needs_the_guidance(text):
+    with pytest.raises(AssertionError, match="guidance missing"):
+        assert_no_call_limit(text)
+
+
+def test_a_prose_edit_does_not_turn_the_parameter_check_red(monkeypatch):
+    patch_registered_description(monkeypatch, [(OFFER_SENTENCE, "Use at most 3 views per page. Publish early.")])
+    with pytest.raises(AssertionError):
+        assert_no_call_limit(registered_description())
+    test_the_parameters_are_unchanged()
 
 
 def test_the_access_check_and_the_image_code_are_imported_not_copied():
