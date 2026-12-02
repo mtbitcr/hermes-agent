@@ -67,9 +67,10 @@ def owner_manual_script_limits(
         launch.refused = True
         # A pause holds this lock while it writes; hold it only until the spawn.
         with jobs._jobs_lock(require_file=True):
+            _eligible_job(launch.job_id, launch.timeout)
+            # The hold writer takes no lock, so read the hold last, right before the spawn.
             if is_engaged():
                 raise OwnerRunNowRefused("held")
-            _eligible_job(launch.job_id, launch.timeout)
             launch.refused = False
             return popen(*args, pass_fds=(launch.fence_fd,), **kwargs)
 
@@ -223,8 +224,10 @@ def owner_run_now(
                         manual_dir.mkdir(mode=0o700, exist_ok=True)
                         if manual_dir.resolve() != manual_dir:
                             raise OwnerRunNowRefused("unavailable")
-                        # Settle an abandoned receipt before taking the worker's lock.
-                        executions.recover_interrupted_executions(owner_manual_only=True)
+                        # Settle an abandoned receipt, then refuse a live one before taking
+                        # the worker's lock, so only a surviving child can hold it at teardown.
+                        if job_id in executions.active_owner_manual_jobs():
+                            raise OwnerRunNowRefused("busy")
                         fd = worker.enter_context(executions._try_exclusive_file(
                             executions._owner_manual_lock_path(job_id), create=True,
                         ))
@@ -257,8 +260,8 @@ def owner_run_now(
             if launch.refused:
                 success, output, error = False, "", _NOT_LAUNCHED
 
-            # Admission takes this lock first, so no same-job request can hold the
-            # worker's lock while this check looks for a surviving child.
+            # Admission refuses this live receipt before it takes the worker's lock, so this
+            # check finds only a surviving child, even if this fence is unavailable.
             with jobs._fire_job_lock(job_id):
                 worker.close()
                 if executions._owner_manual_worker_is_live(job_id):

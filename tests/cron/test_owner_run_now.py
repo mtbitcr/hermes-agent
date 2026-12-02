@@ -81,12 +81,42 @@ else:
             wait_for("allow-launch")
             return mark_running(execution_id)
         executions.mark_execution_running = stall
+    if mode == "teardown":
+        from cron import executions
+        jobs._JOBS_LOCK_TIMEOUT_SECONDS = 1.0  # the teardown's fire fence wait times out sooner
+        is_live = executions._owner_manual_worker_is_live
+        def check_after_contender(job_id):
+            (home / "released").touch()
+            deadline = time.monotonic() + 10
+            while not ((home / "contender-locked").exists() or (home / "contender-done").exists()):
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.02)
+            try:
+                return is_live(job_id)
+            finally:
+                (home / "checked").touch()
+        executions._owner_manual_worker_is_live = check_after_contender
+    if mode == "fence":
+        from cron import executions
+        create = executions.create_owner_manual_execution
+        def create_after_check(*args, **kwargs):
+            (home / "contender-locked").touch()
+            wait_for("checked")
+            return create(*args, **kwargs)
+        executions.create_owner_manual_execution = create_after_check
+        with jobs._fire_job_lock(job_id) as fenced:
+            assert fenced
+            (home / "fire-held").touch()
+            wait_for("released")
     grant = OwnerRunNowGrant(owner, profile, home, job_id, enabled=True)
     try:
         result = owner_run_now(grant, owner_key=owner, profile=profile, job_id=job_id, request_id=key)
     except OwnerRunNowRefused as refused:
         result = {"refused": str(refused)}
     print(json.dumps(result), flush=True)
+    if mode == "fence":
+        (home / "contender-done").touch()
 """
 
 
@@ -552,6 +582,46 @@ def test_job_not_confirmed_at_spawn_is_settled_without_a_launch(pilot, monkeypat
     assert executions.list_executions(job_id=JOB_ID) == []
 
 
+def test_hold_acknowledged_during_the_spawn_job_check_prevents_the_launch(pilot, monkeypatch):
+    from agent import estop
+
+    home, store, grant, _ = pilot
+    before = store.read_bytes()
+    load_jobs = jobs.load_jobs
+    acknowledged = []
+
+    def hold_while_the_spawn_reads_the_store(*args, **kwargs):
+        # Only the spawn's check reads the store while the admitted run's limits are set.
+        if owner_manual._script_limits.get() is not None and not acknowledged:
+            acknowledged.append(estop.engage(reason="Synthetic hold"))  # `hermes pause`
+            assert estop.is_engaged()
+        return load_jobs(*args, **kwargs)
+
+    monkeypatch.setattr(jobs, "load_jobs", hold_while_the_spawn_reads_the_store)
+    key = str(uuid4())
+    settled = _request(grant, key)
+
+    assert len(acknowledged) == 1
+    assert settled["status"] == "failed" and _request(grant, key) == settled
+    assert executions.get_execution(settled["id"])["error"] == (
+        "The manual run was stopped before its script started."
+    )
+    assert _effects(home) == []
+    assert not list((home / "cron" / "owner-manual").glob("*.md"))
+    assert store.read_bytes() == before
+    assert jobs.get_job(JOB_ID)["next_run_at"] == SLOT.isoformat()
+    assert executions.list_executions(job_id=JOB_ID) == []
+    monkeypatch.setattr(jobs, "load_jobs", load_jobs)
+    _set_due_clock(monkeypatch)
+    assert scheduler.tick(verbose=False) == 0  # the hold defers the slot too
+    assert store.read_bytes() == before
+    assert estop.disengage()  # `hermes resume`
+    assert scheduler.tick(verbose=False) == 1
+    _assert_slot_fired_once()
+    assert _effects(home) == ["started", "finished"]
+    assert _request(grant, key, mode="status") == settled
+
+
 def test_legacy_ledger_rows_keep_their_scheduled_history(pilot):
     home, _, grant, _ = pilot
     with sqlite3.connect(home / "cron" / "executions.db") as conn:
@@ -948,6 +1018,62 @@ def test_contender_at_teardown_cannot_pass_for_a_surviving_child(pilot, monkeypa
     assert _request(grant, first, mode="status") == receipt
     _assert_slot_fired_once()
     assert _effects(home) == ["started", "finished"] * 2
+
+
+def test_contender_after_a_teardown_fence_timeout_cannot_pass_for_a_surviving_child(
+    pilot, monkeypatch,
+):
+    home, store, grant, start_worker = pilot
+    before = store.read_bytes()
+    first, second = str(uuid4()), str(uuid4())
+    (home / "hold-script").touch()
+    owner = start_worker("teardown", first)
+    _wait_for(lambda: _effects(home) == ["started"], "first script running")
+    # Another process holds the job's fire fence past the first teardown's wait, then
+    # sends a distinct request as soon as the first worker releases its lock.
+    contender = start_worker("fence", second)
+    _wait_for(lambda: (home / "fire-held").exists(), "fire fence held by another process")
+    (home / "release-script").touch()
+
+    out, err = owner.communicate(timeout=30)
+    assert owner.returncode == 0, err
+    assert "Timed out waiting for fire fence" in err  # inside jobs._fire_job_lock
+    assert _finish_worker(contender) == {"refused": "busy"}
+    assert _request(grant, second, mode="status") is None
+    receipt = json.loads(out)
+    assert receipt["status"] == "completed"
+    artifact = home / "cron" / "owner-manual" / (receipt["id"] + ".md")
+    assert "synthetic job output" in artifact.read_text()
+    assert _effects(home) == ["started", "finished"]
+    assert store.read_bytes() == before
+    assert jobs.get_job(JOB_ID)["next_run_at"] == SLOT.isoformat()
+    assert executions.list_executions(job_id=JOB_ID) == []
+    _set_due_clock(monkeypatch)
+    assert scheduler.tick(verbose=False) == 1
+    assert _request(grant, first, mode="status") == receipt
+    _assert_slot_fired_once()
+    assert _effects(home) == ["started", "finished"] * 2
+
+
+def test_failed_live_receipt_read_refuses_before_the_worker_lock(pilot, monkeypatch):
+    home, store, grant, _ = pilot
+    before = store.read_bytes()
+    active = executions.active_owner_manual_jobs
+
+    def unreadable():
+        raise sqlite3.DatabaseError("synthetic ledger read failure")
+
+    monkeypatch.setattr(executions, "active_owner_manual_jobs", unreadable)
+    key = str(uuid4())
+    with pytest.raises(OwnerRunNowRefused, match="^unavailable$"):
+        _request(grant, key)
+    assert not (home / "cron" / "owner-manual" / f"{JOB_ID}.lock").exists()
+    assert _request(grant, key, mode="status") is None
+    assert _effects(home) == [] and store.read_bytes() == before
+
+    monkeypatch.setattr(executions, "active_owner_manual_jobs", active)
+    assert _request(grant, key)["status"] == "completed"
+    assert _effects(home) == ["started", "finished"] and store.read_bytes() == before
 
 
 @pytest.mark.parametrize("claim", ["fire_claim", "ledger_attempt"])
