@@ -12,6 +12,9 @@ from typing import Any, Mapping, Optional
 
 _TEXT_CODES = ("review_text_length_invalid", "review_text_policy_invalid", "review_first_review_wording")
 _COVERAGE_CODE = "review_class_coverage_invalid"
+_EVIDENCE_CODE = "review_class_evidence_invalid"
+_EVIDENCE_REASON = "a reference was outside the frozen input"
+_CLAIM_KEYS = {"item", "class", "evidence"}
 _PORTFOLIO_TEXT_CODE = "portfolio_result_text_invalid"
 _PORTFOLIO_LIST_CODE = "portfolio_result_list_invalid"
 _MAX_IDS = 10
@@ -115,9 +118,23 @@ def _breach_sentence(name: str, breach: Mapping[str, Any]) -> str:
     raise ValueError(rule)
 
 
+def _item_text(item: str) -> str:
+    """An item as printable ASCII: as it is, or as a JSON string when it has non-ASCII text, a quote or a backslash."""
+    return item if item.isascii() and '"' not in item and "\\" not in item else json.dumps(item, ensure_ascii=True)
+
+
 def _detail_sentences(code: str, detail: Mapping[str, Any]) -> list[str]:
     if code in _TEXT_CODES and detail.get("fields"):
         return [_breach_sentence(str(item["field"]), item) for item in detail["fields"]]
+    if code == _EVIDENCE_CODE and detail:
+        keys = {"item", "class", "reason"}
+        if (set(detail) != keys or detail["reason"] != _EVIDENCE_REASON
+                or not all(isinstance(detail[key], str) and detail[key].isprintable() and detail[key]
+                           for key in ("item", "class"))
+                or not detail["class"].isascii()):
+            raise ValueError(code)
+        item = _item_text(detail["item"])
+        return [f"Item {item}, class {detail['class']}: {_EVIDENCE_REASON}. Cite only references from the input."]
     if code == _COVERAGE_CODE and "missing" in detail:
         sentences = []
         if detail["missing"]:
@@ -196,6 +213,19 @@ def class_history(sources: Mapping[str, Any], classes: Any, refused: type) -> li
     return previous
 
 
+def _outside_reference(claim: Any, expected: set, claimed: Mapping[str, Any], classes: Any, references: set) -> dict:
+    """The detail of an evidence refusal, only for a claim that is whole but cites a reference outside the frozen input:
+    the expected item, the accepted class and a fixed reason, never the reference. Empty for any other invalid claim."""
+    if (not isinstance(claim, dict) or set(claim) != _CLAIM_KEYS
+            or not isinstance(claim["item"], str) or claim["item"] not in expected or claim["item"] in claimed
+            or not isinstance(claim["class"], str) or claim["class"] not in classes
+            or not isinstance(claim["evidence"], list) or not all(isinstance(ref, str) for ref in claim["evidence"])
+            or all(ref in references for ref in claim["evidence"])):
+        return {}
+    frozen = next(item for item in expected if item == claim["item"])
+    return {"item": frozen, "class": claim["class"], "reason": _EVIDENCE_REASON}
+
+
 def claim_coverage(sources: Mapping[str, Any], claims: Any, classes: Any, refused: type) -> tuple[set, dict, set]:
     """The claim structure and coverage against the frozen input alone, raised as ``refused``: one rule, read by the
     harvest through ``check_claims`` of the facade and by the hand-over."""
@@ -220,7 +250,7 @@ def claim_coverage(sources: Mapping[str, Any], claims: Any, classes: Any, refuse
                 or not isinstance(claim["class"], str) or claim["class"] not in classes
                 or not isinstance(claim["evidence"], list)
                 or not all(isinstance(ref, str) and ref in references for ref in claim["evidence"])):
-            raise refused("review_class_evidence_invalid")
+            raise refused(_EVIDENCE_CODE, _outside_reference(claim, expected, by_item, classes, references))
         by_item[claim["item"]] = claim
     if set(by_item) != expected:
         known = {item["id"] for item in sources["tasks"]} | set(suggestions)
