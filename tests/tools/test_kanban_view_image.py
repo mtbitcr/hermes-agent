@@ -683,13 +683,16 @@ def registered_description() -> str:
     return schema.get("description") or ""
 
 
-# The guidance check looks only at the relationships the card requires, in the registered description: after the scope
-# anchor (the first design offer on live pages) the text is split into clauses, a clause that ends in a question mark is
-# not an instruction, a clause that negates an obligation does not meet it, and each requirement needs one affirmative
-# clause with its keywords. Other copy in the description is not examined.
+# The guidance check looks only at the relationships the card requires, in the registered description. After the scope
+# anchor (the first design offer on live pages) the text is split into clauses; a question is not an instruction. Each
+# requirement is a small matcher over what a clause directs: its verb, the thing it applies to and what follows from it,
+# in that order, with no negation or hedge just before the verb. No fixed vocabulary or same-clause layout is required
+# beyond that, and other copy in the description is not examined.
 ANCHOR = r"first design offers? on live pages"
-NEGATION = r"\b(?:do|does|did|need|should|must|will)(?: not|n't)|\bnever\b|\bno need\b|\bwithout\b"
-EACH = r"\b(?:each|every|all)\b"
+NEGATION = r"\b(?:do|does|did|need|should|must|will)(?: not|n't)|\bnever\b|\bno need\b|\bwithout\b|\bnot\b"
+HEDGE = r"\b(?:may|might|can|could|optional|optionally|feel free|if you (?:like|want|wish))\b"
+CANCELLED = re.compile(f"{NEGATION}|{HEDGE}")
+EACH = r"(?:each|every|all)"
 
 
 def instructions(text) -> list:
@@ -699,22 +702,104 @@ def instructions(text) -> list:
     return [" ".join(c.split()) for c in clauses if not c.rstrip().endswith("?")]
 
 
+def directed(clause: str, verb: str):
+    """The first match of `verb` that no negation or hedge in the three words before it cancels."""
+    for m in re.finditer(verb, clause):
+        if not CANCELLED.search(" ".join(clause[:m.start()].split()[-3:])):
+            return m
+    return None
+
+
+def in_order(clause: str, verb: str, *later: str) -> bool:
+    """`verb` is directed, then each pattern in `later` follows it, left to right."""
+    m = directed(clause, verb)
+    rest = clause[m.end():] if m else None
+    for pattern in later:
+        found = re.search(pattern, rest) if rest is not None else None
+        rest = rest[found.end():] if found else None
+    return rest is not None
+
+
+SEE = r"\b(?:view|inspect|examine|look at)\b"
+SCREENSHOTS = rf"\b{EACH} usable screenshots?"
+ONCE = r"(?<!than )\bonce\b|\bone time\b"
+REPEATED = r"\bmore than once\b|\btwice\b|\bagain\b|\brepeated\w*|\b(?:multiple|several) times\b"
+RECORD = r"\b(?:record|write down|log|note down|jot down)\b"
+OBSERVATION = r"\b(?:observations?|notes)\b"
+USE = r"\b(?:use|using|rely on|work from|reuse|refer to)\b"
+SAVED = r"\brecord\w*|\bobservations?\b|\bnotes\b"
+INSTEAD = r"\b(?:rather than|instead of|not from|without|not (?:a )?(?:second|another))\b"
+REOPEN = r"\b(?:reopen\w*|re-?view\w*|second look|another look|(?:open|view|look at)\w*(?: \w+){0,2} again)\b"
+DO_NOT_REOPEN = rf"\b(?:do not|don't|never|avoid|must not|should not)\b(?: \w+){{0,2}} {REOPEN}"
+TRIGGER = r"\b(?:if|when|whenever)\b[^,]*\b(?:view|screenshot)\w*\b[^,]*\bfail\w*"
+LATE_FAILURE = r"\btwice\b|\bsecond\b|\bthird\b|\bmore than once\b|\brepeated\w*|\b(?:two|three|2|3)\b"
+RECOVER_VIEW = r"\b(?:recover|retry|redo|reload|re-?run)\w*"
+REPLACEMENT = (r"\b(?:replacement|fresh|new|another|substitute|alternative) screenshot|"
+               r"\breplace\w*\b[^,;]*\bscreenshot|\bre-?tak\w+\b[^,;]*\bscreenshot")
+FAILED = r"\bfail\w*"
+NOT_COUNTED = (r"(?:\bnot|\bnever|n't)\s+(?:be\s+)?(?:count|credit)\w*|"
+               r"\b(?:is|are|gives?|earns?|provides?)\s+(?:not|never|no)\s+(?:\w+\s+)?coverage\b")
+COVERAGE = r"\bcoverage\b|\bchecked\b"
+PAIR = r"[\s/-]+(?:and[\s/-]+|by[\s/-]+|x[\s/-]+)?"
+EVERY_PAGE_AND_WIDTH = "|".join([
+    rf"{EACH}\b[^,;]*?\bpages?\b[^,;]*?{EACH}\b[^,;]*?\bwidths?\b",
+    rf"{EACH}\b[^,;]*?\bwidths?\b[^,;]*?{EACH}\b[^,;]*?\bpages?\b",
+    rf"{EACH}\b[^,;]*?\bpages?{PAIR}widths?\b",
+    rf"{EACH}\b[^,;]*?\bwidths?{PAIR}pages?\b"])
+PARTIAL_COVERAGE = (r"\bsome\b|\bany (?:one|single)\b|\bat least\b|\bonly (?:one|a single|a few|the first)\b|"
+                    r"\b(?:one|a single|the first|just one) (?:\w+ )?(?:page|width)\b|\bfirst (?:page|width)\b")
+CHECKING = r"\b(?:check|cover|inspect|view|examin|review)\w*"
+AFTER = r"\b(?:once|after|when|whenever|as soon as|until|following|now that)\b"
+OFFERING = r"\boffer\b"
+
+
+def views_each_once(c: str) -> bool:
+    once = in_order(c, SEE, SCREENSHOTS, ONCE) or in_order(c, r"\b(?:one|a single) (?:look|view) at\b", SCREENSHOTS)
+    return once and not re.search(REPEATED, c)
+
+
+def records_the_observation(c: str) -> bool:
+    return in_order(c, RECORD, OBSERVATION, r"\bpage\b", r"\bwidth\b")
+
+
+def uses_the_record_instead_of_reopening(clauses: list) -> bool:
+    def uses(c):
+        return in_order(c, USE, SAVED)
+
+    return (any(uses(c) and in_order(c, USE, SAVED, INSTEAD, REOPEN) for c in clauses)
+            or (any(uses(c) for c in clauses) and any(re.search(DO_NOT_REOPEN, c) for c in clauses)))
+
+
+def recovers_a_failed_view(c: str) -> bool:
+    trigger = re.search(TRIGGER, c)
+    if not trigger or re.search(LATE_FAILURE, c):
+        return False
+    after = c[trigger.end():]
+    return bool(directed(after, RECOVER_VIEW) and directed(after, REPLACEMENT))
+
+
+def does_not_count_a_failed_view(c: str) -> bool:
+    return all(re.search(p, c) for p in (FAILED, NOT_COUNTED, COVERAGE))
+
+
+def offers_after_full_coverage(c: str) -> bool:
+    if re.search(PARTIAL_COVERAGE, c) or not re.search(CHECKING, c):
+        return False
+    return (in_order(c, AFTER, EVERY_PAGE_AND_WIDTH, OFFERING)
+            or in_order(c, EVERY_PAGE_AND_WIDTH, r"\b(?:before|prior to|then)\b", OFFERING)
+            or in_order(c, OFFERING, AFTER, EVERY_PAGE_AND_WIDTH)
+            or bool(re.search(rf"\b(?:do not|don't|never|must not|should not)\b[^,]*{OFFERING}[^,]*\buntil\b.*(?:{EVERY_PAGE_AND_WIDTH})", c)))
+
+
 def unmet(text) -> set:
     clauses = instructions(text)
-
-    def said(*patterns, negated=False) -> bool:
-        return any(all(re.search(p, c) for p in patterns) and (negated or not re.search(NEGATION, c)) for c in clauses)
-
     met = {
-        "view": said(r"\b(?:view|look)", rf"{EACH} usable screenshot", r"\bonce\b|\bone look\b")
-                and said(r"\b(?:record|write down|log)\b", r"observation|notes", r"\bpage\b", r"\bwidth\b"),
-        "reuse": said(r"\b(?:use|rely on|work from|reuse)\b", r"record|observation|notes",
-                      r"rather than|instead of|not from|not (?:a )?(?:second|another) look",
-                      r"reopen|again|second look|another look|re-?view"),
-        "recover": said(r"fail|cannot|unable", r"recover|retry|replacement|fresh|new screenshot", r"view|screenshot"),
-        "uncounted": said(r"failed view|view fails", r"coverage|count", r"\bnot\b|\bnever\b|n't", negated=True),
-        "offer": said(r"\boffer\b", r"workflow", r"\b(?:once|after|before|until)\b", r"\bcheck|\bcover",
-                      rf"{EACH}.*\bpages?\b.*{EACH}.*\bwidths?\b"),
+        "view": any(views_each_once(c) for c in clauses),
+        "record": any(records_the_observation(c) for c in clauses),
+        "reuse": uses_the_record_instead_of_reopening(clauses),
+        "recover": any(recovers_a_failed_view(c) for c in clauses),
+        "uncounted": any(does_not_count_a_failed_view(c) for c in clauses),
+        "offer": any(offers_after_full_coverage(c) for c in clauses),
     }
     return {name for name, ok in met.items() if not ok}
 
@@ -749,7 +834,7 @@ def registered_as(monkeypatch, text: str) -> str:
 
 
 def test_the_registered_description_says_to_view_each_screenshot_once_and_record_the_observation():
-    assert "view" not in unmet(registered_description())
+    assert not unmet(registered_description()) & {"view", "record"}
 
 
 def test_the_registered_description_says_to_use_the_record_rather_than_reopen_the_image():
@@ -768,7 +853,7 @@ def test_the_fixture_that_the_controls_start_from_passes_every_requirement(monke
     assert unmet(registered_as(monkeypatch, GUIDANCE_FIXTURE)) == set()
 
 
-ALL = {"view", "reuse", "recover", "uncounted", "offer"}
+ALL = {"view", "record", "reuse", "recover", "uncounted", "offer"}
 
 
 @pytest.mark.parametrize("text", ["", None, "nothing about the offer.", "画像\x00の説明。 View each usable screenshot."],
@@ -797,6 +882,11 @@ POSITIVE_CONTROLS = [
     ("do-not-count", [(UNCOUNTED, "do not count a failed view as coverage")]),
     ("check-all-widths-before-the-offer", [(OFFER, "Check every requested page at all requested widths before making the offer through the existing workflow.")]),
     ("offer-only-after", [(OFFER, "Make the offer through the existing workflow only after every requested page has been checked at every requested width.")]),
+    ("inspect-instead-of-view", [("view each usable screenshot once", "inspect each usable screenshot once")]),
+    ("reuse-and-do-not-reopen-as-two-sentences", [(REUSE, "use that recorded observation. Do not reopen the image")]),
+    ("page-and-width-combinations-phrasing", [("every requested page has been checked at every requested width",
+                                               "all requested page-and-width combinations have been checked")]),
+    ("do-not-offer-until", [(OFFER, "Do not make the offer through the existing workflow until every requested page has been checked at every requested width.")]),
     ("unrelated-copy-edited", [("Nothing is stored or changed.", "This tool stores or changes nothing.")]),
     ("multibyte-and-nul-in-unrelated-copy", [("Look at one image", "画像\x00 Look at one image")]),
 ]
@@ -812,9 +902,24 @@ NEGATIVE_CONTROLS = [
     ("offer-as-a-question", {"offer"}, [(OFFER, "Once every requested page has been checked at every requested width, should you make the offer through the existing workflow?")]),
     ("recovery-and-failed-view-ahead-of-the-scope", {"recover", "uncounted"},
      [(f"{RECOVER}; {UNCOUNTED}. ", ""), (BASE_DESCRIPTION + " ", f"{BASE_DESCRIPTION} {RECOVER}; {UNCOUNTED}. ")]),
-    ("do-not-record", {"view"}, [("and record the observation", "and do not record the observation")]),
+    ("do-not-record", {"record"}, [("and record the observation", "and do not record the observation")]),
     ("offer-after-the-first-page", {"offer"}, [(OFFER, "Make the offer through the existing workflow after the first page.")]),
-    ("view-directive-deleted", {"view"}, [("view each usable screenshot once and record the observation for its page and width", "work carefully")]),
+    ("view-directive-deleted", {"view", "record"}, [("view each usable screenshot once and record the observation for its page and width", "work carefully")]),
+    ("viewing-more-than-once", {"view"}, [("view each usable screenshot once", "view each usable screenshot more than once")]),
+    ("recording-is-optional", {"record"}, [("and record the observation", "and you may record the observation")]),
+    ("recovery-only-after-a-second-failure", {"recover"}, [("If a view fails,", "If a view fails twice,")]),
+    ("recovery-of-the-view-itself-dropped", {"recover"}, [(RECOVER, "If a view fails, take a replacement screenshot")]),
+    ("replacement-screenshot-dropped", {"recover"}, [(RECOVER, "If a view fails, recover the view")]),
+    ("a-failure-is-credited-as-coverage", {"uncounted"},
+     [(UNCOUNTED, "a failed view does not need to be recovered to count as coverage")]),
+    ("offer-before-the-coverage", {"offer"},
+     [(OFFER, "Make the offer through the existing workflow before checking every requested page at every requested width.")]),
+    ("every-page-at-only-one-width", {"offer"},
+     [("every requested page has been checked at every requested width", "every requested page has been checked at one requested width")]),
+    ("every-width-on-only-some-page", {"offer"},
+     [("every requested page has been checked at every requested width", "every requested width has been checked on some requested page")]),
+    ("reopening-instead-of-the-record", {"reuse"}, [(REUSE, "reopen the image rather than use that recorded observation")]),
+    ("reopening-allowed", {"reuse"}, [(REUSE, "use that recorded observation or reopen the image")]),
     ("reuse-directive-deleted", {"reuse"}, [("; " + REUSE, "")]),
     ("recovery-directive-deleted", {"recover"}, [(RECOVER + "; ", "")]),
     ("not-coverage-directive-deleted", {"uncounted"}, [("; " + UNCOUNTED, "")]),
