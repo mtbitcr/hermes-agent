@@ -540,9 +540,12 @@ do_versions() {
 # it neither follows a final link nor changes a path that exists.
 prepare_evidence_dir() {
   local physical target found runner
-  if physical=$(cd -P -- "$here" 2> /dev/null && pwd -P 2> /dev/null); then
+  # The x keeps the trailing newlines of the name, which $(...) would cut off; it and the newline of pwd are dropped after.
+  if physical=$(cd -P -- "$here" 2> /dev/null && pwd -P 2> /dev/null && printf x); then
+    physical=${physical%$'\n'x}
     target=${physical%/*}/raphael-journey-evidence
-    if [[ $target != "$physical" ]]; then
+    # [ compares bytes whatever the shell options; [[ would fold case under nocasematch and refuse a name that differs in case.
+    if [ "$target" != "$physical" ]; then
       # Five digits: mkdir then also clears a setgid bit that a setgid parent hands down, so the mode is exactly 0700.
       mkdir -m 00700 -- "$target" > /dev/null 2>&1 || :
       if found=$(stat -c '%f %u' -- "$target" 2> /dev/null) && runner=$(id -u 2> /dev/null) && [[ $found == "41c0 $runner" ]]; then

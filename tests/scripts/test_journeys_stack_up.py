@@ -1071,6 +1071,130 @@ def test_evidence_dir_goes_beside_the_physical_scripts_directory_when_it_is_reac
         assert os.readlink(host.scripts) == str(physical.parent / "journeys")
 
 
+# The scripts directory under another name, started the way a runner starts it. A name that ends in a newline is reached through
+# a link only: the script cuts every trailing newline off the directory name it is started from.
+NOCASEMATCH = {"BASHOPTS": "nocasematch"}
+
+
+def scripts_as(host: Host, name: str, through_a_link: bool) -> Path:
+    """Rename the scripts directory to NAME in its parent and return where a runner starts from: that directory, or a link
+    to it with the ordinary name journeys in a directory of its own."""
+    moved = host.scripts.parent / name
+    host.scripts.rename(moved)
+    host.scripts = moved
+    if not through_a_link:
+        return moved
+    viewed = host.root / "view"
+    viewed.mkdir()
+    (viewed / "journeys").symlink_to(moved)
+    return viewed / "journeys"
+
+
+def converge_from(host: Host, directory: Path, **extra_env: str) -> subprocess.CompletedProcess:
+    """A runner's own entry: cd into DIRECTORY (PWD then names it as typed, so a link stays a link), then ./stack_up.sh
+    converge with the arguments of host.converge()."""
+    (host.root / "verified.txt").write_text("", encoding="utf-8")
+    return subprocess.run(
+        ["./stack_up.sh", "converge", PROXY_TAG, REVISION, PLATFORM, REVISION],
+        env=host.env(PWD=str(directory), STUB_VERIFY="1", **extra_env),
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_evidence_case_tests_turn_nocasematch_on_with_bashopts_and_the_test_builtin_ignores_it(host: Host) -> None:
+    """The way the case tests turn the shell option on: a bash script started with BASHOPTS=nocasematch in its environment
+    folds case in [[ ]] and one started without it does not, and the [ builtin compares the bytes in both runs."""
+    probe = host.root / "probe.sh"
+    probe.write_text(
+        "#!/usr/bin/env bash\n"
+        "[[ a == A ]] && echo double-fold || echo double-exact\n"
+        "[ a = A ] && echo single-fold || echo single-exact\n",
+        encoding="utf-8",
+    )
+    probe.chmod(0o755)
+
+    def says(**extra_env: str) -> list[str]:
+        result = subprocess.run([str(probe)], env=host.env(**extra_env), capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout.split()
+
+    assert says() == ["double-exact", "single-exact"]
+    assert says(**NOCASEMATCH) == ["double-fold", "single-exact"]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["missing", "right_with_marker"])
+@pytest.mark.parametrize("newlines", [1, 2], ids=["one_newline", "two_newlines"])
+def test_evidence_dir_is_made_beside_a_scripts_directory_named_like_it_plus_newlines_when_reached_through_a_link(
+    host: Host, newlines: int, existing: bool
+) -> None:
+    """Bash cuts every trailing newline off a captured path, so a scripts directory named raphael-journey-evidence plus one
+    or two newlines looks like the evidence directory itself. It is not: started through a link with an ordinary name,
+    converge makes the sibling named exactly raphael-journey-evidence with 0700 (or keeps the right one there, byte for
+    byte), with no warning."""
+    seed_tokens(host)
+    start = scripts_as(host, EVIDENCE_NAME + "\n" * newlines, through_a_link=True)
+    sibling = host.scripts.parent / EVIDENCE_NAME
+    if existing:
+        private_dir(sibling)
+    before = as_found(sibling) if existing else None
+    assert_outcome(converge_from(host, start), warned=False)
+    found = os.lstat(sibling)
+    assert found.st_mode == DIR_0700 and found.st_uid == os.geteuid()
+    assert sorted(os.listdir(sibling.parent)) == sorted([host.scripts.name, EVIDENCE_NAME])
+    if existing:
+        assert as_found(sibling) == before
+        assert (sibling / MARKER_NAME).read_bytes() == MARKER
+    else:
+        assert os.listdir(sibling) == []
+    assert os.listdir(start.parent) == ["journeys"]
+
+
+@pytest.mark.parametrize("option", [{}, NOCASEMATCH], ids=["default_shell", "nocasematch"])
+@pytest.mark.parametrize("through_a_link", [False, True], ids=["directly", "through_a_link"])
+def test_evidence_dir_is_made_beside_a_scripts_directory_named_in_capitals_whatever_the_shell_case_option(
+    host: Host, through_a_link: bool, option: dict
+) -> None:
+    """On a case-sensitive file system a scripts directory named RAPHAEL-JOURNEY-EVIDENCE is not the evidence directory,
+    also when the runner's shell has nocasematch on (which makes [[ ]] call the two names equal): started directly or
+    through a link, converge makes the lower-case sibling with exactly 0700 and no warning, and the next converge keeps it."""
+    seed_tokens(host)
+    start = scripts_as(host, EVIDENCE_NAME.upper(), through_a_link)
+    sibling = host.scripts.parent / EVIDENCE_NAME
+    if sibling.exists():
+        pytest.skip("the temporary file system folds case: the capitals name is the evidence directory itself")
+    assert_outcome(converge_from(host, start, **option), warned=False)
+    found = os.lstat(sibling)
+    assert found.st_mode == DIR_0700 and found.st_uid == os.geteuid()
+    assert sorted(os.listdir(sibling.parent)) == sorted([host.scripts.name, EVIDENCE_NAME])
+    plant(sibling)
+    before = as_found(sibling)
+    assert_outcome(converge_from(host, start, **option), warned=False)
+    assert as_found(sibling) == before
+    assert (sibling / MARKER_NAME).read_bytes() == MARKER
+
+
+@pytest.mark.parametrize("option", [{}, NOCASEMATCH], ids=["default_shell", "nocasematch"])
+@pytest.mark.parametrize("through_a_link", [False, True], ids=["directly", "through_a_link"])
+def test_evidence_target_that_is_the_scripts_directory_itself_is_still_rejected_through_a_link_and_with_nocasematch(
+    host: Host, through_a_link: bool, option: dict
+) -> None:
+    """The control of the two tests above: a scripts directory named exactly raphael-journey-evidence is the target itself,
+    started directly or through a link with an ordinary name, with nocasematch on or off: one warning, converge ends as it
+    always does, and nothing is made or changed."""
+    seed_tokens(host)
+    start = scripts_as(host, EVIDENCE_NAME, through_a_link)
+    os.chmod(host.scripts, 0o700)
+    before = as_found(host.scripts)
+    assert_outcome(converge_from(host, start, **option), warned=True)
+    assert as_found(host.scripts) == before
+    assert os.listdir(host.scripts.parent) == [EVIDENCE_NAME]
+    if through_a_link:
+        assert os.listdir(start.parent) == ["journeys"]
+
+
 def test_evidence_dir_is_made_beside_a_scripts_path_with_spaces_multibyte_characters_and_a_newline(host: Host) -> None:
     """Spaces, multibyte characters and a newline inside the scripts path change nothing: the directory is made beside the
     scripts."""
