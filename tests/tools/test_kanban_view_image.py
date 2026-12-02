@@ -677,6 +677,68 @@ def test_the_schema_requires_attachment_id_and_names_no_other_tool():
     assert named == []
 
 
+def registered_description() -> str:
+    schema = registry.get_schema("kanban_view_image")
+    assert schema == registry.get_entry("kanban_view_image").schema
+    return " ".join(schema["description"].lower().split())
+
+
+def sentences_of(text: str) -> list:
+    return [s for s in re.split(r"(?<=[.!?])\s+", text) if s]
+
+
+def test_the_registered_description_says_to_view_each_screenshot_once():
+    text = registered_description()
+    assert re.search(r"\b(each|every) (usable )?screenshot once\b", text)
+    assert re.search(r"live (page|screenshot)", text)
+
+
+def test_the_registered_description_says_to_record_the_observation_by_page_and_width():
+    text = registered_description()
+    sentence = next(s for s in sentences_of(text) if re.search(r"\brecord", s))
+    assert re.search(r"\bobservation", sentence)
+    assert re.search(r"\bpage\b", sentence) and re.search(r"\bwidth\b", sentence)
+
+
+def test_the_registered_description_says_to_use_the_record_rather_than_reopen_the_image():
+    text = registered_description()
+    sentence = next(s for s in sentences_of(text) if re.search(r"\b(rather than|instead of)\b", s))
+    assert re.search(r"\brecord", sentence) and re.search(r"\breopen", sentence)
+
+
+def test_the_registered_description_says_a_failed_view_is_recovered_or_replaced_and_is_not_coverage():
+    text = registered_description()
+    sentences = sentences_of(text)
+    recover = next(s for s in sentences if re.search(r"\bfail", s))
+    assert re.search(r"\brecover", recover) and re.search(r"\breplacement\b|\breplace\b", recover)
+    assert re.search(r"\bscreenshot\b", recover)
+    assert re.search(r"\bnot (count|coverage)|\bnot\b.*\bcoverage\b|\bdoes not count\b", recover)
+    assert re.search(r"\bcoverage\b", recover)
+
+
+def test_the_registered_description_says_to_cover_every_page_at_every_width_before_the_offer():
+    text = registered_description()
+    sentence = [s for s in sentences_of(text) if re.search(r"\boffer\b", s)][-1]
+    assert re.search(r"\bevery\b.*\bpage\b.*\bevery\b.*\bwidth\b", sentence)
+    assert re.search(r"\bonce\b.*\bevery\b", sentence) or re.search(r"\bafter\b", sentence)
+    assert sentence.index("page") < sentence.index("offer")
+    assert re.search(r"\bexisting\b.*\b(workflow|offer)\b|\b(workflow)\b", sentence)
+
+
+def test_the_registered_description_sets_no_call_limit_and_the_parameters_are_unchanged():
+    schema = registry.get_schema("kanban_view_image")
+    params = schema["parameters"]
+    assert params["type"] == "object"
+    assert set(params["properties"]) == {"attachment_id"}
+    assert params["properties"]["attachment_id"] == {
+        "type": "integer", "minimum": 1, "description": "The id of the task attachment to look at."}
+    assert params["required"] == ["attachment_id"]
+    text = registered_description()
+    assert not re.search(r"\b(call|view|image)s? (limit|cap|budget|quota)\b", text)
+    assert not re.search(r"\b(at most|up to|no more than|maximum of) \w+ (calls|views|images|screenshots)\b", text)
+    assert "limit" not in text and "budget" not in text
+
+
 def test_the_access_check_and_the_image_code_are_imported_not_copied():
     tool = kanban_view_image_tool
     assert tool._handle_read is kanban_tools._handle_read
