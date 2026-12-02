@@ -2133,18 +2133,86 @@ def _pending_delivered(board, project):
 
 def _published_class(instruction, decision, suggestion):
     """The class and evidence the published step 5 asks for an ``decision`` suggestion with a live closure, read from
-    the instruction text alone: the sentence of step 5 about a live closure that names the decision gives both the class
-    and the reference; only a generic sentence that names no decision (the old wording) borrows the next one."""
+    the instruction text alone: the one sentence of step 5 about a live closure that names the decision must be exactly
+    the clause pairing the class with its sole ``suggestions:<id>`` reference; only the old generic wording, a sentence
+    naming no decision plus the next, is read the same way as one complete clause."""
     step5 = instruction.split(" 5. ", 1)[1].split(" 6. ", 1)[0]
     sentences = re.split(r"(?<=\.)\s+", step5)
     named = [i for i, text in enumerate(sentences) if "live closure" in text and decision in text]
     anonymous = [i for i, text in enumerate(sentences) if "live closure" in text
                  and not {"accepted", "pending"} & set(re.findall(r"[a-z]+", text.lower()))]
-    [index] = (named or anonymous)[:1] or pytest.fail(f"step 5 says nothing of a live closure of a {decision} suggestion")
-    window = sentences[index] if named else " ".join(sentences[index:index + 2])
-    asked = re.findall(r"\b(answered|superseded)\b", sentences[index])
-    [reference] = re.findall(r"suggestions:<id>", window)[:1] or pytest.fail("step 5 gives no suggestion reference")
-    return asked[0], [reference.replace("<id>", suggestion)]
+    if named:
+        clause = " ".join(sentences[i] for i in named)
+        shape = (rf"For an? {decision} suggestion with a live closure, ask for (answered|superseded) "
+                 r"with (suggestions:<id>) as its evidence\.")
+    else:
+        [index] = anonymous[:1] or pytest.fail(f"step 5 says nothing of a live closure of a {decision} suggestion")
+        clause = " ".join(sentences[index:index + 2])
+        shape = r"A live closure makes its suggestion (answered|superseded)\. Use (suggestions:<id>) as its evidence\."
+    match = re.fullmatch(shape, clause) or pytest.fail(f"step 5 has a live closure rule of another shape: {clause!r}")
+    return match.group(1), [match.group(2).replace("<id>", suggestion)]
+
+
+_RULE_ACCEPTED = "For an accepted suggestion with a live closure, ask for answered with suggestions:<id> as its evidence."
+_RULE_PENDING = "For a pending suggestion with a live closure, ask for superseded with suggestions:<id> as its evidence."
+_OLD_GENERIC = "A live closure makes its suggestion superseded. Use suggestions:<id> as its evidence."
+
+
+def _published_text():
+    return " ".join(review.INSTRUCTION.split())
+
+
+def _step5_with(rules):
+    return f"4. Include a title. 5. Classify every suggestion. {rules} 6. Return null."
+
+
+def test_owner_rule_published_class_reads_the_class_and_reference_of_the_real_instruction():
+    text = _published_text()
+    assert _RULE_ACCEPTED in text and _RULE_PENDING in text
+    assert _published_class(text, "accepted", "s1") == ("answered", ["suggestions:s1"])
+    assert _published_class(text, "pending", "s2") == ("superseded", ["suggestions:s2"])
+
+
+@pytest.mark.parametrize("decision, rule", [("accepted", _RULE_ACCEPTED), ("pending", _RULE_PENDING)])
+@pytest.mark.parametrize("wrong", ["tasks:<id> as its evidence instead of suggestions:<id>.", "tasks:<id> as its evidence."])
+def test_owner_rule_published_class_fails_on_a_wrong_reference_wording_for_each_decision(decision, rule, wrong):
+    reworded = rule.replace("suggestions:<id> as its evidence.", wrong)
+    assert reworded != rule
+    text = _published_text().replace(rule, reworded)
+    with pytest.raises(pytest.fail.Exception):
+        _published_class(text, decision, "s1")
+
+
+def test_owner_rule_published_class_fails_when_both_published_rules_name_tasks_instead_of_suggestions():
+    text = _published_text().replace("with suggestions:<id> as its evidence", "with tasks:<id> as its evidence instead of suggestions:<id>")
+    assert text.count("instead of suggestions:<id>") == 2
+    for decision in ("accepted", "pending"):
+        with pytest.raises(pytest.fail.Exception):
+            _published_class(text, decision, "s1")
+
+
+@pytest.mark.parametrize("rules", [
+    "For an accepted suggestion with a live closure, ask for answered with tasks:<id> as its evidence.",
+    "For an accepted suggestion with a live closure, ask for stale with suggestions:<id> as its evidence.",
+    "For an accepted suggestion with a live closure, ask for answered with suggestions:<id> and tasks:<id> as its evidence.",
+    "For an accepted suggestion with a live closure, ask for answered with suggestions:<id> as its evidence instead of tasks:<id>.",
+    "For a pending suggestion with a live closure, ask for answered with suggestions:<id> as its evidence.",
+    "",
+])
+def test_owner_rule_published_class_fails_on_a_tasks_only_reference_a_foreign_class_extra_text_or_a_missing_rule(rules):
+    with pytest.raises(pytest.fail.Exception):
+        _published_class(_step5_with(rules), "accepted", "s1")
+
+
+def test_owner_rule_published_class_still_reads_the_old_generic_wording_as_one_complete_clause():
+    for decision in ("accepted", "pending"):
+        assert _published_class(_step5_with(_OLD_GENERIC), decision, "s1") == ("superseded", ["suggestions:s1"])
+    for wrong in ("A live closure makes its suggestion superseded. Use tasks:<id> as its evidence.",
+                  "A live closure makes its suggestion superseded. Use tasks:<id> as its evidence instead of suggestions:<id>.",
+                  "A live closure makes its suggestion superseded. Use suggestions:<id> as its evidence or tasks:<id>.",
+                  "A live closure makes its suggestion superseded."):
+        with pytest.raises(pytest.fail.Exception):
+            _published_class(_step5_with(wrong), "accepted", "s1")
 
 
 def _two_dates(world, subject, *, first, decision):
