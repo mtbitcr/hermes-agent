@@ -118,16 +118,23 @@ def _breach_sentence(name: str, breach: Mapping[str, Any]) -> str:
     raise ValueError(rule)
 
 
+def _item_text(item: str) -> str:
+    """An item as printable ASCII: as it is, or as a JSON string when it has non-ASCII text, a quote or a backslash."""
+    return item if item.isascii() and '"' not in item and "\\" not in item else json.dumps(item, ensure_ascii=True)
+
+
 def _detail_sentences(code: str, detail: Mapping[str, Any]) -> list[str]:
     if code in _TEXT_CODES and detail.get("fields"):
         return [_breach_sentence(str(item["field"]), item) for item in detail["fields"]]
     if code == _EVIDENCE_CODE and detail:
         keys = {"item", "class", "reason"}
         if (set(detail) != keys or detail["reason"] != _EVIDENCE_REASON
-                or not all(isinstance(detail[key], str) and detail[key].isascii() and detail[key].isprintable()
-                           and detail[key] for key in ("item", "class"))):
+                or not all(isinstance(detail[key], str) and detail[key].isprintable() and detail[key]
+                           for key in ("item", "class"))
+                or not detail["class"].isascii()):
             raise ValueError(code)
-        return [f"Item {detail['item']}, class {detail['class']}: {_EVIDENCE_REASON}. Cite only references from the input."]
+        item = _item_text(detail["item"])
+        return [f"Item {item}, class {detail['class']}: {_EVIDENCE_REASON}. Cite only references from the input."]
     if code == _COVERAGE_CODE and "missing" in detail:
         sentences = []
         if detail["missing"]:
@@ -215,7 +222,8 @@ def _outside_reference(claim: Any, expected: set, claimed: Mapping[str, Any], cl
             or not isinstance(claim["evidence"], list) or not all(isinstance(ref, str) for ref in claim["evidence"])
             or all(ref in references for ref in claim["evidence"])):
         return {}
-    return {"item": claim["item"], "class": claim["class"], "reason": _EVIDENCE_REASON}
+    frozen = next(item for item in expected if item == claim["item"])
+    return {"item": frozen, "class": claim["class"], "reason": _EVIDENCE_REASON}
 
 
 def claim_coverage(sources: Mapping[str, Any], claims: Any, classes: Any, refused: type) -> tuple[set, dict, set]:

@@ -310,6 +310,85 @@ def test_a_decision_wait_item_and_a_multibyte_item_are_named_when_expected():
     assert exc.detail == {"item": "wait-1", "class": "stale", "reason": REASON}
 
 
+CAFE = "known-caf\u00e9-012"
+
+
+def _stored_line(detail, day=DAY):
+    return refusal.refusal_line({"last_refusal": refusal.refusal_record(day, EVIDENCE, detail)}, day)
+
+
+def test_a_multibyte_item_is_named_in_storage_and_in_the_same_day_retry():
+    exc = _refuse([_claim(item=CAFE, evidence=[REJECTED])], _sources(suggestions=(CAFE,)))
+    assert exc.detail == {"item": CAFE, "class": "current", "reason": REASON}
+    line = _stored_line(exc.detail)
+    assert line == LEAD_IN + refusal.refusal_sentences(EVIDENCE, exc.detail)
+    assert line.isascii() and line.isprintable() and "\n" not in line
+    assert f'Item "known-caf\\u00e9-012", class current: {REASON}. Cite only references from the input.' in line
+    assert line != LEAD_IN + refusal.refusal_sentences(EVIDENCE, {})
+    assert REJECTED not in line and "Quokka" not in line
+    stored = {"last_refusal": refusal.refusal_record(DAY, exc.code, exc.detail)}
+    assert refusal.refusal_line(stored, "2026-11-10") == ""
+
+
+@pytest.mark.parametrize("item", [CAFE, "café-中", "wait-\U0001f600", 'quote"d', "back\\slash", 'known-caf\\u00e9-012'])
+def test_the_rendered_item_reads_back_as_the_item(item):
+    sentence = refusal.refusal_sentences(EVIDENCE, {"item": item, "class": "current", "reason": REASON})
+    assert sentence.isascii() and sentence.isprintable()
+    assert sentence != refusal.refusal_sentences(EVIDENCE, {})
+    head = sentence.split(f", class current: {REASON}.")[0].split("Item ", 1)[1]
+    assert (json.loads(head) if head.startswith('"') else head) == item
+
+
+def test_a_plain_ascii_item_is_rendered_as_before():
+    sentence = refusal.refusal_sentences(EVIDENCE, {"item": KNOWN, "class": "current", "reason": REASON})
+    assert f"Item {KNOWN}, class current: {REASON}." in sentence
+
+
+@pytest.mark.parametrize("item", ["café\x00", "café\n", "caf\u00e9\u2028", "\ud800", "", " \x7f"])
+def test_a_multibyte_item_with_control_or_empty_text_stays_generic_on_the_retry(item):
+    detail = {"item": item, "class": "current", "reason": REASON}
+    assert refusal.refusal_sentences(EVIDENCE, detail) == refusal.refusal_sentences(EVIDENCE, {})
+    assert _stored_line(detail) in ("", LEAD_IN + refusal.refusal_sentences(EVIDENCE, {}))
+
+
+def test_a_multibyte_class_stays_generic_on_the_retry():
+    detail = {"item": CAFE, "class": "caf\u00e9", "reason": REASON}
+    assert refusal.refusal_sentences(EVIDENCE, detail) == refusal.refusal_sentences(EVIDENCE, {})
+
+
+def test_a_named_refusal_stored_by_the_previous_version_reads_back_named():
+    stored = json.dumps({"date": DAY, "code": EVIDENCE, "detail": {"item": KNOWN, "class": "current", "reason": REASON}},
+                        ensure_ascii=True, separators=(",", ":"))
+    assert f"Item {KNOWN}, class current: {REASON}." in refusal.refusal_line({"last_refusal": stored}, DAY)
+    stored = stored.replace(KNOWN, "known-caf\\u00e9-012")
+    assert stored.isascii() and "Item " in refusal.refusal_line({"last_refusal": stored}, DAY)
+
+
+class _Lookalike(str):
+    """Equal to the frozen item and hashed like it, but with other text: stands for any claim item that is not the frozen one."""
+
+    def __new__(cls, text, frozen):
+        self = super().__new__(cls, text)
+        self._frozen = frozen
+        return self
+
+    def __eq__(self, other):
+        return other == self._frozen or str.__eq__(self, other)
+
+    def __hash__(self):
+        return hash(self._frozen)
+
+
+def test_the_named_item_is_the_frozen_identifier_and_not_the_claim_text():
+    claim = _claim(item=_Lookalike("Quokka-copied-text", KNOWN), evidence=[REJECTED])
+    detail = refusal._outside_reference(claim, {KNOWN}, {}, review._REVIEW_CLASSES, set())
+    assert detail == {"item": KNOWN, "class": "current", "reason": REASON}
+    assert type(detail["item"]) is str and "Quokka" not in repr(detail)
+    exc = _refuse([claim])
+    assert type(exc.detail["item"]) is str and exc.detail["item"] == KNOWN
+    assert "Quokka" not in json.dumps(exc.detail) and "Quokka" not in str(refusal.refusal_record(DAY, exc.code, exc.detail))
+
+
 def test_the_retry_sentence_names_the_item_class_and_reason_only():
     detail = {"item": KNOWN, "class": "current", "reason": REASON}
     sentence = refusal.refusal_sentences(EVIDENCE, detail)
