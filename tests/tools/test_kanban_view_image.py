@@ -687,14 +687,13 @@ def normalize(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-# The guidance is a fixed set of directives. Each check binds one directive to the action it modifies: the
-# action must be stated and not negated, and the offer must come after full coverage. Free prose beyond
-# those relationships is left to human review; the parameters and the call path are guarded by the tests
-# of section 9 and by the diff, not by a blacklist of wording. The checks run directly on the registered
-# schema. Their controls run on GUIDANCE_FIXTURE, a self-contained copy of the guidance, so a control
-# never depends on the live wording.
+# The guidance is a few directives. Each check binds one directive to its action, its scope and its condition
+# in one clause: the action is stated, not negated just before the verb, and carries the scope (each usable
+# screenshot, page and width, either route, every page at every width) that the owner needs. Prose outside
+# those relationships is left to human review; the parameters are guarded below. The checks run on the
+# registered schema; their controls install a self-contained fixture there, so no control copies the shipped text.
 GUIDANCE_START = "for the first design offer on live pages"
-NEGATOR = re.compile(r"\bnot\b|\bnever\b|\bno\b|\bwithout\b|\bavoid\b|\bskip\b|n't\b")
+NEGATED = re.compile(r"(?:\b(?:not|never|avoid|skip)|n't)\s+(?:(?:ever|simply|just|to)\s+)?$")
 
 
 def guidance(text: str) -> list:
@@ -704,55 +703,72 @@ def guidance(text: str) -> list:
     return sentences[starts[0]:]
 
 
-def requires(clauses: list, pattern: str, what: str) -> None:
-    assert any(re.search(pattern, c) for c in clauses), f"guidance: {what} is missing"
+def negated(sentence: str, start: int) -> bool:
+    return bool(NEGATED.search(sentence[:start]))
 
 
-def stated(clauses: list, pattern: str, what: str) -> None:
-    """Some clause matches the pattern and the action it names, group `act`, is not negated just before it."""
-    for c in clauses:
-        for m in re.finditer(pattern, c):
-            if not NEGATOR.search(c[max(0, m.start("act") - 30):m.start("act")]):
-                return
+def stated(sentences: list, pattern: str, what: str) -> None:
+    """Some sentence matches the pattern, whose first word is the action, and the action is not negated."""
+    for s in sentences:
+        if any(not negated(s, m.start()) for m in re.finditer(pattern, s)):
+            return
     raise AssertionError(f"guidance: {what} is missing or negated")
 
 
 def check_view_once_and_record(text: str) -> None:
-    clauses = guidance(text)
-    stated(clauses, r"\b(?P<act>view)\b[^;.]*\bonce\b", "viewing each screenshot once")
-    stated(clauses, r"\b(?P<act>record)\b[^;.]*\bobservation\b[^;.]*\bpage\b[^;.]*\bwidth\b",
+    sentences = guidance(text)
+    stated(sentences, r"\bview (?:each|every) usable screenshot (?:just |only )?once\b", "viewing each usable screenshot once")
+    stated(sentences, r"\brecord\b[^;.]{0,40}\bobservation\b[^;.]{0,30}\bpage\b[^;.]{0,10}\bwidth\b",
            "recording the observation for its page and width")
 
 
 def check_reuse_not_reopen(text: str) -> None:
-    clauses = guidance(text)
-    stated(clauses, r"\b(?P<act>use)\b[^;.]*\brecorded observation\b[^;.]*\b(?:rather than|instead of) reopen",
-           "using the recorded observation rather than reopening")
-    joined = " ".join(clauses)
-    assert len(re.findall(r"reopen", joined)) == len(re.findall(r"(?:rather than|instead of|not|never|n't) reopen", joined)), \
-        "guidance: reopening is allowed"
+    sentences = guidance(text)
+    stated(sentences, r"\buse (?:that|the|this) recorded observation\b[^;.]{0,30}\b(?:rather than|instead of|without) reopening\b",
+           "using the recorded observation without reopening")
+    for s in sentences:
+        for m in re.finditer(r"\breopen", s):
+            assert re.search(r"(?:rather than|instead of|without|\bnot|\bnever|\bavoid|n't)\s+(?:ever\s+)?$", s[:m.start()]), \
+                "guidance: reopening is allowed"
+
+
+RECOVER = r"recover (?:the|that) view"
+REPLACE = r"(?:take|capture|make) a (?:replacement|new) screenshot"
 
 
 def check_failed_view_is_recovered_and_not_coverage(text: str) -> None:
-    clauses = guidance(text)
-    stated(clauses, r"\bfail(?:s|ed)?\b[^;.]*?\b(?P<act>recover)\b", "recovering a failed view")
-    stated(clauses, r"\brecover\b[^;.]*\b(?P<act>take|capture|make) a (?:replacement|new) screenshot\b",
-           "replacing a failed view")
-    requires(clauses, r"\bfailed views? (?:does not|do not|doesn't|never|is not|isn't) count\w*\b.*\bcoverage\b",
-             "a failed view is not coverage")
-    assert not any(re.search(r"\bfailed views?\s+(?:(?:may|can|will|should)\s+)?counts?\b", c) for c in clauses), \
+    sentences = guidance(text)
+    for s in sentences:
+        for m in re.finditer(rf"(?P<one>{RECOVER}|{REPLACE})\s*,?\s*or\s+(?P<other>{RECOVER}|{REPLACE})", s):
+            kinds = {bool(re.fullmatch(RECOVER, m["one"])), bool(re.fullmatch(RECOVER, m["other"]))}
+            if kinds == {True, False} and re.search(r"\bfail", s[:m.start()]) \
+                    and not negated(s, m.start("one")) and not negated(s, m.start("other")):
+                break
+        else:
+            continue
+        break
+    else:
+        raise AssertionError("guidance: recovering the view or taking a replacement screenshot is missing or negated")
+    assert any(re.search(r"\bfailed views?\b[^;.]{0,30}\b(?:not|never|n't)\b[^;.]{0,20}\bcoverage\b", s) for s in sentences), \
+        "guidance: a failed view is not stated to be no coverage"
+    assert not any(re.search(r"\bfailed views?\s+(?:(?:may|can|will|should)\s+)?counts?\b", s) for s in sentences), \
         "guidance: a failed view counts as coverage"
 
 
+FULL_COVERAGE = (r"(?:once|only after|after|when)\s+(?:every|each|all) requested page (?:has|have) been "
+                 r"(?:checked|viewed|inspected) (?:at|on|in) (?:every|each|all) requested width\b")
+
+
 def check_offer_comes_after_full_coverage(text: str) -> None:
-    offers = [c for c in guidance(text) if re.search(r"\bmake the offer\b", c)]
-    assert offers, "guidance: the offer directive is missing"
-    for c in offers:
-        stated([c], r"\b(?P<act>make) the offer\b", "the offer")
-        assert re.search(r"\b(?:once|only after|after)\s+(?:every|each|all) requested page\b[^;.]*"
-                         r"\b(?:every|each|all) requested width\b", c), "guidance: the offer lacks its full-coverage prerequisite"
-        assert not re.search(r"\bbefore\b[^;.]*\b(?:every|each|all) requested (?:page|width)\b", c), \
-            "guidance: the offer comes before full coverage"
+    offered = False
+    for s in guidance(text):
+        offers = [m for m in re.finditer(r"\bmake the offer\b", s) if not negated(s, m.start())]
+        if not offers:
+            continue
+        assert len(offers) == 1 and re.match(r"\s+(?:through|via|using|in) the existing workflow\b", s[offers[0].end():]) \
+            and re.search(FULL_COVERAGE, s), "guidance: an offer is not made through the existing workflow after full coverage"
+        offered = True
+    assert offered, "guidance: the offer directive is missing or negated"
 
 
 CHECKS = [check_view_once_and_record, check_reuse_not_reopen, check_failed_view_is_recovered_and_not_coverage,
@@ -797,9 +813,15 @@ def test_the_registered_description_says_to_cover_every_page_at_every_width_befo
     check_offer_comes_after_full_coverage(registered_description())
 
 
-def test_the_fixture_that_the_controls_start_from_passes_every_check():
+def registered_as(monkeypatch, text: str) -> str:
+    """Install `text` as the registered description and read it back as the model would see it."""
+    monkeypatch.setitem(registry.get_entry("kanban_view_image").schema, "description", text)
+    return registered_description()
+
+
+def test_the_fixture_that_the_controls_start_from_passes_every_check(monkeypatch):
     for check in CHECKS:
-        check(GUIDANCE_FIXTURE)
+        check(registered_as(monkeypatch, GUIDANCE_FIXTURE))
 
 
 @pytest.mark.parametrize("text", ["", "nothing about the offer.", "x. " + GUIDANCE_START + ", y. " + GUIDANCE_START + ", z."],
@@ -827,15 +849,23 @@ POSITIVE_CONTROLS = [
     ("unrelated-sentence", [("image. If a view fails", "image. Keep each note short. If a view fails")]),
     ("owner-note-with-a-negation", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} The owner does not need the notes.")]),
     ("limit-wording-is-not-policed", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Do not limit the number of calls.")]),
+    ("reuse-without-reopening", [("rather than reopening", "without reopening")]),
+    ("offer-without-extra-analysis", [(", make the offer", ", without any extra analysis, make the offer")]),
+    ("offer-via-the-workflow", [("make the offer through", "make the offer via")]),
+    ("every-screenshot-once", [("view each usable screenshot once", "view every usable screenshot once")]),
+    ("either-route-spelled-out", [("recover the view or", "either recover the view or")]),
+    ("replacement-route-first", [("recover the view or take a replacement screenshot", "take a replacement screenshot or recover the view")]),
+    ("viewed-is-checked", [("has been checked", "has been viewed")]),
     ("multibyte-sentence", [("Nothing is stored or changed. ", "Nothing is stored or changed. \u753b\u50cf\u306f JPEG \u3067\u8868\u793a\u3055\u308c\u307e\u3059\u3002 ")]),
     ("nul-in-the-introduction", [("Nothing is stored or changed.", "Nothing is\x00 stored or changed.")]),
 ]
 
 
 @pytest.mark.parametrize("label,replacements", POSITIVE_CONTROLS, ids=[c[0] for c in POSITIVE_CONTROLS])
-def test_equivalent_wording_and_unrelated_notes_pass_every_check(label, replacements):
+def test_equivalent_wording_and_unrelated_notes_pass_every_check(label, replacements, monkeypatch):
+    text = registered_as(monkeypatch, fixture_with(replacements))
     for check in CHECKS:
-        check(fixture_with(replacements))
+        check(text)
 
 
 NEGATIVE_CONTROLS = [
@@ -871,12 +901,24 @@ NEGATIVE_CONTROLS = [
     ("offer-early-in-a-second-clause", check_offer_comes_after_full_coverage,
      [(OFFER_SENTENCE, f"{OFFER_SENTENCE[:-1]}, or make the offer before every requested page has been checked.")]),
     ("do-not-make-the-offer", check_offer_comes_after_full_coverage, [("make the offer", "do not make the offer")]),
+    ("view-one-screenshot-once", check_view_once_and_record,
+     [("view each usable screenshot once", "view one usable screenshot once")]),
+    ("recovery-and-replacement-both-required", check_failed_view_is_recovered_and_not_coverage,
+     [("recover the view or take", "recover the view and take")]),
+    ("page-has-been-listed", check_offer_comes_after_full_coverage, [("has been checked", "has been listed")]),
+    ("page-has-not-been-checked", check_offer_comes_after_full_coverage, [("has been checked", "has not been checked")]),
+    ("width-coverage-separate-from-each-page", check_offer_comes_after_full_coverage,
+     [("checked at every requested width", "checked, and separately every requested width has been checked")]),
+    ("offer-outside-the-existing-workflow", check_offer_comes_after_full_coverage,
+     [("make the offer through the existing workflow", "make the offer outside the existing workflow")]),
+    ("notes-are-not-for-the-width", check_view_once_and_record,
+     [("for its page and width", "for its page")]),
 ]
 
 
 @pytest.mark.parametrize("label,check,replacements", NEGATIVE_CONTROLS, ids=[c[0] for c in NEGATIVE_CONTROLS])
-def test_a_contradicted_guidance_fails_its_own_check_only(label, check, replacements):
-    text = fixture_with(replacements)
+def test_a_contradicted_guidance_fails_its_own_check_only(label, check, replacements, monkeypatch):
+    text = registered_as(monkeypatch, fixture_with(replacements))
     with pytest.raises(AssertionError, match="guidance: "):
         check(text)
     for other in CHECKS:
