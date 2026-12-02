@@ -1,6 +1,8 @@
 import json
 from unittest.mock import patch
 
+import pytest
+
 from hermes_cli.codex_models import (
     DEFAULT_CODEX_MODELS,
     _FORWARD_COMPAT_TEMPLATE_MODELS,
@@ -141,6 +143,167 @@ def test_astra_requires_live_codex_account_discovery(monkeypatch, tmp_path):
     )
     entitled = get_codex_model_ids(access_token="entitled-token")
     assert entitled[entitled.index("gpt-6-astra") + 1] == "gpt-6-astra-900k"
+
+
+# ── The live list's advertised efforts (supported_reasoning_levels) ──────
+
+
+def _live_catalog(monkeypatch, answer, *, status=200):
+    """The live Codex list at its HTTP boundary: ``answer`` is the JSON body, or the error raised.
+
+    Returns every request sent; an ``OSError`` answer is raised by the request,
+    a ``ValueError`` one by reading its body.
+    """
+    import sys
+
+    sent = []
+
+    class _Resp:
+        status_code = status
+
+        def json(self):
+            if isinstance(answer, ValueError):
+                raise answer
+            return answer
+
+    class _Httpx:
+        @staticmethod
+        def get(url, headers=None, timeout=None):
+            sent.append(url)
+            if isinstance(answer, OSError):
+                raise answer
+            return _Resp()
+
+    monkeypatch.setitem(sys.modules, "httpx", _Httpx)
+    return sent
+
+
+def test_live_list_reads_slugs_and_advertised_levels_from_one_response(monkeypatch):
+    from hermes_cli import codex_models
+
+    sent = _live_catalog(monkeypatch, {"models": [
+        {"slug": "gpt-6.2-sol", "priority": 2,
+         "supported_reasoning_levels": [{"effort": "xhigh", "description": "d"}, {"effort": "low"}]},
+        {"slug": "gpt-6.1-sol", "priority": 1},
+        {"slug": " gpt-6.2-sol ", "priority": 3, "supported_reasoning_levels": ["LOW", " xhigh "]},
+        {"slug": "gpt-6.2-sol", "priority": 4, "visibility": "hide", "supported_reasoning_levels": ["max"]},
+    ]})
+
+    listed = codex_models._fetch_models_from_api("tok")
+
+    assert len(sent) == 1
+    # The slugs are the picker's, as before: priority order, deduped, finalized, a list.
+    assert isinstance(listed, list)
+    assert list(listed) == codex_models._finalize_codex_models(["gpt-6.1-sol", "gpt-6.2-sol"])
+    # The same response's visible rows, in its order with the duplicate kept; the hidden row is not one.
+    assert listed.rows == (
+        ("gpt-6.2-sol", ("low", "xhigh")),
+        ("gpt-6.1-sol", ()),
+        ("gpt-6.2-sol", ("low", "xhigh")),
+    )
+
+
+@pytest.mark.parametrize(
+    "advertised,levels",
+    [
+        (None, ()),
+        ([], ()),
+        ([""], ()),
+        ("high", ()),
+        ({"effort": "high"}, ()),
+        ([-1, {"effort": -1}], ()),
+        ([0, {"effort": 0}, False], ()),
+        (["hígh", "ＨＩＧＨ", "高"], ()),
+        (["high\x00", "hi\x00gh", "\x00"], ()),
+        (["turbo", {"level": "high"}, {"effort": None}], ()),
+        (["max", "Max", {"effort": " medium "}, "turbo", "MINIMAL", "none"], ("none", "minimal", "medium", "max")),
+    ],
+    ids=["missing", "empty", "empty-text", "bare-text", "bare-object", "negative", "zero", "multibyte", "nul",
+         "off-ladder", "normalized-ladder-order"],
+)
+def test_advertised_levels_are_normalized_onto_the_route_levels(monkeypatch, advertised, levels):
+    from hermes_cli import codex_models
+
+    row = {"slug": "gpt-6.2-sol", "priority": 0}
+    if advertised is not None:
+        row["supported_reasoning_levels"] = advertised
+    _live_catalog(monkeypatch, {"models": [row]})
+
+    listed = codex_models._fetch_models_from_api("tok")
+
+    # A row's levels never decide whether it is visible: the slug is listed either way.
+    assert "gpt-6.2-sol" in listed
+    assert listed.rows == (("gpt-6.2-sol", levels),)
+
+
+@pytest.mark.parametrize(
+    "answer,status",
+    [(OSError("down"), 200), (ValueError("not json"), 200), ({"models": []}, 200),
+     ({"models": [{"slug": "x", "supported_reasoning_levels": ["high"]}]}, 500), (["not", "a", "dict"], 200)],
+    ids=["request-raises", "body-raises", "zero-rows", "refused", "not-an-object"],
+)
+def test_unreadable_live_list_is_still_the_empty_list(monkeypatch, answer, status):
+    from hermes_cli import codex_models
+
+    sent = _live_catalog(monkeypatch, answer, status=status)
+
+    listed = codex_models._fetch_models_from_api("tok")
+
+    assert listed == [] and not listed
+    assert getattr(listed, "rows", ()) == ()
+    assert len(sent) == 1
+
+
+def test_picker_names_and_live_output_are_unchanged_by_advertised_levels(monkeypatch, tmp_path):
+    from hermes_cli import codex_models
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    sent = _live_catalog(monkeypatch, {"models": [
+        {"slug": "gpt-5.5", "priority": 0, "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]},
+        {"slug": "gpt-5.3-codex-spark", "priority": 7, "supported_in_api": False,
+         "supported_reasoning_levels": ["medium"]},
+        {"slug": "gpt-5.4", "priority": 3, "supported_reasoning_levels": "garbage"},
+    ]})
+
+    model_ids = get_codex_model_ids(access_token="tok")
+
+    # The picker's names and signatures stay, and it still answers a plain list of slugs.
+    assert callable(codex_models._fetch_models_from_api) and callable(codex_models._ranked_slugs)
+    assert type(model_ids) is list and all(type(model) is str for model in model_ids)
+    assert model_ids == [
+        "gpt-5.5", "gpt-5.4", "gpt-5.4-900k", "gpt-5.3-codex-spark", "gpt-5.6-sol", "gpt-5.6-sol-900k",
+        "gpt-5.6-terra", "gpt-5.6-terra-900k", "gpt-5.6-luna", "gpt-5.6-luna-900k",
+    ]
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("cached_levels", [False, True], ids=["previous-version-cache", "cache-with-levels"])
+@pytest.mark.parametrize("live", [OSError("down"), None], ids=["live-fails", "no-token"])
+def test_picker_fallback_output_is_unchanged(monkeypatch, tmp_path, cached_levels, live):
+    """config.toml default, then the local cache (one written before levels existed, or with them), then defaults."""
+    (tmp_path / "config.toml").write_text('model = "gpt-5.4"\n', encoding="utf-8")
+    rows = [
+        {"slug": "gpt-5.3-codex", "priority": 1},
+        {"slug": "gpt-5.4-mini", "priority": 0},
+        {"slug": "gpt-6-astra", "priority": 2},
+        {"slug": "gpt-5-internal", "priority": 3, "visibility": "hidden"},
+    ]
+    if cached_levels:
+        for row in rows:
+            row["supported_reasoning_levels"] = [{"effort": "low"}, {"effort": "high"}]
+    (tmp_path / "models_cache.json").write_text(json.dumps({"models": rows}), encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    sent = _live_catalog(monkeypatch, live if live is not None else {"models": []})
+
+    model_ids = get_codex_model_ids(access_token="tok" if live is not None else None)
+
+    assert type(model_ids) is list
+    assert model_ids == [
+        "gpt-5.4", "gpt-5.4-900k", "gpt-5.4-mini", "gpt-5.3-codex", "gpt-5.6-sol", "gpt-5.6-sol-900k",
+        "gpt-5.6-terra", "gpt-5.6-terra-900k", "gpt-5.6-luna", "gpt-5.6-luna-900k", "gpt-5.5",
+        "gpt-5.3-codex-spark",
+    ]
+    assert len(sent) == (1 if live is not None else 0)
 
 
 
