@@ -2133,14 +2133,15 @@ def _pending_delivered(board, project):
 
 def _published_class(instruction, decision, suggestion):
     """The class and evidence the published step 5 asks for an ``decision`` suggestion with a live closure, read from
-    the instruction text alone: the sentence of step 5 about a live closure that names the decision (or none)."""
+    the instruction text alone: the sentence of step 5 about a live closure that names the decision gives both the class
+    and the reference; only a generic sentence that names no decision (the old wording) borrows the next one."""
     step5 = instruction.split(" 5. ", 1)[1].split(" 6. ", 1)[0]
     sentences = re.split(r"(?<=\.)\s+", step5)
     named = [i for i, text in enumerate(sentences) if "live closure" in text and decision in text]
     anonymous = [i for i, text in enumerate(sentences) if "live closure" in text
                  and not {"accepted", "pending"} & set(re.findall(r"[a-z]+", text.lower()))]
     [index] = (named or anonymous)[:1] or pytest.fail(f"step 5 says nothing of a live closure of a {decision} suggestion")
-    window = " ".join(sentences[index:index + 2])
+    window = sentences[index] if named else " ".join(sentences[index:index + 2])
     asked = re.findall(r"\b(answered|superseded)\b", sentences[index])
     [reference] = re.findall(r"suggestions:<id>", window)[:1] or pytest.fail("step 5 gives no suggestion reference")
     return asked[0], [reference.replace("<id>", suggestion)]
