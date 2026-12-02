@@ -10,8 +10,9 @@ runs three checks on it, cheapest first:
    this run, supports each role's effort, and the context window is not
    smaller than the current one's. On openai-codex the account lists also
    advertise each version's efforts: every list is read before any candidate
-   can pass, and one decision per new version, across the visible rows of all
-   its predecessors' accounts, is reused for each of them. Lists that disagree,
+   can pass, and one decision per new version, across the visible rows of
+   every proven account of its predecessors (also of one that another,
+   unproven role keeps out), is reused for each of them. Lists that disagree,
    or one that could not be read, refuse it; an agreed set must hold each
    role's effort; with no advertised level the route's name rule decides.
 3. Probe: one short coding question per distinct sign-in, with fallbacks
@@ -949,15 +950,17 @@ def _effort_facts(models: list, read: dict, lists: dict, provider: str, to_model
     """The normalized list facts on ``to_model``: one per distinct proven account of its predecessors.
 
     A predecessor is a model of ``provider`` in use that ``to_model`` is newer
-    than. A fact is None when that account's list could not be read, else the
-    efforts each of its visible rows for ``to_model`` advertises, duplicates
-    kept. No sign-in, account or raw answer leaves here.
+    than; each of its proven roles' accounts counts, even when another of its
+    roles is unproven and it cannot be offered anything. A fact is None when
+    that account's list could not be read, else the efforts each of its
+    visible rows for ``to_model`` advertises, duplicates kept. No sign-in,
+    account or raw answer leaves here.
     """
     facts, seen = [], set()
     for index, model in enumerate(models):
-        if model.provider != provider or read.get(index) is None or not _is_newer(to_model, model.model):
+        if model.provider != provider or index not in read or not _is_newer(to_model, model.model):
             continue
-        for _label, sign_in, _roles in read[index][0]:
+        for _label, sign_in, _roles in _accounts(model):
             if sign_in in seen:
                 continue
             seen.add(sign_in)
@@ -1109,30 +1112,41 @@ def _list_ids(seams: Seams, provider: str, sign_in, label: str) -> tuple:
         return None, ()
 
 
-def _read_lists(seams: Seams, model: _Model, entry: dict, lists: dict) -> Optional[tuple]:
+def _read_lists(seams: Seams, model: _Model, entry: dict, lists: dict, compared: bool = False) -> Optional[tuple]:
     """Prove every role's own sign-ins, then read each distinct account's list once.
 
     ``(accounts, listed)``: listed maps each account's label to its ids, None
     when unreadable. None when a role's sign-in is not proven; ``entry`` then
     says why. ``lists`` keeps each account's one answer for the whole run.
+    When the run ``compared`` the efforts the lists advertise, the model stays
+    unproven but its other roles are still proven, and their own accounts
+    listed, for the one effort decision on each new version only.
     """
+    proven = True
     for role in model.roles:
         names, why = seams.sign_ins(role, model.provider)
         if names is None:
-            entry.update(result="sign_in_unproven", reason=why, role=role)
-            return None
+            if proven:
+                entry.update(result="sign_in_unproven", reason=why, role=role)
+            if not compared:
+                return None
+            proven = False
+            continue
         model.sign_ins[role] = tuple(names)
-    # Every role is proven: each distinct account is listed and probed once.
     accounts = _accounts(model)
-    entry["sign_ins"] = [{"sign_in": label, "roles": roles} for label, _, roles in accounts]
+    if proven:
+        # Every role is proven: each distinct account is listed and probed once.
+        entry["sign_ins"] = [{"sign_in": label, "roles": roles} for label, _, roles in accounts]
     for label, sign_in, _ in accounts:
         if (model.provider, sign_in) not in lists:
             lists[(model.provider, sign_in)] = _list_ids(seams, model.provider, sign_in, label)
+    if not proven:
+        return None
     return accounts, {label: lists[(model.provider, sign_in)][0] for label, sign_in, _ in accounts}
 
 
 def _accounts(model: _Model) -> list:
-    """The distinct accounts the model's roles use, in role order: ``(label, sign-in, roles)``.
+    """The distinct accounts the model's proven roles use, in role order: ``(label, sign-in, roles)``.
 
     Roles share an account only when their sign-ins are equal in memory. The
     label is the sign-in's name, with its first role added when distinct
@@ -1140,7 +1154,7 @@ def _accounts(model: _Model) -> list:
     """
     groups: dict = {}
     for role in model.roles:
-        for sign_in in model.sign_ins[role]:
+        for sign_in in model.sign_ins.get(role, ()):
             roles = groups.setdefault(sign_in, [])
             if role not in roles:
                 roles.append(role)
@@ -1261,10 +1275,11 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
     for index, (model, entry) in enumerate(zip(models, entries)):
         receipt["models"].append(entry)
         if not practice and model.provider in _ADVERTISED_EFFORTS and index not in read:
-            # Every list an effort decision compares is read before any candidate can pass.
+            # Every list an effort decision compares is read before any candidate can pass,
+            # a proven account's too when another role of its model is unproven.
             for other, found in enumerate(models):
                 if found.provider == model.provider and other not in read:
-                    read[other] = _read_lists(seams, found, entries[other], lists)
+                    read[other] = _read_lists(seams, found, entries[other], lists, compared=True)
         if index not in read:
             read[index] = _read_lists(seams, model, entry, lists)
         if read[index] is None:
@@ -1309,6 +1324,11 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                     if checked["result"] in _EFFORT_RESULTS]
         if refusals:
             receipt["reason"] += " " + refusals[0]
+        disagree = _EFFORT_REFUSALS["efforts_disagree"]
+        if disagree not in receipt["reason"] and any(
+                outcome == "efforts_disagree" for outcome, _agreed in agreements.values()):
+            # A hold or the account check refused that version first; its known disagreement still shows.
+            receipt["reason"] += " " + disagree
     elif any(entry.get("result") == "list_unreadable" for entry in receipt["models"]):
         receipt["reason"] = "An account list could not be read, and no newer version was found."
     else:

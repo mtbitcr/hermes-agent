@@ -2190,22 +2190,148 @@ def test_unreadable_list_of_a_predecessors_own_account_is_still_not_listed(world
 
 
 def test_one_live_list_request_per_distinct_proven_account_in_a_real_run(world, monkeypatch):
-    """Two predecessors share one account; the other account's request fails and is not repeated."""
+    """Both predecessors use both accounts; the failing account's request is made once and not repeated."""
     x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
 
     receipt, fake, timeline = _codex_run(
         world, monkeypatch,
         routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
                 (PLANNER, "openai-codex", SOL_OLD, "high", "routine"),
-                (BUSINESS, "openai-codex", SOL, "high", "routine")],
-        accounts={DEFAULT: x, PLANNER: x, BUSINESS: y},
+                (BUSINESS, "openai-codex", SOL, "high", "routine"),
+                (DESIGNER, "openai-codex", SOL_OLD, "high", "routine")],
+        accounts={DEFAULT: x, PLANNER: x, BUSINESS: y, DESIGNER: y},
         catalogs={x: [_row(SOL_OLD), _row(SOL_NEW, *ALL_LEVELS)], y: OSError("list down")},
     )
 
-    assert [bearer for kind, bearer in timeline if kind == "list"].count(x) == 1
+    asked = [bearer for kind, bearer in timeline if kind == "list"]
+    assert (asked.count(x), asked.count(y), len(asked)) == (1, 1, 2)
+    assert _results(receipt) == [(SOL, SOL_NEW, "not_listed"), (SOL_OLD, SOL_NEW, "not_listed")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+
+
+# Mixed proof: predecessor A (SOL_OLD) has one role, on account X; predecessor B (SOL) is shared by a role
+# on account Y and a role whose sign-in is unavailable. Per order: (A's role, B's role on Y, B's other role).
+_MIXED_ORDERS = {"A-first": (DEFAULT, DESIGNER, BUSINESS), "B-first": (BUSINESS, DEFAULT, DESIGNER)}
+
+
+def _mixed_run(world, monkeypatch, order, y_answer, **kwargs):
+    """A and B through the command, Y answering ``y_answer``: the receipt, the fake and the timeline."""
+    a, b, unavailable = _MIXED_ORDERS[order]
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    return _codex_run(
+        world, monkeypatch,
+        routes=[(a, "openai-codex", SOL_OLD, "high", "routine"),
+                (b, "openai-codex", SOL, "high", "routine"),
+                (unavailable, "openai-codex", SOL, "high", "routine")],
+        accounts={a: x, b: y},
+        catalogs={x: [_row(SOL_OLD, *ALL_LEVELS), _row(SOL_NEW, *ALL_LEVELS)], y: y_answer},
+        **kwargs,
+    )
+
+
+def _mixed_holds(receipt, timeline, order):
+    """Each proven account was asked once, and B stays out exactly as before."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    asked = [bearer for kind, bearer in timeline if kind == "list"]
+    assert (asked.count(x), asked.count(y), len(asked)) == (1, 1, 2)
+    assert [checked["from_model"] for checked in receipt["candidates"]] == [SOL_OLD]
+    models = [entry["model"] for entry in receipt["models"]]
+    if order == "A-first" and receipt["filed"] is not None:
+        # As before, a run ends at its one filing: A filed first, so B's entry is never reached.
+        assert models == [SOL_OLD]
+        return
+    assert models == ([SOL_OLD, SOL] if order == "A-first" else [SOL, SOL_OLD])
+    # B's entry is the unproven one it was: its unavailable role, and no account or candidate of its own.
+    (entry,) = [entry for entry in receipt["models"] if entry["model"] == SOL]
+    assert sorted(entry) == ["model", "provider", "reason", "result", "role", "roles"]
+    assert (entry["result"], entry["role"]) == ("sign_in_unproven", _MIXED_ORDERS[order][2])
+
+
+@pytest.mark.parametrize("order", list(_MIXED_ORDERS))
+def test_conflicting_list_of_a_proven_account_beside_an_unproven_role_refuses_the_destination(world, monkeypatch,
+                                                                                               order):
+    """B cannot be offered anything, yet its proven account's list still joins the one decision."""
+    receipt, fake, timeline = _mixed_run(world, monkeypatch, order,
+                                         [_row(SOL, *ALL_LEVELS), _row(SOL_NEW, *LOW_TO_HIGH)])
+
+    assert _results(receipt) == [(SOL_OLD, SOL_NEW, "efforts_disagree")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    assert "The account lists disagree on which efforts the new version accepts" in receipt["reason"]
+    _mixed_holds(receipt, timeline, order)
+
+
+@pytest.mark.parametrize("order", list(_MIXED_ORDERS))
+def test_failed_list_of_a_proven_account_beside_an_unproven_role_files_nothing(world, monkeypatch, order):
+    """The failed request is not a list without levels; its raw text reaches no receipt, board or log."""
+    with _every_log_record() as records:
+        receipt, fake, timeline = _mixed_run(world, monkeypatch, order, OSError("list down"))
+
+    assert _results(receipt) == [(SOL_OLD, SOL_NEW, "efforts_unproven")]
+    assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    assert "An account list could not be read, so the efforts the new version accepts are not proven." in (
+        receipt["reason"])
+    assert any("account list could not be read" in str(record.msg) for record in records)
+    written = [_raw_text(records), json.dumps(receipt), _dump(world)]
+    for excluded in ("list down", LEAK, "Bearer", "acct-placeholder",
+                     _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")):
+        assert not any(excluded in text for text in written), excluded
+    _mixed_holds(receipt, timeline, order)
+
+
+@pytest.mark.parametrize("order", list(_MIXED_ORDERS))
+@pytest.mark.parametrize("capability,result", [(None, "passed"), ((True, 100_000), "context_smaller")],
+                         ids=["transport-compatible", "transport-incompatible"])
+def test_matching_list_of_a_proven_account_beside_an_unproven_role_leaves_the_other_predecessor_as_before(
+        world, monkeypatch, order, capability, result):
+    """Y agrees with X: A still files only through the existing checks, transport compatibility included."""
+    decided = _spy_agreement(monkeypatch)
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _mixed_run(world, monkeypatch, order,
+                                         [_row(SOL, *ALL_LEVELS), _row(SOL_NEW, *reversed(ALL_LEVELS))],
+                                         capabilities={SOL_NEW: capability} if capability else None)
+
+    assert _results(receipt) == [(SOL_OLD, SOL_NEW, result)]
+    assert decided == [[(ALL_LEVELS,), (ALL_LEVELS,)]]
+    if result == "passed":
+        assert receipt["result"] == "filed"
+        assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [
+            _update("openai-codex", SOL_OLD, SOL_NEW)
+        ]
+        # A is probed on its own account only: B's sign-in stands in for no other role.
+        assert [call[2].value for call in fake.probe_calls] == [x]
+    else:
+        assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    _mixed_holds(receipt, timeline, order)
+
+
+@pytest.mark.parametrize("refused_first", ["not_listed", "rejected_before"])
+def test_known_disagreement_stays_in_the_receipt_reason_when_another_check_refuses_first(world, monkeypatch,
+                                                                                          refused_first):
+    """One response's two visible rows disagree; the account check or a past rejection still gives the outcome."""
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    past = _update("openai-codex", SOL, SOL_NEW, "2026-09")
+    if refused_first == "rejected_before":
+        _past_suggestion(world, "shop", past, "rejected")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                (BUSINESS, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(SOL_NEW, *ALL_LEVELS), _row(SOL_NEW, *LOW_TO_HIGH)],
+                  # Readable; it omits the destination unless only the past rejection is under test.
+                  y: [_row(SOL)] + ([_row(SOL_NEW, *ALL_LEVELS)] if refused_first == "rejected_before" else [])},
+    )
+
+    assert _results(receipt) == [(SOL, SOL_NEW, refused_first)]
+    assert receipt["candidates"][0]["compatibility"] == {"effort": None, "context": None}
+    assert receipt["result"] == "nothing_filed" and fake.probe_calls == []
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == (
+        [past] if refused_first == "rejected_before" else [])
+    assert receipt["reason"].startswith("No newer version passed all three checks.")
+    assert "The account lists disagree on which efforts the new version accepts" in receipt["reason"]
     assert _asked(timeline) == sorted([x, y])
-    assert _results(receipt) == [(SOL, SOL_NEW, "not_listed"), (SOL_OLD, SOL_NEW, "efforts_unproven")]
-    assert receipt["result"] == "nothing_filed" and _suggestions(world) == []
 
 
 @pytest.mark.parametrize("capability,result", [((True, 200_000, frozenset(LOW_TO_HIGH)), "effort_unsupported"),
