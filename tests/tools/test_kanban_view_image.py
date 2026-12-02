@@ -683,6 +683,7 @@ def registered_description() -> str:
     return " ".join(schema["description"].lower().split())
 
 
+VERB = r"(?:checked|inspected|viewed|reviewed|examined|covered)"
 DESIGN_OFFER_CLAUSES = [
     ("view_once_and_record",
      r"for the first design offer on live pages, view each usable screenshot once and record the observation "
@@ -692,22 +693,24 @@ DESIGN_OFFER_CLAUSES = [
      r"if a view fails, recover the view or (?:take|capture|make) a replacement screenshot"),
     ("failed_view_not_coverage", r"a failed view does not count as coverage"),
     ("coverage_before_offer",
-     r"once every requested page has been checked at every requested width, "
+     rf"once every requested page has been {VERB} at every requested width, "
      r"make the offer through the existing workflow"),
 ]
 DESIGN_OFFER_START = "for the first design offer on live pages"
-TOOL_INTRODUCTION_END = "nothing is stored or changed"
+# Outside the guidance the copy is free, but it may not instruct on the design offer: no sentence or clause
+# there may use an offer, draft, preliminary, early or "enough"-style word, nor speak of coverage.
+OFFER_INSTRUCTION_WORDS = re.compile(
+    r"\b(?:offer\w*|draft\w*|preliminary|sooner|earl(?:y|ier)|enough|covera\w*)\b")
 
 
 def design_offer_clauses(text: str) -> dict:
     assert text.endswith("."), "description does not end with a sentence"
-    sentences = text[:-1].split(". ")
-    ends = [i for i, s in enumerate(sentences) if s == TOOL_INTRODUCTION_END]
-    assert len(ends) == 1, "tool introduction missing or repeated"
-    guidance = sentences[ends[0] + 1:]
-    assert guidance and guidance[0].startswith(DESIGN_OFFER_START), \
-        "design offer guidance does not directly follow the tool introduction"
-    clauses = [c for s in guidance for c in s.split("; ")]
+    assert text.count(DESIGN_OFFER_START) == 1, "design offer guidance missing or repeated"
+    introduction, guidance = text.split(DESIGN_OFFER_START)
+    guidance = DESIGN_OFFER_START + guidance
+    assert not OFFER_INSTRUCTION_WORDS.search(introduction), \
+        f"tool introduction holds a design-offer instruction: {introduction!r}"
+    clauses = [c for s in guidance[:-1].split(". ") for c in s.split("; ")]
     assert len(clauses) == len(DESIGN_OFFER_CLAUSES), f"design offer guidance has {len(clauses)} clauses"
     found = {}
     for (name, pattern), clause in zip(DESIGN_OFFER_CLAUSES, clauses):
@@ -795,7 +798,23 @@ DESIGN_OFFER_CONTROLS = [
 HARMLESS_REPHRASES = [
     ("capture a replacement screenshot", "take a replacement screenshot", "capture a replacement screenshot"),
     ("reopen", "rather than reopening the image", "rather than reopen the image"),
+    ("unrelated introduction sentence", "nothing is stored or changed.", "no data is stored or changed."),
+    ("inspected for checked", "has been checked", "has been inspected"),
 ]
+
+
+def test_both_demonstrated_rephrases_together_still_pass():
+    mutated = (BASELINE_DESCRIPTION.replace("nothing is stored or changed.", "no data is stored or changed.")
+               .replace("has been checked", "has been inspected"))
+    assert mutated != BASELINE_DESCRIPTION
+    design_offer_clauses(mutated)
+
+
+@pytest.mark.parametrize("verb", ["viewed", "reviewed", "examined", "covered"])
+def test_other_coverage_verbs_still_pass(verb):
+    mutated = BASELINE_DESCRIPTION.replace("has been checked", f"has been {verb}")
+    assert mutated != BASELINE_DESCRIPTION
+    design_offer_clauses(mutated)
 
 
 @pytest.mark.parametrize("label,old,new,name", DESIGN_OFFER_CONTROLS, ids=[c[0] for c in DESIGN_OFFER_CONTROLS])
@@ -854,6 +873,73 @@ def test_extra_text_after_the_offer_sentence_fails_the_check():
         design_offer_clauses(registered_description() + " Offer sooner if the owner is waiting.")
 
 
+@pytest.mark.parametrize("exception", EARLY_OFFER_EXCEPTIONS, ids=["quick-preliminary", "owner-waiting", "draft"])
+@pytest.mark.parametrize("where,anchor", [
+    ("very-start", "look at one image"),
+    ("before-last-introduction-sentence", "nothing is stored or changed."),
+], ids=["very-start", "before-last-introduction-sentence"])
+def test_an_early_offer_exception_anywhere_in_the_introduction_fails_the_check(exception, where, anchor):
+    assert BASELINE_DESCRIPTION.count(anchor) == 1
+    mutated = BASELINE_DESCRIPTION.replace(anchor, f"{exception} {anchor}")
+    assert mutated != BASELINE_DESCRIPTION
+    with pytest.raises(AssertionError, match="tool introduction"):
+        design_offer_clauses(mutated)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("width; use that", "width; a single screenshot is enough for a draft offer; use that"),
+    ("existing workflow.", "existing workflow; offer sooner if the owner is waiting."),
+    ("existing workflow.", "existing workflow, or earlier when one page at one width is enough."),
+    ("workflow.", "workflow. for a quick preliminary offer, checking one page at one width is enough."),
+], ids=["between-clauses", "joined-by-semicolon", "joined-by-comma", "appended-sentence"])
+def test_an_early_offer_exception_inside_or_after_the_guidance_fails_the_check(old, new):
+    assert BASELINE_DESCRIPTION.count(old) == 1
+    mutated = BASELINE_DESCRIPTION.replace(old, new)
+    assert mutated != BASELINE_DESCRIPTION
+    with pytest.raises(AssertionError, match="design offer guidance|clause"):
+        design_offer_clauses(mutated)
+
+
+REGISTERED_PASSING_VARIANTS = [
+    ("no-data-sentence", [("Nothing is stored or changed.", "No data is stored or changed.")]),
+    ("inspected", [("has been checked", "has been inspected")]),
+    ("both", [("Nothing is stored or changed.", "No data is stored or changed."),
+              ("has been checked", "has been inspected")]),
+]
+EARLY_EXCEPTION = "For a quick preliminary offer, checking one page at one width is enough."
+REGISTERED_FAILING_VARIANTS = [
+    ("exception-before-last-introduction-sentence",
+     [("Nothing is stored or changed.", f"{EARLY_EXCEPTION} Nothing is stored or changed.")]),
+    ("exception-at-the-very-start", [("Look at one image", f"{EARLY_EXCEPTION} Look at one image")]),
+]
+
+
+def patch_registered_description(monkeypatch, replacements):
+    entry = registry.get_entry("kanban_view_image")
+    original = entry.schema["description"]
+    mutated = original
+    for old, new in replacements:
+        assert mutated.count(old) == 1, old
+        mutated = mutated.replace(old, new)
+    assert mutated != original
+    monkeypatch.setitem(entry.schema, "description", mutated)
+    assert registry.get_schema("kanban_view_image")["description"] == mutated
+
+
+@pytest.mark.parametrize("label,replacements", REGISTERED_PASSING_VARIANTS,
+                         ids=[v[0] for v in REGISTERED_PASSING_VARIANTS])
+def test_a_harmless_edit_of_the_registered_schema_still_passes_every_guidance_check(
+        monkeypatch, label, replacements):
+    patch_registered_description(monkeypatch, replacements)
+    assert list(design_offer_clauses(registered_description())) == [name for name, _ in DESIGN_OFFER_CLAUSES]
+
+
+@pytest.mark.parametrize("label,replacements", REGISTERED_FAILING_VARIANTS,
+                         ids=[v[0] for v in REGISTERED_FAILING_VARIANTS])
+def test_an_early_offer_exception_in_the_registered_schema_fails_the_check(monkeypatch, label, replacements):
+    patch_registered_description(monkeypatch, replacements)
+    with pytest.raises(AssertionError, match="tool introduction"):
+        design_offer_clauses(registered_description())
 
 
 def test_the_registered_description_sets_no_call_limit_and_the_parameters_are_unchanged():
