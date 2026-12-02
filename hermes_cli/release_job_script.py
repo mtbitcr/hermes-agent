@@ -50,6 +50,7 @@ _LIBC = ctypes.CDLL(None, use_errno=True) if os.name == "posix" else None
 # Only a filesystem that keeps no extended attributes at all proves a file has none.
 _NO_XATTRS = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
 _INCOMPLETE = "the job script's transaction evidence is incomplete; the file is kept"
+_NOT_THIS_MOVE = "the job script transaction record is not this batch's move; the file is kept"
 
 
 class JobScriptRefused(Exception):
@@ -214,8 +215,8 @@ def recovery(root: Path, new: str, plan: JobScriptPlan) -> JobScriptMove | None:
     if found is None:  # the trees ask for a move, and nothing proves where it stopped
         raise JobScriptRefused(_INCOMPLETE)
     if (found.action, found.install_sha256) != (plan.action, plan.digest):
-        raise JobScriptRefused("the job script transaction record is not this batch's move; the file is kept")
-    move = JobScriptMove(Path(root), new, None)
+        raise JobScriptRefused(_NOT_THIS_MOVE)
+    move = JobScriptMove(Path(root), new, plan, recovering=True)
     move.baseline, move.target, move.receipt = found.baseline, found.target, found.previous_receipt
     return move
 
@@ -277,28 +278,35 @@ class _Transaction:
 
 
 class JobScriptMove:
-    """The one private file transaction of a release, applied, reversed and read back."""
+    """The one private file transaction of a release, applied, reversed and read back.
 
-    def __init__(self, root: Path, new: str, plan: JobScriptPlan | None) -> None:
-        self.root, self.new, self.plan = root, new, plan
+    The move a release binds begins once its first forward pass has flushed the attempt marker.
+    Before that, nothing of it is written, so a back step or a readback needs no evidence of it.
+    Once it began, and for the move a recovery takes over, every pass and every readback needs
+    this move's transaction record: evidence lost after the move began is never read as a move
+    that never began, and the transaction is never begun anew.
+    """
+
+    def __init__(self, root: Path, new: str, plan: JobScriptPlan, *, recovering: bool = False) -> None:
+        self.root, self.new, self.plan, self.recovering = root, new, plan, recovering
         self.baseline: FileState = ABSENT
         self.target: FileState = ABSENT
         self.receipt: str | None = None  # the effective receipt the move began from
+        self.began = recovering  # the move a recovery takes over may have begun
 
     def holds(self, version: str) -> bool:
         """The destination and the evidence are in the state ``version`` needs. For NEW: this
         transaction's own published (or found) target, its rollback data intact and its receipt
         effective. For any other version: the baseline, with the receipt the transaction began
-        from. Evidence that cannot prove either state refuses."""
+        from. A bound move that never began holds only for another version, with the baseline and
+        receipt it was bound to; once it began, evidence that cannot prove either state refuses."""
         with _Dirs(self.root) as dirs:
             evidence = dirs.evidence(create=False)
-            found = None if evidence is None else _Transaction.load(evidence, self.new)
             current, identity, _data = _read_entry(dirs.destination())
             receipt = None if evidence is None else _receipt(evidence)
-            if found is None:  # the move never began, which only a release that bound it knows
-                if self.plan is None:
-                    raise JobScriptRefused(_INCOMPLETE)
+            if not self.began:  # the bound move never began: nothing of it was written
                 return version != self.new and current == self.baseline and receipt == self.receipt
+            found = self._transaction(evidence)
             if version == self.new:
                 if found.baseline.present:
                     _prior(evidence, self.new, found.baseline)
@@ -306,16 +314,28 @@ class JobScriptMove:
             return current == found.baseline and receipt == found.previous_receipt
 
     def install(self) -> None:
-        """Write the reviewed file before the units start on NEW. The marker, the prior bytes,
-        the record and the receipt are flushed before the publication, which stages the file in
-        the evidence folder, notes its identity, checks the baseline again and renames it into
-        place, never over an entry that appeared after an authorized absence."""
-        if self.plan is None:
+        """Write the reviewed file before the units start on NEW. The first forward pass flushes
+        the marker, the prior bytes and the record, and every pass the receipt, before the
+        publication. A later pass, as the second forward move of tier 2, needs the transaction the
+        first one began and its saved prior state, and never begins one anew. The publication
+        stages the file in the evidence folder, notes its identity, checks the baseline again and
+        renames it into place, never over an entry that appeared after an authorized absence."""
+        if self.recovering:
             raise JobScriptRefused("recovery never moves the job script forward")
         with _Dirs(self.root) as dirs:
-            evidence, destination = dirs.evidence(create=True), dirs.destination()
-            _same_filesystem(evidence, destination)
-            found = _Transaction.load(evidence, self.new) or self._begin(evidence, destination)
+            # Only the first forward pass may create the evidence folders.
+            evidence, destination = dirs.evidence(create=not self.began), dirs.destination()
+            if self.began:  # a later forward pass: only the transaction the first one began
+                found = self._transaction(evidence)
+                _same_filesystem(evidence, destination)
+            else:  # the first forward pass begins the move, or takes up this move's own record
+                _same_filesystem(evidence, destination)
+                found = _Transaction.load(evidence, self.new)
+                if found is None:
+                    found = self._begin(evidence, destination)
+                else:
+                    found = self._own(found)
+                    self.began = True
             if found.baseline.present:  # every forward pass needs the saved prior file intact first
                 _prior(evidence, self.new, found.baseline)
             current, identity, _data = _read_entry(destination)
@@ -340,16 +360,15 @@ class JobScriptMove:
 
     def restore(self) -> None:
         """Put the baseline back before the units start on PREV: the prior bytes and metadata, or
-        the prior absence, and the receipt the transaction began from. Only the entry this
-        transaction published is replaced or removed; any other entry is kept and the restore
-        fails."""
+        the prior absence, and the receipt the transaction began from. A bound move that never
+        began wrote nothing and has nothing to put back. Once it began, its transaction must
+        prove both states: only the entry it published is replaced or removed, and any other
+        entry, or evidence that went missing, is kept and the restore fails."""
+        if not self.began:
+            return  # the bound move never began: nothing of it was written
         with _Dirs(self.root) as dirs:
             evidence = dirs.evidence(create=False)
-            found = None if evidence is None else _Transaction.load(evidence, self.new)
-            if found is None:
-                if self.plan is None:
-                    raise JobScriptRefused(_INCOMPLETE)
-                return  # the move never began: nothing was written
+            found = self._transaction(evidence)
             destination = dirs.destination()
             _same_filesystem(evidence, destination)
             current, identity, _data = _read_entry(destination)
@@ -381,7 +400,7 @@ class JobScriptMove:
             if receipt is not None and last is None:
                 raise JobScriptRefused("the last job script receipt cannot be read")
             if plan.action == "install":
-                target = FileState(True, plan.digest, MODE, os.geteuid(), os.getegid())
+                target = FileState(True, plan.digest, MODE, *_release_identity())
                 if last is None:
                     _authorized(evidence, self.new, plan.digest, current)
                 elif current != last.target:
@@ -394,11 +413,19 @@ class JobScriptMove:
             return current, last.baseline, receipt
 
     def _begin(self, evidence: int, destination: int) -> _Transaction:
-        """Check the move again, then flush its marker, its prior bytes and its record, in that
-        order, before anything else changes."""
+        """The first forward pass: check the move again, then flush its marker, its prior bytes and
+        its record, in that order, before anything else changes. Once the marker is flushed, the
+        move has begun."""
         if self._checked() != (self.baseline, self.target, self.receipt):
             raise JobScriptRefused("the job script or its receipt changed after its check; it is kept")
-        _write_private(evidence, f"{self.new}{_MARKER}", json.dumps({"script": NAME, "new": self.new}).encode())
+        marker = f"{self.new}{_MARKER}"
+        self.began = True  # from the marker's write on, only its proven absence means it never began
+        try:
+            _write_private(evidence, marker, json.dumps({"script": NAME, "new": self.new}).encode())
+        except BaseException:
+            if not _listed(evidence, marker):  # one renamed into place before a failed flush began it
+                self.began = False
+            raise
         current, identity, data = _read_entry(destination)
         if current != self.baseline:
             raise JobScriptRefused("the job script changed after its check; it is kept")
@@ -413,7 +440,23 @@ class JobScriptMove:
             "previous_receipt": self.receipt,
         }
         _write_private(evidence, f"{self.new}{_RECORD}", json.dumps(record, sort_keys=True).encode())
-        return _Transaction.load(evidence, self.new)
+        return self._transaction(evidence)
+
+    def _transaction(self, evidence: int | None) -> _Transaction:
+        """The transaction of a move that began: refuses, and the file is kept, when it is missing,
+        incomplete or another move's."""
+        found = None if evidence is None else _Transaction.load(evidence, self.new)
+        if found is None:  # lost after the move began, which is not a move that never began
+            raise JobScriptRefused(_INCOMPLETE)
+        return self._own(found)
+
+    def _own(self, found: _Transaction) -> _Transaction:
+        """``found`` when it records this move: its action and digest, its baseline, its target
+        and the receipt it began from. Refuses otherwise."""
+        bound = (self.plan.action, self.plan.digest, self.baseline, self.target, self.receipt)
+        if (found.action, found.install_sha256, found.baseline, found.target, found.previous_receipt) != bound:
+            raise JobScriptRefused(_NOT_THIS_MOVE)
+        return found
 
 
 # The private evidence.
@@ -512,7 +555,8 @@ def _read_private(folder: int, name: str) -> bytes | None:
         raise JobScriptRefused(f"the private job script file {name} is not a plain file") from None
     try:
         found = os.fstat(fd)
-        if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1 or found.st_uid != os.geteuid() or found.st_mode & 0o077:
+        owner, _group = _release_identity()
+        if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1 or found.st_uid != owner or found.st_mode & 0o077:
             raise JobScriptRefused(f"the private job script file {name} is not a private plain file")
         return _read_all(fd)
     finally:
@@ -520,7 +564,7 @@ def _read_private(folder: int, name: str) -> bytes | None:
 
 
 def _write_private(folder: int, name: str, data: bytes) -> None:
-    staging = _stage(folder, data, FileState(True, "", 0o600, os.geteuid(), os.getegid()))
+    staging = _stage(folder, data, FileState(True, "", 0o600, *_release_identity()))
     try:
         os.rename(staging, name, src_dir_fd=folder, dst_dir_fd=folder)
     except BaseException:
@@ -567,12 +611,23 @@ def _extended_attributes(fd: int) -> list[str]:
         raise JobScriptRefused("the job script's extended attributes cannot be read") from None
 
 
+def _release_identity(system=os) -> tuple[int, int]:
+    """The effective user and group of the release identity, which owns the move's folders, its
+    private files and the file it publishes: the one place they are looked up. ``system`` is the
+    os module. A system without them, as Windows, has no such identity, and the move refuses."""
+    geteuid, getegid = getattr(system, "geteuid", None), getattr(system, "getegid", None)
+    if geteuid is None or getegid is None:
+        raise JobScriptRefused("this system has no effective user and group to own the job script")
+    return geteuid(), getegid()
+
+
 def _preservable(state: FileState) -> None:
     if not state.present:
         return
     if state.mode & 0o7000:
         raise JobScriptRefused("the job script's special mode bits cannot be preserved")
-    if os.geteuid() != 0 and (state.uid, state.gid) != (os.geteuid(), os.getegid()):
+    uid, gid = _release_identity()
+    if uid != 0 and (state.uid, state.gid) != (uid, gid):
         raise JobScriptRefused("the job script's owner cannot be preserved")
 
 
@@ -745,8 +800,9 @@ class _Dirs:
             raise JobScriptRefused(f"the folder {name} is not a plain folder") from None
         self.fds.append(fd)
         found = os.fstat(fd)
+        uid, gid = _release_identity()
         # Writable by others, or by a group that is not the release identity's own, is refused.
-        shared = found.st_mode & 0o002 or (found.st_mode & 0o020 and found.st_gid != os.getegid())
-        if found.st_uid != os.geteuid() or shared or (private and found.st_mode & 0o077):
+        shared = found.st_mode & 0o002 or (found.st_mode & 0o020 and found.st_gid != gid)
+        if found.st_uid != uid or shared or (private and found.st_mode & 0o077):
             raise JobScriptRefused(f"the folder {Path(name).name} is not the release identity's own")
         return fd

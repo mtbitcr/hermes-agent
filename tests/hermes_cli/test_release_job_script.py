@@ -886,9 +886,9 @@ def test_a_folder_at_the_descriptor_name_refuses(root, repo, where):
 # The registered release command: the accepted batch, its lock, its pause and its outcome.
 
 
-def _run_command(monkeypatch, root: Path, repo: Path, pins: Pins, host) -> int:
-    """``hermes release run`` for an accepted batch of one change, NEW, through the registered
-    parser, with the host's adapters faked and the checkout the disposable repository."""
+def _run_command(monkeypatch, root: Path, repo: Path, pins: Pins, host, tier: int = 1) -> int:
+    """``hermes release run`` for an accepted batch of one change, NEW, of ``tier``, through the
+    registered parser, with the host's adapters faked and the checkout the disposable repository."""
     import argparse
     import contextlib
 
@@ -899,7 +899,7 @@ def _run_command(monkeypatch, root: Path, repo: Path, pins: Pins, host) -> int:
     with contextlib.closing(ledger.connect()) as conn:
         batch = ledger.record_merge(
             conn, merge_commit=pins.new, pr_url="https://github.com/mtbitcr/hermes-agent/pull/1",
-            reviewed_base=pins.prev, reviewed_head=pins.new, reviewed_tree="0" * 40, tier=1,
+            reviewed_base=pins.prev, reviewed_head=pins.new, reviewed_tree="0" * 40, tier=tier,
             card_id="t_synthetic", on_main=True,
         )["batch"]
         ledger.decide_release(
@@ -1216,3 +1216,151 @@ def test_a_restore_whose_folder_flush_keeps_failing_stays_failed_on_every_attemp
         assert code == 1 and host.calls == recovered.RESTORE[:-1], attempt  # PREV never starts
         assert recovered._batch(batch_id)["outcome"] == "failed" and estop.is_engaged()
         assert _state(command_home) == before  # the prior state is visible, but not proved durable
+
+
+# Review round 3: evidence lost after the move began, in the running release (f9b06aab) and before
+# the second forward move of tier 2 (9ee5d4ac); the pinned files read byte for byte (6a4c2e55);
+# the release identity looked up in one place, behind a capability check (fdb0cad1).
+
+
+def _listing(root: Path) -> list[str] | None:
+    """The names in the evidence folder, or None when the folder is gone."""
+    folder = _evidence(root)
+    return sorted(path.name for path in folder.iterdir()) if folder.exists() else None
+
+
+def _lose(root: Path, new: str, what: str) -> list[str] | None:
+    """Lose evidence of the move of ``new``: its record, every file of its attempt, or the whole
+    evidence folder. Returns what the folder holds right after."""
+    if what == "whole-folder":
+        shutil.rmtree(_evidence(root))
+    else:
+        suffixes = (".json",) if what == "record" else (".attempt", ".json", ".prior", ".published")
+        for suffix in suffixes:
+            (_evidence(root) / f"{new}{suffix}").unlink(missing_ok=True)
+    return _listing(root)
+
+
+@pytest.mark.parametrize("lost", ["record", "attempt-files", "whole-folder"])
+def test_the_registered_release_whose_evidence_is_lost_after_publication_never_starts_prev(
+    run_home, repo, monkeypatch, capsys, lost
+):
+    from agent import estop
+
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    host = CommandHost(run_home, repo, pins)
+    host.unhealthy = {pins.new}  # NEW does not read back once the script is published
+    host.hooks["restore_config"] = lambda: _lose(run_home, pins.new, lost)  # during the rollback
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host)
+
+    published = (REVIEWED, 0o700, os.geteuid(), os.getegid())
+    out = capsys.readouterr().out
+    assert code == 1 and estop.is_engaged() and _batches()[0]["state"] == "failed"
+    assert host.starts == [(pins.new, published)]  # PREV never starts with NEW's script
+    assert _state(run_home) == published  # the live file is kept for a person
+    assert "the units were not started on PREV: the job script was not restored" in out
+    assert _sha(REVIEWED) not in out and _sha(OLD) not in out
+
+
+class StopHookHost(CommandHost):
+    """CommandHost whose unit stops run the hook of their number too."""
+
+    def stop_units(self, units):
+        super().stop_units(units)
+        self._hook(f"stop {self.stops}")
+
+
+@pytest.mark.parametrize("lost", ["record", "attempt-files", "whole-folder"])
+@pytest.mark.parametrize("when", ["after-the-back-move", "before-the-second-forward-move"])
+def test_the_registered_tier_2_release_never_begins_its_lost_transaction_again(
+    run_home, repo, monkeypatch, when, lost
+):
+    from agent import estop
+
+    pins = _versions(repo, {}, INSTALL)
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(REVIEWED), OLD)
+    prior, host, left = _state(run_home), StopHookHost(run_home, repo, pins), []
+    # The evidence is lost once PREV started on the back move, or as the second forward move stops
+    # the units; the original authorization and the visible baseline stay.
+    hook = "start 2" if when == "after-the-back-move" else "stop 4"
+    host.hooks[hook] = lambda: left.append(_lose(run_home, pins.new, lost))
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host, tier=2)
+
+    published = (REVIEWED, 0o700, os.geteuid(), os.getegid())
+    assert code == 1 and estop.is_engaged() and _batches()[0]["state"] == "failed"
+    assert host.starts == [(pins.new, published), (pins.prev, prior)]  # NEW never starts again
+    assert _state(run_home) == prior
+    assert len(left) == 1 and _listing(run_home) == left[0]  # nothing begun, written or created again
+
+
+def _stored(repo: Path, commit: str, path: str) -> bytes:
+    done = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "blob", f"{commit}:{path}"], capture_output=True, check=True
+    )
+    return done.stdout
+
+
+def _carriage(repo: Path, carriage: str) -> tuple[bytes, dict]:
+    """A reviewed script and NEW's files for it, holding a carriage return the accepted tree keeps
+    under the repository's line-ending rules: the descriptor's last byte, or one in a comment of
+    the script."""
+    (repo / ".gitattributes").write_text("*.sh text eol=lf\n*.json text eol=lf\n")
+    script = b"#!/bin/sh\n# reviewed\r in one comment\necho reviewed\n" if carriage == "script" else REVIEWED
+    descriptor = _install(_sha(script)) + (b"\r" if carriage == "descriptor" else b"")
+    return script, {jobs.DESCRIPTOR: descriptor, jobs.SOURCE: script}
+
+
+@pytest.mark.parametrize("carriage", ["descriptor", "script"])
+def test_the_registered_release_reads_the_pinned_files_byte_for_byte(run_home, repo, monkeypatch, carriage):
+    script, files = _carriage(repo, carriage)
+    pins = _versions(repo, {}, files)
+    assert [_stored(repo, pins.new, name) for name in files] == list(files.values())  # kept as stored
+    _prior_file(run_home)
+    _authorize(run_home, pins.new, _sha(script), OLD)
+    host = CommandHost(run_home, repo, pins)
+
+    code = _run_command(monkeypatch, run_home, repo, pins, host)
+
+    assert code == 0 and _batches()[0]["state"] == "released"
+    assert _state(run_home) == (script, 0o700, os.geteuid(), os.getegid())
+
+
+@pytest.mark.parametrize("carriage", ["descriptor", "script"])
+def test_the_recovery_command_reads_the_pinned_files_byte_for_byte(command_home, repo, monkeypatch, carriage):
+    script, files = _carriage(repo, carriage)
+    batch_id = recovered._stopped_midway()
+    recovered._snapshots(command_home, f"config/{recovered.NEW}")
+    _prior_file(command_home)
+    before = _state(command_home)
+    _authorize(command_home, recovered.NEW, _sha(script), OLD)
+    plan = jobs.JobScriptPlan("install", _sha(script), script)
+    jobs.bind(command_home, recovered.NEW, plan, command_home / "release-snapshots").install()
+    host = _tree_host(_batch_trees(repo, {}, files), recovered.NEW)  # NEW does not read back
+
+    code = recovered._command(monkeypatch, host, "recover", str(batch_id))
+
+    assert code == release_unit.RESTORED_EXIT_STATUS
+    assert host.calls == recovered.RESTORE and _state(command_home) == before
+    assert recovered._batch(batch_id)["outcome"] == "restored"
+
+
+def test_the_release_identity_is_looked_up_behind_one_capability_check():
+    """The effective user and group come from one lookup, which takes the system as data and
+    refuses on a system without them."""
+
+    class WithoutIdentity:  # an os module with no effective user or group, as on Windows
+        pass
+
+    class WithIdentity:
+        geteuid = staticmethod(lambda: 1000)
+        getegid = staticmethod(lambda: 100)
+
+    with pytest.raises(jobs.JobScriptRefused, match="no effective user and group"):
+        jobs._release_identity(WithoutIdentity)
+    assert jobs._release_identity(WithIdentity) == (1000, 100)
+    assert jobs._release_identity() == (os.geteuid(), os.getegid())

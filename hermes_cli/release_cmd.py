@@ -100,6 +100,8 @@ _LAST_FINISHED_SQL = (
 )
 # How long a read of the release record waits while a writer keeps it out, before it refuses.
 _BUSY_TIMEOUT_MS = 1000
+# How long one byte-exact git read of a pinned job script file may take, as the live reader's own.
+_GIT_READ_TIMEOUT_SECONDS = 60
 # The host lock that run and recover share, a file in the root home (see _locked).
 _LOCK = ".release.lock"
 # The owner journeys, started once after a release (see _start_journeys). Their settings are the
@@ -1240,12 +1242,42 @@ def _job_script(
 
 
 def _job_script_plan(reader: LiveHostReader, pins: Pins) -> release_job_script.JobScriptPlan:
-    """What the accepted PREV and NEW trees ask, from their pinned entries through the reader's own
-    git (no transport, S-H): the same reads for every release and every recovery."""
+    """What the accepted PREV and NEW trees ask, from their pinned entries in the reader's own
+    checkout with no transport (S-H): the same reads for every release and every recovery.
+
+    The two listings go through the reader's git. A blob is read as bytes, exactly as stored, in
+    the checkout that git names: the reader's text output turns a carriage return into a line
+    feed, which no encoding back can undo."""
+    checkout: list[str] = []
+
     def git(*argv: str) -> bytes:
-        return reader._git(*argv).stdout.encode("utf-8", "surrogateescape")  # the bytes as stored
+        if argv[0] != "cat-file":
+            return reader._git(*argv).stdout.encode("utf-8", "surrogateescape")
+        if not checkout:
+            checkout.append(reader._git("rev-parse", "--show-toplevel").stdout.removesuffix("\n"))
+        return _git_bytes(checkout[0], *argv)
 
     return release_job_script.read_plan(git, pins.prev, pins.new)
+
+
+def _git_bytes(checkout: str, *argv: str) -> bytes:
+    """One local git read in ``checkout``, its output as git wrote it. As in the live reader's own
+    reads, no transport is allowed and no optional lock is taken; a failure names the command
+    only, never an object."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", checkout, "--no-optional-locks", *argv],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_READ_TIMEOUT_SECONDS,
+            check=False,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": ""},
+        )
+    except subprocess.TimeoutExpired as error:
+        raise subprocess.TimeoutExpired(["git", argv[0]], error.timeout) from None
+    if done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, ["git", argv[0]])
+    return done.stdout
 
 
 def _record() -> tuple[list[dict[str, Any]], str | None, int | None]:
