@@ -20,7 +20,7 @@ import pytest
 from tests.hermes_cli.test_kanban_delivery import (  # noqa: F401  (board is a fixture)
     IMPLEMENTER, REVIEWER, _approve, _become, _git, _spawned_worker_env, board,
 )
-from tests.hermes_cli.test_kanban_delivery_auto_merge import BOT, _done, armed  # noqa: F401  (armed is a fixture)
+from tests.hermes_cli.test_kanban_delivery_auto_merge import BOT, armed  # noqa: F401  (armed is a fixture)
 from tests.hermes_cli.test_kanban_delivery_exact_base_arm import _setting, exact  # noqa: F401  (exact is a fixture)
 from tests.hermes_cli.test_kanban_delivery_github import REPO, _remote_head
 from tests.hermes_cli.test_kanban_delivery_publish_step import _approved, _events
@@ -43,7 +43,8 @@ class Host:
     reviews, and merges a pull request at exactly the head named in the request. Every start and request is one
     entry of ``log``, in order, each with a sequence number; ``when`` gives an event that is set when an entry of
     that kind for that head is logged, the barrier the tests wait on. The reviewer is independent of the kernel:
-    the tests call ``begin_review`` and ``submit_review`` for it, as a reviewer on another machine would."""
+    the dispatcher's launch of a reviewer (the spawn stub) calls ``begin_review`` with the run it claimed, and the
+    tests call ``submit_review`` for it, as a reviewer on another machine would."""
 
     def __init__(self, bare: Path, work: Path):
         work.mkdir(parents=True, exist_ok=True)
@@ -94,8 +95,8 @@ class Host:
             run.update(status="completed", conclusion="success")
             self.record("ci_pass", number=run["number"], head=head, run_id=run["id"])
 
-    def begin_review(self, number: int, head: str, base: str, card: str) -> None:
-        self.record("review_start", number=number, head=head, base=base, card=card)
+    def begin_review(self, number: int, head: str, base: str, card: str, run_id: int) -> None:
+        self.record("review_start", number=number, head=head, base=base, card=card, run_id=run_id)
 
     def submit_review(self, number: int, head: str, card: str) -> None:
         with self._lock:
@@ -182,6 +183,7 @@ def host(exact, monkeypatch, tmp_path):
     kb, root, repo, gh = exact
     stand_in = Host(gh["bare"], tmp_path / "host")
     monkeypatch.setattr(transport, "_exchange", stand_in.exchange)
+    (root / "profiles" / REVIEWER).mkdir(parents=True)  # the reviewer's profile, so its cards are spawnable
     return stand_in
 
 
@@ -211,12 +213,27 @@ def _approved_under(kb, repo: Path, name: str, folder: str, board: str) -> tuple
     return tid, head
 
 
-def _tick(kb, db: Path, name: str) -> None:
-    """One dispatcher pass on the board ``name`` whose file is ``db``; nothing is ready, so only the delivery
-    steps work."""
+def _reviewer_launch(host: Host):
+    """The spawn stub of the dispatcher: the launch of a fake reviewer. Each review card (R12) the dispatcher
+    claims and launches is one review start on the host, with the run the claim made and the head and base commit
+    the card names. It starts no process (no pid is reported); anything else launched is logged as unhandled."""
+    def launch(task, workspace, board=None):
+        shown = re.search(r"^Head: ([0-9a-f]{40})\nBase commit: ([0-9a-f]{40})\n", task.body or "", re.MULTILINE)
+        pull = re.search(r"^Pull request: (\d+)$", task.body or "", re.MULTILINE)
+        if not (task.idempotency_key or "").endswith(":R12") or not shown or not pull:
+            host.unhandled.append(("launch", task.id))
+            return None
+        host.begin_review(int(pull.group(1)), shown.group(1), shown.group(2), task.id, task.current_run_id)
+        return None
+    return launch
+
+
+def _tick(kb, host: Host, db: Path, name: str) -> None:
+    """One dispatcher pass on the board ``name`` whose file is ``db``: the delivery steps work, and a review card
+    that is ready is claimed and launched through the spawn stub."""
     conn = kb.connect(db_path=db)
     try:
-        kb.dispatch_once(conn, board=name, spawn_fn=lambda *a, **k: 1)
+        kb.dispatch_once(conn, board=name, spawn_fn=_reviewer_launch(host))
     finally:
         conn.close()
 
@@ -225,22 +242,34 @@ def _review_cards(kb, db: Path, head: str) -> list:
     return [card for card in _cards(kb, db) if f":{head}:" in card["idempotency_key"]]
 
 
-def _start_reviews(kb, host: Host, db: Path, number: int, head: str) -> list:
-    """The independent reviewer takes each review card of ``head`` off the board and starts its review on the host
-    with the card's own head and base commit. Returns the card ids."""
+def _runs(db: Path, card: str) -> list:
+    return _raw(db, "SELECT id, status, outcome, ended_at FROM task_runs WHERE task_id = ? ORDER BY id", card)
+
+
+def _launch_reviews(kb, host: Host, db: Path, name: str, number: int, head: str) -> list:
+    """The dispatcher pass after a review card of ``head`` exists launches the fake reviewer. Each launch is one
+    review start on the host that names the card, the head, the card's base commit and the one run that claimed
+    it. Returns those start entries."""
     cards = _review_cards(kb, db, head)
     assert cards, f"no review card for {head}"
-    for card in cards:
-        shown = re.search(r"^Head: ([0-9a-f]{40})\nBase commit: ([0-9a-f]{40})$", card["body"], re.MULTILINE)
-        assert shown and shown.group(1) == head
-        host.begin_review(number, head, shown.group(2), card["id"])
-    return [card["id"] for card in cards]
+    assert not [e for e in host.of("review_start", number) if e["head"] == head], "started before the launch"
+    _tick(kb, host, db, name)
+    started = [e for e in host.of("review_start", number) if e["head"] == head]
+    assert sorted(e["card"] for e in started) == sorted(card["id"] for card in cards), "a card was not launched"
+    for entry in started:
+        assert [run["id"] for run in _runs(db, entry["card"])] == [entry["run_id"]]  # one run, the claimed one
+    return started
 
 
-def _finish_reviews(host: Host, db: Path, number: int, head: str, cards: list) -> None:
-    for card in cards:
-        host.submit_review(number, head, card)
-    _done(db, *cards)
+def _finish_reviews(kb, host: Host, db: Path, number: int, head: str, started: list) -> None:
+    """The reviewer posts its approval on the host, then finishes each card's own run."""
+    for entry in started:
+        host.submit_review(number, head, entry["card"])
+        conn = kb.connect(db_path=db)
+        try:
+            assert kb.complete_task(conn, entry["card"], summary="approved", expected_run_id=entry["run_id"])
+        finally:
+            conn.close()
 
 
 def _changed(git_dir: Path, base: str, head: str) -> set:
@@ -266,6 +295,17 @@ def _worker_environment(kb, root, repo, monkeypatch, tmp_path) -> dict:
         str(own_db), "proj-a", work, str(profile_home))
     _become(env, monkeypatch)
     return {"own_db": own_db, "work": work, "profile_home": profile_home}
+
+
+def _observed(kb, host: Host, facts: dict, update: str) -> dict:
+    """What the host and the repository show of B's replacement head and of the merge now."""
+    number = facts["b_number"]
+    return {"ci_starts": [e["head"] for e in host.of("ci_start", number) if e["head"] == update],
+            "ci_passes": [e["head"] for e in host.of("ci_pass", number) if e["head"] == update],
+            "review_starts": [e["run_id"] for e in host.of("review_start", number) if e["head"] == update],
+            "review_cards": len(_review_cards(kb, facts["dbs"]["beta"], update)),
+            "merge_requests": [e["head"] for e in host.of("merge_request", number)],
+            "main": _remote_head(facts["bare"], "main")}
 
 
 def _replay(exact, host: Host, monkeypatch, tmp_path, worker=None) -> dict:
@@ -299,14 +339,15 @@ def _replay(exact, host: Host, monkeypatch, tmp_path, worker=None) -> dict:
         _registered(dbs[name], tid, repo, home=facts["worker"]["profile_home"] if worker else None)
 
     for name in names:  # both boards publish on the same base; each pull request starts its own CI
-        _tick(kb, dbs[name], name)
+        _tick(kb, host, dbs[name], name)
     a_number, b_number = (next(n for n, p in host.pulls.items() if p["ref"] == f"delivery/{tid}")
                           for tid, _ in (cards["alpha"], cards["beta"]))
     facts.update(a_number=a_number, b_number=b_number)
     host.pass_ci(a_head)
     host.pass_ci(b_head)
-    _tick(kb, dbs["alpha"], "alpha")  # CI is green: A's review card
-    _finish_reviews(host, dbs["alpha"], a_number, a_head, _start_reviews(kb, host, dbs["alpha"], a_number, a_head))
+    _tick(kb, host, dbs["alpha"], "alpha")  # CI is green: A's review card
+    _finish_reviews(kb, host, dbs["alpha"], a_number, a_head,
+                    _launch_reviews(kb, host, dbs["alpha"], "alpha", a_number, a_head))
 
     failures, merged_by_a = [], {}
 
@@ -315,16 +356,18 @@ def _replay(exact, host: Host, monkeypatch, tmp_path, worker=None) -> dict:
         try:
             assert host.when("review_start", b_head).wait(WAIT), "B's first review never started"
             facts["main_when_a_woke"] = _remote_head(bare, "main")
-            _tick(kb, dbs["alpha"], "alpha")  # the arm: main is still A's reviewed base
-            _tick(kb, dbs["alpha"], "alpha")  # the merge pass records it
+            [launched] = [e for e in host.of("review_start", b_number) if e["head"] == b_head]
+            facts["b_first_run_when_a_woke"] = _runs(dbs["beta"], launched["card"])
+            _tick(kb, host, dbs["alpha"], "alpha")  # the arm: main is still A's reviewed base
+            _tick(kb, host, dbs["alpha"], "alpha")  # the merge pass records it
             merged_by_a["done"] = True
         except BaseException as failure:  # re-raised by the test thread below
             failures.append(failure)
 
     deliverer = threading.Thread(target=deliver_a, daemon=True)
     deliverer.start()
-    _tick(kb, dbs["beta"], "beta")  # CI is green: B's review card
-    b_cards = _start_reviews(kb, host, dbs["beta"], b_number, b_head)  # the barrier A waits on
+    _tick(kb, host, dbs["beta"], "beta")  # CI is green: B's review card
+    b_started = _launch_reviews(kb, host, dbs["beta"], "beta", b_number, b_head)  # the launch A waits on
     deliverer.join(WAIT)
     assert not deliverer.is_alive()
     if failures:
@@ -332,16 +375,23 @@ def _replay(exact, host: Host, monkeypatch, tmp_path, worker=None) -> dict:
     assert merged_by_a == {"done": True}
     facts["main_after_a"] = _remote_head(bare, "main")
 
-    _finish_reviews(host, dbs["beta"], b_number, b_head, b_cards)  # the review of B's first head ends, approved
-    _tick(kb, dbs["beta"], "beta")  # B's arm: main moved, no merge; the clean update
+    _finish_reviews(kb, host, dbs["beta"], b_number, b_head, b_started)  # B's first review ends, approved
+    _tick(kb, host, dbs["beta"], "beta")  # B's arm: main moved, no merge; the clean update
     [updated] = [payload for kind, payload in _events(kb, b_tid, dbs["beta"]) if kind == "delivery_updated"]
     b_update = updated["update_head"]
     facts.update(b_update=b_update, updated=updated)
+    for _ in range(2):  # the replacement's CI is still in progress: B's passes wait
+        _tick(kb, host, dbs["beta"], "beta")
+    facts["ci_pending"] = _observed(kb, host, facts, b_update)
     host.pass_ci(b_update)
-    _tick(kb, dbs["beta"], "beta")  # CI on the replacement head is green: its review card
-    _finish_reviews(host, dbs["beta"], b_number, b_update, _start_reviews(kb, host, dbs["beta"], b_number, b_update))
-    _tick(kb, dbs["beta"], "beta")  # the arm, on the head and base the new review saw
-    _tick(kb, dbs["beta"], "beta")  # the merge pass records it
+    _tick(kb, host, dbs["beta"], "beta")  # CI on the replacement head is green: its review card
+    b_started_again = _launch_reviews(kb, host, dbs["beta"], "beta", b_number, b_update)
+    for _ in range(2):  # the replacement review is under way, its approval withheld: the arm and merge passes wait
+        _tick(kb, host, dbs["beta"], "beta")
+    facts["review_pending"] = _observed(kb, host, facts, b_update)
+    _finish_reviews(kb, host, dbs["beta"], b_number, b_update, b_started_again)  # the new approval is released
+    _tick(kb, host, dbs["beta"], "beta")  # the arm, on the head and base the new review saw
+    _tick(kb, host, dbs["beta"], "beta")  # the merge pass records it
     return facts
 
 
@@ -379,6 +429,9 @@ def test_a_merges_after_bs_first_review_starts_and_main_moves_without_bs_paths(r
     assert not _changed(facts["bare"], facts["base"], facts["main_after_a"]) & _changed(
         facts["bare"], facts["base"], b_head)
     assert first_review["base"] == facts["base"]  # B's first review judged B on the base that A then replaced
+    # A was released by the dispatcher's launch of B's reviewer: its one run was claimed and still running then.
+    [woke_on] = facts["b_first_run_when_a_woke"]
+    assert (woke_on["id"], woke_on["status"], woke_on["ended_at"]) == (first_review["run_id"], "running", None)
 
 
 def test_b_repeats_exactly_one_ci_run_and_one_security_review_on_the_replacement_head(replay):
@@ -469,3 +522,62 @@ def test_the_replay_holds_under_the_workers_environment_and_still_reaches_the_ot
     finally:
         own.close()
     assert not (worker["profile_home"] / "kanban.db").exists() and not (worker["profile_home"] / "kanban").exists()
+
+
+def test_each_review_start_is_a_dispatcher_launch_that_claimed_its_own_run(replay):
+    facts, host, kb = replay, replay["host"], replay["kb"]
+    db, number = facts["dbs"]["beta"], facts["b_number"]
+    heads = (facts["b"][1], facts["b_update"])
+    starts = host.of("review_start", number)
+    assert [e["head"] for e in starts] == list(heads)  # two in all for B: the first head and the replacement
+    assert len({e["run_id"] for e in starts}) == 2 and len({e["card"] for e in starts}) == 2
+    for entry, head in zip(starts, heads):
+        [card] = _review_cards(kb, db, head)
+        assert card["idempotency_key"] == f"review:{facts['b'][0]}:{head}:R12" and entry["card"] == card["id"]
+        assert re.search(rf"^Base commit: {entry['base']}$", card["body"], re.MULTILINE)
+        [run] = _runs(db, card["id"])  # a task-run record, the one the launch claimed, ended by the reviewer
+        assert run["id"] == entry["run_id"] and (run["status"], run["outcome"]) == ("done", "completed")
+    a_db = facts["dbs"]["alpha"]
+    [a_start] = host.of("review_start", facts["a_number"])
+    assert [run["id"] for run in _runs(a_db, a_start["card"])] == [a_start["run_id"]]
+    assert not host.unhandled
+
+
+def test_only_a_review_card_with_its_head_base_and_pull_request_is_a_review_start(host):
+    from types import SimpleNamespace
+
+    launch = _reviewer_launch(host)
+    body = f"Head: {'a' * 40}\nBase commit: {'b' * 40}\nPull request: 7\n"
+    for task in (SimpleNamespace(id="t_1", idempotency_key=None, body=body, current_run_id=3),
+                 SimpleNamespace(id="t_2", idempotency_key="review:x:y:R12", body="", current_run_id=3),
+                 SimpleNamespace(id="t_3", idempotency_key="review:x:y:R12", body=None, current_run_id=3),
+                 SimpleNamespace(id="t_4", idempotency_key="review:x:y:R12", body="Head: nope\n", current_run_id=3),
+                 SimpleNamespace(id="t_5", idempotency_key="work", body=body, current_run_id=3)):
+        assert launch(task, "/nowhere", board="x") is None
+    assert host.of("review_start") == [] and [t for _, t in host.unhandled] == ["t_1", "t_2", "t_3", "t_4", "t_5"]
+    review = SimpleNamespace(id="t_6", idempotency_key="review:x:y:R12", body=body, current_run_id=3)
+    assert launch(review, "/nowhere") is None
+    [entry] = host.of("review_start")
+    assert (entry["number"], entry["head"], entry["base"], entry["card"], entry["run_id"]) == (
+        7, "a" * 40, "b" * 40, "t_6", 3)
+
+
+def test_b_waits_while_the_replacement_ci_and_then_the_replacement_review_are_pending(replay):
+    facts, host = replay, replay["host"]
+    update, number = facts["b_update"], facts["b_number"]
+    [a_merge] = host.of("merged", facts["a_number"])
+    in_ci, in_review = facts["ci_pending"], facts["review_pending"]
+    # The replacement is published and its CI is running; B's passes started no review and sent no merge request.
+    assert in_ci == {"ci_starts": [update], "ci_passes": [], "review_starts": [], "review_cards": 0,
+                     "merge_requests": [], "main": a_merge["merge_commit"]}
+    # Its CI passed and the dispatcher launched its review; B's passes, approval withheld, sent no merge request.
+    assert [in_review[k] for k in ("ci_passes", "review_cards", "merge_requests", "main")] == [
+        [update], 1, [], a_merge["merge_commit"]]
+    assert len(in_review["review_starts"]) == 1
+    # Only the new approval released the merge, which asked for the replacement head and no other.
+    [ci_pass] = [e for e in host.of("ci_pass", number) if e["head"] == update]
+    [started] = [e for e in host.of("review_start", number) if e["head"] == update]
+    [approved] = [e for e in host.of("review_approve", number) if e["head"] == update]
+    [request] = host.of("merge_request", number)
+    assert ci_pass["seq"] < started["seq"] < approved["seq"] < request["seq"] and request["head"] == update
+    assert started["run_id"] == in_review["review_starts"][0]
