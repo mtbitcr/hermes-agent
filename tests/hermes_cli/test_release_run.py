@@ -29,10 +29,14 @@ from hermes_cli import (
 )
 from hermes_cli import release_ledger as ledger
 from hermes_cli.release_guards import GUARDS, OpenRun
+from hermes_cli.release_host import LiveHostReader
+from hermes_cli.release_routes import RouteChange, RouteNote, RoutePlan, RoutePlanError
 from hermes_cli.subcommands.release import build_release_parser
+from hermes_constants import get_default_hermes_root
 from tests.hermes_cli.test_release_cmd import (
     CAUSES, SECRET, _printed_outcome, _send_fails, _two_homes,
 )
+from tests.hermes_cli.test_release_host_actions import modes_as_they_are
 
 
 def _commit(label: str) -> str:
@@ -161,6 +165,9 @@ class FakeHost:
         self.note("fetch")
 
     def save_config_snapshot(self, name):
+        saved = get_default_hermes_root() / "release-snapshots" / "config" / name
+        saved.mkdir(parents=True, exist_ok=True)  # a whole save: the root home's config.yaml
+        (saved / "config.yaml").write_text("release: {}\n", encoding="utf-8")
         self.note("configuration snapshot")
 
     def stop_units(self, units):
@@ -616,6 +623,7 @@ def test_the_pause_is_published_whole_or_not_at_all(root, monkeypatch, capsys, c
     leaves no pause. No sentinel shows before the payload is whole, and no file of the release is
     left beside it."""
     _accepted(1)
+    (root / "release-snapshots").mkdir()  # where FakeHost saves NEW's configuration: no file of the pause
     host, names, fdopen = FakeHost(), set(os.listdir(root)), os.fdopen
 
     def created(fd, *args, **kwargs):  # the release's pause file exists; its payload is not written
@@ -1172,6 +1180,679 @@ def test_a_send_that_fails_changes_nothing_else_and_names_its_cause(
     assert lines.count(f"Batch {batch_id} {release_cmd._OUTCOMES[outcome]}.") == 1
     assert len([line for line in lines if all(part in line for part in CAUSES[how])]) == 1
     assert len(told) == 1 and SECRET not in shown.out + shown.err
+
+
+# The route plan of a release (card 6): read from the snapshot of NEW before the pause, then told.
+JOBS, RUNS, OLD, OLDER = "GET /v1/jobs", "POST /v1/runs", "GET /v1/old", "GET /v1/older"
+SNAPSHOT_READ = "route plan from the snapshot"
+ADD_JOBS = RoutePlan((RouteChange("coder", (JOBS,), ()), RouteChange("default", (JOBS,), ())), ())
+
+
+@dataclass
+class RoutedHost(FakeHost):
+    """FakeHost with a route plan: ``plan`` answers the snapshot read, ``live`` G13's reads."""
+
+    plan: RoutePlan | Exception = RoutePlan((), ())
+    live: RoutePlan | Exception = RoutePlan((), ())
+    reads: list = field(default_factory=list)
+    written: list = field(default_factory=list)
+    modules_at_stop: set | None = None
+
+    def stop_units(self, units):
+        if self.modules_at_stop is None:
+            self.modules_at_stop = set(sys.modules)
+        super().stop_units(units)
+
+    def route_plan(self, prev, new, *, from_snapshot=False):
+        self.reads.append((prev, new, from_snapshot))
+        if from_snapshot:
+            self.note(SNAPSHOT_READ)
+        answer = self.plan if from_snapshot else self.live
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def write_route_entries(self):
+        self.written.append(self.planned_routes)
+
+    def snapshot_reads(self):
+        return [read for read in self.reads if read[2]]
+
+
+def test_a_released_run_tells_the_added_route_entry_between_the_outcome_and_the_skills(
+    root, monkeypatch, sent
+):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    monkeypatch.setattr(
+        release_cmd, "_deliver_skills", lambda batch_id, actions: sent.append("<skills>")
+    )
+
+    assert _run(monkeypatch, RoutedHost(plan=ADD_JOBS)) == 0
+
+    assert _batches()[0]["outcome"] == "released"
+    assert sent == [
+        f"Release {batch_id} was released.",
+        f"Release {batch_id} added 1 route entry: {JOBS} for coder, default.",
+        "<skills>",
+    ]
+
+
+def test_a_released_run_with_an_empty_plan_sends_no_more_lines_than_before(
+    root, monkeypatch, sent, delivered
+):
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost()
+
+    assert _run(monkeypatch, host) == 0
+
+    assert (host.planned_routes, host.snapshot_reads()) == (RoutePlan((), ()), [(PREV, NEW, True)])
+    assert sent == [f"Release {batch_id} was released."]
+    assert delivered == [batch_id]
+
+
+def test_a_run_refused_by_g13_writes_no_configuration_file_and_sends_no_route_line(
+    root, monkeypatch, capsys, sent
+):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=ADD_JOBS, live=RoutePlanError("NEW holds no route file"))
+
+    assert _run(monkeypatch, host) == 1
+
+    assert "Refused: release guard G13 failed." in capsys.readouterr().out.splitlines()
+    assert host.journal == BEFORE_PAUSE + ["outcome refused"]
+    assert (host.snapshot_reads(), host.written, _sentinel()) == ([], [], None)
+    assert "planned_routes" not in vars(host)
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RoutePlanError("NEW holds no gateway/platforms/api_server_route_profiles.json"),
+        RoutePlanError("role coder has a route list that is not valid"),
+        PermissionError(errno.EACCES, "no"),
+        ValueError("the snapshot of rôle 模型 holds a \x00 byte"),
+    ],
+    ids=["route-file-missing", "route-list-not-valid", "unreadable", "multibyte-and-nul-text"],
+)
+def test_a_plan_read_that_raises_refuses_before_the_pause(root, monkeypatch, capsys, sent, error):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=error)
+
+    assert _run(monkeypatch, host) == 1
+
+    refusal = f"Refused: a step before the cutover failed ({type(error).__name__}: {error})."
+    assert refusal in capsys.readouterr().out.splitlines()
+    assert host.journal == BEFORE_PAUSE + [SNAPSHOT_READ, "outcome refused"]
+    assert (host.stops, host.results, host.written, _sentinel()) == (0, [], [], None)
+    assert [batch["outcome"] for batch in _batches()] == ["refused", None]
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+def test_the_plan_is_read_once_from_the_snapshot_after_the_checks_and_before_the_pause(
+    root, monkeypatch
+):
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=ADD_JOBS)
+
+    assert _run(monkeypatch, host) == 0
+
+    assert host.snapshot_reads() == [(PREV, NEW, True)]
+    assert host.journal[: len(BEFORE_PAUSE) + 2] == BEFORE_PAUSE + [
+        SNAPSHOT_READ, f"pause 'release {batch_id}' at {root / 'ESTOP'}",
+    ]
+    assert host.written == [ADD_JOBS]  # the actions held the plan when the entries were written
+
+
+def test_a_run_the_pause_state_refuses_reads_no_plan(root, monkeypatch, capsys, sent):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    sentinel = estop.engage(OWNER).read_bytes()
+    host = RoutedHost(plan=ADD_JOBS)
+
+    assert _run(monkeypatch, host) == 1
+
+    assert "Refused: the platform is already paused." in capsys.readouterr().out.splitlines()
+    assert (host.journal, host.snapshot_reads(), _sentinel()) == (
+        BEFORE_PAUSE + ["outcome refused"], [], sentinel,
+    )
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+@pytest.mark.parametrize(
+    ("host", "outcome"),
+    [
+        ({"unhealthy": {NEW}}, "restored"), ({"origin": PREV}, "refused"),
+        ({"unhealthy": {NEW, PREV}}, "failed"),
+    ],
+)
+def test_only_a_released_outcome_tells_the_route_line(root, monkeypatch, sent, host, outcome):
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted(1)["batch_id"]
+    monkeypatch.setattr(release_runner, "_wait", lambda seconds: None)
+
+    _run(monkeypatch, RoutedHost(plan=ADD_JOBS, **host))
+
+    paused = " The platform stays paused." if outcome == "failed" else ""
+    assert _batches()[0]["outcome"] == outcome
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES[outcome]}.{paused}"]
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        RoutePlan((), (RouteNote("coder", RUNS, "already admitted"),)),
+        RoutePlan((RouteChange("default", (), ()),), ()),
+    ],
+    ids=["notes-and-no-change", "a-change-with-no-entry"],
+)
+def test_a_plan_with_nothing_to_tell_sends_no_route_line(root, monkeypatch, sent, plan):
+    batch_id = _accepted(1)["batch_id"]
+    host = RoutedHost(plan=plan)
+
+    assert _run(monkeypatch, host) == 0
+
+    assert host.written == [plan]
+    assert sent == [f"Release {batch_id} was released."]
+
+
+def test_a_plan_with_a_removal_and_a_note_gives_the_exact_text(root, monkeypatch, sent):
+    batch_id = _accepted(1)["batch_id"]
+    plan = RoutePlan(
+        (
+            RouteChange("coder", (JOBS,), (OLD,)),
+            RouteChange("default", (JOBS,), ()),
+            RouteChange("writer", (), (OLD,)),
+        ),
+        (
+            RouteNote("coder", RUNS, "already admitted"),
+            RouteNote("writer", RUNS, "kept: the last entry of the list"),
+        ),
+    )
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert sent[1:] == [
+        f"Release {batch_id} added 1 route entry: {JOBS} for coder, default."
+        f" It removed 1 route entry: {OLD} for coder, writer."
+        f" Left as they are: {RUNS} for coder (already admitted);"
+        f" {RUNS} for writer (kept: the last entry of the list)."
+    ]
+
+
+def test_the_line_counts_distinct_entries_and_groups_their_roles_in_plan_order(
+    root, monkeypatch, sent
+):
+    batch_id = _accepted(1)["batch_id"]
+    plan = RoutePlan(
+        (
+            RouteChange("coder", (JOBS, RUNS), ()),
+            RouteChange("default", (JOBS,), (OLD, OLDER)),
+            RouteChange("writer", (RUNS,), (OLDER,)),
+        ),
+        (),
+    )
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert sent[1:] == [
+        f"Release {batch_id} added 2 route entries:"
+        f" {JOBS} for coder, default; {RUNS} for coder, writer."
+        f" It removed 2 route entries: {OLD} for default; {OLDER} for default, writer."
+    ]
+
+
+def test_a_plan_that_only_removes_starts_its_line_with_the_release(root, monkeypatch, sent):
+    batch_id = _accepted(1)["batch_id"]
+    plan = RoutePlan((RouteChange("default", (), (OLD,)),), ())
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert sent[1:] == [f"Release {batch_id} removed 1 route entry: {OLD} for default."]
+
+
+def test_the_route_line_imports_nothing_after_the_units_stop(root, monkeypatch, sent):
+    """K6: the line is built and sent after the cutover, so no module loads for it."""
+    _accepted(1)
+    plan = RoutePlan(
+        (RouteChange("coder", (JOBS,), (OLD,)),), (RouteNote("coder", RUNS, "already admitted"),)
+    )
+    host = RoutedHost(plan=plan)
+
+    assert _run(monkeypatch, host) == 0
+
+    assert len(sent) == 2 and host.modules_at_stop is not None
+    assert set(sys.modules) - host.modules_at_stop == set()
+
+
+def test_the_line_hands_the_send_every_text_of_the_plan_as_it_is(root, monkeypatch, sent):
+    """Multibyte text and a NUL byte reach the one send process whole, as the line's input."""
+    from hermes_cli import release_cmd
+
+    batch_id, told, real = _accepted(1)["batch_id"], [], subprocess.run
+    plan = RoutePlan(
+        (RouteChange("écrivain", (JOBS,), ()), RouteChange("模型", (JOBS,), ())),
+        (RouteNote("模型", RUNS, "déjà là\x00 (fin)"),),
+    )
+
+    def run(argv, **options):
+        if list(argv[1:4]) != ["-m", "hermes_cli.main", "send"]:
+            return real(argv, **options)
+        told.append(options["input"])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(release_cmd, "_tell_owner", sent.real)
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert _run(monkeypatch, RoutedHost(plan=plan)) == 0
+
+    assert told == [
+        f"Release {batch_id} was released.",
+        f"Release {batch_id} added 1 route entry: {JOBS} for écrivain, 模型."
+        f" Left as they are: {RUNS} for 模型 (déjà là\x00 (fin)).",
+    ]
+
+
+@pytest.mark.parametrize("how", list(CAUSES))
+def test_a_route_line_whose_send_fails_changes_nothing_else_and_names_its_cause(
+    root, monkeypatch, capsys, sent, delivered, how
+):
+    from hermes_cli import release_cmd
+
+    batch_id, told = _accepted(1)["batch_id"], []
+    monkeypatch.setattr(release_cmd, "_tell_owner", sent.real)
+    _send_fails(monkeypatch, how, told)
+
+    code = _run(monkeypatch, RoutedHost(plan=ADD_JOBS))
+
+    shown = capsys.readouterr()
+    assert (code, _batches()[0]["outcome"], delivered) == (0, "released", [batch_id])
+    assert told == [
+        f"Release {batch_id} was released.",
+        f"Release {batch_id} added 1 route entry: {JOBS} for coder, default.",
+    ]
+    lines = [line for line in shown.out.splitlines() if all(part in line for part in CAUSES[how])]
+    assert len(lines) == 2 and SECRET not in shown.out + shown.err
+
+
+# The snapshot of NEW is read strictly before the pause: first the saved folder is checked
+# (release_host_actions._read_config_save), then the plan is read from it. A save lost or damaged
+# after the guards passed on it refuses the release before anything is published.
+def _on_the_boundary(root: Path, monkeypatch: pytest.MonkeyPatch) -> Boundary:
+    """The real reader and the real actions on this home, over the faked processes of Boundary."""
+    boundary = Boundary(root)
+    boundary.stamp()  # the live gateway runs PREV
+    answer = SimpleNamespace(status=200)  # the health address answers
+    direct = SimpleNamespace(open=lambda url, timeout: contextlib.nullcontext(answer))
+    monkeypatch.setattr(subprocess, "run", boundary.run)
+    monkeypatch.setattr(build_info, "get_code_identity", lambda **_: {"sha": boundary.head})
+    monkeypatch.setattr(release_host_actions, "_DIRECT", direct)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: SimpleNamespace(free=8 * 1024**3))
+    Clock().install(monkeypatch)
+    return boundary
+
+
+def _saved_new(root: Path) -> Path:
+    """Where the real actions save the configuration snapshot of NEW."""
+    return root / "release-snapshots" / "config" / NEW
+
+
+def _after_the_guards(monkeypatch: pytest.MonkeyPatch, damage, saved: Path) -> None:
+    """Run ``damage`` on the saved folder once the preflight's guards have passed on it, as a fault
+    of the disk between that read and the plan read would."""
+    from hermes_cli import release_cmd
+
+    preflight = release_cmd._preflight
+
+    def damaging(*args):
+        failed = preflight(*args)
+        damage(saved)
+        return failed
+
+    monkeypatch.setattr(release_cmd, "_preflight", damaging)
+
+
+def _folder_lost(saved: Path) -> None:
+    shutil.rmtree(saved)
+
+
+def _root_copy_lost(saved: Path) -> None:
+    (saved / "config.yaml").unlink()
+
+
+def _root_copy_a_folder(saved: Path) -> None:
+    (saved / "config.yaml").unlink()
+    (saved / "config.yaml").mkdir()
+
+
+def _name_a_file(saved: Path) -> None:
+    shutil.rmtree(saved)
+    saved.write_text("this is a file, not the folder of the save", encoding="utf-8")
+
+
+DAMAGES = {
+    "folder-missing": _folder_lost, "no-root-config": _root_copy_lost,
+    "root-config-a-folder": _root_copy_a_folder, "name-is-a-file": _name_a_file,
+}
+
+
+@pytest.mark.parametrize("damage", list(DAMAGES))
+def test_a_snapshot_lost_or_damaged_after_the_guards_refuses_before_any_pause(
+    root, monkeypatch, capsys, sent, damage
+):
+    from hermes_cli import release_cmd
+
+    batch_id, pauses = _accepted(1)["batch_id"], []
+    boundary = _on_the_boundary(root, monkeypatch)
+    _after_the_guards(monkeypatch, DAMAGES[damage], _saved_new(root))
+    _spy(monkeypatch, release_cmd, "_pause", lambda *args: pauses.append(args))
+    args = _parsed_run()
+
+    assert args.func(args) == 1
+
+    out = capsys.readouterr().out.splitlines()
+    assert [line for line in out if line.startswith("Refused: a step before the cutover failed (")]
+    assert (pauses, _sentinel(), estop.is_engaged()) == ([], None, False)
+    assert (boundary.moves, boundary.head, boundary.modules_at_stop) == ([], PREV, None)
+    assert [batch["outcome"] for batch in _batches()] == ["refused", None]
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+def test_a_whole_snapshot_is_checked_before_the_pause_and_the_release_goes_on(
+    root, monkeypatch, sent
+):
+    """Zero profiles: the save holds the root home's config.yaml only, and that is whole."""
+    from hermes_cli import release_cmd
+
+    batch_id, events = _accepted(1)["batch_id"], []
+    boundary = _on_the_boundary(root, monkeypatch)
+    _spy(monkeypatch, release_host_actions, "_read_config_save", lambda saved: events.append(saved))
+    _spy(monkeypatch, release_cmd, "_pause", lambda *args: events.append("pause"))
+    args = _parsed_run()
+
+    assert args.func(args) == 0
+
+    assert sorted(path.name for path in _saved_new(root).rglob("*")) == ["config.yaml"]
+    assert events[:2] == [_saved_new(root), "pause"]  # later reads of the save are the actions'
+    assert (_batches()[0]["outcome"], boundary.head) == ("released", NEW)
+    assert sent == [f"Release {batch_id} was released."]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError(errno.ENOENT, "the configuration snapshot is gone"),
+        PermissionError(errno.EACCES, "no"),
+        ValueError("the snapshot of rôle 模型 holds a \x00 byte"),
+    ],
+    ids=["gone", "unreadable", "multibyte-and-nul-text"],
+)
+def test_a_snapshot_check_that_raises_refuses_before_the_pause_and_reads_no_plan(
+    root, monkeypatch, capsys, sent, error
+):
+    from hermes_cli import release_cmd
+
+    batch_id, checked = _accepted(1)["batch_id"], []
+
+    def check(saved):
+        checked.append(saved)
+        raise error
+
+    monkeypatch.setattr(release_host_actions, "_read_config_save", check)
+    host = RoutedHost(plan=ADD_JOBS)
+
+    assert _run(monkeypatch, host) == 1
+
+    refusal = f"Refused: a step before the cutover failed ({type(error).__name__}: {error})."
+    assert refusal in capsys.readouterr().out.splitlines()
+    assert checked == [_saved_new(root)]
+    assert host.journal == BEFORE_PAUSE + ["outcome refused"]
+    assert (host.snapshot_reads(), host.stops, host.results, host.written, _sentinel()) == (
+        [], 0, [], [], None,
+    )
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+
+
+# The check of each profile's saved configuration: a profiles/NAME/config.yaml that is a folder
+# with no file in it refuses the release before the pause (the real reader and real actions).
+CODER_LIVE = {"profiles/coder/config.yaml": b"model: coder\n"}
+EXPECTED_CAUSE = "OSError: the configuration snapshot {} holds profiles/{}/config.yaml, not a file"
+
+
+def _write_live(root: Path, files: dict[str, bytes]) -> None:
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_bytes(text)
+
+
+def _live_tree(root: Path) -> tuple[bytes, dict]:
+    """The live configuration: the root home's config.yaml and every path under profiles."""
+    return (root / "config.yaml").read_bytes(), modes_as_they_are(root / "profiles")
+
+
+def _after_the_walk(monkeypatch: pytest.MonkeyPatch, damage) -> None:
+    """Run ``damage`` on the saved folder once the walk of the save has returned its list."""
+    walk = release_host_actions._read_config_save
+
+    def walked(saved: Path) -> list[Path]:
+        files = walk(saved)
+        damage(saved)
+        return files
+
+    monkeypatch.setattr(release_host_actions, "_read_config_save", walked)
+
+
+def _lstat_raises(monkeypatch: pytest.MonkeyPatch, name: Path, error: BaseException) -> None:
+    """The next ``os.lstat`` of ``name`` raises ``error``; every other one is the real call."""
+    lstat, raised = os.lstat, []
+
+    def raising(path, *args, **kwargs):
+        if not raised and os.fspath(path) == str(name):
+            raised.append(path)
+            raise error
+        return lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", raising)
+
+
+def _iterdir_raises(monkeypatch: pytest.MonkeyPatch, folder: Path, error: BaseException) -> None:
+    """The next listing of ``folder`` raises ``error``; every other one is the real call."""
+    iterdir, raised = Path.iterdir, []
+
+    def raising(self):
+        if not raised and self == folder:
+            raised.append(self)
+            raise error
+        return iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", raising)
+
+
+def _watch_snapshot_plan_reads(monkeypatch: pytest.MonkeyPatch, note) -> None:
+    """Note each plan read from a snapshot, as the guards' live reads are not, then make it."""
+
+    def plan_read(reader, prev, new, from_snapshot=False):
+        if from_snapshot:
+            note(("plan", prev, new))
+
+    _spy(monkeypatch, LiveHostReader, "route_plan", plan_read)
+
+
+def _refused_before_any_step(
+    root, monkeypatch, capsys, sent, live, cause, *, after_guards=None, after_walk=None, fault=None
+) -> None:
+    """``hermes release run`` on the live files ``live``, refused for ``cause`` with nothing done.
+
+    The hooks get the saved folder: ``after_guards`` and ``after_walk`` change the disk, ``fault``
+    then installs the fault the check meets."""
+    from hermes_cli import release_cmd
+
+    batch_id, pauses, plans, held = _accepted(1)["batch_id"], [], [], []
+    _write_live(root, live)
+    before, saved = _live_tree(root), _saved_new(root)
+    boundary = _on_the_boundary(root, monkeypatch)
+
+    def guards_passed(folder):
+        if after_guards is not None:
+            after_guards(folder)
+        held.append(modes_as_they_are(folder))
+
+    def walked(folder):
+        if after_walk is not None:
+            after_walk(folder)
+        held.append(modes_as_they_are(folder))
+        if fault is not None:
+            fault(folder)
+
+    _after_the_guards(monkeypatch, guards_passed, saved)
+    _after_the_walk(monkeypatch, walked)
+    _watch_snapshot_plan_reads(monkeypatch, plans.append)
+    _spy(monkeypatch, release_cmd, "_pause", lambda *args: pauses.append(args))
+    args = _parsed_run()
+
+    assert args.func(args) == 1
+
+    refusal = f"Refused: a step before the cutover failed ({cause})."
+    assert refusal in capsys.readouterr().out.splitlines()
+    assert (plans, pauses, _sentinel(), estop.is_engaged()) == ([], [], None, False)
+    assert (boundary.moves, boundary.head, boundary.modules_at_stop) == ([], PREV, None)
+    assert [batch["outcome"] for batch in _batches()] == ["refused", None]
+    assert sent == [f"Release {batch_id} {release_cmd._OUTCOMES['refused']}."]
+    assert held and modes_as_they_are(saved) == held[-1]
+    assert _live_tree(root) == before
+
+
+def _coder_config_an_empty_folder(saved: Path) -> None:
+    config = saved / "profiles" / "coder" / "config.yaml"
+    config.unlink()
+    config.mkdir()
+
+
+def _coder_config_a_folder_of_an_empty_folder(saved: Path) -> None:
+    config = saved / "profiles" / "coder" / "config.yaml"
+    config.unlink()
+    (config / "inner").mkdir(parents=True)
+
+
+def _a_profile_with_a_multibyte_name(saved: Path) -> None:
+    (saved / "profiles" / "模型" / "config.yaml").mkdir(parents=True)
+
+
+DAMAGED_PROFILES = {
+    "empty-folder": (_coder_config_an_empty_folder, "coder"),
+    "folder-of-an-empty-folder": (_coder_config_a_folder_of_an_empty_folder, "coder"),
+    "multibyte-profile-name": (_a_profile_with_a_multibyte_name, "模型"),
+}
+
+
+@pytest.mark.parametrize("damage", list(DAMAGED_PROFILES))
+def test_a_profile_config_that_became_a_folder_without_a_file_refuses_before_any_pause(
+    root, monkeypatch, capsys, sent, damage
+):
+    """After the guards, a profile's saved config.yaml is a folder with no file in it."""
+    apply, profile = DAMAGED_PROFILES[damage]
+
+    _refused_before_any_step(
+        root, monkeypatch, capsys, sent, CODER_LIVE, EXPECTED_CAUSE.format(NEW, profile),
+        after_guards=apply,
+    )
+
+
+LOOK_ERRORS = [
+    PermissionError(errno.EACCES, "Permission denied"),
+    PermissionError(errno.EACCES, "no access to the rôle 模型 \x00 byte"),
+]
+
+
+@pytest.mark.parametrize("error", LOOK_ERRORS, ids=["permission-denied", "multibyte-and-nul-text"])
+def test_a_look_at_a_profile_config_that_raises_refuses_before_any_pause(
+    root, monkeypatch, capsys, sent, error
+):
+    """The look at the name config.yaml in a profile folder fails once the walk has returned."""
+    _refused_before_any_step(
+        root, monkeypatch, capsys, sent, CODER_LIVE, f"{type(error).__name__}: {error}",
+        fault=lambda saved: _lstat_raises(
+            monkeypatch, saved / "profiles" / "coder" / "config.yaml", error
+        ),
+    )
+
+
+def test_a_listing_of_the_profiles_folder_that_raises_refuses_before_any_pause(
+    root, monkeypatch, capsys, sent
+):
+    error = PermissionError(errno.EACCES, "Permission denied")
+
+    _refused_before_any_step(
+        root, monkeypatch, capsys, sent, CODER_LIVE, f"PermissionError: {error}",
+        fault=lambda saved: _iterdir_raises(monkeypatch, saved / "profiles", error),
+    )
+
+
+def test_a_link_to_nothing_named_config_yaml_in_a_profile_folder_refuses_before_any_pause(
+    root, monkeypatch, capsys, sent
+):
+    """A name that is there exists, a link to nothing included; the walk did not list it."""
+    _refused_before_any_step(
+        root, monkeypatch, capsys, sent, {"profiles/coder/.env": b"KEY=1\n"},
+        EXPECTED_CAUSE.format(NEW, "coder"),
+        after_walk=lambda saved: os.symlink(
+            "nowhere", saved / "profiles" / "coder" / "config.yaml"
+        ),
+    )
+
+
+def _an_empty_profiles_folder(saved: Path) -> None:
+    (saved / "profiles").mkdir()
+
+
+# The live files, the fault after the guards (if any) and what the save then holds.
+VALID_SAVES = {
+    "root-home-only": ({}, None, ["config.yaml"]),
+    "regular-profile-config": (
+        CODER_LIVE, None,
+        ["config.yaml", "profiles", "profiles/coder", "profiles/coder/config.yaml"],
+    ),
+    "profile-folder-without-config": (
+        {"profiles/coder/.env": b"KEY=1\n"}, None,
+        ["config.yaml", "profiles", "profiles/coder", "profiles/coder/.env"],
+    ),
+    "empty-profiles-folder": ({}, _an_empty_profiles_folder, ["config.yaml", "profiles"]),
+}
+
+
+@pytest.mark.parametrize("case", list(VALID_SAVES))
+def test_a_save_with_no_empty_folder_for_a_profile_config_is_read_once_and_the_release_goes_on(
+    root, monkeypatch, sent, case
+):
+    from hermes_cli import release_cmd
+
+    live, damage, held = VALID_SAVES[case]
+    batch_id, events = _accepted(1)["batch_id"], []
+    _write_live(root, live)
+    boundary, saved = _on_the_boundary(root, monkeypatch), _saved_new(root)
+    if damage is not None:
+        _after_the_guards(monkeypatch, damage, saved)
+
+    _spy(monkeypatch, release_host_actions, "_read_config_save", events.append)
+    _watch_snapshot_plan_reads(monkeypatch, events.append)
+    _spy(monkeypatch, release_cmd, "_pause", lambda *args: events.append("pause"))
+    args = _parsed_run()
+
+    assert args.func(args) == 0
+
+    assert events[:3] == [saved, ("plan", PREV, NEW), "pause"]
+    assert events.count(("plan", PREV, NEW)) == 1
+    assert sorted(path.relative_to(saved).as_posix() for path in saved.rglob("*")) == held
+    assert (_batches()[0]["outcome"], boundary.head) == ("released", NEW)
+    assert sent == [f"Release {batch_id} was released."]
 
 
 # The owner journeys, started once after a release: scripts/journeys/start.sh of this checkout.
