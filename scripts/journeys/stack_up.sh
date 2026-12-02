@@ -534,6 +534,30 @@ do_versions() {
   done
 }
 
+# prepare_evidence_dir: the private directory for the journey evidence, raphael-journey-evidence beside the physical scripts
+# directory. It prints nothing on stdout and always returns 0. A path that cannot be made or read, or is not a real directory of
+# this runner with mode 0700, gets one fixed warning on stderr and is left as it was: mkdir is the only command that writes, and
+# it neither follows a final link nor changes a path that exists.
+prepare_evidence_dir() {
+  local physical target found runner
+  # The x keeps the trailing newlines of the name, which $(...) would cut off; it and the newline of pwd are dropped after.
+  if physical=$(cd -P -- "$here" 2> /dev/null && pwd -P 2> /dev/null && printf x); then
+    physical=${physical%$'\n'x}
+    target=${physical%/*}/raphael-journey-evidence
+    # [ compares bytes whatever the shell options; [[ would fold case under nocasematch and refuse a name that differs in case.
+    if [ "$target" != "$physical" ]; then
+      # Five digits: mkdir then also clears a setgid bit that a setgid parent hands down, so the mode is exactly 0700.
+      mkdir -m 00700 -- "$target" > /dev/null 2>&1 || :
+      if found=$(stat -c '%f %u' -- "$target" 2> /dev/null) && runner=$(id -u 2> /dev/null) && [[ $found == "41c0 $runner" ]]; then
+        return 0
+      fi
+    fi
+  fi
+  # The subshell ignores SIGPIPE, so a stderr that has no reader any more fails this one write instead of ending converge.
+  (trap '' PIPE; printf 'stack_up: warning: %s\n' 'the private journey evidence directory is not usable; it must be a real directory owned by this runner with mode 0700' >&2) || :
+  return 0
+}
+
 do_converge() {
   local proxy_tag=$1 app_rev=$2 platform_tag=$3 browser_rev=$4 tag v
   local proxy_ref=raphael-journeys-proxy:$1 platform_ref=raphael-journeys-platform:$3
@@ -698,6 +722,7 @@ do_converge() {
     done
   fi
   wait_for "${ids[@]}" || die "no answer after 180 seconds from at least one container; run converge again"
+  prepare_evidence_dir
   if [[ $tokens == yes ]]; then
     say "the stack answers"
   else
