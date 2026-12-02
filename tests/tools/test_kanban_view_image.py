@@ -693,7 +693,7 @@ def normalize(text: str) -> str:
 # those relationships is left to human review; the parameters are guarded below. The checks run on the
 # registered schema; their controls install a self-contained fixture there, so no control copies the shipped text.
 GUIDANCE_START = "for the first design offer on live pages"
-NEGATED = re.compile(r"(?:\b(?:not|never|avoid|skip)|n't)\s+(?:(?:ever|simply|just|to)\s+)?$")
+NEGATED = re.compile(r"(?:\b(?:not|never|avoid|skip)|n't)\s+(?:(?:ever|simply|just|to|be|being|been)\s+)?$")
 
 
 def guidance(text: str) -> list:
@@ -707,12 +707,25 @@ def negated(sentence: str, start: int) -> bool:
     return bool(NEGATED.search(sentence[:start]))
 
 
+CONDITION = re.compile(r"\b(?:if|unless|only|when|whenever|whether|until|except|provided|optional\w*|convenien\w*|possible|"
+                       r"feasible|practical|as needed|asks?|wants?|prefers?)\b")
+ALTERNATIVE = re.compile(r"\b(?:or|but|unless|if|even|except|otherwise|instead|sooner|earlier|early|already|waiting|enough|whichever)\b")
+
+
+def unconditional(s: str, start: int, end: int, *, before: bool = True) -> bool:
+    """No condition or exception is attached to the directive s[start:end] in its own sentence."""
+    lead = s[:start]
+    if GUIDANCE_START in lead:
+        lead = lead.split(GUIDANCE_START, 1)[1]
+    return not CONDITION.search((lead if before else "") + " " + s[end:])
+
+
 def stated(sentences: list, pattern: str, what: str) -> None:
-    """Some sentence matches the pattern, whose first word is the action, and the action is not negated."""
+    """Some sentence matches the pattern, whose first word is the action; the action is neither negated nor conditional."""
     for s in sentences:
-        if any(not negated(s, m.start()) for m in re.finditer(pattern, s)):
+        if any(not negated(s, m.start()) and unconditional(s, m.start(), m.end()) for m in re.finditer(pattern, s)):
             return
-    raise AssertionError(f"guidance: {what} is missing or negated")
+    raise AssertionError(f"guidance: {what} is missing, negated or conditional")
 
 
 def check_view_once_and_record(text: str) -> None:
@@ -724,7 +737,7 @@ def check_view_once_and_record(text: str) -> None:
 
 def check_reuse_not_reopen(text: str) -> None:
     sentences = guidance(text)
-    stated(sentences, r"\buse (?:that|the|this) recorded observation\b[^;.]{0,30}\b(?:rather than|instead of|without) reopening\b",
+    stated(sentences, r"\buse (?:that|the|this) recorded observation\b[^;.]{0,30}\b(?:(?:rather than|instead of) reopen(?:ing)?|without reopening)\b",
            "using the recorded observation without reopening")
     for s in sentences:
         for m in re.finditer(r"\breopen", s):
@@ -734,6 +747,8 @@ def check_reuse_not_reopen(text: str) -> None:
 
 RECOVER = r"recover (?:the|that) view"
 REPLACE = r"(?:take|capture|make) a (?:replacement|new) screenshot"
+VIEW_FAILS = r"\bviews?\b[^;.]{0,30}\bfail|\bfail\w*\b[^;.]{0,20}\bviews?\b"
+COUNTING = r"(?:count|counts|counted|counting|treat\w*|credit\w*|accept\w*)"
 
 
 def check_failed_view_is_recovered_and_not_coverage(text: str) -> None:
@@ -741,34 +756,47 @@ def check_failed_view_is_recovered_and_not_coverage(text: str) -> None:
     for s in sentences:
         for m in re.finditer(rf"(?P<one>{RECOVER}|{REPLACE})\s*,?\s*or\s+(?P<other>{RECOVER}|{REPLACE})", s):
             kinds = {bool(re.fullmatch(RECOVER, m["one"])), bool(re.fullmatch(RECOVER, m["other"]))}
-            if kinds == {True, False} and re.search(r"\bfail", s[:m.start()]) \
-                    and not negated(s, m.start("one")) and not negated(s, m.start("other")):
+            if kinds == {True, False} and re.search(VIEW_FAILS, s[:m.start()]) \
+                    and not negated(s, m.start("one")) and not negated(s, m.start("other")) \
+                    and unconditional(s, m.start(), m.end(), before=False):
                 break
         else:
             continue
         break
     else:
-        raise AssertionError("guidance: recovering the view or taking a replacement screenshot is missing or negated")
-    assert any(re.search(r"\bfailed views?\b[^;.]{0,30}\b(?:not|never|n't)\b[^;.]{0,20}\bcoverage\b", s) for s in sentences), \
-        "guidance: a failed view is not stated to be no coverage"
-    assert not any(re.search(r"\bfailed views?\s+(?:(?:may|can|will|should)\s+)?counts?\b", s) for s in sentences), \
-        "guidance: a failed view counts as coverage"
+        raise AssertionError("guidance: recovering a failed view or taking a replacement screenshot is missing, "
+                             "negated, conditional or not bound to a failed view")
+    assert any(unconditional(s, m.start(), m.end(), before=False) for s in sentences for m in re.finditer(
+        r"\bfailed views?\b[^;.]{0,30}\b(?:not|never|n't)\b[^;.]{0,20}\bcoverage\b", s)), \
+        "guidance: a failed view is not stated to be no coverage, or the statement is conditional"
+    for s in sentences:
+        for m in [*re.finditer(rf"(?P<v>{COUNTING})\b[^;.]{{0,30}}\bfailed views?\b", s),
+                  *re.finditer(rf"\bfailed views?\b[^;.]{{0,30}}?\b(?P<v>{COUNTING})\b", s)]:
+            assert negated(s, m.start("v")), "guidance: a failed view counts as coverage"
 
 
 FULL_COVERAGE = (r"(?:once|only after|after|when)\s+(?:every|each|all) requested page (?:has|have) been "
                  r"(?:checked|viewed|inspected) (?:at|on|in) (?:every|each|all) requested width\b")
+OFFER_DIRECTIVE = (r"\bmake the offer\b|\b(?:publish|send|present|share|post|give|offer)\b[^;.]{0,30}\boptions?\b|"
+                   r"\boffer (?:sooner|earlier|early|now|first|immediately)\b")
 
 
 def check_offer_comes_after_full_coverage(text: str) -> None:
-    offered = False
-    for s in guidance(text):
-        offers = [m for m in re.finditer(r"\bmake the offer\b", s) if not negated(s, m.start())]
-        if not offers:
-            continue
-        assert len(offers) == 1 and re.match(r"\s+(?:through|via|using|in) the existing workflow\b", s[offers[0].end():]) \
-            and re.search(FULL_COVERAGE, s), "guidance: an offer is not made through the existing workflow after full coverage"
-        offered = True
-    assert offered, "guidance: the offer directive is missing or negated"
+    directives = [(s, m) for s in guidance(text) for m in re.finditer(OFFER_DIRECTIVE, s) if not negated(s, m.start())]
+    assert directives, "guidance: the offer directive is missing or negated"
+    assert len(directives) == 1, "guidance: more than one offer directive"
+    s, offer = directives[0]
+    workflow = re.match(r"\s+(?:through|via|using|in) the existing workflow\b", s[offer.end():])
+    cover = re.search(FULL_COVERAGE, s)
+    assert offer.group() == "make the offer" and workflow and cover, \
+        "guidance: an offer is not made through the existing workflow after full coverage"
+    spans = sorted([(offer.start(), offer.end() + workflow.end()), (cover.start(), cover.end())])
+    rest, pos = "", spans[0][0]
+    for a, b in spans:
+        rest, pos = rest + s[pos:a] + " ", max(pos, b)
+    rest += s[pos:]
+    assert not ALTERNATIVE.search(rest) and not re.search(r"\b(?:or|unless|if|but|when|whenever)\s*,?\s*$", s[:spans[0][0]]), \
+        "guidance: the offer is also allowed without full coverage"
 
 
 CHECKS = [check_view_once_and_record, check_reuse_not_reopen, check_failed_view_is_recovered_and_not_coverage,
@@ -858,6 +886,16 @@ POSITIVE_CONTROLS = [
     ("viewed-is-checked", [("has been checked", "has been viewed")]),
     ("multibyte-sentence", [("Nothing is stored or changed. ", "Nothing is stored or changed. \u753b\u50cf\u306f JPEG \u3067\u8868\u793a\u3055\u308c\u307e\u3059\u3002 ")]),
     ("nul-in-the-introduction", [("Nothing is stored or changed.", "Nothing is\x00 stored or changed.")]),
+    ("reuse-rather-than-reopen-the-image", [("rather than reopening", "rather than reopen")]),
+    ("reuse-instead-of-reopen-the-image", [("rather than reopening", "instead of reopen")]),
+    ("coverage-checked-after-the-offer-directive", [(OFFER_SENTENCE, "Make the offer through the existing workflow "
+                                                                    "only after every requested page has been checked at every requested width.")]),
+    ("viewed-is-inspected", [("has been checked", "has been inspected")]),
+    ("no-data-is-stored", [("Nothing is stored or changed.", "No data is stored or changed.")]),
+    ("jpeg-wording-variant", [("It is shown as a JPEG copy", "The image is shown as a JPEG copy")]),
+    ("preparing-for-the-first-offer", [("For the first design offer", "When preparing for the first design offer")]),
+    ("failure-of-a-screenshot-view", [("If a view fails", "When a screenshot view fails")]),
+    ("multibyte-and-nul-note-before-the-offer", [(OFFER_SENTENCE, "Notes: 画像\x00の記録。 " + OFFER_SENTENCE)]),
 ]
 
 
@@ -913,6 +951,34 @@ NEGATIVE_CONTROLS = [
      [("make the offer through the existing workflow", "make the offer outside the existing workflow")]),
     ("notes-are-not-for-the-width", check_view_once_and_record,
      [("for its page and width", "for its page")]),
+    ("record-only-if-the-owner-asks", check_view_once_and_record,
+     [("record the observation for its page and width", "record the observation for its page and width only if the owner asks")]),
+    ("record-if-the-owner-asks-before-the-verb", check_view_once_and_record,
+     [("once and record", "once and, if the owner asks, record")]),
+    ("reopen-unless-double-checking-is-needed", check_reuse_not_reopen, [(REUSE, f"{REUSE} unless double-checking is needed")]),
+    ("recover-when-an-offer-fails", check_failed_view_is_recovered_and_not_coverage, [("If a view fails", "If an offer fails")]),
+    ("replacement-if-convenient", check_failed_view_is_recovered_and_not_coverage,
+     [("take a replacement screenshot", "take a replacement screenshot if convenient")]),
+    ("replacement-when-convenient", check_failed_view_is_recovered_and_not_coverage,
+     [("take a replacement screenshot", "take a replacement screenshot when convenient")]),
+    ("failed-views-count-when-the-owner-is-waiting", check_failed_view_is_recovered_and_not_coverage,
+     [("a failed view does not count as coverage", "a failed view does not count as coverage; count failed views "
+                                                   "as coverage when the owner is waiting")]),
+    ("failed-view-not-coverage-unless-the-owner-is-waiting", check_failed_view_is_recovered_and_not_coverage,
+     [("a failed view does not count as coverage", "a failed view does not count as coverage unless the owner is waiting")]),
+    ("a-failed-offer-is-not-coverage", check_failed_view_is_recovered_and_not_coverage,
+     [("a failed view does not count", "a failed offer does not count")]),
+    ("offer-or-the-owner-is-waiting", check_offer_comes_after_full_coverage,
+     [("requested width, make the offer", "requested width or the owner is waiting, make the offer")]),
+    ("offer-directive-first-or-the-owner-is-waiting", check_offer_comes_after_full_coverage,
+     [(OFFER_SENTENCE, "Make the offer through the existing workflow once every requested page has been checked at every "
+                       "requested width or the owner is waiting.")]),
+    ("offer-sooner-appended-in-the-sentence", check_offer_comes_after_full_coverage,
+     [(OFFER_SENTENCE, f"{OFFER_SENTENCE[:-1]}, but offer sooner if enough evidence is available.")]),
+    ("offer-sooner-appended-as-a-sentence", check_offer_comes_after_full_coverage,
+     [(OFFER_SENTENCE, f"{OFFER_SENTENCE} But offer sooner if enough evidence is available.")]),
+    ("publish-the-options-with-the-first-screenshot", check_offer_comes_after_full_coverage,
+     [(OFFER_SENTENCE, f"Publish the options as soon as the first screenshot is available. {OFFER_SENTENCE}")]),
 ]
 
 
