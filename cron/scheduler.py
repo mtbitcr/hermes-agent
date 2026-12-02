@@ -3889,7 +3889,7 @@ def _run_job_script(
         return False, f"Script path is not a file: {path}"
 
     from cron.owner_manual import owner_manual_script_limits
-    script_timeout, inherited_fds = owner_manual_script_limits(_get_script_timeout())
+    script_timeout, spawn = owner_manual_script_limits(_get_script_timeout(), subprocess.Popen)
 
     # Pick an interpreter by extension.  Bash for .sh/.bash, Python for
     # everything else.  We deliberately do NOT honour the file's own
@@ -3934,8 +3934,6 @@ def _run_job_script(
                 "encoding": "utf-8",
                 "errors": "replace",
             }
-        if inherited_fds:
-            popen_kwargs["pass_fds"] = inherited_fds
         env = build_subprocess_env()
         env.update(env_overlay)
         # Scheduled runs inherit a PATH led by the venv bin dir; a shell may lack it.
@@ -3950,7 +3948,7 @@ def _run_job_script(
         # NEVER mutate the Python process cwd — that would leak into
         # concurrent gateway sessions (#69396).
         _script_cwd = workdir or str(path.parent)
-        proc = subprocess.Popen(
+        proc = spawn(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

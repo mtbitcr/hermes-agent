@@ -410,14 +410,13 @@ def recover_interrupted_executions(*, owner_manual_only: bool = False) -> int:
             (owner_manual_only,),
         ).fetchall()
         for row in rows:
-            if row["process_id"] == _PROCESS_ID:
+            same_process = row["process_id"] == _PROCESS_ID
+            if same_process and (not row["owner_manual"] or row["pid"] == os.getpid()):
                 # This process settles only a manual attempt that its worker released.
-                if (
-                    not row["owner_manual"]
-                    or row["id"] in _owner_manual_in_flight
-                    or row["pid"] != os.getpid()
-                ):
+                if not row["owner_manual"] or row["id"] in _owner_manual_in_flight:
                     continue
+            elif same_process and not (isinstance(row["pid"], int) and row["pid"] > 0):
+                continue  # A worker forked from this process can prove its death only by its PID.
             elif _owner_is_live(
                 int(row["pid"]), row["process_started_at"], fail_closed=bool(row["owner_manual"]),
             ):

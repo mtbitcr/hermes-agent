@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 from cron import executions, jobs
 from hermes_constants import get_hermes_home
@@ -21,7 +21,20 @@ _JOB_ID = re.compile(r"[0-9a-f]{12}")
 _REQUEST_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 # Reserve one built-in ticker interval (60 s) and the script runner's bounded teardown.
 _SCHEDULE_RESERVE_SECONDS = 75
-_script_limits: ContextVar[Optional[tuple[int, int]]] = ContextVar(
+_NOT_LAUNCHED = "The manual run was stopped before its script started."
+
+
+@dataclass
+class _Launch:
+    """One admitted run's script limits and the result of its last check before the spawn."""
+
+    job_id: str
+    timeout: int
+    fence_fd: int
+    refused: Optional[bool] = None
+
+
+_script_limits: ContextVar[Optional[_Launch]] = ContextVar(
     "owner_manual_script_limits", default=None,
 )
 
@@ -41,12 +54,26 @@ class OwnerRunNowRefused(Exception):
     """The operation refused admission or could not confirm the result."""
 
 
-def owner_manual_script_limits(default_timeout: int) -> tuple[int, tuple[int, ...]]:
-    limits = _script_limits.get()
-    if limits is None:
-        return default_timeout, ()
-    timeout, fence_fd = limits
-    return min(timeout, default_timeout), (fence_fd,)
+def owner_manual_script_limits(
+    default_timeout: int, popen: Callable[..., Any],
+) -> tuple[int, Callable[..., Any]]:
+    launch = _script_limits.get()
+    if launch is None:
+        return default_timeout, popen
+
+    def spawn(*args: Any, **kwargs: Any) -> Any:
+        from agent.estop import is_engaged
+
+        launch.refused = True
+        # A pause holds this lock while it writes; hold it only until the spawn.
+        with jobs._jobs_lock(require_file=True):
+            if is_engaged():
+                raise OwnerRunNowRefused("held")
+            _eligible_job(launch.job_id, launch.timeout)
+            launch.refused = False
+            return popen(*args, pass_fds=(launch.fence_fd,), **kwargs)
+
+    return min(launch.timeout, default_timeout), spawn
 
 
 def _request_digest(
@@ -214,7 +241,8 @@ def owner_run_now(
             running = executions.mark_execution_running(execution_id)
             if running is None:
                 raise OwnerRunNowRefused("unavailable")
-            token = _script_limits.set((timeout, fd))
+            launch = _Launch(job_id, timeout, fd)
+            token = _script_limits.set(launch)
             try:
                 scope = set_secret_scope(build_profile_secret_scope(grant.home))
                 try:
@@ -226,18 +254,24 @@ def owner_run_now(
                 success, output, error = False, "", "The manual script did not finish."
             finally:
                 _script_limits.reset(token)
+            if launch.refused:
+                success, output, error = False, "", _NOT_LAUNCHED
 
-        if executions._owner_manual_worker_is_live(job_id):
-            # Keep the attempt visible until a surviving worker can no longer act.
-            return _receipt(running)
-        if output:
-            try:
-                artifact = executions._owner_manual_dir() / f"{execution_id}.md"
-                atomic_write_text(artifact, output, create_mode=0o600)
-            except OSError:
-                success, error = False, "The manual run output could not be saved."
-        finished = executions.finish_execution(execution_id, success=success, error=error)
-        return _receipt(finished or running)
+            # Admission takes this lock first, so no same-job request can hold the
+            # worker's lock while this check looks for a surviving child.
+            with jobs._fire_job_lock(job_id):
+                worker.close()
+                if executions._owner_manual_worker_is_live(job_id):
+                    # Keep the attempt visible until a surviving worker can no longer act.
+                    return _receipt(running)
+                if output:
+                    try:
+                        artifact = executions._owner_manual_dir() / f"{execution_id}.md"
+                        atomic_write_text(artifact, output, create_mode=0o600)
+                    except OSError:
+                        success, error = False, "The manual run output could not be saved."
+                finished = executions.finish_execution(execution_id, success=success, error=error)
+                return _receipt(finished or running)
     except (OSError, sqlite3.Error):
         # The caller can recover from an ambiguous failure by checking the same key.
         raise OwnerRunNowRefused("unavailable") from None

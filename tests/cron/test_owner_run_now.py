@@ -1,7 +1,6 @@
 """Owner manual runs against a disposable named profile and real cron stores."""
 
 import errno
-import fcntl
 import json
 import os
 import signal
@@ -18,9 +17,10 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import pytest
 
 from cron import executions, jobs, owner_manual, scheduler
+from cron.jobs import fcntl  # None without POSIX locks; collection still imports this module
 from cron.owner_manual import OwnerRunNowGrant, OwnerRunNowRefused, owner_run_now
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="The pilot uses POSIX flock")
+pytestmark = pytest.mark.linux_only  # The pilot needs the POSIX flock script runner.
 
 PROFILE = "planner"
 JOB_ID = "c1329dce3901"
@@ -73,6 +73,14 @@ else:
     if mode == "lost":
         from cron import executions
         executions.mark_execution_running = lambda _: signal.raise_signal(signal.SIGKILL)
+    if mode == "stall":
+        from cron import executions
+        mark_running = executions.mark_execution_running
+        def stall(execution_id):
+            (home / "admitted").touch()
+            wait_for("allow-launch")
+            return mark_running(execution_id)
+        executions.mark_execution_running = stall
     grant = OwnerRunNowGrant(owner, profile, home, job_id, enabled=True)
     try:
         result = owner_run_now(grant, owner_key=owner, profile=profile, job_id=job_id, request_id=key)
@@ -151,7 +159,7 @@ def pilot(monkeypatch, tmp_path):
 
     yield home, store, grant, start_worker
 
-    for name in ("allow-contenders", "allow-scheduled-worker", "release-script"):
+    for name in ("allow-contenders", "allow-scheduled-worker", "allow-launch", "release-script"):
         (home / name).touch()
     for proc in processes:
         try:
@@ -440,6 +448,8 @@ def test_pause_after_admission_stays_in_effect(pilot):
     manual = start_worker("start", key)
     _wait_for(lambda: _effects(home) == ["started"], "manual worker entry")
     assert jobs.pause_job(JOB_ID, reason="Synthetic pause")
+    # The pause returned while the script still runs: the spawn lock ends at the spawn.
+    assert _effects(home) == ["started"]
     paused = store.read_bytes()
     (home / "release-script").touch()
 
@@ -452,6 +462,94 @@ def test_pause_after_admission_stays_in_effect(pilot):
         _request(grant, refused)
     assert _request(grant, refused, mode="status") is None
     assert _effects(home) == ["started", "finished"] and store.read_bytes() == paused
+
+
+@pytest.mark.parametrize("pause", ["job", "profile"])
+def test_pause_before_spawn_settles_the_admitted_receipt_without_a_launch(pilot, pause):
+    from agent import estop
+
+    home, store, grant, start_worker = pilot
+    key = str(uuid4())
+    manual = start_worker("stall", key)
+    _wait_for(lambda: (home / "admitted").exists(), "durable manual receipt")
+    claimed = _request(grant, key, mode="status")
+    assert claimed["status"] == "claimed"
+    if pause == "job":
+        assert jobs.pause_job(JOB_ID, reason="Synthetic pause ⏸ 停止\x00")  # `hermes cron pause`
+    else:
+        estop.engage(reason="Synthetic hold ⏸ 停止\x00")  # `hermes pause`
+    paused = store.read_bytes()
+    (home / "allow-launch").touch()
+
+    settled = _finish_worker(manual)
+    assert settled["id"] == claimed["id"] and settled["status"] == "failed"
+    assert executions.get_execution(settled["id"])["error"] == (
+        "The manual run was stopped before its script started."
+    )
+    assert _request(grant, key) == settled
+    assert _effects(home) == []
+    assert not list((home / "cron" / "owner-manual").glob("*.md"))
+    assert store.read_bytes() == paused
+    assert jobs.get_job(JOB_ID)["next_run_at"] == SLOT.isoformat()
+    assert executions.list_executions(job_id=JOB_ID) == []
+    assert len(executions.list_executions(include_owner_manual=True)) == 1
+
+
+class _UnreadableHold:
+    def exists(self):
+        raise OSError(errno.EIO, "synthetic stat failure")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "store_read_raises", "job_removed", "store_emptied", "store_deleted", "hold_read_raises",
+        "hold_file_empty", "zero_lead", "negative_lead", "state_text",
+    ],
+)
+def test_job_not_confirmed_at_spawn_is_settled_without_a_launch(pilot, monkeypatch, change):
+    from agent import estop
+
+    home, store, grant, _ = pilot
+    mark_running = executions.mark_execution_running
+    edits = {
+        "zero_lead": ("next_run_at", BEFORE.isoformat()),
+        "negative_lead": ("next_run_at", (BEFORE - timedelta(hours=1)).isoformat()),
+        "state_text": ("state", "scheduled ⏸\x00"),
+    }
+
+    def broken_load(*_args, **_kwargs):
+        raise ValueError("synthetic store read failure")
+
+    def change_after_admission(execution_id):
+        record = mark_running(execution_id)
+        if change in edits:
+            snapshot = json.loads(store.read_text())
+            field, value = edits[change]
+            snapshot["jobs"][0][field] = value
+            store.write_text(json.dumps(snapshot))
+        elif change == "store_read_raises":
+            monkeypatch.setattr(jobs, "load_jobs", broken_load)
+        elif change == "job_removed":
+            store.write_text(json.dumps({"jobs": []}, indent=4) + "\n")
+        elif change == "store_emptied":
+            store.write_text("")
+        elif change == "store_deleted":
+            store.unlink()
+        elif change == "hold_file_empty":
+            estop.sentinel_path().write_text("")
+        else:
+            monkeypatch.setattr(estop, "_candidate_sentinel_paths", lambda: [_UnreadableHold()])
+        return record
+
+    monkeypatch.setattr(executions, "mark_execution_running", change_after_admission)
+    key = str(uuid4())
+    settled = _request(grant, key)
+
+    assert settled["status"] == "failed" and _request(grant, key) == settled
+    assert _effects(home) == []
+    assert not list((home / "cron" / "owner-manual").glob("*.md"))
+    assert executions.list_executions(job_id=JOB_ID) == []
 
 
 def test_legacy_ledger_rows_keep_their_scheduled_history(pilot):
@@ -567,6 +665,96 @@ def test_manual_row_with_zero_or_negative_pid_waits_for_next_process(pilot, monk
     assert settled["id"] == claimed["id"] and settled["status"] == "unknown"
     _assert_slot_fired_once()
     assert _effects(home) == ["started", "finished"]
+
+
+def test_killed_forked_worker_is_settled_by_the_surviving_scheduler(pilot, monkeypatch):
+    home, store, grant, _ = pilot
+    key = str(uuid4())
+    before = store.read_bytes()
+    child = os.fork()
+    if child == 0:  # a tracked worker forked from the scheduler keeps its process token
+        try:
+            executions.mark_execution_running = lambda _: signal.raise_signal(signal.SIGKILL)
+            _request(grant, key)
+        finally:
+            os._exit(1)
+    _, status = os.waitpid(child, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    claimed = _request(grant, key, mode="status")
+    assert claimed["status"] == "claimed" and claimed["started_at"] is None
+    with sqlite3.connect(home / "cron" / "executions.db") as conn:
+        owner = conn.execute(
+            "SELECT process_id, pid FROM executions WHERE id=?", (claimed["id"],),
+        ).fetchone()
+    assert owner == (executions._PROCESS_ID, child)
+    assert store.read_bytes() == before
+
+    _set_due_clock(monkeypatch)
+    assert scheduler.tick(verbose=False) == 1
+    settled = _request(grant, key)
+    assert settled["id"] == claimed["id"] and settled["status"] == "unknown"
+    assert settled["started_at"] is None
+    _assert_slot_fired_once()
+    assert _effects(home) == ["started", "finished"]
+    assert scheduler.tick(verbose=False) == 0 and _effects(home) == ["started", "finished"]
+
+
+@pytest.mark.parametrize(
+    "identity, settles",
+    [
+        ("live", False), ("unreadable_start", False), ("no_start", False), ("text_pid", False),
+        ("empty_pid", False), ("reused_pid", True), ("child_lock_held", True),
+    ],
+)
+def test_same_token_row_of_another_pid_needs_proof_of_death(pilot, monkeypatch, identity, settles):
+    home, store, grant, _ = pilot
+    key = str(uuid4())
+    before = store.read_bytes()
+
+    def start_fails(_execution_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(executions, "mark_execution_running", start_fails)
+        with pytest.raises(OwnerRunNowRefused, match="^unavailable$"):
+            _request(grant, key)
+    claimed = _request(grant, key, mode="status")
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        started = executions._process_start_time(other.pid)
+        assert started is not None
+        if identity in ("reused_pid", "child_lock_held"):
+            started += 1  # the recorded worker started at another time: that PID was reused
+        elif identity == "no_start":
+            started = None  # no start time was recorded for the worker
+        pid = {"text_pid": "not a pid ⏸\x00", "empty_pid": ""}.get(identity, other.pid)
+        with sqlite3.connect(home / "cron" / "executions.db") as conn:
+            conn.execute(
+                "UPDATE executions SET pid=?, process_started_at=? WHERE id=?",
+                (pid, started, claimed["id"]),
+            )
+        if identity == "unreadable_start":
+            monkeypatch.setattr(executions, "_process_start_time", lambda _pid: None)
+        _set_due_clock(monkeypatch)
+        with executions._try_exclusive_file(executions._owner_manual_lock_path(JOB_ID)) as held:
+            assert held is not None
+            if identity == "child_lock_held":
+                assert executions.recover_interrupted_executions() == 0
+                assert scheduler.tick(verbose=False) == 0
+        assert executions.recover_interrupted_executions() == int(settles)
+        assert scheduler.tick(verbose=False) == int(settles)
+    finally:
+        other.kill()
+        other.wait()
+    settled = _request(grant, key)
+    assert settled["id"] == claimed["id"]
+    if settles:
+        assert settled["status"] == "unknown"
+        _assert_slot_fired_once()
+        assert _effects(home) == ["started", "finished"]
+    else:
+        assert settled == claimed
+        assert _effects(home) == [] and store.read_bytes() == before
 
 
 def test_surviving_descendant_defers_the_slot_until_it_exits(pilot, monkeypatch):
@@ -686,6 +874,80 @@ def test_recovery_after_script_exit_leaves_the_result_to_its_worker(pilot, monke
     receipt = _request(grant, str(uuid4()))
     assert settled == [0] and receipt["status"] == "completed"
     assert executions.get_execution(receipt["id"])["status"] == "completed"
+
+
+def test_contender_at_teardown_cannot_pass_for_a_surviving_child(pilot, monkeypatch):
+    home, store, grant, _ = pilot
+    first, second = str(uuid4()), str(uuid4())
+    results, threads = {}, {}
+    contender_admitting, first_checking, contender_locked, first_checked, contender_done = (
+        threading.Event() for _ in range(5)
+    )
+    run_job = scheduler.run_job
+    is_live = executions._owner_manual_worker_is_live
+
+    def contend(key):
+        try:
+            results[key] = _request(grant, key)
+        except OwnerRunNowRefused as refused:
+            results[key] = str(refused)
+        finally:
+            if key == second:
+                contender_done.set()
+
+    def run_then_contend(job):
+        result = run_job(job)  # the first script has exited successfully
+        threads["second"] = threading.Thread(target=contend, args=(second,))
+        threads["second"].start()
+        contender_admitting.wait(5)
+        return result
+
+    def in_contender(original, entered, awaited, timeout):
+        def wrapper(*args, **kwargs):
+            if threading.current_thread() is threads.get("second"):
+                entered.set()
+                awaited.wait(timeout)
+            return original(*args, **kwargs)
+        return wrapper
+
+    def check_with_contender(job_id):
+        if threading.current_thread() is not threads["first"]:
+            return is_live(job_id)
+        first_checking.set()
+        deadline = time.monotonic() + 3
+        while not (contender_locked.is_set() or contender_done.is_set()):
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
+        try:
+            return is_live(job_id)
+        finally:
+            first_checked.set()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(scheduler, "run_job", run_then_contend)
+        scoped.setattr(executions, "recover_interrupted_executions", in_contender(
+            executions.recover_interrupted_executions, contender_admitting, first_checking, 2,
+        ))
+        scoped.setattr(executions, "create_owner_manual_execution", in_contender(
+            executions.create_owner_manual_execution, contender_locked, first_checked, 5,
+        ))
+        scoped.setattr(executions, "_owner_manual_worker_is_live", check_with_contender)
+        threads["first"] = threading.Thread(target=contend, args=(first,))
+        threads["first"].start()
+        threads["first"].join(30)
+        threads["second"].join(30)
+
+    assert results[second] == "busy" and _request(grant, second, mode="status") is None
+    receipt = results[first]
+    assert receipt["status"] == "completed"
+    artifact = home / "cron" / "owner-manual" / (receipt["id"] + ".md")
+    assert "synthetic job output" in artifact.read_text()
+    _set_due_clock(monkeypatch)
+    assert scheduler.tick(verbose=False) == 1
+    assert _request(grant, first, mode="status") == receipt
+    _assert_slot_fired_once()
+    assert _effects(home) == ["started", "finished"] * 2
 
 
 @pytest.mark.parametrize("claim", ["fire_claim", "ledger_attempt"])
