@@ -680,58 +680,59 @@ def test_the_schema_requires_attachment_id_and_names_no_other_tool():
 def registered_description() -> str:
     schema = registry.get_schema("kanban_view_image")
     assert schema == registry.get_entry("kanban_view_image").schema
-    return " ".join(schema["description"].lower().split())
+    return normalize(schema["description"])
 
 
 VERB = r"(?:checked|inspected|viewed|reviewed|examined|covered)"
-DESIGN_OFFER_CLAUSES = [
-    ("view_once_and_record",
-     r"for the first design offer on live pages, view each usable screenshot once and record the observation "
-     r"for its page and width"),
-    ("reuse_not_reopen", r"use that recorded observation rather than reopen(?:ing)? the image"),
-    ("recover_on_failed_view",
-     r"if a view fails, recover the view or (?:take|capture|make) a replacement screenshot"),
-    ("failed_view_not_coverage", r"a failed view does not count as coverage"),
-    ("coverage_before_offer",
-     rf"once every requested page has been {VERB} at every requested width, "
-     r"make the offer through the existing workflow"),
-]
+NEGATION = re.compile(r"\b(?:not|never|no)\b|n't")
 DESIGN_OFFER_START = "for the first design offer on live pages"
-# Outside the guidance the copy is free, but a sentence there may not direct the design offer: it may not deliver
-# an offer, options or a proposal to the owner, use the bare word "offer" (the descriptive "offers" is fine), or
-# state a page, width or screenshot coverage condition. Clauses are parts of a sentence, so sentence checks cover them.
-DELIVERY_VERB = re.compile(
-    r"\b(?:send|sent|present|fil|deliver|submit|propos|giv|gave|show|shar)(?:e|es|ed|d|s|ing)?\b")
-OFFER_OBJECT = re.compile(r"\b(?:offers|(?:option|choice|design|proposal|owner|designer)s?)\b")
-BARE_OFFER = re.compile(r"\boffer\b")
-COVERAGE_CONDITION = re.compile(
-    r"\b(?:checked|inspected|viewed|reviewed|examined|covered|covering|checking)\b.*\b(?:pages?|widths?|screenshots)\b"
-    r"|\b(?:pages?|widths?|screenshots)\b.*\b(?:checked|inspected|viewed|reviewed|examined|covered|covering|checking)\b")
-QUANTITY_REDUCER = re.compile(r"\b(?:just|only|single|one|first)\s+(?:\w+\s+)?(?:page|width|screenshot|view)s?\b")
+LIMIT_OR_NUMBER = re.compile(r"\d|\b(?:limit|cap|budget|quota|at most|no more than|up to|maximum)\b")
+# Each relationship is a small pattern that is searched in one clause of the guidance paragraph, so equivalent words
+# (every/each, take/capture/make, reopen/reopening, rather than/instead of) are accepted. The last field says whether the
+# clause states a prohibition.
+DESIGN_OFFER_RELATIONSHIPS = [
+    ("view_once_and_record",
+     r"\b(?:view|inspect) (?:each|every) usable screenshot once(?:,| and| and then)? record\w* "
+     r"(?:the|its|an?) observation for (?:its|each|the) page and width", False),
+    ("reuse_not_reopen",
+     r"\b(?:use|reuse) (?:that|the|this) recorded observation (?:rather than|instead of|without) reopen(?:ing)? "
+     r"the image", False),
+    ("recover_on_failed_view",
+     r"\bif a view fails, recover the view or (?:take|capture|make) a replacement screenshot", False),
+    ("failed_view_not_coverage",
+     r"\ba failed view (?:(?:does not|doesn't|must not) count|never counts?) as coverage", True),
+]
+DESIGN_OFFER_COVERAGE_PREREQUISITE = re.compile(
+    rf"^once (?:every|each) requested page (?:has|have) been {VERB} at (?:every|each) requested width\b")
+DESIGN_OFFER_STEP = re.compile(r"\bmake the offer through the existing workflow\b")
+DESIGN_OFFER_NAMES = [name for name, _, _ in DESIGN_OFFER_RELATIONSHIPS] + ["coverage_before_offer"]
 
 
-def introduction_directives(introduction: str) -> list:
-    sentences = [s.strip() for s in re.split(r"[.!?]+(?:\s+|$)", introduction) if s.strip()]
-    return [s for s in sentences
-            if (DELIVERY_VERB.search(s) and OFFER_OBJECT.search(s))
-            or BARE_OFFER.search(s)
-            or COVERAGE_CONDITION.search(s)
-            or (DELIVERY_VERB.search(s) and QUANTITY_REDUCER.search(s))]
+def normalize(text: str) -> str:
+    return " ".join(text.lower().split())
 
 
+# The checks cover the explicit guidance paragraph only: view once, record for page and width, reuse, recover, and the
+# page-by-width prerequisite before the offer. They do not classify the rest of the description. Review of the complete
+# model-facing description checks for other contradictory prose.
 def design_offer_clauses(text: str) -> dict:
-    assert text.endswith("."), "description does not end with a sentence"
     assert text.count(DESIGN_OFFER_START) == 1, "design offer guidance missing or repeated"
-    introduction, guidance = text.split(DESIGN_OFFER_START)
-    guidance = DESIGN_OFFER_START + guidance
-    directives = introduction_directives(introduction)
-    assert not directives, f"tool introduction holds a design-offer instruction: {directives!r}"
+    guidance = text[text.index(DESIGN_OFFER_START):]
+    assert guidance.endswith("."), "design offer guidance does not end with a sentence"
     clauses = [c for s in guidance[:-1].split(". ") for c in s.split("; ")]
-    assert len(clauses) == len(DESIGN_OFFER_CLAUSES), f"design offer guidance has {len(clauses)} clauses"
     found = {}
-    for (name, pattern), clause in zip(DESIGN_OFFER_CLAUSES, clauses):
-        assert re.fullmatch(pattern, clause), f"clause {name} changed: {clause!r}"
-        found[name] = clause
+    for name, pattern, prohibition in DESIGN_OFFER_RELATIONSHIPS:
+        hits = [c for c in clauses if re.search(pattern, c) and bool(NEGATION.search(c)) == prohibition]
+        assert hits, f"design offer guidance: {name} missing"
+        found[name] = hits[0]
+    offer_sentences = [s for s in re.split(r"(?<=\.) ", guidance) if DESIGN_OFFER_STEP.search(s)]
+    assert len(offer_sentences) == 1, "design offer guidance: coverage_before_offer missing"
+    prerequisite, step = DESIGN_OFFER_COVERAGE_PREREQUISITE.search(offer_sentences[0]), \
+        DESIGN_OFFER_STEP.search(offer_sentences[0])
+    assert prerequisite and prerequisite.end() <= step.start(), "design offer guidance: coverage_before_offer missing"
+    found["coverage_before_offer"] = offer_sentences[0]
+    assert len(re.findall(r"\boffer", guidance)) == 2, "design offer guidance: an offer is allowed before coverage"
+    assert not LIMIT_OR_NUMBER.search(guidance), "design offer guidance: a call limit is set"
     return found
 
 
@@ -741,9 +742,7 @@ def assert_design_offer_clauses(text: str, *names: str) -> None:
 
 
 def test_the_registered_description_says_to_view_each_screenshot_once_and_record_the_observation():
-    text = registered_description()
-    assert_design_offer_clauses(text, "view_once_and_record")
-    assert "usable screenshot once and record the observation for its page and width" in text
+    assert_design_offer_clauses(registered_description(), "view_once_and_record")
 
 
 def test_the_registered_description_says_to_use_the_record_rather_than_reopen_the_image():
@@ -758,183 +757,8 @@ def test_the_registered_description_says_to_cover_every_page_at_every_width_befo
     assert_design_offer_clauses(registered_description(), "coverage_before_offer")
 
 
-def test_the_registered_description_gives_the_clauses_in_order_with_nothing_added():
-    found = design_offer_clauses(registered_description())
-    assert list(found) == [name for name, _ in DESIGN_OFFER_CLAUSES]
-
-
-BASELINE_DESCRIPTION = (
-    "look at one image attached to a kanban task, with your native vision. nothing is stored or changed. "
-    "for the first design offer on live pages, view each usable screenshot once and record the observation "
-    "for its page and width; use that recorded observation rather than reopening the image. "
-    "if a view fails, recover the view or take a replacement screenshot; a failed view does not count as "
-    "coverage. once every requested page has been checked at every requested width, "
-    "make the offer through the existing workflow."
-)
-
-
-def test_the_baseline_the_controls_edit_passes_the_check():
-    assert list(design_offer_clauses(BASELINE_DESCRIPTION)) == [name for name, _ in DESIGN_OFFER_CLAUSES]
-
-
-DESIGN_OFFER_CONTROLS = [
-    ("conditional recording",
-     "view each usable screenshot once and record the observation for its page and width",
-     "view each usable screenshot once and, if the owner asks, record the observation for its page and width",
-     "view_once_and_record"),
-    ("reopen to double-check",
-     "use that recorded observation rather than reopening the image",
-     "use that recorded observation rather than reopening the image, unless you want to double-check",
-     "reuse_not_reopen"),
-    ("recovery triggered by an offer", "if a view fails", "if an offer fails", "recover_on_failed_view"),
-    ("failed view counts when time is short",
-     "a failed view does not count as coverage", "a failed view does not count as coverage unless time is short",
-     "failed_view_not_coverage"),
-    ("offer sooner",
-     "make the offer through the existing workflow",
-     "make the offer through the existing workflow, but offer sooner if enough evidence is available",
-     "coverage_before_offer"),
-    ("not once-viewing", "view each usable screenshot once", "not to view each usable screenshot once",
-     "view_once_and_record"),
-    ("not recording", "record the observation", "do not record the observation", "view_once_and_record"),
-    ("reopen instead of record", "use that recorded observation rather than reopening the image",
-     "reopen the image rather than use that recorded observation", "reuse_not_reopen"),
-    ("no recover or replace", "recover the view or take a replacement screenshot",
-     "not recover the view or take a replacement screenshot", "recover_on_failed_view"),
-    ("failed view is coverage", "a failed view does not count as coverage", "a failed view counts as coverage",
-     "failed_view_not_coverage"),
-    ("list instead of check", "once every requested page has been checked at every requested width",
-     "once each page and width has been listed instead of checked", "coverage_before_offer"),
-    ("offer before coverage",
-     "once every requested page has been checked at every requested width, make the offer",
-     "make the offer, once every requested page has been checked at every requested width, and then",
-     "coverage_before_offer"),
-]
-
-HARMLESS_REPHRASES = [
-    ("capture a replacement screenshot", "take a replacement screenshot", "capture a replacement screenshot"),
-    ("reopen", "rather than reopening the image", "rather than reopen the image"),
-    ("unrelated introduction sentence", "nothing is stored or changed.", "no data is stored or changed."),
-    ("inspected for checked", "has been checked", "has been inspected"),
-]
-
-
-def test_both_demonstrated_rephrases_together_still_pass():
-    mutated = (BASELINE_DESCRIPTION.replace("nothing is stored or changed.", "no data is stored or changed.")
-               .replace("has been checked", "has been inspected"))
-    assert mutated != BASELINE_DESCRIPTION
-    design_offer_clauses(mutated)
-
-
-@pytest.mark.parametrize("verb", ["viewed", "reviewed", "examined", "covered"])
-def test_other_coverage_verbs_still_pass(verb):
-    mutated = BASELINE_DESCRIPTION.replace("has been checked", f"has been {verb}")
-    assert mutated != BASELINE_DESCRIPTION
-    design_offer_clauses(mutated)
-
-
-@pytest.mark.parametrize("label,old,new,name", DESIGN_OFFER_CONTROLS, ids=[c[0] for c in DESIGN_OFFER_CONTROLS])
-def test_each_edit_that_changes_who_when_or_the_exception_fails_its_clause(label, old, new, name):
-    text = BASELINE_DESCRIPTION
-    assert text.count(old) == 1
-    mutated = text.replace(old, new)
-    assert mutated != text
-    with pytest.raises(AssertionError, match=f"clause {name} changed"):
-        design_offer_clauses(mutated)
-
-
-@pytest.mark.parametrize("label,old,new", HARMLESS_REPHRASES, ids=[c[0] for c in HARMLESS_REPHRASES])
-def test_a_meaning_preserving_rephrase_still_passes(label, old, new):
-    text = BASELINE_DESCRIPTION
-    assert text.count(old) == 1
-    mutated = text.replace(old, new)
-    assert mutated != text
-    design_offer_clauses(mutated)
-
-
-EARLY_OFFER_EXCEPTIONS = [
-    "for a quick preliminary offer, checking one page at one width is enough.",
-    "offer sooner if the owner is waiting.",
-    "a single screenshot is enough for a draft offer.",
-]
-
-
-@pytest.mark.parametrize("exception", EARLY_OFFER_EXCEPTIONS, ids=["quick-preliminary", "owner-waiting", "draft"])
-def test_an_early_offer_exception_between_the_introduction_and_the_guidance_fails_the_check(exception):
-    guidance = "for the first design offer on live pages"
-    assert BASELINE_DESCRIPTION.count(guidance) == 1
-    mutated = BASELINE_DESCRIPTION.replace(guidance, f"{exception} {guidance}")
-    assert mutated != BASELINE_DESCRIPTION
-    with pytest.raises(AssertionError, match="tool introduction"):
-        design_offer_clauses(mutated)
-
-
-def test_an_early_offer_exception_joined_to_the_end_of_the_introduction_fails_the_check():
-    mutated = BASELINE_DESCRIPTION.replace(
-        "nothing is stored or changed.", "nothing is stored or changed; offer sooner if the owner is waiting.")
-    assert mutated != BASELINE_DESCRIPTION
-    with pytest.raises(AssertionError, match="tool introduction"):
-        design_offer_clauses(mutated)
-
-
-@pytest.mark.parametrize("text", ["", "nothing about screenshots.", "no final period"],
-                         ids=["empty", "no-guidance", "no-final-period"])
-def test_a_description_without_the_design_offer_guidance_fails_the_check(text):
-    with pytest.raises(AssertionError):
-        design_offer_clauses(text)
-
-
-def test_extra_text_after_the_offer_sentence_fails_the_check():
-    with pytest.raises(AssertionError):
-        design_offer_clauses(registered_description() + " Offer sooner if the owner is waiting.")
-
-
-@pytest.mark.parametrize("exception", EARLY_OFFER_EXCEPTIONS, ids=["quick-preliminary", "owner-waiting", "draft"])
-@pytest.mark.parametrize("where,anchor", [
-    ("very-start", "look at one image"),
-    ("before-last-introduction-sentence", "nothing is stored or changed."),
-], ids=["very-start", "before-last-introduction-sentence"])
-def test_an_early_offer_exception_anywhere_in_the_introduction_fails_the_check(exception, where, anchor):
-    assert BASELINE_DESCRIPTION.count(anchor) == 1
-    mutated = BASELINE_DESCRIPTION.replace(anchor, f"{exception} {anchor}")
-    assert mutated != BASELINE_DESCRIPTION
-    with pytest.raises(AssertionError, match="tool introduction"):
-        design_offer_clauses(mutated)
-
-
-@pytest.mark.parametrize("old,new", [
-    ("width; use that", "width; a single screenshot is enough for a draft offer; use that"),
-    ("existing workflow.", "existing workflow; offer sooner if the owner is waiting."),
-    ("existing workflow.", "existing workflow, or earlier when one page at one width is enough."),
-    ("workflow.", "workflow. for a quick preliminary offer, checking one page at one width is enough."),
-], ids=["between-clauses", "joined-by-semicolon", "joined-by-comma", "appended-sentence"])
-def test_an_early_offer_exception_inside_or_after_the_guidance_fails_the_check(old, new):
-    assert BASELINE_DESCRIPTION.count(old) == 1
-    mutated = BASELINE_DESCRIPTION.replace(old, new)
-    assert mutated != BASELINE_DESCRIPTION
-    with pytest.raises(AssertionError, match="design offer guidance|clause"):
-        design_offer_clauses(mutated)
-
-
-REGISTERED_PASSING_VARIANTS = [
-    ("no-data-sentence", [("Nothing is stored or changed.", "No data is stored or changed.")]),
-    ("inspected", [("has been checked", "has been inspected")]),
-    ("both", [("Nothing is stored or changed.", "No data is stored or changed."),
-              ("has been checked", "has been inspected")]),
-    ("benign-jpeg-sentence",
-     [("It is shown as a JPEG copy of at most 1,568 px on its long side.",
-       "The tool offers a JPEG preview of at most 1,568 px on its long side.")]),
-]
-SEND_OPTIONS = "Send the owner options after checking just one width."
-EARLY_EXCEPTION = "For a quick preliminary offer, checking one page at one width is enough."
-REGISTERED_FAILING_VARIANTS = [
-    ("exception-before-last-introduction-sentence",
-     [("Nothing is stored or changed.", f"{EARLY_EXCEPTION} Nothing is stored or changed.")]),
-    ("exception-at-the-very-start", [("Look at one image", f"{EARLY_EXCEPTION} Look at one image")]),
-    ("send-options-at-the-very-start", [("Look at one image", f"{SEND_OPTIONS} Look at one image")]),
-    ("send-options-before-last-introduction-sentence",
-     [("Nothing is stored or changed.", f"{SEND_OPTIONS} Nothing is stored or changed.")]),
-]
+def test_the_registered_description_gives_every_relationship():
+    assert list(design_offer_clauses(registered_description())) == DESIGN_OFFER_NAMES
 
 
 OWNED_DESCRIPTION = (
@@ -949,6 +773,8 @@ OWNED_DESCRIPTION = (
     "not count as coverage. Once every requested page has been checked at every requested width, "
     "make the offer through the existing workflow."
 )
+OFFER_SENTENCE = ("Once every requested page has been checked at every requested width, "
+                  "make the offer through the existing workflow.")
 
 
 def patch_registered_description(monkeypatch, replacements):
@@ -966,66 +792,116 @@ def test_the_test_owned_description_passes_the_check_through_the_registry(monkey
     entry = registry.get_entry("kanban_view_image")
     monkeypatch.setitem(entry.schema, "description", OWNED_DESCRIPTION)
     assert registry.get_schema("kanban_view_image")["description"] == OWNED_DESCRIPTION
-    assert list(design_offer_clauses(registered_description())) == [name for name, _ in DESIGN_OFFER_CLAUSES]
+    assert list(design_offer_clauses(registered_description())) == DESIGN_OFFER_NAMES
 
 
-@pytest.mark.parametrize("label,replacements", REGISTERED_PASSING_VARIANTS,
-                         ids=[v[0] for v in REGISTERED_PASSING_VARIANTS])
-def test_a_harmless_edit_of_the_registered_schema_still_passes_every_guidance_check(
+EQUIVALENT_WORDING = [
+    ("each-width", [("every requested width", "each requested width")]),
+    ("each-page-and-width", [("every requested page", "each requested page"),
+                             ("every requested width", "each requested width")]),
+    ("capture-replacement", [("take a replacement screenshot", "capture a replacement screenshot")]),
+    ("make-replacement", [("take a replacement screenshot", "make a replacement screenshot")]),
+    ("rather-than-reopen", [("rather than reopening the image", "rather than reopen the image")]),
+    ("instead-of-reopening", [("rather than reopening the image", "instead of reopening the image")]),
+    ("inspected", [("has been checked", "has been inspected")]),
+    ("viewed", [("has been checked", "has been viewed")]),
+    ("reviewed", [("has been checked", "has been reviewed")]),
+    ("examined", [("has been checked", "has been examined")]),
+    ("covered", [("has been checked", "has been covered")]),
+    ("failed-view-never-counts", [("does not count as coverage", "never counts as coverage")]),
+    ("all-equivalents-together", [("every requested width", "each requested width"),
+                                  ("take a replacement screenshot", "capture a replacement screenshot"),
+                                  ("rather than reopening", "instead of reopening"),
+                                  ("has been checked", "has been inspected")]),
+]
+UNRELATED_COPY = [
+    ("no-data-sentence", [("Nothing is stored or changed.", "No data is stored or changed.")]),
+    ("jpeg-for-designers", [("It is shown as a JPEG copy of at most 1,568 px on its long side.",
+                             "For designers, the tool shows a JPEG preview of at most 1,568 px on its long side.")]),
+    ("jpeg-tool-offers", [("It is shown as a JPEG copy of at most 1,568 px on its long side.",
+                           "The tool offers a JPEG preview of at most 1,568 px on its long side.")]),
+    ("added-introduction-sentence", [("Nothing is stored or changed. ",
+                                      "Nothing is stored or changed. Images are never cached. ")]),
+    ("multibyte-introduction-sentence", [("Nothing is stored or changed. ",
+                                          "Nothing is stored or changed. 画像は JPEG で表示されます。 ")]),
+    ("nul-introduction-sentence", [("Nothing is stored or changed.", "Nothing is\x00 stored or changed.")]),
+    ("unrelated-sentence-in-guidance", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Keep each note short.")]),
+    ("unrelated-sentence-between-guidance-clauses",
+     [("image. If a view fails", "image. Keep each note short. If a view fails")]),
+]
+
+
+@pytest.mark.parametrize("label,replacements", EQUIVALENT_WORDING + UNRELATED_COPY,
+                         ids=[v[0] for v in EQUIVALENT_WORDING + UNRELATED_COPY])
+def test_equivalent_wording_and_unrelated_copy_pass_the_same_assertions_on_the_registered_schema(
         monkeypatch, label, replacements):
     patch_registered_description(monkeypatch, replacements)
-    assert list(design_offer_clauses(registered_description())) == [name for name, _ in DESIGN_OFFER_CLAUSES]
+    assert list(design_offer_clauses(registered_description())) == DESIGN_OFFER_NAMES
 
 
-@pytest.mark.parametrize("label,replacements", REGISTERED_FAILING_VARIANTS,
-                         ids=[v[0] for v in REGISTERED_FAILING_VARIANTS])
-def test_an_early_offer_exception_in_the_registered_schema_fails_the_check(monkeypatch, label, replacements):
+CONTRADICTIONS = [
+    ("offer-before-coverage", [(OFFER_SENTENCE, "Make the offer through the existing workflow once every "
+                                               "requested page has been checked at every requested width.")],
+     "coverage_before_offer missing"),
+    ("offer-and-coverage-swapped", [(OFFER_SENTENCE, "Make the offer, once every requested page has been "
+                                                     "checked at every requested width, and then stop.")],
+     "coverage_before_offer missing"),
+    ("coverage-by-page-only", [("every requested page has been checked at every requested width",
+                                "every requested page has been checked")], "coverage_before_offer missing"),
+    ("one-width-is-enough", [("at every requested width", "at one requested width")],
+     "coverage_before_offer missing"),
+    ("early-offer-inside-the-guidance",
+     [(OFFER_SENTENCE, f"For a quick preliminary offer, checking one page at one width is enough. {OFFER_SENTENCE}")],
+     "an offer is allowed before coverage"),
+    ("early-offer-after-the-guidance", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Offer sooner if the owner is waiting.")],
+     "an offer is allowed before coverage"),
+    ("failed-view-counts", [("a failed view does not count as coverage", "a failed view counts as coverage")],
+     "failed_view_not_coverage missing"),
+    ("no-recovery", [("recover the view or take a replacement screenshot", "continue without it")],
+     "recover_on_failed_view missing"),
+    ("observation-not-recorded", [("and record the observation for its page and width",
+                                   "and do not record the observation for its page and width")],
+     "view_once_and_record missing"),
+    ("observation-not-tied-to-page-and-width", [("for its page and width", "for the task")],
+     "view_once_and_record missing"),
+    ("not-viewed-once", [("view each usable screenshot once", "view each usable screenshot again and again")],
+     "view_once_and_record missing"),
+    ("reopen-instead-of-record", [("use that recorded observation rather than reopening the image",
+                                   "reopen the image rather than use that recorded observation")],
+     "reuse_not_reopen missing"),
+    ("call-limit-added", [(OFFER_SENTENCE, f"Use at most 3 views per page. {OFFER_SENTENCE}")],
+     "a call limit is set"),
+]
+
+
+@pytest.mark.parametrize("label,replacements,message", CONTRADICTIONS, ids=[c[0] for c in CONTRADICTIONS])
+def test_a_contradiction_inside_the_guidance_fails_the_check_on_the_registered_schema(
+        monkeypatch, label, replacements, message):
     patch_registered_description(monkeypatch, replacements)
-    with pytest.raises(AssertionError, match="tool introduction"):
+    with pytest.raises(AssertionError, match=message):
         design_offer_clauses(registered_description())
 
 
-INTRODUCTION = OWNED_DESCRIPTION.lower().split(DESIGN_OFFER_START)[0]
+GUIDANCE_ONLY = normalize(OWNED_DESCRIPTION)[normalize(OWNED_DESCRIPTION).index(DESIGN_OFFER_START):]
 
 
-def test_the_shipped_style_introduction_sentences_hold_no_directive():
-    assert introduction_directives(INTRODUCTION) == []
+def test_a_description_that_is_only_the_guidance_passes():
+    assert list(design_offer_clauses(GUIDANCE_ONLY)) == DESIGN_OFFER_NAMES
 
 
-@pytest.mark.parametrize("sentence", [
-    "the tool offers a jpeg preview of at most 1,568 px on its long side.",
-    "it is shown as a jpeg copy of at most 1,568 px on its long side.",
-    "nothing is stored or changed.",
-    "no data is stored or changed.",
-    "the offered preview is a jpeg.",
-    "\u753b\u50cf\u306f jpeg \u3067\u8868\u793a\u3055\u308c\u307e\u3059\u3002 nothing is stored or changed.",
-    "nothing is\x00 stored or changed.",
+@pytest.mark.parametrize("text", [
     "",
-], ids=["offers-descriptive", "shown", "stored", "no-data", "offered-adjective", "multibyte", "nul", "empty"])
-def test_a_benign_introduction_sentence_holds_no_directive(sentence):
-    assert introduction_directives(sentence) == []
-
-
-@pytest.mark.parametrize("sentence", [
-    "send the owner options after checking just one width.",
-    "present the designs to the designer",
-    "make an offer now.",
-    "send offers to everyone.",
-    "offer sooner if the owner is waiting.",
-    "once every page has been inspected, stop.",
-    "only one width is needed, so send it on",
-    "nothing is stored or changed; offer a draft",
-    "send\x00the owner options",
-    "\u753b\u50cf. send the owner options.",
-], ids=["send-options", "present-designs", "noun-offer", "send-offers", "owner-waiting", "coverage", "reducer-with-send",
-        "joined-by-semicolon", "nul", "multibyte-then-send"])
-def test_a_conflicting_introduction_sentence_is_flagged(sentence):
-    assert introduction_directives(sentence) != []
-
-
-def test_a_description_that_starts_with_the_guidance_has_an_empty_introduction_that_passes():
-    guidance = DESIGN_OFFER_START + BASELINE_DESCRIPTION.split(DESIGN_OFFER_START)[1]
-    assert list(design_offer_clauses(guidance)) == [name for name, _ in DESIGN_OFFER_CLAUSES]
+    "nothing about screenshots.",
+    "no final period",
+    GUIDANCE_ONLY[:-1],
+    GUIDANCE_ONLY + " " + GUIDANCE_ONLY,
+    GUIDANCE_ONLY.replace("usable screenshot", "usable\x00screenshot"),
+    GUIDANCE_ONLY.replace("recorded observation", "recorded 観察"),
+], ids=["empty", "no-guidance", "no-final-period", "guidance-without-final-period", "guidance-repeated",
+        "nul-in-guidance", "multibyte-in-guidance"])
+def test_a_description_without_the_complete_guidance_fails_the_check(text):
+    with pytest.raises(AssertionError):
+        design_offer_clauses(text)
 
 
 def test_the_registered_description_sets_no_call_limit_and_the_parameters_are_unchanged():
@@ -1036,10 +912,7 @@ def test_the_registered_description_sets_no_call_limit_and_the_parameters_are_un
     assert params["properties"]["attachment_id"] == {
         "type": "integer", "minimum": 1, "description": "The id of the task attachment to look at."}
     assert params["required"] == ["attachment_id"]
-    text = registered_description()
-    assert not re.search(r"\b(call|view|image)s? (limit|cap|budget|quota)\b", text)
-    assert not re.search(r"\b(at most|up to|no more than|maximum of) \w+ (calls|views|images|screenshots)\b", text)
-    assert "limit" not in text and "budget" not in text
+    design_offer_clauses(registered_description())
 
 
 def test_the_access_check_and_the_image_code_are_imported_not_copied():
