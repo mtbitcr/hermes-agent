@@ -19,8 +19,13 @@ checks the stand-in's own answer to the identity read).
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import shutil
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -682,3 +687,696 @@ def test_extra_container_that_never_answers_fails_in_one_budget_and_converge_res
     result = host.converge()
     assert result.returncode == 0, result.stdout + result.stderr
     assert {argv[0] for argv in host.docker_calls(mark)} <= {"info", "inspect", "cp"}
+
+
+# The private evidence directory: raphael-journey-evidence beside the physical scripts directory, made once the stack answers.
+
+EVIDENCE_NAME = "raphael-journey-evidence"
+EVIDENCE_WARNING = (
+    "stack_up: warning: the private journey evidence directory is not usable; "
+    "it must be a real directory owned by this runner with mode 0700"
+)
+DIR_0700 = stat.S_IFDIR | 0o700
+MARKER_NAME = "preuve ✓ 日本語.bin"
+MARKER = "preuve ✓ 日本語".encode("utf-8") + b"\x00" + b"the last bytes, no newline"
+FAILS = 'echo "stand-in refusal text that must never reach the output" >&2; exit 1'
+SAYS_NOTHING = "exit 0"
+RUNS_AS_ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+# Root reads, writes and gives away whatever the mode, so a real denial or a real foreign owner shows only for one kind of
+# user. Each test with one of these marks has a twin with a stand-in on PATH that holds the same rule for every user.
+needs_real_permissions = pytest.mark.skipif(RUNS_AS_ROOT, reason="chmod-based access denial needs a non-root user")
+needs_root = pytest.mark.skipif(not RUNS_AS_ROOT, reason="giving a directory to another user needs root")
+
+
+def evidence_path(host: Host) -> Path:
+    return host.scripts.parent / EVIDENCE_NAME
+
+
+@contextlib.contextmanager
+def umask_of(mask: int):
+    previous = os.umask(mask)
+    try:
+        yield
+    finally:
+        os.umask(previous)
+
+
+def raise_error(error: OSError) -> None:
+    raise error
+
+
+def as_found(path: Path) -> dict:
+    """What PATH is, judged without following a final link: type, mode, owner, inode, size, times and the link target or
+    the bytes, for PATH and, when the runner can read it, for every entry below a directory."""
+
+    def one(entry: str) -> tuple:
+        found = os.lstat(entry)
+        if stat.S_ISLNK(found.st_mode):
+            detail = os.readlink(entry)
+        elif stat.S_ISREG(found.st_mode):
+            detail = Path(entry).read_bytes()
+        else:
+            detail = None
+        times = (found.st_mtime_ns, found.st_ctime_ns)
+        return (found.st_mode, found.st_uid, found.st_gid, found.st_ino, found.st_size, *times, detail)
+
+    seen = {".": one(str(path))}
+    if stat.S_ISDIR(os.lstat(path).st_mode) and os.access(path, os.R_OK | os.X_OK):
+        for top, folders, files in os.walk(path, onerror=raise_error):
+            for name in folders + files:
+                entry = os.path.join(top, name)
+                seen[os.path.relpath(entry, path)] = one(entry)
+    return seen
+
+
+def clear(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        path.unlink()
+
+
+def plant(directory: Path) -> None:
+    """Put a marker (multibyte text, a NUL byte, no trailing newline), an empty file and a nested entry in DIRECTORY."""
+    marker = directory / MARKER_NAME
+    marker.write_bytes(MARKER)
+    os.chmod(marker, 0o640)
+    (directory / "nested ✓").mkdir()
+    (directory / "nested ✓" / "empty").write_bytes(b"")
+
+
+def private_dir(path: Path) -> None:
+    """An existing directory that is right: the runner's, exactly 0700 whatever the umask, with a marker in it."""
+    path.mkdir()
+    plant(path)
+    os.chmod(path, 0o700)
+
+
+def stand_in(host: Host, name: str, body: str) -> str:
+    """A PATH where a shell script NAME with BODY comes before the real tool; the harness's own stand-ins follow it."""
+    folder = host.root / "stand-ins"
+    folder.mkdir(exist_ok=True)
+    tool = folder / name
+    tool.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+    tool.chmod(0o755)
+    return f"{folder}:{host.bin}:/usr/bin:/bin"
+
+
+def at_evidence(tool: str, action: str) -> str:
+    """Shell text for a stand-in TOOL that does ACTION when its last word is the evidence path and is the real TOOL for
+    every other call."""
+    return (
+        "for last; do :; done\n"
+        f"case $last in *{EVIDENCE_NAME} | *{EVIDENCE_NAME}/) {action} ;; esac\n"
+        "PATH=/usr/bin:/bin; export PATH\n"
+        f'exec {tool} "$@"'
+    )
+
+
+def assert_outcome(result: subprocess.CompletedProcess, warned: bool, last: str = ANSWERS_LINE) -> None:
+    """The outcome converge has without the directory (exit status 0 and its last stdout line), with nothing on stderr or
+    with the one fixed warning as the whole stderr; the warning is never on stdout."""
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines()[-1] == last
+    assert EVIDENCE_WARNING not in result.stdout
+    assert result.stderr.splitlines() == ([EVIDENCE_WARNING] if warned else [])
+
+
+@pytest.mark.parametrize(
+    "umask, tokens",
+    [(0o000, True), (0o022, True), (0o077, True), (0o022, False)],
+    ids=["umask_000", "umask_022", "umask_077", "no_token_files"],
+)
+def test_evidence_dir_missing_is_made_beside_the_scripts_with_mode_0700_whatever_the_umask(
+    host: Host, umask: int, tokens: bool
+) -> None:
+    """A missing directory is made at the sibling path, empty, owned by the runner, with exactly 0700; converge ends with
+    its existing line and exit status, with or without the token files, and makes nothing else."""
+    if tokens:
+        seed_tokens(host)
+    home = os.listdir(host.root / "home")
+    with umask_of(umask):
+        result = host.converge()
+    assert_outcome(result, warned=False, last=ANSWERS_LINE if tokens else FIRST_LINE)
+    path = host.root / "tree" / "scripts" / EVIDENCE_NAME
+    found = os.lstat(path)
+    assert found.st_mode == DIR_0700 and found.st_uid == os.geteuid()
+    assert os.listdir(path) == []
+    assert sorted(os.listdir(path.parent)) == sorted(["journeys", EVIDENCE_NAME])
+    assert os.listdir(host.root / "home") == home
+
+
+def test_evidence_dir_under_a_setgid_parent_is_exactly_0700_and_passes_the_next_converge(host: Host) -> None:
+    """A parent with the setgid bit does not leave the bit on the directory; the directory a converge made passes the check
+    of the next converge, which changes nothing."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    os.chmod(path.parent, 0o2755)
+    assert os.lstat(path.parent).st_mode & stat.S_ISGID, "this file system keeps no setgid bit on a directory"
+    assert_outcome(host.converge(), warned=False)
+    assert os.lstat(path).st_mode == DIR_0700
+    before = as_found(path)
+    assert_outcome(host.converge(), warned=False)
+    assert as_found(path) == before
+
+
+@pytest.mark.parametrize("with_marker", [False, True], ids=["empty", "marker"])
+def test_evidence_dir_that_is_right_is_kept_byte_for_byte(host: Host, with_marker: bool) -> None:
+    """An existing directory of the runner with mode 0700 is accepted with no warning; its entries, bytes, modes and owner
+    are the same after the converge."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    if with_marker:
+        private_dir(path)
+    else:
+        path.mkdir()
+        os.chmod(path, 0o700)
+    before = as_found(path)
+    assert_outcome(host.converge(), warned=False)
+    assert as_found(path) == before
+    if with_marker:
+        assert (path / MARKER_NAME).read_bytes() == MARKER
+    else:
+        assert os.listdir(path) == []
+
+
+def test_evidence_dir_made_by_one_converge_passes_the_next_converge_with_its_marker_kept(host: Host) -> None:
+    """The directory the first converge made is accepted by the second with no warning, and a marker stored in it between
+    the two is the same, byte for byte, after the second."""
+    seed_tokens(host)
+    assert_outcome(host.converge(), warned=False)
+    path = evidence_path(host)
+    plant(path)
+    before = as_found(path)
+    assert_outcome(host.converge(), warned=False)
+    assert as_found(path) == before
+    assert (path / MARKER_NAME).read_bytes() == MARKER
+
+
+def test_evidence_dir_is_made_on_a_stack_that_an_earlier_converge_left_up(stack: Host) -> None:
+    """A stack and a scripts tree left by a converge that made no directory: the next converge makes it and makes no docker
+    change."""
+    path = evidence_path(stack)
+    clear(path)
+    assert_outcome(stack.converge(), warned=False)
+    assert os.lstat(path).st_mode == DIR_0700
+    assert {argv[0] for argv in stack.docker_calls()} <= {"info", "inspect", "cp"}
+
+
+@pytest.mark.parametrize(
+    "mode, body",
+    [(0o644, b""), (0o644, MARKER), (0o700, MARKER)],
+    ids=["empty_file", "marker_file", "marker_file_0700"],
+)
+def test_evidence_path_that_is_a_regular_file_stays_as_it_was_with_one_warning(host: Host, mode: int, body: bytes) -> None:
+    """A file at the final path, even the runner's with mode 0700, is not a directory: converge ends as it always does with
+    the one warning, and the file keeps its type, mode, owner and bytes."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    path.write_bytes(body)
+    os.chmod(path, mode)
+    before = as_found(path)
+    assert_outcome(host.converge(), warned=True)
+    assert as_found(path) == before
+    assert path.read_bytes() == body
+
+
+@pytest.mark.parametrize("kind", ["absolute", "relative", "dangling"])
+def test_evidence_path_that_is_a_link_is_not_followed_and_stays_as_it_was(host: Host, kind: str) -> None:
+    """The final path is judged as it is, never by what a link points to: a link to a directory that is right by itself
+    (absolute or relative) and a dangling link all get the warning; the link, its text and what it points to stay as they
+    were, and nothing is made through it."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    beyond = host.root / "elsewhere"
+    if kind != "dangling":
+        private_dir(beyond)
+    target = os.path.relpath(beyond, path.parent) if kind == "relative" else str(beyond)
+    path.symlink_to(target)
+    before = as_found(path)
+    before_beyond = None if kind == "dangling" else as_found(beyond)
+    assert_outcome(host.converge(), warned=True)
+    assert os.readlink(path) == target
+    assert as_found(path) == before
+    if kind == "dangling":
+        assert not os.path.lexists(beyond)
+    else:
+        assert as_found(beyond) == before_beyond
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [0o755, 0o750, 0o770, 0o777, 0o701, 0o600, 0o500, 0o000, 0o2700, 0o1700, 0o4700],
+    ids=lambda mode: f"{mode:04o}",
+)
+def test_evidence_dir_with_another_mode_than_0700_stays_as_it_was_with_one_warning(host: Host, mode: int) -> None:
+    """Exactly 0700 is the only mode accepted: wider, tighter, one bit off, none at all, and 0700 with a special bit all get
+    the warning and keep their mode, owner, entries and bytes."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    private_dir(path)
+    inside = as_found(path)
+    os.chmod(path, mode)
+    before = as_found(path)
+    try:
+        assert_outcome(host.converge(), warned=True)
+        assert as_found(path) == before
+    finally:
+        os.chmod(path, 0o700)
+    assert {name: found for name, found in as_found(path).items() if name != "."} == {
+        name: found for name, found in inside.items() if name != "."
+    }
+
+
+def test_evidence_dir_owned_by_someone_other_than_the_runner_stays_as_it_was_with_one_warning(host: Host) -> None:
+    """A directory with mode 0700 whose owner is not the runner (a stand-in id names another user as the runner) gets the
+    warning and keeps its mode, owner, entries and bytes."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    private_dir(path)
+    before = as_found(path)
+    assert_outcome(host.converge(PATH=stand_in(host, "id", f"echo {os.geteuid() + 1}")), warned=True)
+    assert as_found(path) == before
+
+
+@needs_root
+@pytest.mark.parametrize(
+    "owner, group, warned", [(65534, 65534, True), (-1, 65534, False)], ids=["other_owner", "other_group"]
+)
+def test_evidence_dir_given_to_another_owner_is_refused_and_given_to_another_group_is_accepted(
+    host: Host, owner: int, group: int, warned: bool
+) -> None:
+    """The same rule with a real owner: a directory given to another user gets the warning and stays that user's; one that
+    only has another group is still the runner's and is accepted. Twin of the stand-in test above."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    private_dir(path)
+    os.chown(path, owner, group)
+    before = as_found(path)
+    assert_outcome(host.converge(), warned=warned)
+    assert as_found(path) == before
+
+
+def test_evidence_dir_that_cannot_be_made_gives_one_warning_and_converge_ends_as_it_always_does(host: Host) -> None:
+    """A stand-in mkdir that fails only for the evidence path: one warning with no path and no error text, nothing made, the
+    existing last line and exit status."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    before = sorted(os.listdir(path.parent))
+    assert_outcome(host.converge(PATH=stand_in(host, "mkdir", at_evidence("mkdir", FAILS))), warned=True)
+    assert not os.path.lexists(path)
+    assert sorted(os.listdir(path.parent)) == before
+
+
+@needs_real_permissions
+def test_evidence_dir_in_a_parent_that_cannot_be_written_gives_one_warning_and_converge_ends_as_it_always_does(
+    host: Host,
+) -> None:
+    """The same rule with a real denial: the directory beside the scripts directory has no write bit. Twin of the
+    stand-in test above."""
+    seed_tokens(host)
+    parent = evidence_path(host).parent
+    os.chmod(parent, 0o555)
+    try:
+        assert_outcome(host.converge(), warned=True)
+        assert os.listdir(parent) == ["journeys"]
+        assert os.lstat(parent).st_mode == stat.S_IFDIR | 0o555
+    finally:
+        os.chmod(parent, 0o755)
+
+
+@pytest.mark.parametrize(
+    "tool, body, existing",
+    [
+        ("stat", at_evidence("stat", FAILS), True),
+        ("stat", at_evidence("stat", FAILS), False),
+        ("stat", at_evidence("stat", SAYS_NOTHING), True),
+        ("id", FAILS, True),
+        ("id", SAYS_NOTHING, True),
+    ],
+    ids=["stat_fails", "stat_fails_after_the_directory_was_made", "stat_says_nothing", "id_fails", "id_says_nothing"],
+)
+def test_evidence_dir_that_cannot_be_inspected_gives_one_warning_and_converge_ends_as_it_always_does(
+    host: Host, tool: str, body: str, existing: bool
+) -> None:
+    """When the read of the path or of the runner fails or answers nothing, the answer is the one warning: no abort, no
+    acceptance, and what exists stays as it was."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    if existing:
+        private_dir(path)
+    before = as_found(path) if existing else None
+    assert_outcome(host.converge(PATH=stand_in(host, tool, body)), warned=True)
+    if existing:
+        assert as_found(path) == before
+
+
+def test_evidence_target_that_is_the_scripts_directory_itself_is_rejected_with_one_warning(host: Host) -> None:
+    """A scripts directory that is itself named raphael-journey-evidence makes the sibling path its own path: even with
+    mode 0700 and the runner as owner it is rejected, and nothing in it or beside it changes."""
+    seed_tokens(host)
+    scripts = host.scripts.parent / EVIDENCE_NAME
+    host.scripts.rename(scripts)
+    host.scripts = scripts
+    os.chmod(scripts, 0o700)
+    before = as_found(scripts)
+    assert_outcome(host.converge(), warned=True)
+    assert as_found(scripts) == before
+    assert os.listdir(scripts.parent) == [EVIDENCE_NAME]
+
+
+@pytest.mark.parametrize("kind", ["link_to_scripts", "link_named_like_the_target", "link_to_the_parent"])
+def test_evidence_dir_goes_beside_the_physical_scripts_directory_when_it_is_reached_through_a_link(
+    host: Host, kind: str
+) -> None:
+    """Run through a link to the scripts directory (also one named like the evidence directory) or through a link to its
+    parent, converge makes the directory beside the physical scripts directory, never beside the link, and never takes the
+    link's name for the scripts directory's own."""
+    seed_tokens(host)
+    physical = evidence_path(host)
+    viewed = host.root / "view"
+    if kind == "link_to_the_parent":
+        viewed.symlink_to(host.scripts.parent)
+        host.scripts = viewed / "journeys"
+    else:
+        viewed.mkdir()
+        name = EVIDENCE_NAME if kind == "link_named_like_the_target" else "journeys"
+        (viewed / name).symlink_to(host.scripts)
+        host.scripts = viewed / name
+    assert_outcome(host.converge(), warned=False)
+    assert os.lstat(physical).st_mode == DIR_0700
+    assert sorted(os.listdir(physical.parent)) == sorted(["journeys", EVIDENCE_NAME])
+    if kind != "link_to_the_parent":
+        assert os.listdir(viewed) == [host.scripts.name]
+        assert os.readlink(host.scripts) == str(physical.parent / "journeys")
+
+
+# The scripts directory under another name, started the way a runner starts it. A name that ends in a newline is reached through
+# a link only: the script cuts every trailing newline off the directory name it is started from.
+NOCASEMATCH = {"BASHOPTS": "nocasematch"}
+
+
+def scripts_as(host: Host, name: str, through_a_link: bool) -> Path:
+    """Rename the scripts directory to NAME in its parent and return where a runner starts from: that directory, or a link
+    to it with the ordinary name journeys in a directory of its own."""
+    moved = host.scripts.parent / name
+    host.scripts.rename(moved)
+    host.scripts = moved
+    if not through_a_link:
+        return moved
+    viewed = host.root / "view"
+    viewed.mkdir()
+    (viewed / "journeys").symlink_to(moved)
+    return viewed / "journeys"
+
+
+def converge_from(host: Host, directory: Path, **extra_env: str) -> subprocess.CompletedProcess:
+    """A runner's own entry: cd into DIRECTORY (PWD then names it as typed, so a link stays a link), then ./stack_up.sh
+    converge with the arguments of host.converge()."""
+    (host.root / "verified.txt").write_text("", encoding="utf-8")
+    return subprocess.run(
+        ["./stack_up.sh", "converge", PROXY_TAG, REVISION, PLATFORM, REVISION],
+        env=host.env(PWD=str(directory), STUB_VERIFY="1", **extra_env),
+        cwd=directory,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+
+def test_evidence_case_tests_turn_nocasematch_on_with_bashopts_and_the_test_builtin_ignores_it(host: Host) -> None:
+    """The way the case tests turn the shell option on: a bash script started with BASHOPTS=nocasematch in its environment
+    folds case in [[ ]] and one started without it does not, and the [ builtin compares the bytes in both runs."""
+    probe = host.root / "probe.sh"
+    probe.write_text(
+        "#!/usr/bin/env bash\n"
+        "[[ a == A ]] && echo double-fold || echo double-exact\n"
+        "[ a = A ] && echo single-fold || echo single-exact\n",
+        encoding="utf-8",
+    )
+    probe.chmod(0o755)
+
+    def says(**extra_env: str) -> list[str]:
+        result = subprocess.run([str(probe)], env=host.env(**extra_env), capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout.split()
+
+    assert says() == ["double-exact", "single-exact"]
+    assert says(**NOCASEMATCH) == ["double-fold", "single-exact"]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["missing", "right_with_marker"])
+@pytest.mark.parametrize("newlines", [1, 2], ids=["one_newline", "two_newlines"])
+def test_evidence_dir_is_made_beside_a_scripts_directory_named_like_it_plus_newlines_when_reached_through_a_link(
+    host: Host, newlines: int, existing: bool
+) -> None:
+    """Bash cuts every trailing newline off a captured path, so a scripts directory named raphael-journey-evidence plus one
+    or two newlines looks like the evidence directory itself. It is not: started through a link with an ordinary name,
+    converge makes the sibling named exactly raphael-journey-evidence with 0700 (or keeps the right one there, byte for
+    byte), with no warning."""
+    seed_tokens(host)
+    start = scripts_as(host, EVIDENCE_NAME + "\n" * newlines, through_a_link=True)
+    sibling = host.scripts.parent / EVIDENCE_NAME
+    if existing:
+        private_dir(sibling)
+    before = as_found(sibling) if existing else None
+    assert_outcome(converge_from(host, start), warned=False)
+    found = os.lstat(sibling)
+    assert found.st_mode == DIR_0700 and found.st_uid == os.geteuid()
+    assert sorted(os.listdir(sibling.parent)) == sorted([host.scripts.name, EVIDENCE_NAME])
+    if existing:
+        assert as_found(sibling) == before
+        assert (sibling / MARKER_NAME).read_bytes() == MARKER
+    else:
+        assert os.listdir(sibling) == []
+    assert os.listdir(start.parent) == ["journeys"]
+
+
+@pytest.mark.parametrize("option", [{}, NOCASEMATCH], ids=["default_shell", "nocasematch"])
+@pytest.mark.parametrize("through_a_link", [False, True], ids=["directly", "through_a_link"])
+def test_evidence_dir_is_made_beside_a_scripts_directory_named_in_capitals_whatever_the_shell_case_option(
+    host: Host, through_a_link: bool, option: dict
+) -> None:
+    """On a case-sensitive file system a scripts directory named RAPHAEL-JOURNEY-EVIDENCE is not the evidence directory,
+    also when the runner's shell has nocasematch on (which makes [[ ]] call the two names equal): started directly or
+    through a link, converge makes the lower-case sibling with exactly 0700 and no warning, and the next converge keeps it."""
+    seed_tokens(host)
+    start = scripts_as(host, EVIDENCE_NAME.upper(), through_a_link)
+    sibling = host.scripts.parent / EVIDENCE_NAME
+    if sibling.exists():
+        pytest.skip("the temporary file system folds case: the capitals name is the evidence directory itself")
+    assert_outcome(converge_from(host, start, **option), warned=False)
+    found = os.lstat(sibling)
+    assert found.st_mode == DIR_0700 and found.st_uid == os.geteuid()
+    assert sorted(os.listdir(sibling.parent)) == sorted([host.scripts.name, EVIDENCE_NAME])
+    plant(sibling)
+    before = as_found(sibling)
+    assert_outcome(converge_from(host, start, **option), warned=False)
+    assert as_found(sibling) == before
+    assert (sibling / MARKER_NAME).read_bytes() == MARKER
+
+
+@pytest.mark.parametrize("option", [{}, NOCASEMATCH], ids=["default_shell", "nocasematch"])
+@pytest.mark.parametrize("through_a_link", [False, True], ids=["directly", "through_a_link"])
+def test_evidence_target_that_is_the_scripts_directory_itself_is_still_rejected_through_a_link_and_with_nocasematch(
+    host: Host, through_a_link: bool, option: dict
+) -> None:
+    """The control of the two tests above: a scripts directory named exactly raphael-journey-evidence is the target itself,
+    started directly or through a link with an ordinary name, with nocasematch on or off: one warning, converge ends as it
+    always does, and nothing is made or changed."""
+    seed_tokens(host)
+    start = scripts_as(host, EVIDENCE_NAME, through_a_link)
+    os.chmod(host.scripts, 0o700)
+    before = as_found(host.scripts)
+    assert_outcome(converge_from(host, start, **option), warned=True)
+    assert as_found(host.scripts) == before
+    assert os.listdir(host.scripts.parent) == [EVIDENCE_NAME]
+    if through_a_link:
+        assert os.listdir(start.parent) == ["journeys"]
+
+
+def test_evidence_dir_is_made_beside_a_scripts_path_with_spaces_multibyte_characters_and_a_newline(host: Host) -> None:
+    """Spaces, multibyte characters and a newline inside the scripts path change nothing: the directory is made beside the
+    scripts."""
+    seed_tokens(host)
+    parent = host.root / "ünï tree ✓" / "sc ripts\nline two"
+    parent.mkdir(parents=True)
+    host.scripts.rename(parent / "journeys")
+    host.scripts = parent / "journeys"
+    assert_outcome(host.converge(), warned=False)
+    assert os.lstat(parent / EVIDENCE_NAME).st_mode == DIR_0700
+    assert sorted(os.listdir(parent)) == sorted(["journeys", EVIDENCE_NAME])
+
+
+def test_evidence_dir_is_not_made_when_the_final_health_wait_fails_and_the_next_converge_makes_it(tmp_path: Path) -> None:
+    """After a failed wait there is no directory and no warning, and the container calls and results are those of a
+    converge that fails; the next converge, which succeeds, makes the directory and makes no docker change."""
+    host = Host(tmp_path, never_healthy=[BROWSER_C])
+    seed_tokens(host)
+    result = host.converge()
+    assert result.returncode == 1 and "run converge again" in result.stderr
+    assert not os.path.lexists(evidence_path(host))
+    assert EVIDENCE_WARNING not in result.stdout + result.stderr
+    sleeps = [c["argv"] for c in host.calls() if c["tool"] == "sleep"]
+    assert 0 < len(sleeps) <= 90 and all(argv == ["2"] for argv in sleeps)
+    assert sorted(host.containers()) == sorted(STACK_CONTAINERS)
+    state = host.state()
+    state["never_healthy"] = []
+    host.save(state)
+    mark = host.mark()
+    assert_outcome(host.converge(), warned=False)
+    assert {argv[0] for argv in host.docker_calls(mark)} <= {"info", "inspect", "cp"}
+    assert os.lstat(evidence_path(host)).st_mode == DIR_0700
+
+
+def test_evidence_dir_is_not_made_when_the_proxy_wait_fails(tmp_path: Path) -> None:
+    """The first wait of converge is not a health wait that makes the directory either."""
+    host = Host(tmp_path, never_healthy=[PROXY_C])
+    seed_tokens(host)
+    result = host.converge()
+    assert result.returncode == 1 and "the proxy does not answer" in result.stderr
+    assert not os.path.lexists(evidence_path(host))
+    assert EVIDENCE_WARNING not in result.stdout + result.stderr
+
+
+def test_evidence_dir_is_made_by_no_other_command_than_converge(host: Host) -> None:
+    """versions and build leave the tree beside the scripts as it was."""
+    for args in (["versions"], ["build", "proxy"]):
+        result = host.run("stack_up.sh", *args)
+        assert result.returncode == 0, result.stdout + result.stderr
+    assert os.listdir(evidence_path(host).parent) == ["journeys"]
+
+
+def test_evidence_path_is_fixed_and_no_variable_of_the_environment_moves_it(host: Host) -> None:
+    """The directory is at the sibling path whatever variables a caller sets; a decoy named by them stays empty."""
+    seed_tokens(host)
+    decoy = host.root / "decoy"
+    decoy.mkdir()
+    names = [
+        "JOURNEY_EVIDENCE_DIR",
+        "JOURNEY_EVIDENCE",
+        "RAPHAEL_JOURNEY_EVIDENCE",
+        "EVIDENCE_DIR",
+        "EVIDENCE_PATH",
+        "JOURNEY_STACK_EVIDENCE_DIR",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ]
+    assert_outcome(host.converge(**{name: str(decoy) for name in names}), warned=False)
+    assert os.listdir(decoy) == []
+    assert os.lstat(evidence_path(host)).st_mode == DIR_0700
+
+
+def test_evidence_step_prints_nothing_on_stdout_whether_the_directory_is_made_kept_or_unusable(stack: Host) -> None:
+    """On a stack that is already up, the whole stdout of converge is its one final line, whether the directory is made,
+    kept, a file, a dangling link or refused by mkdir."""
+    path = evidence_path(stack)
+    for state in ("made", "kept", "file", "link", "refused"):
+        clear(path)
+        env = {}
+        if state == "kept":
+            private_dir(path)
+        elif state == "file":
+            path.write_text("not a directory", encoding="utf-8")
+        elif state == "link":
+            path.symlink_to(stack.root / "nowhere")
+        elif state == "refused":
+            env["PATH"] = stand_in(stack, "mkdir", at_evidence("mkdir", FAILS))
+        result = stack.converge(**env)
+        assert_outcome(result, warned=state in ("file", "link", "refused"))
+        assert result.stdout == f"{ANSWERS_LINE}\n", state
+
+
+# Python ignores SIGPIPE and passes that on through exec, so the hook gives it back before it starts the script.
+STDERR_HOOK = """\
+import os, signal, sys
+if sys.argv[1] == "full":
+    os.dup2(os.open("/dev/full", os.O_WRONLY), 2)
+else:
+    reader, writer = os.pipe()
+    os.close(reader)
+    os.dup2(writer, 2)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+@pytest.mark.parametrize("stderr", ["full", "reader_gone"])
+def test_evidence_warning_that_cannot_be_written_leaves_the_outcome_as_it_was(host: Host, stderr: str) -> None:
+    """The warning is the step's one write besides mkdir: with a stderr that refuses every write (a device that is full, or
+    a pipe whose reader is gone, which also sends SIGPIPE), converge still ends with its existing line and exit status, and
+    the path stays as it was."""
+    seed_tokens(host)
+    path = evidence_path(host)
+    path.write_bytes(MARKER)
+    before = as_found(path)
+    hook = host.root / "stderr_hook.py"
+    hook.write_text(STDERR_HOOK, encoding="utf-8")
+    wrapper = host.root / "broken-stderr"
+    wrapper.mkdir()
+    script = wrapper / "stack_up.sh"
+    script.write_text(f'#!/bin/sh\nexec "{sys.executable}" -S -I "{hook}" {stderr} "{host.scripts}/stack_up.sh" "$@"\n', encoding="utf-8")
+    script.chmod(0o755)
+    host.scripts = wrapper
+    result = host.converge()
+    assert result.returncode == 0, result.stdout
+    assert result.stdout.splitlines()[-1] == ANSWERS_LINE
+    assert as_found(path) == before
+
+
+GONE_HOOK = """\
+import json, os, sys
+calls = [json.loads(line) for line in open({calls!r}, encoding="utf-8")]
+runs = [c["argv"] for c in calls if c["tool"] == "docker" and c["argv"][0] == "run" and "--name" in c["argv"]]
+if {browser!r} in [argv[argv.index("--name") + 1] for argv in runs] and os.path.isdir({scripts!r}):
+    os.rename({scripts!r}, {gone!r})
+    state = json.load(open({state!r}, encoding="utf-8"))
+    state["never_healthy"] = []
+    json.dump(state, open({state!r}, "w", encoding="utf-8"))
+os.execv({sleep!r}, ["sleep", *sys.argv[1:]])
+"""
+
+
+def test_evidence_step_when_the_scripts_directory_is_gone_by_then_gives_one_warning_and_converge_ends_as_it_always_does(
+    tmp_path: Path,
+) -> None:
+    """A stand-in sleep takes the scripts directory away during the final wait and lets the last container answer: the step
+    cannot read the directory any more, so it gives the one warning and makes nothing; converge ends as it always does."""
+    host = Host(tmp_path, never_healthy=[BROWSER_C])
+    seed_tokens(host)
+    gone = host.scripts.with_name("journeys-gone")
+    hook = host.root / "gone_hook.py"
+    hook.write_text(
+        GONE_HOOK.format(
+            calls=str(host.root / "calls.jsonl"),
+            browser=BROWSER_C,
+            scripts=str(host.scripts),
+            gone=str(gone),
+            state=str(host.root / "state.json"),
+            sleep=str(host.bin / "sleep"),
+        ),
+        encoding="utf-8",
+    )
+    result = host.converge(PATH=stand_in(host, "sleep", f'exec "{sys.executable}" -S -I "{hook}" "$@"'))
+    assert_outcome(result, warned=True)
+    assert os.listdir(host.scripts.parent) == [gone.name]
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [([], ["--evidence-dir", "{decoy}"]), ([], ["--evidence-dir={decoy}"]), ([], ["{decoy}"]), (["--evidence-dir", "{decoy}"], [])],
+    ids=["flag_and_value_after", "flag_with_equals_after", "path_after", "flag_before"],
+)
+def test_evidence_path_takes_no_flag_and_no_argument(host: Host, before: list, after: list) -> None:
+    """The path is fixed: an extra word on the command line, a flag or a path, is a usage error that exits 2 before any
+    docker call, and nothing is made there or beside the scripts."""
+    seed_tokens(host)
+    decoy = host.root / "decoy"
+    decoy.mkdir()
+    mark = host.mark()
+    words = [*[word.format(decoy=decoy) for word in before], "converge", PROXY_TAG, REVISION, PLATFORM, REVISION]
+    result = host.run("stack_up.sh", *words, *[word.format(decoy=decoy) for word in after])
+    assert result.returncode == 2 and result.stderr.startswith("usage: stack_up.sh"), result.stdout + result.stderr
+    assert result.stdout == ""
+    assert host.docker_calls(mark) == []
+    assert os.listdir(decoy) == [] and os.listdir(host.scripts.parent) == ["journeys"]

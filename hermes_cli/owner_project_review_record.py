@@ -220,10 +220,16 @@ def _board_record(board, project, cursors, last_review, sources, cuts):
     (sources["runs"],) = _reduce(cuts, "runs", "limit", [[
         {"id": row["id"], "task_id": row["task_id"], "outcome": row["outcome"], "ended_at": row["ended_at"],
          "stop_class": row["status"]}
+        # The latest run of each selected card, and each earlier unconfirmed run with a protocol_violation event after
+        # the cursor that carries both the card and the run. One row per run: the filter is on the run row itself.
         for row in board.execute(
-            "SELECT id,task_id,outcome,ended_at,status FROM task_runs WHERE id IN (SELECT MAX(id) FROM task_runs "
-            "WHERE task_id IN (SELECT value FROM json_each(?)) GROUP BY task_id) ORDER BY ended_at DESC,id DESC",
-            (selected_ids,))
+            "SELECT r.id,r.task_id,r.outcome,r.ended_at,r.status FROM task_runs r "
+            "WHERE r.task_id IN (SELECT value FROM json_each(?)) AND (r.id IN (SELECT MAX(id) FROM task_runs "
+            "WHERE task_id IN (SELECT value FROM json_each(?)) GROUP BY task_id) "
+            "OR (r.status='completed_unreported' AND r.ended_at IS NOT NULL AND EXISTS (SELECT 1 FROM task_events e "
+            "WHERE e.kind='protocol_violation' AND e.task_id=r.task_id AND e.run_id=r.id AND e.id>?))) "
+            "ORDER BY r.ended_at DESC,r.id DESC",
+            (selected_ids, selected_ids, cursors.event))
     ]], 100)
     _decisions(board, project, ids, cursors, sources, cuts)
     _suggestions(board, project, sources, cuts)
