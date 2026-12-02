@@ -1,4 +1,4 @@
-"""Fixture proof for the website delivery receipt validator (hermes_cli/release_website_receipt.py), version 2.
+"""Fixture proof for the website delivery receipt validator (hermes_cli/release_website_receipt.py), version 3.
 
 The validator is pure; every side effect here belongs to a fixture. Git facts come from a disposable
 bare repository (commits made with hash-object, mktree and commit-tree under an isolated Git
@@ -11,10 +11,12 @@ Tests import the module through ``_mod`` so a missing module fails that test, no
 
 from __future__ import annotations
 
-import ast
 import builtins
+import calendar
 import copy
+import hashlib
 import importlib
+import importlib.util
 import json
 import math
 import os
@@ -22,6 +24,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +50,7 @@ CATEGORIES = ("performance", "accessibility", "best-practices", "seo")
 LABELS = [(page, form) for page in PAGES for form in FORMS]
 DEPLOY, BUILD = "deploy-1", "build-1"
 OPERATION = "op-1"
+ACCOUNT, ENVIRONMENT = "deploy-bot", "production"
 T0 = 10 * 3600
 
 
@@ -88,16 +92,34 @@ def digest(n: int) -> str:
     return f"{n:064x}"
 
 
+def lighthouse_report(facts: Facts, page: str, form: str, n: int, *, scores: dict | None = None, final_url: str | None = None,
+                      deployment: str = DEPLOY, build: str = BUILD, head: str | None = None) -> bytes:
+    """One synthetic raw Lighthouse JSON report for the disposable deployment; the bytes are what the receipt references."""
+    scores = {name: 1 for name in CATEGORIES} if scores is None else scores
+    body = {
+        "lighthouseVersion": "12.2.0", "userAgent": "Chrome/126.0", "fetchTime": T(n), "requestedUrl": ORIGIN + page,
+        "finalUrl": final_url or ORIGIN + page, "configSettings": {"formFactor": form},
+        "categories": {name: {"id": name, "score": score} for name, score in scores.items()},
+        "disposableDeployment": {"deployment": deployment, "build": build, "head": head or facts.merge},
+    }
+    return json.dumps(body, sort_keys=True).encode()
+
+
 def served_record(facts: Facts, n: int, *, head: str | None = None, deployment: str = DEPLOY, build: str = BUILD) -> dict:
     return {**obs(facts, n, "public-readback"), "heads": [head or facts.merge], "deployment": deployment, "build": build}
 
 
 def row_record(facts: Facts, index: int, page: str, form: str, n: int, **over: object) -> dict:
+    """A row read from its own raw report: the digest, scores, urls, form factor and versions come from the report's bytes."""
+    raw = lighthouse_report(facts, page, form, n, scores=over.get("scores"), final_url=over.get("final_url"))
+    parsed = json.loads(raw)
     row = {
-        **obs(facts, n, "lighthouse"), "page": page, "form_factor": form, "measured": form, "outcome": "success",
-        "requested_url": ORIGIN + page, "final_url": ORIGIN + page, "status": 200, "head": facts.merge,
-        "deployment": DEPLOY, "build": BUILD, "lighthouse": "12.2.0", "browser": "Chrome/126.0",
-        "report": digest(0x1000 + index), "scores": {name: 1 for name in CATEGORIES},
+        **obs(facts, n, "lighthouse"), "page": page, "form_factor": form, "measured": parsed["configSettings"]["formFactor"],
+        "outcome": "success", "requested_url": parsed["requestedUrl"], "final_url": parsed["finalUrl"], "status": 200,
+        "head": facts.merge, "deployment": DEPLOY, "build": BUILD, "lighthouse": parsed["lighthouseVersion"],
+        "browser": parsed["userAgent"], "report": hashlib.sha256(raw).hexdigest(), "report_missing": None,
+        "content": {"identity": page, "state": "match"},
+        "scores": {name: category["score"] for name, category in parsed["categories"].items()},
     }
     row.update(over)
     return row
@@ -108,6 +130,7 @@ def audit_record(facts: Facts, first: int = 85, **over: object) -> dict:
     rows = [row_record(facts, i, page, form, first + 6 + i) for i, (page, form) in enumerate(LABELS)]
     audit = {
         "before": served_record(facts, first), "after": served_record(facts, first + 25),
+        "live": {**obs(facts, first + 25, "ref-readback"), "head": facts.merge},
         "batch": {"lighthouse": "12.2.0", "browser": "Chrome/126.0", "start": T(first + 5), "end": T(first + 15)},
         "pages": rows,
     }
@@ -133,7 +156,8 @@ def merge_record(facts: Facts) -> dict:
     return {
         **obs(facts, 20, "hosting"), "kind": facts.kind, "merge": facts.merge, "parents": list(facts.parents),
         "tree": facts.merged_tree or facts.tree, "actor": "merger",
-        "readback": {"pull_request": 17, "merged": True, "head": facts.head, "merge_commit": facts.merge, "base_branch": "main"},
+        "readback": {"repository": REPO, "pull_request": 17, "merged": True, "head": facts.head, "merge_commit": facts.merge,
+                     "base_branch": "main"},
     }
 
 
@@ -145,17 +169,32 @@ def approval_record(facts: Facts, trigger: str = "separate") -> dict:
     }
 
 
+def publisher_record(facts: Facts, trigger: str = "separate", n: int = 40) -> dict:
+    """The caller's own read of the effective trigger and the publisher's production scope for this revision."""
+    return {**obs(facts, n, "ci-configuration"), "reference": "publisher-config-3", "merge": facts.merge, "origin": ORIGIN,
+            "trigger": trigger, "account": ACCOUNT, "environment": ENVIRONMENT}
+
+
+def delivery_approval_record(facts: Facts, n: int = 10) -> dict:
+    """The protected delivery's own approval record: what it accepted for this repository, PR, base, tree and head."""
+    return {**obs(facts, n, "delivery-approval"), "reference": "delivery-7", "repository": REPO, "pull_request": 17,
+            "base_branch": "main", "reviewed_base": facts.base, "reviewed_tree": facts.tree, "head": facts.head,
+            "check": "check-run-1", "verdicts": ["verdict-1", "verdict-2"]}
+
+
 def entry_record(facts: Facts, *, state: str = "recorded", issued: tuple = (), move: dict | None = None,
                  proof: dict | None = None, trigger: str = "separate", n: int = 45) -> dict:
     return {
-        "version": 2, "key": facts.key, "state": state, "at": T(n), "operation": OPERATION, "approval": "approval-42",
+        "version": 3, "key": facts.key, "state": state, "at": T(n), "operation": OPERATION, "approval": "approval-42",
         "approval_version": "v1", "live": facts.l0, "served": facts.s0, "trigger": trigger, "target": ORIGIN,
-        "issued": list(issued), "move": move, "proof": proof,
+        "scope": {"account": ACCOUNT, "environment": ENVIRONMENT}, "issued": list(issued), "move": move, "proof": proof,
     }
 
 
-def move_entry(facts: Facts, n: int = 50) -> dict:
-    return {"source": "live-ref-update-record", "at": T(n), "old": facts.l0, "new": facts.merge}
+def move_entry(facts: Facts, n: int = 50, changed: int | None = None) -> dict:
+    """The independent confirmation of the live update: changed_at is when the ref changed, at is when it was observed."""
+    return {"source": "live-ref-update-record", "at": T(n), "changed_at": T(n - 2 if changed is None else changed),
+            "old": facts.l0, "new": facts.merge}
 
 
 def result_record(facts: Facts, started: int = 60, finished: int = 70) -> dict:
@@ -164,7 +203,8 @@ def result_record(facts: Facts, started: int = 60, finished: int = 70) -> dict:
 
 
 def operation_record(facts: Facts, state: str, n: int = 80, result: dict | None = None) -> dict:
-    return {**obs(facts, n, "publisher"), "operation": OPERATION, "state": state, "result": result}
+    return {**obs(facts, n, "publisher"), "operation": OPERATION, "state": state, "result": result, "account": ACCOUNT,
+            "environment": ENVIRONMENT}
 
 
 def main_record(facts: Facts, n: int = 80, head: str | None = None) -> dict:
@@ -174,8 +214,9 @@ def main_record(facts: Facts, n: int = 80, head: str | None = None) -> dict:
 
 def blank(facts: Facts, request: str) -> dict:
     """Every key of the receipt present; each evidence record is None until a builder fills it."""
-    names = ("approval", "review", "merge", "permission", "fast_forward", "move", "main", "live", "served", "operation", "audit")
-    return {"version": 2, "request": request, "target": dict(TARGET), "attempt": {"key": facts.key, "merge": facts.merge},
+    names = ("approval", "review", "delivery_approval", "merge", "permission", "fast_forward", "publisher", "move", "main", "live",
+             "served", "operation", "audit")
+    return {"version": 3, "request": request, "target": dict(TARGET), "attempt": {"key": facts.key, "merge": facts.merge},
             "log": [], **{name: None for name in names}}
 
 
@@ -190,6 +231,7 @@ def build(stage: str, facts: Facts = FACTS, trigger: str = "separate") -> dict:
     state = {"dispatched": "running", "published": "succeeded", "verified": "succeeded"}.get(stage, "absent")
     receipt.update(
         approval=approval_record(facts, trigger), review=review_record(facts), merge=merge_record(facts),
+        delivery_approval=delivery_approval_record(facts), publisher=publisher_record(facts, trigger),
         main=main_record(facts), live={**obs(facts, 80, "ref-readback"), "head": facts.merge if moved else facts.l0},
         served=served_record(facts, 80, head=facts.merge) if published else
         served_record(facts, 80, head=facts.s0, deployment="deploy-0", build="build-0"),
@@ -393,14 +435,17 @@ class Site:
 
 
 class Publisher:
-    """A fake publisher keyed by operation id. Modes: succeed, succeed_response_lost, succeed_serves_old, fail, unknown."""
+    """A fake publisher keyed by operation id. Modes: succeed, succeed_response_lost, succeed_serves_old, fail, unknown.
+    calls counts every invocation before the duplicate-id check (and every failed call); publications counts completed effects."""
 
     def __init__(self, site: Site, clock: Clock, mode: str = "succeed"):
         self.site, self.clock, self.mode = site, clock, mode
         self.operations: dict = {}
+        self.calls = 0
         self.publications = 0
 
     def publish(self, operation: str, head: str) -> str:
+        self.calls += 1
         if operation in self.operations:
             return self.operations[operation]["state"]
         if self.mode in ("fail", "unknown"):
@@ -426,11 +471,12 @@ class RefWriter:
     """The live-ref writer: a real compare-and-swap `git update-ref refs/heads/live NEW OLD`; counts the writes that landed."""
 
     def __init__(self, repo: Repo):
-        self.repo, self.writes = repo, 0
+        self.repo, self.writes, self.changed_tick = repo, 0, 0
 
-    def move(self, new: str, old: str) -> None:
+    def move(self, new: str, old: str, tick: int) -> None:
         self.repo.git("update-ref", "-m", "move live", LIVE_REF, new, old)
         self.writes += 1
+        self.changed_tick = tick
 
 
 class ReceiptLog:
@@ -494,6 +540,10 @@ class World:
     def counts(self) -> tuple:
         return self.writer.writes, self.publisher.publications
 
+    def tally(self) -> tuple:
+        """(ref writes, publisher invocations, completed publications): an absorbed duplicate call shows only in the second."""
+        return self.writer.writes, self.publisher.calls, self.publisher.publications
+
     def caller(self) -> "Caller":
         return Caller(self)
 
@@ -524,6 +574,7 @@ class Caller:
         if request != "repeat":
             receipt.update(
                 approval=approval_record(facts, world.trigger), review=review_record(facts), merge=merge_record(facts),
+                delivery_approval=delivery_approval_record(facts), publisher=publisher_record(facts, world.trigger),
                 permission={**obs(facts, 40, "permission"), "reference": "perm-1", "actor": "owner", "repository": REPO, "ref": LIVE_REF},
                 fast_forward={**obs(facts, 40, "git"), "old": facts.l0, "new": facts.merge,
                               "ancestor": is_ancestor(world.repo, facts.l0, facts.merge)},
@@ -539,7 +590,7 @@ class Caller:
     def move_live(self, *, confirm: bool = True) -> None:
         world, facts = self.world, self.world.facts
         self.log.update(facts.key, issued=["move_live"])
-        world.writer.move(facts.merge, facts.l0)
+        world.writer.move(facts.merge, facts.l0, world.clock.tick())
         if world.trigger == "branch":
             world.publisher.publish(OPERATION, facts.merge)
         if confirm:
@@ -547,7 +598,8 @@ class Caller:
 
     def confirm_move(self) -> None:
         old, new = last_update(self.world.repo)
-        self.log.update(self.world.facts.key, move={"source": "git-reflog", "at": T(self.world.clock.tick()), "old": old, "new": new})
+        self.log.update(self.world.facts.key, move={"source": "git-reflog", "at": T(self.world.clock.tick()),
+                                                    "changed_at": T(self.world.writer.changed_tick), "old": old, "new": new})
 
     def publish(self) -> str:
         self.log.update(self.world.facts.key, issued=["move_live", "publish"])
@@ -559,6 +611,7 @@ class Caller:
         first = world.clock.n + 1
         audit = audit_record(facts, first)
         audit["before"], audit["after"] = world.site.readback(facts, first), world.site.readback(facts, first + 25)
+        audit["live"] = {**obs(facts, first + 25, "ref-readback"), "head": world.live()}
         world.clock.n = first + 26
         return audit
 
@@ -591,7 +644,7 @@ def test_exact_head_success(tmp_path):
     allowed(caller.decide("reconcile"), "publish_eligible", "publish")
     assert world.counts() == (1, 0)
     caller.publish()
-    assert world.counts() == (1, 1) and world.live() == facts.merge
+    assert world.counts() == (1, 1) and world.live() == facts.merge and world.tally() == (1, 1, 1)
     allowed(caller.decide("reconcile"), "await_page_results", "run_page_checks")
     decision = caller.decide("reconcile", caller.audit())
     allowed(decision, "verified", "store_proof")
@@ -601,7 +654,7 @@ def test_exact_head_success(tmp_path):
     repeat = caller.decide("repeat")
     allowed(repeat, "already_verified")
     assert repeat.proof == decision.proof
-    assert world.counts() == (1, 1) and world.live() == facts.merge
+    assert world.counts() == (1, 1) and world.live() == facts.merge and world.tally() == (1, 1, 1)
 
 
 def test_repeat_and_lost_response(tmp_path):
@@ -609,17 +662,17 @@ def test_repeat_and_lost_response(tmp_path):
     facts, old_log = world.facts, caller.log
     with pytest.raises(ResponseLost):
         caller.publish()
-    assert world.counts() == (1, 1) and world.live() == facts.merge
+    assert world.counts() == (1, 1) and world.live() == facts.merge and world.tally() == (1, 1, 1)
     caller.__dict__.clear()
     fresh = world.caller()
     assert fresh.log is not old_log and fresh.log.entries()[0]["issued"] == ["move_live", "publish"]
     allowed(fresh.decide("reconcile"), "await_page_results", "run_page_checks")
-    assert world.counts() == (1, 1)
+    assert world.counts() == (1, 1) and world.tally() == (1, 1, 1)
     audit = fresh.audit()
     decision = fresh.decide("reconcile", audit)
     allowed(decision, "verified", "store_proof")
     fresh.store_proof(decision.proof)
-    assert world.counts() == (1, 1)
+    assert world.counts() == (1, 1) and world.tally() == (1, 1, 1)
     again = fresh.decide("reconcile", audit)
     stopped(again, "refused_ordering", "log")
     repeat = fresh.decide("repeat")
@@ -627,7 +680,29 @@ def test_repeat_and_lost_response(tmp_path):
     assert repeat.proof == decision.proof
     reopened = world.caller()
     assert reopened.decide("repeat").proof == decision.proof
-    assert world.counts() == (1, 1) and world.live() == facts.merge
+    assert world.counts() == (1, 1) and world.live() == facts.merge and world.tally() == (1, 1, 1)
+
+
+def test_a_second_publish_call_is_absorbed_by_the_publisher_and_only_the_call_count_shows_it(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    assert world.tally() == (1, 1, 1)
+    caller.publish()
+    assert world.counts() == (1, 1) and world.tally() == (1, 2, 1)
+
+
+def test_ten_raw_lighthouse_reports_are_distinct_and_the_receipt_references_are_their_digests():
+    audit = audit_record(FACTS)
+    raws = [lighthouse_report(FACTS, page, form, 91 + i) for i, (page, form) in enumerate(LABELS)]
+    assert len(set(raws)) == 10 and all(json.loads(raw)["disposableDeployment"]["head"] == FACTS.merge for raw in raws)
+    assert [row["report"] for row in audit["pages"]] == [hashlib.sha256(raw).hexdigest() for raw in raws]
+    for row, raw in zip(audit["pages"], raws):
+        parsed = json.loads(raw)
+        assert row["scores"] == {name: parsed["categories"][name]["score"] for name in CATEGORIES}
+        assert (row["measured"], row["final_url"], row["lighthouse"]) == (parsed["configSettings"]["formFactor"], parsed["finalUrl"], "12.2.0")
+    failing = lighthouse_report(FACTS, "/", "desktop", 91, scores={**{name: 1 for name in CATEGORIES}, "seo": 0.99})
+    assert hashlib.sha256(failing).hexdigest() != audit["pages"][0]["report"]
+    assert row_record(FACTS, 0, "/", "desktop", 91, scores={**{name: 1 for name in CATEGORIES}, "seo": 0.99})["report"] == hashlib.sha256(failing).hexdigest()
 
 
 STALE_CASES = {
@@ -675,10 +750,11 @@ def test_publication_fails_or_serves_old_head(tmp_path, mode):
         stopped(decision, "stopped_publication")
         assert decision.evidence["operation"] == OPERATION and decision.evidence["target"] == ORIGIN
         assert world.counts() == (1, published) and world.live() == world.facts.merge
+        assert world.tally() == (1, 1, published)
     assert decision.evidence["step"] == ("readback" if mode == "succeed_serves_old" else "publication")
     assert decision.evidence["provider_state"] == {"fail": "failed", "unknown": "unknown", "succeed_serves_old": "succeeded"}[mode]
     stopped(caller.decide("repeat"), "refused_ordering")
-    assert world.counts() == (1, published)
+    assert world.counts() == (1, published) and world.tally() == (1, 1, published)
 
 
 def failing_audit(caller: Caller, change) -> dict:
@@ -815,7 +891,7 @@ LACKING_REVIEW = {
     "no_verdicts": {"review.verdicts": []},
     "a_lens_did_not_approve": {"review.verdicts.1.verdict": "reject"},
     "implementer_reviewed_own_change": {"review.verdicts.0.reviewer": "implementer-bot"},
-    "delivery_for_another_pull_request": {"review.delivery.pull_request": 18},
+    "delivery_for_another_pull_request": {"review.delivery.pull_request": 18, "delivery_approval.pull_request": 18},
 }
 
 
@@ -952,9 +1028,9 @@ def test_an_issued_move_is_not_a_confirmed_move():
     decision = run(receipt)
     stopped(decision, "stopped_missing_authority_or_proof", "move")
     assert "lookup" in decision.evidence and decision.evidence["missing"] == ["move"]
-    confirmed = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "old": FACTS.l0, "new": FACTS.merge}})
+    confirmed = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge}})
     allowed(run(confirmed), "publish_eligible", "publish")
-    wrong = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "old": STALE, "new": FACTS.merge}})
+    wrong = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": STALE, "new": FACTS.merge}})
     stopped(run(wrong), "stopped_stale_head", "move")
     for bad in ({"log.0.move.old": STALE}, {"log.0.move.new": NEWER}):
         stopped(run(edit(build("moved"), bad)), "stopped_stale_head", "move")
@@ -1075,7 +1151,7 @@ def test_a_publish_call_that_never_reached_the_publisher_is_not_dispatched_again
     caller.log.update(world.facts.key, issued=["move_live", "publish"])
     for _ in range(2):
         stopped(caller.decide("reconcile"), "stopped_publication", "publication")
-        assert world.counts() == (1, 0) and world.live() == world.facts.merge
+        assert world.counts() == (1, 0) and world.live() == world.facts.merge and world.tally() == (1, 0, 0)
 
 
 # --- finding 6: a repeat needs current evidence and a complete original proof ---
@@ -1108,7 +1184,7 @@ def test_repeat_needs_current_readbacks_that_still_show_the_verified_merge(case)
 PROOF_BROKEN = {
     "one_page_only": {"log.0.proof.rows": lambda rows: rows[:1]},
     "page_repeated": {"log.0.proof.rows.1.page": "/", "log.0.proof.rows.1.form_factor": "desktop"},
-    "one_raw_report_twice": {"log.0.proof.rows.1.report": digest(0x1000)},
+    "one_raw_report_twice": {"log.0.proof.rows.1.report": hashlib.sha256(lighthouse_report(FACTS, "/", "desktop", 91)).hexdigest()},
     "live_and_served_equal_but_not_the_merge": {"log.0.proof.live": STALE, "log.0.proof.served": STALE},
     "stored_served_is_not_the_merge": {"log.0.proof.served": STALE},
     "stored_proof_for_another_attempt": {"log.0.proof.attempt": "acme/raphael-site|https://raphael.agentsbridge.net|" + NEWER},
@@ -1144,8 +1220,8 @@ def test_repeat_refuses_supplied_evidence_that_conflicts_with_the_proof():
         decision = run(edit(base, {name: record, "main.at": T(200)}))
         stopped(decision, "refused_unbound_input", "evidence_set")
         assert decision.evidence["conflicting"] == [name]
-    same = edit(base, {"audit": audit_record(FACTS, 85)})
-    allowed(run(same), "already_verified")
+    same = run(edit(base, {"audit": audit_record(FACTS, 85)}))
+    stopped(same, "refused_unbound_input", "evidence_set")
 
 
 def test_a_valid_repeat_returns_a_copy_of_the_original_proof_and_asks_for_no_write():
@@ -1230,6 +1306,19 @@ def test_stale_stops_carry_expected_and_observed_heads():
     stopped(decision, "stopped_publication", "readback")
     assert decision.evidence["expected"]["served"] == [FACTS.merge] and decision.evidence["observed"]["served"] == [NEWER]
     assert decision.evidence["deployment"] == DEPLOY and decision.evidence["build"] == BUILD
+
+
+STAGE_EXPECTS = {
+    "new": (FACTS.l0, [FACTS.s0]), "intent": (FACTS.l0, [FACTS.s0]), "moved": (FACTS.merge, [FACTS.s0]),
+    "dispatched": (FACTS.merge, [FACTS.s0]), "published": (FACTS.merge, [FACTS.merge]), "verified": (FACTS.merge, [FACTS.merge]),
+}
+
+
+@pytest.mark.parametrize("stage", sorted(STAGE_EXPECTS))
+def test_a_stale_stop_expects_the_heads_its_own_stage_has_already_reached(stage):
+    decision = run(edit(build(stage), {"merge.readback.head": NEWER}))
+    stopped(decision, "stopped_stale_head", "merge")
+    assert (decision.evidence["expected"]["live"], decision.evidence["expected"]["served"]) == STAGE_EXPECTS[stage]
 
 
 def test_publication_stops_carry_the_operation_target_and_known_deployment():
@@ -1344,8 +1433,9 @@ ARABIC_INDIC = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
 def hostile_values(original: object, path: tuple) -> list:
     """(label, candidate, must_refuse) for one position; must_refuse marks a value no schema accepts there."""
     kind, score = type(original), len(path) > 1 and path[-2] == "scores"
+    row_report = path[-1] == "report" and "pages" in path
     out = [
-        ("None", None, kind in (str, int, bool, list) and not score), ("True", True, True), ("zero", 0, not (kind is int and score)),
+        ("None", None, "blocked" if row_report else kind in (str, int, bool, list) and not score), ("True", True, True), ("zero", 0, not (kind is int and score)),
         ("minus one", -1, True), ("huge int", 10**30, True), ("float", 1.5, True), ("NaN", math.nan, True),
         ("infinity", math.inf, True), ("empty text", "", True), ("space", " ", True), ("embedded NUL", "ab\x00cd", True),
         ("trailing newline", "ab\n", True), ("multibyte text", "café 日本", True),
@@ -1422,7 +1512,7 @@ def sweep(stage: str, receipt: dict, failures: list) -> int:
 
 def test_every_leaf_and_container_refuses_hostile_values_without_raising():
     states = {"new": build("new"), "reconcile (moved)": build("moved"), "reconcile (verified)": build("verified"),
-              "repeat": build_repeat()}
+              "reconcile (incoming move)": edit(build("moved"), {"move": incoming_move()}), "repeat": build_repeat()}
     failures, calls = [], 0
     for stage, receipt in states.items():
         before = copy.deepcopy(receipt)
@@ -1459,19 +1549,29 @@ def test_decide_does_no_io_and_never_mutates_its_arguments(monkeypatch):
     assert results == expected and stages == snapshots
 
 
-def test_module_imports_only_pure_standard_library_and_never_names_an_io_builtin():
-    tree = ast.parse(Path(_mod().__file__).read_text())
-    imported = {alias.name.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-    imported |= {node.module.split(".")[0] for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module}
-    assert imported <= {"__future__", "calendar", "collections", "copy", "dataclasses", "math", "re"}, imported
-    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-    assert not names & {"open", "print", "input", "exec", "eval", "compile", "__import__", "globals", "getattr", "setattr"}
-
-
 def test_decide_is_deterministic_and_repeatable():
     receipt = build("verified")
     first = run(receipt)
     assert [run(receipt) for _ in range(3)] == [first] * 3 and first.allowed
+
+
+def test_the_module_imports_only_standard_library_modules(monkeypatch):
+    name, seen, real_import = "hermes_cli._receipt_import_probe", [], builtins.__import__
+
+    def recording(target, globals=None, locals=None, fromlist=(), level=0):
+        if globals is not None and globals.get("__name__") == name:
+            seen.append("." * level + target)
+        return real_import(target, globals, locals, fromlist, level)
+
+    spec = importlib.util.spec_from_file_location(name, _mod().__file__)
+    probe = importlib.util.module_from_spec(spec)
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, name, probe)
+        patch.setattr(builtins, "__import__", recording)
+        spec.loader.exec_module(probe)
+        decisions = [probe.decide(each, TARGET) for each in (build("new"), build("moved"), build("verified"), build_repeat())]
+    assert [decision.allowed for decision in decisions] == [True] * 4
+    assert seen and {target.split(".")[0] for target in seen} <= set(sys.stdlib_module_names), seen
 
 
 # --- the exact malformed inputs of the review, and records stored by the previous version ---
@@ -1551,7 +1651,7 @@ def test_a_version_one_receipt_or_log_entry_is_refused_cleanly():
         stopped(decision, "refused_invalid_input", "shape")
         assert "version" in decision.detail or "documented keys" in decision.detail
     stopped(run(edit(build("new"), {"version": 1})), "refused_invalid_input", "shape")
-    stopped(run(edit(build("new"), {"version": 3})), "refused_invalid_input", "shape")
+    stopped(run(edit(build("new"), {"version": 4})), "refused_invalid_input", "shape")
     stopped(run(edit(build("intent"), {"log": [v1_entry()]})), "refused_invalid_input", "shape")
     stopped(run(edit(build("intent"), {"log.0.version": 1})), "refused_invalid_input", "shape")
     stopped(run(edit(build_repeat(), {"log": [v1_entry(state="verified", proof=v1_proof())]})), "refused_invalid_input", "shape")
@@ -1584,8 +1684,8 @@ UNBOUND = {
     "approved_target_origin_in_upper_case": ({}, {"repository": REPO, "origin": ORIGIN.upper()}),
     **{f"approved_target_is_{name.replace('/', '_')}": ({}, {"repository": name, "origin": ORIGIN}) for name in NOT_THE_WEBSITE},
     **{f"{name}_bound_to_another_attempt": ({f"{name}.attempt": OTHER_KEY}, None) for name in (
-        "approval", "review", "merge", "main", "live", "served", "operation", "audit.before", "audit.after", "audit.pages.0",
-        "audit.pages.9")},
+        "approval", "review", "delivery_approval", "publisher", "merge", "main", "live", "served", "operation", "audit.before",
+        "audit.after", "audit.live", "audit.pages.0", "audit.pages.9")},
 }
 
 
@@ -1652,7 +1752,7 @@ OVERLAP = {
     "request_retry": ({"request": "retry"}, "request"),
     "request_resume": ({"request": "resume"}, "request"),
     "request_in_upper_case": ({"request": "NEW"}, "request"),
-    "a_new_attempt_that_carries_a_move": ({"move": {**obs(FACTS, 52, "ref-record"), "old": FACTS.l0, "new": FACTS.merge}}, "log"),
+    "a_new_attempt_that_carries_a_move": ({"move": {**obs(FACTS, 52, "ref-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge}}, "log"),
     "a_new_attempt_that_carries_an_audit": ({"audit": audit_record(FACTS)}, "log"),
     "a_new_attempt_that_carries_an_operation_answer": ({"operation": operation_record(FACTS, "absent")}, "log"),
 }
@@ -1681,3 +1781,602 @@ def test_refusals_add_no_ref_write_and_no_publication(tmp_path):
             assert not decision.allowed and decision.code.startswith("refused_"), decision
             assert world.counts() == counts and world.live() == live
         assert caller.decide("reconcile").allowed
+
+
+# --- round 3, timeline: the ref change and its confirmation are two moments; both confirmation sources are judged ---
+
+
+def incoming_move(facts: Facts = FACTS, n: int = 52, changed: int = 48, **over: object) -> dict:
+    return {**obs(facts, n, "live-ref-update-record"), "changed_at": T(changed), "old": facts.l0, "new": facts.merge, **over}
+
+
+def shift_times(value: object, seconds: int) -> object:
+    """A deep copy with every fixture UTC timestamp moved by a number of seconds (arithmetic on data, no clock)."""
+    if isinstance(value, dict):
+        return {key: shift_times(inner, seconds) for key, inner in value.items()}
+    if isinstance(value, list):
+        return [shift_times(inner, seconds) for inner in value]
+    if isinstance(value, str) and re.fullmatch(r"2026-12-01T\d\d:\d\d:\d\dZ", value):
+        stamp = calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")) + seconds
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+    return value
+
+
+def earlier_attempt(seconds: int = -1000, **over: object) -> dict:
+    """A valid verified entry of an earlier attempt: its own key, operation id and proof, every time moved by `seconds`."""
+    other = Facts(merge=sha(0x999), head=sha(0x998), tree=sha(0x997), parents=[FACTS.base, sha(0x998)])
+    entry = shift_times(build_repeat(other)["log"][0], seconds)
+    entry["operation"] = entry["proof"]["operation"] = "op-earlier"
+    return {**entry, **over}
+
+
+def test_branch_publication_follows_the_ref_change_not_its_confirmation():
+    published = build("published", trigger="branch")
+    allowed(run(published), "await_page_results", "run_page_checks")
+    during_the_job = edit(published, {"log.0.move": move_entry(FACTS, 66, changed=48)})
+    allowed(run(during_the_job), "await_page_results", "run_page_checks")
+    ordered = {
+        "job_started_before_the_ref_changed": move_entry(FACTS, 66, changed=62),
+        "ref_changed_before_the_intent": move_entry(FACTS, 50, changed=44),
+        "confirmation_observed_before_the_change": move_entry(FACTS, 47, changed=48),
+    }
+    for name, move in ordered.items():
+        decision = run(edit(published, {"log.0.move": move}))
+        assert decision.code == "refused_ordering" and not decision.allowed, name
+
+
+def test_separate_dispatch_needs_the_independent_confirmation_before_it():
+    published = build("published")
+    allowed(run(published), "await_page_results", "run_page_checks")
+    allowed(run(edit(published, {"log.0.move": move_entry(FACTS, 60, changed=48)})), "await_page_results", "run_page_checks")
+    for name, move in {"confirmed_after_the_dispatch": move_entry(FACTS, 61, changed=48),
+                       "changed_after_the_dispatch": move_entry(FACTS, 70, changed=65)}.items():
+        decision = run(edit(published, {"log.0.move": move}))
+        assert decision.code == "refused_ordering" and not decision.allowed, name
+
+
+@pytest.mark.parametrize("stage", ("moved", "dispatched", "published", "verified"))
+@pytest.mark.parametrize("trigger", ("separate", "branch"))
+def test_reads_that_rely_on_a_confirmation_cannot_be_older_than_it_in_either_trigger_mode(trigger, stage):
+    receipt = build(stage, trigger=trigger)
+    assert run(receipt).allowed
+    decision = run(edit(receipt, {"log.0.move": move_entry(FACTS, 81, changed=48)}))
+    assert decision.code == "refused_ordering" and not decision.allowed
+
+
+def test_branch_publication_after_a_lost_acknowledgement_is_reconciled_and_never_dispatched_again(tmp_path):
+    world = World(tmp_path, trigger="branch")
+    caller, facts = world.caller(), world.facts
+    caller.record_intent()
+    caller.move_live(confirm=False)
+    assert world.tally() == (1, 1, 1) and world.live() == facts.merge
+    caller.__dict__.clear()
+    fresh = world.caller()
+    lost = fresh.decide("reconcile")
+    stopped(lost, "stopped_missing_authority_or_proof", "move")
+    assert world.tally() == (1, 1, 1)
+    fresh.confirm_move()
+    allowed(fresh.decide("reconcile"), "await_page_results", "run_page_checks")
+    assert world.tally() == (1, 1, 1)
+    decision = fresh.decide("reconcile", fresh.audit())
+    allowed(decision, "verified", "store_proof")
+    fresh.store_proof(decision.proof)
+    allowed(fresh.decide("repeat"), "already_verified")
+    assert world.tally() == (1, 1, 1) and world.live() == facts.merge
+
+
+def test_a_confirmed_move_that_was_never_issued_refuses_before_any_eligibility():
+    sources = ({"move": incoming_move()}, {"log.0.move": move_entry(FACTS)}, {"move": incoming_move(), "log.0.move": move_entry(FACTS)})
+    for changes in sources:
+        for live in (FACTS.l0, FACTS.merge):
+            stopped(run(edit(build("intent"), {**changes, "live.head": live})), "refused_ordering", "move")
+
+
+def test_a_confirmed_move_with_live_still_at_the_old_head_is_unexplained():
+    sources = ({"move": incoming_move()}, {"log.0.move": move_entry(FACTS)}, {"move": incoming_move(), "log.0.move": move_entry(FACTS)})
+    for changes in sources:
+        stopped(run(edit(build("moved"), {**changes, "live.head": FACTS.l0})), "stopped_stale_head", "live")
+
+
+def test_both_confirmation_sources_that_agree_keep_the_lost_response_path_open():
+    moved = build("moved")
+    allowed(run(moved), "publish_eligible", "publish")
+    allowed(run(edit(moved, {"move": incoming_move()})), "publish_eligible", "publish")
+    allowed(run(edit(moved, {"move": incoming_move(), "log.0.move": None})), "publish_eligible", "publish")
+
+
+def test_a_verified_decision_waits_for_the_confirmed_move_to_be_recorded_in_the_entry():
+    lost_write = edit(build("verified"), {"move": incoming_move(), "log.0.move": None})
+    decision = run(lost_write)
+    stopped(decision, "stopped_missing_authority_or_proof", "move")
+    assert decision.evidence["missing"] == ["move"] and len(decision.evidence["rows"]) == 10 and not decision.allowed
+    allowed(run(edit(lost_write, {"log.0.move": move_entry(FACTS)})), "verified", "store_proof")
+
+
+def test_conflicting_or_pre_intent_confirmations_are_refused_even_when_the_other_source_is_fine():
+    moved = build("moved")
+    cases = {
+        "durable_before_the_intent_masked_by_a_newer_incoming": ({"move": incoming_move(), "log.0.move": move_entry(FACTS, 44, changed=40)},
+                                                                 "refused_ordering", "timestamps"),
+        "incoming_before_the_intent": ({"move": incoming_move(n=44, changed=40)}, "refused_ordering", "timestamps"),
+        "incoming_for_another_old_head": ({"move": incoming_move(old=STALE)}, "stopped_stale_head", "move"),
+        "durable_for_another_new_head": ({"log.0.move.new": NEWER, "move": incoming_move()}, "stopped_stale_head", "move"),
+        "the_two_disagree_on_when_the_ref_changed": ({"move": incoming_move(changed=49)}, "refused_ordering", "move"),
+    }
+    for name, (changes, code, step) in cases.items():
+        stopped(run(edit(moved, changes)), code, step)
+
+
+def test_audit_needs_a_live_observation_at_its_close_that_is_fresh_and_at_the_merge():
+    verified = build("verified")
+    allowed(run(verified), "verified", "store_proof")
+    allowed(run(edit(verified, {"audit.live.at": T(111)})), "verified", "store_proof")
+    stopped(run(edit(verified, {"audit.live": None})), "stopped_missing_authority_or_proof", "live")
+    moved_after = run(edit(verified, {"audit.live.head": NEWER}))
+    stopped(moved_after, "stopped_stale_head", "live")
+    assert moved_after.evidence["closing_live"] == NEWER and moved_after.evidence["expected"]["live"] == FACTS.merge
+    allowed(run(edit(verified, {"audit.live.at": T(105)})), "verified", "store_proof")
+    for name, at in {"before_the_audit_window_ends": T(99), "before_the_opening_readback": T(84)}.items():
+        decision = run(edit(verified, {"audit.live.at": at}))
+        assert decision.code == "refused_ordering" and not decision.allowed, name
+    unbound = run(edit(verified, {"audit.live.attempt": ORIGIN}))
+    stopped(unbound, "refused_unbound_input", "target")
+
+
+def test_a_stop_names_the_latest_observation_it_was_given_the_closing_live_one_included():
+    failing = edit(build("verified"), {"audit.live.at": T(111), "audit.pages.2.scores.seo": 0.99})
+    decision = run(failing)
+    stopped(decision, "stopped_page_check", "pages")
+    assert decision.evidence["at"] == T(111)
+    assert run(edit(failing, {"audit.live.at": T(105)})).evidence["at"] != T(111)
+
+
+def test_live_that_moves_after_the_saved_snapshot_is_caught_by_the_closing_observation(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    audit = caller.audit()
+    allowed(caller.decide("reconcile", audit), "verified", "store_proof")
+    world.repo.set_ref(LIVE_REF, world.commits["diverged"])
+    audit["live"] = {**obs(world.facts, 112, "ref-readback"), "head": world.live()}
+    stale = caller.decide("reconcile", audit)
+    stopped(stale, "stopped_stale_head", "live")
+    assert stale.evidence["closing_live"] == world.commits["diverged"]
+    assert world.tally() == (1, 1, 1)
+
+
+def test_serial_history_is_kept_and_unbound_or_overlapping_history_is_refused():
+    intent, new, repeat = build("intent"), build("new"), build_repeat()
+    for receipt, code, action in ((intent, "move_live_eligible", "move_live"), (new, "eligible_new_attempt", "record_intent"),
+                                  (repeat, "already_verified", "none")):
+        allowed(run(edit(receipt, {"log": lambda log: [earlier_attempt()] + log})), code, action)
+    allowed(run(edit(intent, {"log": lambda log: [earlier_attempt(-65)] + log})), "move_live_eligible", "move_live")
+    stopped(run(edit(intent, {"log": lambda log: [earlier_attempt(-64)] + log})), "refused_ordering", "log")
+    stopped(run(edit(intent, {"log": lambda log: [earlier_attempt(5000)] + log})), "refused_ordering", "log")
+    allowed(run(edit(repeat, {"log": lambda log: [earlier_attempt(5000)] + log})), "already_verified")
+    stopped(run(edit(new, {"log": [earlier_attempt(0)]})), "refused_ordering", "log")
+    unbound = {
+        "another_repository": earlier_attempt(key=f"other/site|{ORIGIN}|{sha(0x999)}"),
+        "another_origin": earlier_attempt(key=f"{REPO}|https://example.org|{sha(0x999)}"),
+        "key_without_a_commit": earlier_attempt(key=f"{REPO}|{ORIGIN}|main"),
+    }
+    broken = earlier_attempt()
+    broken["proof"]["attempt"] = FACTS.key
+    unbound["proof_names_another_attempt"] = broken
+    shorter = earlier_attempt()
+    shorter["proof"]["rows"] = shorter["proof"]["rows"][:9]
+    unbound["proof_with_nine_pages"] = shorter
+    liar = earlier_attempt()
+    liar["proof"]["live"] = NEWER
+    unbound["proof_not_showing_the_merge_live"] = liar
+    sibling = REPO[:-1] + ("x" if REPO[-1] != "x" else "y")
+    unbound["another_repository_of_the_same_length_with_its_own_consistent_proof"] = json.loads(
+        json.dumps(earlier_attempt()).replace(f"{REPO}|", f"{sibling}|"))
+    unordered = earlier_attempt()
+    unordered["proof"]["started_at"], unordered["proof"]["published_at"] = unordered["proof"]["published_at"], unordered["proof"]["started_at"]
+    unbound["proof_with_a_publication_that_ends_before_it_starts"] = unordered
+    for name, entry in unbound.items():
+        for receipt in (intent, new, repeat):
+            stopped(run(edit(receipt, {"log": lambda log: [entry] + log})), "refused_unbound_input", "log")
+
+
+# --- round 3, cycle B: publication authority, protected delivery, page content, stop evidence and the repeat proof ---
+
+STAGES = ("new", "intent", "moved", "dispatched", "published", "verified")
+TRIGGERS = ("separate", "branch")
+SOMEONE_ELSE = "someone-else"
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", STAGES)
+def test_publisher_authority_evidence_is_needed_at_every_stage_in_both_trigger_modes(stage, trigger):
+    receipt = build(stage, trigger=trigger)
+    assert run(receipt).allowed
+    decision = run(edit(receipt, {"publisher": None}))
+    stopped(decision, "stopped_missing_authority_or_proof", "publisher")
+    assert decision.evidence["missing"] == ["publisher"]
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", STAGES)
+def test_the_effective_trigger_must_be_the_approved_trigger(stage, trigger):
+    other = "branch" if trigger == "separate" else "separate"
+    decision = run(edit(build(stage, trigger=trigger), {"publisher.trigger": other}))
+    stopped(decision, "stopped_missing_authority_or_proof", "publisher")
+    assert decision.evidence["conflicting"] == ["publisher"]
+
+
+PUBLISHER_UNBOUND = {
+    "another_merge": {"publisher.merge": NEWER}, "another_origin": {"publisher.origin": PREVIEW},
+    "another_attempt": {"publisher.attempt": OTHER_KEY},
+}
+
+
+@pytest.mark.parametrize("case", sorted(PUBLISHER_UNBOUND))
+@pytest.mark.parametrize("stage", ("new", "intent", "published"))
+def test_publisher_evidence_is_bound_to_the_approved_revision_and_target(stage, case):
+    stopped(run(edit(build(stage), PUBLISHER_UNBOUND[case])), "refused_unbound_input", "target")
+
+
+@pytest.mark.parametrize("field", ("account", "environment"))
+@pytest.mark.parametrize("stage", ("intent", "moved", "dispatched", "published", "verified"))
+def test_the_scope_pinned_in_the_intent_is_the_scope_the_publisher_evidence_shows(stage, field):
+    for changes in ({f"publisher.{field}": SOMEONE_ELSE}, {f"log.0.scope.{field}": SOMEONE_ELSE}):
+        decision = run(edit(build(stage), changes))
+        stopped(decision, "stopped_missing_authority_or_proof", "publisher")
+        assert decision.evidence["conflicting"] == ["publisher"]
+
+
+@pytest.mark.parametrize("field", ("account", "environment"))
+@pytest.mark.parametrize("state", ("absent", "queued", "running", "succeeded", "failed", "unknown"))
+def test_every_publisher_observation_is_in_the_pinned_scope_absence_included(state, field):
+    base = edit(build("published" if state == "succeeded" else "moved"), {"operation.state": state})
+    assert run(base).evidence.get("step") != "operation"
+    decision = run(edit(base, {f"operation.{field}": SOMEONE_ELSE}))
+    stopped(decision, "stopped_publication", "operation")
+    assert decision.evidence["provider_state"] == state
+
+
+@pytest.mark.parametrize("field", ("account", "environment"))
+def test_a_repeat_checks_the_scope_of_the_current_observation_and_of_the_stored_proof(field):
+    repeat = build_repeat()
+    allowed(run(repeat), "already_verified")
+    stopped(run(edit(repeat, {f"operation.{field}": SOMEONE_ELSE})), "stopped_publication", "operation")
+    stopped(run(edit(repeat, {f"log.0.proof.scope.{field}": SOMEONE_ELSE})), "stopped_missing_authority_or_proof", "proof")
+
+
+def test_a_publisher_scope_in_the_world_fixture_reaches_the_publisher_only_through_the_recorded_pin(tmp_path):
+    world = World(tmp_path)
+    caller = world.caller()
+    caller.record_intent()
+    allowed(caller.decide("reconcile"), "move_live_eligible", "move_live")
+    elsewhere = edit(caller.receipt("reconcile"), {"operation.environment": "preview"})
+    stopped(run(elsewhere), "stopped_publication", "operation")
+    assert world.tally() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("field", ("account", "environment"))
+def test_the_new_attempt_decision_names_the_scope_the_intent_must_pin(field):
+    receipt = build("new")
+    allowed(run(receipt), "eligible_new_attempt", "record_intent")
+    assert run(receipt).evidence["scope"] == {name: receipt["publisher"][name] for name in ("account", "environment")}
+    elsewhere = run(edit(receipt, {f"publisher.{field}": SOMEONE_ELSE}))
+    assert elsewhere.allowed and elsewhere.evidence["scope"][field] == SOMEONE_ELSE
+
+
+DELIVERY_MISMATCH = {
+    "another_selected_check": {"delivery_approval.check": "check-run-2"},
+    "another_verdict": {"delivery_approval.verdicts": ["verdict-1", "verdict-9"]},
+    "one_verdict_only": {"delivery_approval.verdicts": ["verdict-1"]},
+    "another_delivery": {"delivery_approval.reference": "delivery-8"},
+    "another_repository": {"delivery_approval.repository": "acme/other-site"},
+    "another_pull_request": {"delivery_approval.pull_request": 18},
+    "another_base_branch": {"delivery_approval.base_branch": "develop"},
+    "another_reviewed_base": {"delivery_approval.reviewed_base": NEWER},
+    "another_reviewed_tree": {"delivery_approval.reviewed_tree": NEWER},
+    "another_head": {"delivery_approval.head": NEWER},
+    "review_selects_another_check": {"review.check.reference": "check-run-2"},
+    "review_selects_another_verdict": {"review.verdicts.1.reference": "verdict-9"},
+}
+
+
+@pytest.mark.parametrize("case", sorted(DELIVERY_MISMATCH))
+@pytest.mark.parametrize("stage", ("new", "intent"))
+def test_the_selected_check_and_verdicts_must_be_the_protected_deliverys_own(stage, case):
+    stopped(run(edit(build(stage), DELIVERY_MISMATCH[case])), "refused_unbound_input", "review")
+
+
+def test_the_protected_delivery_record_is_needed_and_the_verdict_order_does_not_matter():
+    for stage in ("new", "intent"):
+        decision = run(edit(build(stage), {"delivery_approval": None}))
+        stopped(decision, "stopped_missing_authority_or_proof", "delivery_approval")
+        assert decision.evidence["missing"] == ["delivery_approval"]
+    allowed(run(edit(build("new"), {"delivery_approval.verdicts": ["verdict-2", "verdict-1"]})), "eligible_new_attempt", "record_intent")
+
+
+def test_the_hosting_readback_must_be_of_the_deliverys_repository():
+    for stage in ("new", "intent"):
+        decision = run(edit(build(stage), {"merge.readback.repository": "acme/other-site"}))
+        stopped(decision, "stopped_missing_authority_or_proof", "merge")
+
+
+CONTENT_FAILS = {
+    "same_route_200_fallback_page": {"identity": "spa-fallback", "state": "mismatch"},
+    "another_pages_content_claimed_as_a_match": {"identity": "/contact/", "state": "match"},
+    "content_not_observed": {"identity": "/what-you-decide/", "state": "unknown"},
+    "mismatch_naming_the_right_page": {"identity": "/what-you-decide/", "state": "mismatch"},
+}
+
+
+@pytest.mark.parametrize("case", sorted(CONTENT_FAILS))
+def test_a_page_run_needs_its_own_page_content_observation(case):
+    receipt = build("verified")
+    row = receipt["audit"]["pages"][4]
+    assert (row["page"], row["form_factor"]) == ("/what-you-decide/", "desktop")
+    row["content"] = CONTENT_FAILS[case]
+    assert (row["status"], row["requested_url"], row["final_url"]) == (200, ORIGIN + row["page"], ORIGIN + row["page"])
+    assert row["scores"] == {name: 1 for name in CATEGORIES} and (row["deployment"], row["build"]) == (DEPLOY, BUILD)
+    decision = run(receipt)
+    stopped(decision, "stopped_page_check", "pages")
+    rows = decision.evidence["rows"]
+    assert len(rows) == 10 and [each["pass"] for each in rows].count(False) == 1 and not rows[4]["pass"]
+    assert rows[4]["report"] == row["report"] and decision.evidence["gaps"] == {}
+    assert rows[4]["content"] == CONTENT_FAILS[case] and rows[0]["content"] == receipt["audit"]["pages"][0]["content"]
+
+
+def test_a_page_run_with_its_own_content_observation_passes_and_the_observation_is_required():
+    allowed(run(build("verified")), "verified", "store_proof")
+    for key in ("content", "report_missing"):
+        stopped(run(edit(build("verified"), {f"audit.pages.4.{key}": DROP})), "refused_invalid_input", "shape")
+
+
+def test_a_changed_audit_boundary_keeps_all_ten_rows_and_the_conflicting_observed_build():
+    verified = build("verified")
+    for boundary, field, value in (("after", "build", "build-2"), ("before", "deployment", "deploy-2"), ("after", "heads", [NEWER])):
+        decision = run(edit(verified, {f"audit.{boundary}.{field}": value}))
+        stopped(decision, "stopped_page_check", "audit")
+        evidence = decision.evidence
+        assert len(evidence["rows"]) == 10 and all(row["pass"] for row in evidence["rows"])
+        assert (evidence["deployment"], evidence["build"]) == (DEPLOY, BUILD)
+        assert evidence["audit_readback"] == {"boundary": boundary, **{"heads": [FACTS.merge], "deployment": DEPLOY, "build": BUILD, field: value}}
+
+
+def test_a_missing_served_head_names_the_merge_as_expected_once_publication_is_proven_and_on_repeat():
+    for name, receipt in (("published", build("published")), ("verified", build("verified")), ("repeat", build_repeat())):
+        decision = run(edit(receipt, {"served": None}))
+        stopped(decision, "stopped_missing_authority_or_proof", "served")
+        assert decision.evidence["expected"]["live"] == FACTS.merge, name
+        assert decision.evidence["expected"]["served"] == [FACTS.merge], name
+        assert decision.evidence["observed"]["served"] == "unknown", name
+    moved = run(edit(build("moved"), {"served": None})).evidence["expected"]
+    assert (moved["live"], moved["served"]) == (FACTS.merge, [FACTS.s0])
+    before = run(edit(build("new"), {"served": None})).evidence["expected"]
+    assert (before["live"], before["served"]) == (FACTS.l0, [FACTS.s0])
+
+
+def test_awaiting_the_audit_keeps_the_proven_deployment_identity():
+    for trigger in TRIGGERS:
+        decision = run(build("published", trigger=trigger))
+        allowed(decision, "await_page_results", "run_page_checks")
+        assert (decision.evidence["deployment"], decision.evidence["build"], decision.evidence["operation"]) == (DEPLOY, BUILD, OPERATION)
+
+
+NO_REPORT = "navigation-timeout"
+
+
+def test_a_failed_row_may_say_why_it_has_no_report_and_the_stop_keeps_every_row():
+    receipt = build("verified")
+    receipt["audit"]["pages"][5].update(outcome="failure", report=None, report_missing=NO_REPORT, scores={})
+    decision = run(receipt)
+    stopped(decision, "stopped_page_check", "pages")
+    rows = decision.evidence["rows"]
+    assert len(rows) == 10 and sum(row["pass"] for row in rows) == 9 and decision.evidence["duplicated_reports"] == []
+    assert (rows[5]["report"], rows[5]["report_missing"], rows[5]["pass"]) == (None, NO_REPORT, False)
+    assert (decision.evidence["deployment"], decision.evidence["build"]) == (DEPLOY, BUILD)
+    receipt["audit"]["pages"][6].update(outcome="failure", report=None, report_missing=NO_REPORT, scores={})
+    again = run(receipt)
+    assert again.evidence["duplicated_reports"] == [] and sum(row["pass"] for row in again.evidence["rows"]) == 8
+
+
+NO_REPORT_RULES = {
+    "a_success_cannot_lack_its_report": {"report": None, "report_missing": NO_REPORT},
+    "neither_a_report_nor_a_reason": {"outcome": "failure", "report": None, "report_missing": None},
+    "a_report_and_a_reason_together": {"outcome": "failure", "report_missing": NO_REPORT},
+}
+
+
+@pytest.mark.parametrize("case", sorted(NO_REPORT_RULES))
+def test_a_row_without_its_report_needs_a_failure_and_a_reason_and_never_counts(case):
+    receipt = build("verified")
+    receipt["audit"]["pages"][2].update(NO_REPORT_RULES[case])
+    decision = run(receipt)
+    stopped(decision, "stopped_page_check", "pages")
+    assert len(decision.evidence["rows"]) == 10 and not decision.evidence["rows"][2]["pass"]
+    problems = decision.evidence["rows"][2]["problems"]
+    assert len(problems) == (1 if case == "a_success_cannot_lack_its_report" else 2), problems
+
+
+HOSTILE_REASONS = {
+    "empty": "", "space": " ", "text_with_a_space": "timed out", "embedded_nul": "a\x00b", "multibyte": "café-日本",
+    "over_200_characters": "x" * 201, "zero": 0, "minus_one": -1, "true": True, "list": ["x"], "bytes": b"x", "str_subclass": BadStr("x"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(HOSTILE_REASONS))
+def test_the_missing_report_reason_is_plain_printable_text_or_nothing(case):
+    receipt = build("verified")
+    receipt["audit"]["pages"][5].update(outcome="failure", report=None, report_missing=HOSTILE_REASONS[case], scores={})
+    stopped(run(receipt), "refused_invalid_input", "shape")
+
+
+def test_a_terminal_failure_with_known_result_details_is_held_with_those_details():
+    failed = edit(build("published"), {"operation.state": "failed"})
+    decision = run(failed)
+    stopped(decision, "stopped_publication", "publication")
+    assert "contradict" not in decision.detail and "failed" in decision.detail
+    evidence = decision.evidence
+    assert (evidence["provider_state"], evidence["deployment"], evidence["build"]) == ("failed", DEPLOY, BUILD)
+    assert (evidence["started"], evidence["finished"], evidence["source_head"]) == (T(60), T(70), FACTS.merge)
+    for changes in ({"operation.result": None}, {"operation.state": "running"}, {"operation.state": "queued"}):
+        stopped(run(edit(build("published"), changes)), "stopped_publication", "publication")
+    other = run(edit(failed, {"operation.result.source_head": NEWER}))
+    stopped(other, "stopped_publication", "result")
+
+
+def test_repeat_needs_the_durable_move_and_it_must_be_the_one_in_the_proof():
+    repeat = build_repeat()
+    allowed(run(repeat), "already_verified")
+    broken = {
+        "durable_move_missing": {"log.0.move": None},
+        "durable_move_for_another_old_head": {"log.0.move.old": STALE},
+        "durable_move_to_another_head": {"log.0.move.new": NEWER},
+        "durable_move_changed_at_differs": {"log.0.move.changed_at": T(49)},
+        "durable_move_observed_at_differs": {"log.0.move.at": T(51)},
+        "durable_move_source_differs": {"log.0.move.source": "other-source"},
+        "proof_move_for_another_old_head": {"log.0.proof.move.old": STALE},
+        "both_name_another_old_head": {"log.0.move.old": STALE, "log.0.proof.move.old": STALE},
+        "both_name_another_new_head": {"log.0.move.new": NEWER, "log.0.proof.move.new": NEWER},
+        "proof_intent_time_differs": {"log.0.proof.intent_at": T(44)},
+        "proof_trigger_differs": {"log.0.proof.trigger": "branch"},
+        "proof_scope_differs": {"log.0.proof.scope.account": SOMEONE_ELSE},
+    }
+    for name, changes in broken.items():
+        decision = run(edit(repeat, changes))
+        assert decision.code == "stopped_missing_authority_or_proof" and decision.evidence["step"] == "proof", name
+
+
+def test_repeat_refuses_intent_move_and_publication_times_that_are_out_of_order():
+    repeat = build_repeat()
+    both = lambda path, value: {f"log.0.{path}": value, f"log.0.proof.{path}" if path != "at" else "log.0.proof.intent_at": value}
+    cases = {
+        "intent_after_the_publication": both("at", T(75)),
+        "move_changed_before_the_intent": both("move.changed_at", T(44)),
+        "move_changed_after_the_publication_started": {**both("move.changed_at", T(65)), **both("move.at", T(66))},
+        "separate_move_confirmed_after_the_dispatch": both("move.at", T(61)),
+        "publication_started_after_it_finished": {"log.0.proof.started_at": T(75)},
+        "publication_finished_after_the_audit_began": {"log.0.proof.published_at": T(95)},
+        "move_confirmed_after_the_audit_began": {**both("move.changed_at", T(48)), **both("move.at", T(91))},
+    }
+    for name, changes in cases.items():
+        decision = run(edit(repeat, changes))
+        assert decision.code == "refused_ordering" and decision.evidence["step"] == "proof", name
+    late = both("move.at", T(65))
+    allowed(run(edit(build_repeat(trigger="branch"), late)), "already_verified")
+    stopped(run(edit(build_repeat(trigger="separate"), late)), "refused_ordering", "proof")
+    after_the_audit_began = {**both("move.changed_at", T(48)), **both("move.at", T(91))}
+    stopped(run(edit(build_repeat(trigger="branch"), after_the_audit_began)), "refused_ordering", "proof")
+
+
+def test_repeat_refuses_a_current_publisher_result_with_impossible_or_different_times():
+    repeat = build_repeat()
+    for name, changes in {"finished_before_it_started": {"operation.result.started": T(75)},
+                          "finished_after_its_own_observation": {"operation.result.finished": T(250)}}.items():
+        stopped(run(edit(repeat, changes)), "refused_ordering", "result")
+    for name, changes in {"another_finish": {"operation.result.finished": T(71)}, "another_start": {"operation.result.started": T(61)}}.items():
+        stopped(run(edit(repeat, changes)), "stopped_publication", "result")
+
+
+def _extra(name: str) -> dict:
+    stamp = obs(FACTS, 40)
+    return {
+        "approval": approval_record(FACTS), "review": review_record(FACTS), "delivery_approval": delivery_approval_record(FACTS),
+        "merge": merge_record(FACTS), "publisher": publisher_record(FACTS), "move": incoming_move(),
+        "permission": {**stamp, "reference": "perm-1", "actor": "owner", "repository": REPO, "ref": LIVE_REF},
+        "fast_forward": {**stamp, "old": FACTS.l0, "new": FACTS.merge, "ancestor": True}, "audit": audit_record(FACTS),
+    }[name]
+
+
+EXTRA_NAMES = ("approval", "review", "delivery_approval", "merge", "permission", "fast_forward", "publisher", "move", "audit")
+
+
+@pytest.mark.parametrize("name", EXTRA_NAMES)
+def test_repeat_refuses_any_extra_evidence_record_however_consistent_it_looks(name):
+    decision = run(edit(build_repeat(), {name: _extra(name)}))
+    stopped(decision, "refused_unbound_input", "evidence_set")
+    assert decision.evidence["conflicting"] == [name]
+    everything = run(edit(build_repeat(), {each: _extra(each) for each in EXTRA_NAMES}))
+    stopped(everything, "refused_unbound_input", "evidence_set")
+    assert sorted(everything.evidence["conflicting"]) == sorted(EXTRA_NAMES)
+
+
+SUBSTANCE = {
+    "audit_with_a_failing_score_and_unchanged_report_ids": ("audit", {"pages.0.scores.performance": 0.5}),
+    "audit_for_another_head": ("audit", {"after.heads": [NEWER], "live.head": NEWER}),
+    "audit_with_a_different_closing_build": ("audit", {"after.build": "build-9"}),
+    "review_with_a_failed_check": ("review", {"check.conclusion": "failure"}),
+    "review_with_a_changed_verdict": ("review", {"verdicts.0.verdict": "reject"}),
+    "merge_not_merged": ("merge", {"readback.merged": False}),
+    "approval_with_another_trigger": ("approval", {"trigger": "branch"}),
+    "move_for_another_head": ("move", {"new": NEWER}),
+    "permission_for_another_ref": ("permission", {"ref": "refs/heads/main"}),
+    "fast_forward_that_is_not_an_ancestor": ("fast_forward", {"ancestor": False}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SUBSTANCE))
+def test_repeat_refuses_extra_evidence_that_contradicts_the_original_without_comparing_references(case):
+    name, changes = SUBSTANCE[case]
+    decision = run(edit(build_repeat(), {name: edit(_extra(name), changes)}))
+    stopped(decision, "refused_unbound_input", "evidence_set")
+    assert decision.evidence["conflicting"] == [name]
+
+
+def test_a_successful_repeat_keeps_the_validated_original_proof_and_stays_write_free(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    decision = caller.decide("reconcile", caller.audit())
+    allowed(decision, "verified", "store_proof")
+    caller.store_proof(decision.proof)
+    before = (world.tally(), caller.log.path.read_bytes())
+    first, second = caller.decide("repeat"), caller.decide("repeat")
+    for each in (first, second):
+        allowed(each, "already_verified")
+        assert each.proof == decision.proof and each.action == "none"
+    assert (world.tally(), caller.log.path.read_bytes()) == before == ((1, 1, 1), caller.log.path.read_bytes())
+
+
+def test_the_item_limit_is_two_hundred_in_every_list():
+    assert _mod().MAX_ITEMS == 200
+    shas = lambda count: [sha(0x1000 + index) for index in range(count)]
+    other = lambda index: {**build("intent")["log"][0], "key": f"{REPO}|{ORIGIN}|{sha(0x2000 + index)}", "operation": f"op-x{index}"}
+    lists = {
+        "served.heads": (build("new"), "served.heads", shas),
+        "approval.actions": (build("new"), "approval.actions", lambda count: ["move_live"] * count),
+        "merge.parents": (build("new"), "merge.parents", shas),
+        "review.verdicts": (build("new"), "review.verdicts", lambda count: [
+            {"reference": f"v-{index}", "lens": f"lens-{index}", "reviewer": "r", "head": FACTS.head, "verdict": "approve"} for index in range(count)]),
+        "delivery_approval.verdicts": (build("new"), "delivery_approval.verdicts", lambda count: [f"v-{index}" for index in range(count)]),
+        "audit.pages": (build("verified"), "audit.pages", lambda count: [build("verified")["audit"]["pages"][0]] * count),
+        "log": (build("intent"), "log", lambda count: [build("intent")["log"][0]] + [other(index) for index in range(count - 1)]),
+        "log.0.issued": (build("intent"), "log.0.issued", lambda count: ["move_live"] * count),
+    }
+    for name, (receipt, path, make) in lists.items():
+        at_the_limit = run(edit(receipt, {path: make(200)}))
+        assert at_the_limit.code != "refused_invalid_input", (name, at_the_limit.detail)
+        over = run(edit(receipt, {path: make(201)}))
+        stopped(over, "refused_invalid_input", "shape")
+
+
+def test_a_version_two_receipt_or_stored_record_is_refused_cleanly():
+    for request, receipt in (("new", build("new")), ("reconcile", build("intent")), ("repeat", build_repeat())):
+        stopped(run(edit(receipt, {"version": 2})), "refused_invalid_input", "shape")
+    previous = {
+        "a_version_two_log_entry": (build("intent"), {"log.0.version": 2, "log.0.scope": DROP}),
+        "a_log_entry_without_its_scope": (build("intent"), {"log.0.scope": DROP}),
+        "a_stored_move_without_the_ref_change_time": (build("moved"), {"log.0.move.changed_at": DROP}),
+        "a_stored_proof_without_the_publication_start": (build_repeat(), {"log.0.proof.started_at": DROP}),
+        "a_stored_proof_without_the_intent_time": (build_repeat(), {"log.0.proof.intent_at": DROP}),
+        "a_stored_proof_without_the_trigger": (build_repeat(), {"log.0.proof.trigger": DROP}),
+        "a_stored_proof_without_the_scope": (build_repeat(), {"log.0.proof.scope": DROP}),
+        "a_stored_proof_without_the_move": (build_repeat(), {"log.0.proof.move": DROP}),
+        "an_operation_observation_without_its_scope": (build("intent"), {"operation.account": DROP}),
+        "an_operation_observation_without_its_environment": (build("intent"), {"operation.environment": DROP}),
+        "a_merge_readback_without_its_repository": (build("new"), {"merge.readback.repository": DROP}),
+        "an_audit_without_the_closing_live_key": (build("verified"), {"audit.live": DROP}),
+        "a_row_without_its_content_observation": (build("verified"), {"audit.pages.0.content": DROP}),
+        "a_row_without_the_missing_report_key": (build("verified"), {"audit.pages.0.report_missing": DROP}),
+        "a_receipt_without_the_publisher_key": (build("new"), {"publisher": DROP}),
+        "a_receipt_without_the_delivery_approval_key": (build("new"), {"delivery_approval": DROP}),
+    }
+    for name, (receipt, changes) in previous.items():
+        decision = run(edit(receipt, changes))
+        assert decision.code == "refused_invalid_input" and decision.evidence["step"] == "shape", name

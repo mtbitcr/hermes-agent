@@ -14,7 +14,7 @@ response) and "repeat" (a verified attempt). Anything else is refused.
 Shapes: sha = 40 lowercase hex; digest = 64 lowercase hex; token = printable ASCII; time =
 YYYY-MM-DDTHH:MM:SSZ; reference = a token naming an immutable record held elsewhere; None marks
 evidence the caller does not have. Scores are Lighthouse category scores: exactly 1 is 100.
-Receipt keys (exact; an unknown or missing key is refused): version 2, request, target
+Receipt keys (exact; an unknown or missing key is refused): version 3, request, target
 {repository, origin}, attempt {key = "repository|origin|M", merge M}, log [entry], and the optional
 evidence records below. Each record also carries attempt (the key), source and at.
   approval     decision, version, actor, authenticated, merge, expected_live (L0), expected_served
@@ -23,20 +23,33 @@ evidence records below. Each record also carries attempt (the key), source and a
   review       delivery {reference, repository, pull_request, base_branch, reviewed_base,
                reviewed_tree, head}, implementer, check {reference, name, head, conclusion},
                verdicts [{reference, lens, reviewer, head, verdict}]
-  merge        kind (merge_commit | squash), merge, parents, tree, actor, readback {pull_request,
-               merged, head, merge_commit, base_branch}
+  delivery_approval  the protected delivery's own approval record: reference, repository,
+               pull_request, base_branch, reviewed_base, reviewed_tree, head (each the review's
+               delivery), check (the accepted check reference), verdicts (the accepted references)
+  merge        kind (merge_commit | squash), merge, parents, tree, actor, readback {repository,
+               pull_request, merged, head, merge_commit, base_branch}
   permission   reference, actor, repository, ref (the live ref)
   fast_forward old, new, ancestor (Git read by the caller: old is an ancestor of new)
-  move         old, new: independent confirmation of the live update, never the issued call
+  publisher    reference, merge, origin, trigger (the effective trigger the caller read; it must be
+               the approval's), account, environment (the production scope the intent pins)
+  move         changed_at (when the live ref changed), old, new, and at (when the caller observed
+               the change): independent confirmation of the live update, never the issued call
   main, live   head (main also quality {name, head, conclusion})
   served       heads (every head the public address answered with), deployment, build
   operation    operation, state (absent queued running succeeded failed unknown), result
-               {deployment, build, source_head, target, actor, started, finished}
-  audit        before, after (served records), batch {lighthouse, browser, start, end}, pages [row]
+               {deployment, build, source_head, target, actor, started, finished}, account and
+               environment (the scope the status was read in, also when the state is absent)
+  audit        before, after (served records), live (the live ref read when the audit closed),
+               batch {lighthouse, browser, start, end}, pages [row]
   row          page, form_factor, measured, outcome, requested_url, final_url, status, head,
-               deployment, build, lighthouse, browser, report (digest of the raw report), scores
+               deployment, build, lighthouse, browser, report (digest of the raw report, or None),
+               report_missing (why a failed run has no report, else None), content {identity, state
+               (match | mismatch | unknown)} (what the route served, observed by the caller), scores
   log entry    version, key, state (recorded | verified), at, operation, approval, approval_version,
-               live, served, trigger, target, issued, move, proof (the original proof once verified)
+               live, served, trigger, target, scope {account, environment} (pinned at the intent),
+               issued, move {source, at, changed_at, old, new}, proof (the original proof once
+               verified; it adds the intent time, trigger, scope, move and publication start)
+A repeat takes only the log, main, live, served and operation: any other record is refused.
 Outcomes: allowed are eligible_new_attempt (record_intent), move_live_eligible (move_live),
 publish_eligible (publish), await_publication, await_page_results, verified (store_proof) and
 already_verified. Refusals: refused_invalid_input, refused_unbound_input, refused_ordering. Stops:
@@ -53,7 +66,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 
 PRODUCTION_ORIGIN = "https://raphael.agentsbridge.net"
-VERSION = 2
+VERSION = 3
 LIVE_REF = "refs/heads/live"
 BASE_BRANCH = "main"
 REQUIRED_CHECK = "quality"
@@ -196,14 +209,18 @@ _REVIEW = {
     "check": {"reference": _is_token, "name": _is_token, "head": _is_sha, "conclusion": _is_token},
     "verdicts": [{"reference": _is_token, "lens": _is_token, "reviewer": _is_token, "head": _is_sha, "verdict": _is_token}],
 }
+_DELIVERY_APPROVAL = {**_OBSERVED, **_DELIVERY, "check": _is_token, "verdicts": [_is_token]}
 _MERGE = {
     **_OBSERVED, "kind": _one_of("merge_commit", "squash"), "merge": _is_sha, "parents": [_is_sha], "tree": _is_sha,
     "actor": _is_token,
-    "readback": {"pull_request": _is_pos_int, "merged": _is_bool, "head": _is_sha, "merge_commit": _is_sha, "base_branch": _is_token},
+    "readback": {"repository": _is_repo, "pull_request": _is_pos_int, "merged": _is_bool, "head": _is_sha, "merge_commit": _is_sha, "base_branch": _is_token},
 }
 _PERMISSION = {**_OBSERVED, "reference": _is_token, "actor": _is_token, "repository": _is_repo, "ref": _is_token}
 _FAST_FORWARD = {**_OBSERVED, "old": _is_sha, "new": _is_sha, "ancestor": _is_bool}
-_MOVE = {**_OBSERVED, "old": _is_sha, "new": _is_sha}
+_SCOPE = {"account": _is_token, "environment": _is_token}
+_PUBLISHER = {**_OBSERVED, "reference": _is_token, "merge": _is_sha, "origin": _is_token, "trigger": _TRIGGER, **_SCOPE}
+_MOVE = {**_OBSERVED, "changed_at": _is_time, "old": _is_sha, "new": _is_sha}
+_STORED_MOVE = {"source": _is_token, "at": _is_time, "changed_at": _is_time, "old": _is_sha, "new": _is_sha}
 _MAIN = {**_OBSERVED, "head": _is_sha, "quality": ("opt", {"name": _is_token, "head": _is_sha, "conclusion": _is_token})}
 _LIVE = {**_OBSERVED, "head": _is_sha}
 _SERVED = {**_OBSERVED, "heads": _is_heads, "deployment": _is_token, "build": _is_token}
@@ -212,15 +229,16 @@ _RESULT = {
     "actor": _is_token, "started": _is_time, "finished": _is_time,
 }
 _STATES = ("absent", "queued", "running", "succeeded", "failed", "unknown")
-_OPERATION = {**_OBSERVED, "operation": _is_token, "state": _one_of(*_STATES), "result": ("opt", _RESULT)}
+_OPERATION = {**_OBSERVED, "operation": _is_token, "state": _one_of(*_STATES), "result": ("opt", _RESULT), **_SCOPE}
 _ROW = {
     **_OBSERVED, "page": _one_of(*PAGES), "form_factor": _one_of(*FORM_FACTORS), "measured": _one_of(*FORM_FACTORS),
     "outcome": _one_of("success", "failure"), "requested_url": _is_token, "final_url": _is_token, "status": _is_pos_int,
     "head": _is_sha, "deployment": _is_token, "build": _is_token, "lighthouse": _is_token, "browser": _is_token,
-    "report": _is_digest, "scores": _is_scores,
+    "report": ("opt", _is_digest), "report_missing": ("opt", _is_token),
+    "content": {"identity": _is_token, "state": _one_of("match", "mismatch", "unknown")}, "scores": _is_scores,
 }
 _BATCH = {"lighthouse": _is_token, "browser": _is_token, "start": _is_time, "end": _is_time}
-_AUDIT = {"before": _SERVED, "after": _SERVED, "batch": _BATCH, "pages": [_ROW]}
+_AUDIT = {"before": _SERVED, "after": _SERVED, "live": ("opt", _LIVE), "batch": _BATCH, "pages": [_ROW]}
 _PROOF = {
     "attempt": _is_token, "head": _is_sha, "merge": _is_sha, "live": _is_sha, "served": _is_sha, "deployment": _is_token,
     "build": _is_token, "operation": _is_token, "target": _is_token,
@@ -229,17 +247,18 @@ _PROOF = {
     "change": {"pull_request": _is_pos_int, "kind": _one_of("merge_commit", "squash"), "tree": _is_sha},
     "audit": {"start": _is_time, "end": _is_time, "lighthouse": _is_token, "browser": _is_token},
     "rows": [{"page": _one_of(*PAGES), "form_factor": _one_of(*FORM_FACTORS), "report": _is_digest}],
-    "published_at": _is_time, "verified_at": _is_time,
+    "started_at": _is_time, "published_at": _is_time, "verified_at": _is_time,
+    "intent_at": _is_time, "trigger": _TRIGGER, "scope": _SCOPE, "move": _STORED_MOVE,
 }
 _ENTRY = {
     "version": _is_version, "key": _is_token, "state": _one_of("recorded", "verified"), "at": _is_time,
     "operation": _is_token, "approval": _is_token, "approval_version": _is_token, "live": _is_sha, "served": _is_sha,
-    "trigger": _TRIGGER, "target": _is_token, "issued": [_ACTION],
-    "move": ("opt", {"source": _is_token, "at": _is_time, "old": _is_sha, "new": _is_sha}), "proof": ("opt", _PROOF),
+    "trigger": _TRIGGER, "target": _is_token, "scope": _SCOPE, "issued": [_ACTION],
+    "move": ("opt", _STORED_MOVE), "proof": ("opt", _PROOF),
 }
 _RECORDS = {
-    "approval": _APPROVAL, "review": _REVIEW, "merge": _MERGE, "permission": _PERMISSION, "fast_forward": _FAST_FORWARD,
-    "move": _MOVE, "main": _MAIN, "live": _LIVE, "served": _SERVED, "operation": _OPERATION, "audit": _AUDIT,
+    "approval": _APPROVAL, "review": _REVIEW, "delivery_approval": _DELIVERY_APPROVAL, "merge": _MERGE,
+    "permission": _PERMISSION, "fast_forward": _FAST_FORWARD, "publisher": _PUBLISHER, "move": _MOVE, "main": _MAIN, "live": _LIVE, "served": _SERVED, "operation": _OPERATION, "audit": _AUDIT,
 }
 _RECEIPT = {
     "version": _is_version, "request": _is_token, "target": {"repository": _is_repo, "origin": _is_token},
@@ -284,8 +303,8 @@ def _approved_target(value: object) -> dict | Decision:
 _LOG_NEEDS = {"new": None, "reconcile": "recorded", "repeat": "verified"}
 # Evidence a request cannot be judged without; what is absent is reported, never assumed.
 _NEEDS = {
-    "new": ("approval", "review", "merge", "permission", "fast_forward", "main", "live", "served"),
-    "reconcile": ("approval", "review", "merge", "live", "served", "operation"),
+    "new": ("approval", "review", "merge", "permission", "fast_forward", "main", "live", "served", "delivery_approval", "publisher"),
+    "reconcile": ("approval", "review", "merge", "live", "served", "operation", "delivery_approval", "publisher"),
     "repeat": ("main", "live", "served", "operation"),
 }
 # The external writes of one attempt, in the only order they can be issued, each at most once.
@@ -304,6 +323,7 @@ def _bound(receipt: dict) -> list[tuple[str, dict]]:
     audit = receipt["audit"]
     if audit is not None:
         found += [("audit.before", audit["before"]), ("audit.after", audit["after"])]
+        found += [("audit.live", audit["live"])] if audit["live"] is not None else []
         found += [(f"audit.pages[{index}]", row) for index, row in enumerate(audit["pages"])]
     return found
 
@@ -323,6 +343,9 @@ def _g_target(receipt: dict, target: dict) -> Decision | None:
         return _unbound("the approval is for another merge or origin")
     if merge is not None and merge["merge"] != attempt["merge"]:
         return _unbound("the merge record is for another merge")
+    publisher = receipt["publisher"]
+    if publisher is not None and (publisher["merge"], publisher["origin"]) != (attempt["merge"], target["origin"]):
+        return _unbound("the publisher evidence is for another merge or origin")
     stray = next((name for name, record in _bound(receipt) if record["attempt"] != attempt["key"]), None)
     if stray:
         return _unbound(f"{stray} is bound to another attempt")
@@ -354,11 +377,53 @@ def _g_log(receipt: dict, target: dict) -> Decision | None:
         (request == "new" and any(receipt[name] is not None for name in ("operation", "move", "audit")), "refused_ordering",
          "a new attempt carries no operation, move or audit evidence"),
     )
-    return next((_refuse(code, "log", detail) for failed, code, detail in problems if failed), None)
+    found = next(((code, detail) for failed, code, detail in problems if failed), None) or _history_problem(receipt, target)
+    return _refuse(found[0], "log", found[1]) if found else None
 
 
-def _lack(receipt: dict, step: str, detail: str, phase: str = "before", **more: object) -> Decision:
-    return _stop("stopped_missing_authority_or_proof", step, detail, _expected(receipt, phase), _seen(receipt), **more)
+def _span(entry: dict) -> tuple[int, float]:
+    """When an attempt held the target: from its intent to its verification, open-ended while it is only recorded."""
+    done = entry["proof"]["verified_at"] if entry["state"] == "verified" else None
+    return _epoch(entry["at"]), math.inf if done is None else _epoch(done)
+
+
+def _history_problem(receipt: dict, target: dict) -> tuple[str, str] | None:
+    """Every entry is bound to this repository, origin and a commit; every other completed entry carries its own
+    consistent proof; no completed attempt overlaps this one in time. Serial history stays valid."""
+    own, log = _entry(receipt), receipt["log"]
+    prefix = f"{target['repository']}|{target['origin']}|"
+    if any(not (each["key"].startswith(prefix) and _is_sha(each["key"][len(prefix):])) for each in log):
+        return "refused_unbound_input", "a log entry is not bound to the approved repository, origin and a commit"
+    others = [each for each in log if each is not own]
+    for each in (each for each in others if each["state"] == "verified"):
+        bound = {"key": each["key"], "merge": each["key"][len(prefix):]}
+        if _proof_problem(each["proof"], each, bound, target) or not _proof_in_order(each["proof"], each["trigger"] == "branch"):
+            return "refused_unbound_input", "a completed log entry's proof is not its own complete, ordered proof"
+    if own is not None:
+        start, end = _span(own)
+    else:
+        reads = [_epoch(receipt[name]["at"]) for name in ("main", "live", "served") if receipt[name] is not None]
+        start, end = (min(reads), math.inf) if reads else (math.inf, math.inf)
+    if any(_span(each)[0] < end and start < _span(each)[1] for each in others if each["state"] == "verified"):
+        return "refused_ordering", "a completed attempt overlaps this one in time"
+    return None
+
+
+def _phase(receipt: dict) -> str:
+    """The heads a stop expects by default: the merge live and served once published or on a repeat, live at
+    the merge once the move was issued, else the approved old heads."""
+    entry, operation = _entry(receipt), receipt["operation"]
+    if receipt["request"] == "repeat" or (operation is not None and operation["state"] == "succeeded"):
+        return "after"
+    return "moved" if entry is not None and "move_live" in entry["issued"] else "before"
+
+
+def _scope(holder: dict) -> tuple[str, str]:
+    return holder["scope"]["account"], holder["scope"]["environment"]
+
+
+def _lack(receipt: dict, step: str, detail: str, phase: str | None = None, **more: object) -> Decision:
+    return _stop("stopped_missing_authority_or_proof", step, detail, _expected(receipt, phase or _phase(receipt)), _seen(receipt), **more)
 
 
 def _g_presence(receipt: dict, target: dict) -> Decision | None:
@@ -366,11 +431,19 @@ def _g_presence(receipt: dict, target: dict) -> Decision | None:
     return _lack(receipt, missing[0], f"missing evidence: {', '.join(missing)}", missing=missing) if missing else None
 
 
+def _moves(receipt: dict) -> list[dict]:
+    """Both sources of a move confirmation: the incoming receipt's and the durable entry's, each judged on its own."""
+    entry = _entry(receipt)
+    return [move for move in (receipt["move"], entry["move"] if entry else None) if move is not None]
+
+
 def _tiers(receipt: dict) -> list[tuple[str, list[int]]]:
-    """Observation times in the only order the sequence can happen; times inside one tier may tie."""
+    """Observation times in the only order the sequence can happen; times inside one tier may tie. The ref
+    change comes before the publication; a separate dispatch also needs the confirmation of that change
+    first, while a branch move publishes by itself, so its confirmation may be observed after the job began."""
     entry, audit, operation = _entry(receipt), receipt["audit"], receipt["operation"]
     result = operation["result"] if operation else None
-    move = receipt["move"] or (entry["move"] if entry else None)
+    moves, by_branch = _moves(receipt), entry is not None and entry["trigger"] == "branch"
 
     def at(*names: str) -> list[int]:
         return [_epoch(receipt[name]["at"]) for name in names if receipt[name] is not None]
@@ -378,12 +451,15 @@ def _tiers(receipt: dict) -> list[tuple[str, list[int]]]:
     def one(record: dict | None, name: str = "at") -> list[int]:
         return [] if record is None else [_epoch(record[name])]
     return [
-        ("review", at("review")), ("merge", at("merge")), ("approval", at("approval")),
-        ("permission and fast-forward evidence", at("permission", "fast_forward")), ("intent", one(entry)),
-        ("move confirmation", one(move)), ("publication start", one(result, "started")),
+        ("review", at("review", "delivery_approval")), ("merge", at("merge")), ("approval", at("approval")),
+        ("permission, fast-forward and publisher evidence", at("permission", "fast_forward", "publisher")), ("intent", one(entry)),
+        ("ref change", [_epoch(move["changed_at"]) for move in moves]),
+        ("move confirmation", [] if by_branch else [_epoch(move["at"]) for move in moves]),
+        ("publication start", one(result, "started")),
         ("publication end", one(result, "finished")), ("main, live, served and operation reads", at("main", "live", "served", "operation")),
         ("audit opening readback", one(audit and audit["before"])), ("audit start", one(audit and audit["batch"], "start")),
-        ("audit end", one(audit and audit["batch"], "end")), ("audit closing readback", one(audit and audit["after"])),
+        ("audit end", one(audit and audit["batch"], "end")),
+        ("audit closing readbacks", one(audit and audit["after"]) + one(audit and audit["live"])),
     ]
 
 
@@ -395,18 +471,26 @@ def _g_times(receipt: dict, target: dict) -> Decision | None:
             return _refuse("refused_ordering", "timestamps", f"{name} is recorded before {floor_name}")
         if times and max(times) > floor:
             floor, floor_name = max(times), name
+    reads = [_epoch(receipt[name]["at"]) for name in ("main", "live", "served", "operation") if receipt[name] is not None]
+    for move in _moves(receipt):
+        if _epoch(move["at"]) < _epoch(move["changed_at"]):
+            return _refuse("refused_ordering", "timestamps", "a move confirmation is observed before the ref change it reports")
+        if reads and _epoch(move["at"]) > min(reads):
+            return _refuse("refused_ordering", "timestamps", "the reads are recorded before the move confirmation they rely on")
     return None
 
 
 def _stamps(receipt: dict) -> list[str]:
     entry, audit, operation = _entry(receipt), receipt["audit"], receipt["operation"]
     found = [receipt[name]["at"] for name in _SINGLE if receipt[name] is not None]
+    found += [receipt["move"]["changed_at"]] if receipt["move"] is not None else []
     if entry is not None:
-        found += [entry["at"]] + ([entry["move"]["at"]] if entry["move"] else [])
+        found += [entry["at"]] + ([entry["move"]["at"], entry["move"]["changed_at"]] if entry["move"] else [])
     if operation is not None and operation["result"] is not None:
         found += [operation["result"]["started"], operation["result"]["finished"]]
     if audit is not None:
         found += [audit["before"]["at"], audit["after"]["at"], audit["batch"]["start"], audit["batch"]["end"]]
+        found += [audit["live"]["at"]] if audit["live"] is not None else []
         found += [row["at"] for row in audit["pages"]]
     return found
 
@@ -463,8 +547,8 @@ def _log_problem(receipt: dict) -> str | None:
 # --- the approved change: review, merge and approval, then the heads a new attempt starts from ---
 
 
-def _go(code: str, action: str, detail: str) -> Decision:
-    return Decision(True, code, detail, action=action)
+def _go(code: str, action: str, detail: str, **evidence: object) -> Decision:
+    return Decision(True, code, detail, action=action, evidence=evidence)
 
 
 def _seen(receipt: dict) -> dict:
@@ -492,8 +576,8 @@ def _expected(receipt: dict, phase: str = "before") -> dict:
     return {"head": review["delivery"]["head"] if review else "unknown", "merge": merge, "main": merge, "live": live, "served": served}
 
 
-def _stale(receipt: dict, step: str, detail: str, phase: str = "before", **more: object) -> Decision:
-    return _stop("stopped_stale_head", step, detail, _expected(receipt, phase), _seen(receipt), **more)
+def _stale(receipt: dict, step: str, detail: str, phase: str | None = None, **more: object) -> Decision:
+    return _stop("stopped_stale_head", step, detail, _expected(receipt, phase or _phase(receipt)), _seen(receipt), **more)
 
 
 def _first(checks: tuple) -> str | None:
@@ -527,6 +611,19 @@ def _g_review(receipt: dict, target: dict) -> Decision | None:
     return _lack(receipt, "review", lacking) if lacking else None
 
 
+def _g_delivery(receipt: dict, target: dict) -> Decision | None:
+    """The selected check and the verdicts are the ones the protected delivery's own approval record accepted for this
+    repository, pull request, base, tree and head; the fence's own counting is not repeated here."""
+    review, approved = receipt["review"], receipt["delivery_approval"]
+    differs = [name for name in _DELIVERY if approved[name] != review["delivery"][name]]
+    differs += ["check"] if approved["check"] != review["check"]["reference"] else []
+    differs += ["verdicts"] if sorted(approved["verdicts"]) != sorted(each["reference"] for each in review["verdicts"]) else []
+    if differs:
+        return _refuse("refused_unbound_input", "review", f"the protected delivery's approval record differs from the review in: {', '.join(differs)}",
+                       conflicting=["delivery_approval"])
+    return None
+
+
 # The parents each supported kind of merge has, from the reviewed base and the reviewed head.
 _PARENTS = {"merge_commit": lambda base, head: [base, head], "squash": lambda base, head: [base]}
 
@@ -535,6 +632,8 @@ def _g_merge(receipt: dict, target: dict) -> Decision | None:
     """The merge must be the reviewed change: the hosting readback and the Git topology both say so."""
     delivery, merge = receipt["review"]["delivery"], receipt["merge"]
     readback, head, base = merge["readback"], delivery["head"], delivery["reviewed_base"]
+    if readback["repository"] != delivery["repository"]:
+        return _lack(receipt, "merge", "the hosting readback is of another repository than the protected delivery's")
     if readback["head"] != head:
         return _stale(receipt, "merge", "the hosting readback shows another pull request head than the reviewed one")
     problem = _first((
@@ -556,6 +655,18 @@ def _g_approval(receipt: dict, target: dict) -> Decision | None:
     if sorted(approval["actions"]) != ["move_live", "publish"]:
         return _lack(receipt, "approval", "the approval must name exactly the live move and the publication, also when the move triggers it")
     return None
+
+
+def _g_publisher(receipt: dict, target: dict) -> Decision | None:
+    """Either external step needs the caller's own read of the effective trigger and of the production scope the publisher
+    acts in: the trigger is the approved one and, once an intent pins a scope, the scope is that one."""
+    publisher, approval, entry = receipt["publisher"], receipt["approval"], _entry(receipt)
+    wrong = [text for bad, text in (
+        (publisher["trigger"] != approval["trigger"], "the effective trigger is not the approved trigger"),
+        (entry is not None and (publisher["account"], publisher["environment"]) != _scope(entry),
+         "the publisher's production scope is not the scope the intent pinned"),
+    ) if bad]
+    return _lack(receipt, "publisher", wrong[0], conflicting=["publisher"]) if wrong else None
 
 
 def _g_main(receipt: dict, target: dict) -> Decision | None:
@@ -596,7 +707,10 @@ def _old_heads(receipt: dict, *, live: bool) -> Decision | None:
 
 
 def _g_new(receipt: dict, target: dict) -> Decision | None:
-    return _old_heads(receipt, live=True) or _go("eligible_new_attempt", "record_intent", "the approved merge may be recorded as one attempt")
+    publisher = receipt["publisher"]
+    return _old_heads(receipt, live=True) or _go(
+        "eligible_new_attempt", "record_intent", "the approved merge may be recorded as one attempt",
+        scope={"account": publisher["account"], "environment": publisher["environment"]})
 
 
 # --- one recorded attempt: the live move, the publication and its public readback ---
@@ -611,7 +725,8 @@ def _held(receipt: dict, step: str, detail: str, outcome: str) -> Decision:
         "readback": {"source": operation["source"], "at": operation["at"]},
     }
     if result is not None:
-        known.update(deployment=result["deployment"], build=result["build"], result_target=result["target"])
+        known.update(deployment=result["deployment"], build=result["build"], result_target=result["target"],
+                     started=result["started"], finished=result["finished"], source_head=result["source_head"])
     return _stop("stopped_publication", step, detail, _expected(receipt, "after"), _seen(receipt), outcome=outcome, **known)
 
 
@@ -633,7 +748,9 @@ def _g_operation(receipt: dict, target: dict) -> Decision | None:
     """The publisher's answer is consistent with itself and with the sequence before any outcome is chosen."""
     operation, audit, merge = receipt["operation"], receipt["audit"], receipt["attempt"]["merge"]
     state, result = operation["state"], operation["result"]
-    if (state == "succeeded") != (result is not None):
+    if (operation["account"], operation["environment"]) != _scope(_entry(receipt)):
+        return _held(receipt, "operation", "the publisher observation is not in the production scope the intent pinned", state)
+    if (state == "succeeded" and result is None) or (result is not None and state not in ("succeeded", "failed")):
         return _held(receipt, "publication", "the operation's state and result contradict each other", state)
     if audit is not None and state != "succeeded":
         return _refuse("refused_ordering", "audit", "page results exist before a proven publication")
@@ -642,19 +759,28 @@ def _g_operation(receipt: dict, target: dict) -> Decision | None:
     return None
 
 
+def _g_moves(receipt: dict, target: dict) -> Decision | None:
+    """Every confirmation, from either source, is this intent's own issued move from the approved old head to the
+    merge, changed once; checked before any eligibility, so a confirmed-but-unissued or conflicting move never passes."""
+    entry, merge, moves = _entry(receipt), receipt["attempt"]["merge"], _moves(receipt)
+    if moves and "move_live" not in entry["issued"]:
+        return _refuse("refused_ordering", "move", "an update record exists but this attempt never issued the move", conflicting=["move"])
+    if any((move["old"], move["new"]) != (entry["live"], merge) for move in moves):
+        return _stale(receipt, "move", "the update evidence is not the approved old-to-new move", "moved", conflicting=["move"])
+    if len({move["changed_at"] for move in moves}) > 1:
+        return _refuse("refused_ordering", "move", "the move confirmations disagree on when the ref changed", conflicting=["move"])
+    return None
+
+
 def _g_confirmed(receipt: dict, moved: bool) -> Decision | None:
     """Live shows the merge: only this intent's own issued move, independently confirmed old to new, explains it."""
-    entry, merge = _entry(receipt), receipt["attempt"]["merge"]
-    confirmations = [move for move in (receipt["move"], entry["move"]) if move is not None]
     lookup = "read the live ref's update record from the approved old head to the merge; write nothing"
     if not moved:
         return _lack(receipt, "live", "live is at the merge but this attempt never issued the move: an unexplained head",
                      "moved", conflicting=["live"], lookup=lookup)
-    if not confirmations:
+    if not _moves(receipt):
         return _lack(receipt, "move", "the move was issued but no independent old-to-new update evidence was supplied",
                      "moved", missing=["move"], lookup=lookup)
-    if {(move["old"], move["new"]) for move in confirmations} != {(entry["live"], merge)}:
-        return _stale(receipt, "move", "the update evidence is not the approved old-to-new move", "moved", conflicting=["move"])
     return None
 
 
@@ -713,6 +839,7 @@ def _row_evidence(row: dict, origin: str, identity: tuple, batch: dict) -> dict:
     """What one page result shows, passing or not: why it cannot count, its failed categories and its report."""
     url = origin + row["page"]
     failed = {name: row["scores"].get(name) for name in CATEGORIES if row["scores"].get(name) != 1}
+    report, missing, content = row["report"], row["report_missing"], row["content"]
     problems = [text for bad, text in (
         (row["outcome"] != "success", "the Lighthouse navigation did not succeed"),
         ((row["requested_url"], row["final_url"], row["status"]) != (url, url, 200),
@@ -721,10 +848,15 @@ def _row_evidence(row: dict, origin: str, identity: tuple, batch: dict) -> dict:
         ((row["lighthouse"], row["browser"]) != (batch["lighthouse"], batch["browser"]), "ran on other versions than the batch pins"),
         (not _epoch(batch["start"]) <= _epoch(row["at"]) <= _epoch(batch["end"]), "ran outside the audit window"),
         (([row["head"]], row["deployment"], row["build"]) != identity, "is not of the published head and deployment"),
+        (content["state"] == "unknown", "the content the route served was not observed"),
+        (content["state"] == "mismatch" or content["identity"] != row["page"], "served content that is not the page's own"),
         (bool(failed), "is not 100 in every category"),
+        (report is None and missing is None, "has neither a raw report nor the reason it has none"),
+        (report is not None and missing is not None, "names a raw report and also a reason it has none"),
+        (report is None and row["outcome"] == "success", "claims success without a raw report"),
     ) if bad]
-    return {"page": row["page"], "form_factor": row["form_factor"], "report": row["report"], "pass": not problems,
-            "problems": problems, "failed": failed}
+    return {"page": row["page"], "form_factor": row["form_factor"], "report": report, "report_missing": missing,
+            "content": dict(content), "pass": not problems, "problems": problems, "failed": failed}
 
 
 def _label_order(rows: list[dict]) -> list[dict]:
@@ -755,14 +887,15 @@ def _rows_ref(audit: dict) -> list[dict]:
 
 def _proof(receipt: dict, target: dict) -> dict:
     """The original proof: the heads, the deployment and the immutable references a later repeat is judged against."""
-    audit, review, operation = receipt["audit"], receipt["review"], receipt["operation"]
+    audit, review, operation, entry = receipt["audit"], receipt["review"], receipt["operation"], _entry(receipt)
     return {
         "attempt": receipt["attempt"]["key"], "head": review["delivery"]["head"], "merge": receipt["attempt"]["merge"],
-        "live": receipt["live"]["head"], "served": receipt["served"]["heads"][0], "deployment": operation["result"]["deployment"],
+        "live": audit["live"]["head"], "served": audit["after"]["heads"][0], "deployment": operation["result"]["deployment"],
         "build": operation["result"]["build"], "operation": operation["operation"], "target": target["origin"],
         "approval": _approval_ref(receipt["approval"]), "review": _review_ref(review), "change": _change_ref(receipt["merge"]),
-        "audit": _audit_ref(audit), "rows": _rows_ref(audit), "published_at": operation["result"]["finished"],
-        "verified_at": audit["after"]["at"],
+        "audit": _audit_ref(audit), "rows": _rows_ref(audit), "started_at": operation["result"]["started"],
+        "published_at": operation["result"]["finished"], "verified_at": audit["after"]["at"], "intent_at": entry["at"],
+        "trigger": entry["trigger"], "scope": dict(entry["scope"]), "move": dict(entry["move"]),
     }
 
 
@@ -770,14 +903,24 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
     """Ten page results, one per page and form factor, each 100 in all four categories of the published build."""
     audit, result, merge = receipt["audit"], receipt["operation"]["result"], receipt["attempt"]["merge"]
     if audit is None:
-        return _go("await_page_results", "run_page_checks", "the publication is proven; run the ten page checks")
+        return _go("await_page_results", "run_page_checks", "the publication is proven; run the ten page checks",
+                   deployment=result["deployment"], build=result["build"], operation=receipt["operation"]["operation"])
     identity = ([merge], result["deployment"], result["build"])
+    rows = [_row_evidence(row, target["origin"], identity, audit["batch"]) for row in audit["pages"]]
     for name in ("before", "after"):
         if (audit[name]["heads"], audit[name]["deployment"], audit[name]["build"]) != identity:
-            return _page_stop(receipt, "audit", f"the {name} readback is not the published head and deployment",
-                              deployment=result["deployment"])
-    rows = [_row_evidence(row, target["origin"], identity, audit["batch"]) for row in audit["pages"]]
-    counts, reports = Counter(f"{row['page']} {row['form_factor']}" for row in rows), Counter(row["report"] for row in rows)
+            return _page_stop(receipt, "audit", f"the {name} readback is not the published head and deployment", rows=rows,
+                              deployment=result["deployment"], build=result["build"],
+                              audit_readback={"boundary": name, "heads": list(audit[name]["heads"]),
+                                              "deployment": audit[name]["deployment"], "build": audit[name]["build"]})
+    live = audit["live"]
+    if live is None:
+        return _lack(receipt, "live", "the audit has no live ref observation at its close", "after", missing=["audit.live"], rows=rows)
+    if live["head"] != merge:
+        return _stale(receipt, "live", "live no longer shows the merge at the close of the audit", "after",
+                      closing_live=live["head"], rows=rows)
+    counts = Counter(f"{row['page']} {row['form_factor']}" for row in rows)
+    reports = Counter(row["report"] for row in rows if row["report"] is not None)
     gaps = {label: counts[label] for label in _LABELS if counts[label] != 1}
     repeated = sorted(report for report, count in reports.items() if count > 1)
     failed = [row for row in rows if not row["pass"]]
@@ -786,6 +929,9 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
             receipt, "pages", f"{len(failed)} of {len(rows)} page results fail, {len(gaps)} are missing or duplicated, {len(repeated)} reports repeat",
             rows=rows, gaps=gaps, duplicated_reports=repeated, deployment=result["deployment"], build=result["build"],
         )
+    if _entry(receipt)["move"] is None:
+        return _lack(receipt, "move", "the confirmed move is not recorded in the attempt's entry, so a later repeat could not check it",
+                     "after", missing=["move"], rows=rows)
     return Decision(True, "verified", "the published head passed all ten page checks", action="store_proof", proof=_proof(receipt, target))
 
 
@@ -807,37 +953,46 @@ def _proof_problem(proof: dict, entry: dict, attempt: dict, target: dict) -> str
          "the stored proof's approval is not the recorded one"),
         (entry["issued"] != (["move_live"] if entry["trigger"] == "branch" else ["move_live", "publish"]),
          "the recorded intent did not issue exactly the steps of its trigger"),
+        (entry["move"] != proof["move"], "the stored proof's move is not the confirmed move recorded in the attempt's entry"),
+        ((proof["move"]["old"], proof["move"]["new"]) != (entry["live"], attempt["merge"]),
+         "the stored proof's move is not the approved old head to the merge"),
+        ((proof["intent_at"], proof["trigger"], proof["scope"]) != (entry["at"], entry["trigger"], entry["scope"]),
+         "the stored proof's intent time, trigger or scope is not the recorded one"),
     ))
 
 
-def _repeat_conflicts(receipt: dict, proof: dict) -> list[str]:
-    """Optional records supplied with a repeat must be the stored proof's own, not something ignored."""
-    approval, review, merge, audit = receipt["approval"], receipt["review"], receipt["merge"], receipt["audit"]
-    refs = (
-        ("approval", approval and _approval_ref(approval), proof["approval"]), ("review", review and _review_ref(review), proof["review"]),
-        ("merge", merge and _change_ref(merge), proof["change"]),
-        ("audit", audit and (_audit_ref(audit), _rows_ref(audit)), (proof["audit"], proof["rows"])),
-    )
-    return [name for name, supplied, stored in refs if supplied and supplied != stored]
+def _proof_in_order(proof: dict, by_branch: bool) -> bool:
+    """The stored times run intent, ref change, (separate: its confirmation,) publication start and end, audit, verification;
+    a branch move's confirmation may be observed after its job began, but never before the change or after the audit began."""
+    move, audit = proof["move"], proof["audit"]
+    chain = [proof["intent_at"], move["changed_at"]] + ([] if by_branch else [move["at"]]) + [
+        proof["started_at"], proof["published_at"], audit["start"], audit["end"], proof["verified_at"]]
+    times = [_epoch(each) for each in chain]
+    return times == sorted(times) and _epoch(move["changed_at"]) <= _epoch(move["at"]) <= _epoch(audit["start"])
+
+
+# A repeat is judged by the stored proof and fresh readbacks alone; any other record is refused, never half-compared.
+_NOT_ON_REPEAT = ("approval", "review", "delivery_approval", "merge", "permission", "fast_forward", "publisher", "move", "audit")
 
 
 def _g_repeat(receipt: dict, target: dict) -> Decision | None:
-    """A verified attempt is repeated only against its complete stored proof and fresh evidence that production still shows it."""
+    """A verified attempt is repeated only against its complete, ordered stored proof and fresh evidence that production still shows it."""
     entry, attempt = _entry(receipt), receipt["attempt"]
     proof, merge = entry["proof"], attempt["merge"]
     problem = _proof_problem(proof, entry, attempt, target)
     if problem:
         return _lack(receipt, "proof", problem, "after", conflicting=["proof"])
-    stamps = [_epoch(proof["published_at"]), _epoch(proof["audit"]["start"]), _epoch(proof["audit"]["end"]), _epoch(proof["verified_at"])]
-    if stamps != sorted(stamps):
-        return _refuse("refused_ordering", "proof", "the stored proof's publication, audit and verification times are out of order")
-    conflicts = _repeat_conflicts(receipt, proof)
-    if conflicts:
-        return _refuse("refused_unbound_input", "evidence_set", "supplied evidence conflicts with the stored proof", conflicting=conflicts)
-    old = [name for name in ("main", "live", "served", "operation") if _epoch(receipt[name]["at"]) <= stamps[3]]
+    if not _proof_in_order(proof, entry["trigger"] == "branch"):
+        return _refuse("refused_ordering", "proof", "the stored proof's intent, move, publication, audit and verification times are out of order")
+    extra = [name for name in _NOT_ON_REPEAT if receipt[name] is not None]
+    if extra:
+        return _refuse("refused_unbound_input", "evidence_set", "a repeat is judged by the stored proof and fresh readbacks alone", conflicting=extra)
+    old = [name for name in ("main", "live", "served", "operation") if _epoch(receipt[name]["at"]) <= _epoch(proof["verified_at"])]
     if old:
         return _lack(receipt, old[0], "a current readback is not newer than the stored proof", "after", missing=old)
     main, live, served, operation = receipt["main"], receipt["live"], receipt["served"], receipt["operation"]
+    if (operation["account"], operation["environment"]) != _scope(proof):
+        return _held(receipt, "operation", "the publisher observation is not in the production scope the proof was made in", operation["state"])
     if main["head"] != merge or live["head"] != merge:
         return _stale(receipt, "main" if main["head"] != merge else "live", "main or live no longer shows the verified merge", "after")
     if (served["heads"], served["deployment"], served["build"]) != ([merge], proof["deployment"], proof["build"]):
@@ -845,16 +1000,20 @@ def _g_repeat(receipt: dict, target: dict) -> Decision | None:
     result = operation["result"]
     if operation["state"] != "succeeded" or result is None:
         return _held(receipt, "publication", "the publisher no longer reports this operation as succeeded", operation["state"])
+    if not _epoch(result["started"]) <= _epoch(result["finished"]) <= _epoch(operation["at"]):
+        return _refuse("refused_ordering", "result", "the publisher's result times are out of order or later than its own observation")
     if (result["source_head"], result["deployment"], result["build"], result["target"]) != (merge, proof["deployment"], proof["build"], target["origin"]):
         return _held(receipt, "result", "the publisher's result is not the verified one for the production target", operation["state"])
+    if (result["started"], result["finished"]) != (proof["started_at"], proof["published_at"]):
+        return _held(receipt, "result", "the publisher's publication times are not the stored ones", operation["state"])
     return Decision(True, "already_verified", "this attempt is verified and production still shows it", proof=copy.deepcopy(proof))
 
 
 # The gates of each request, in order; the first that decides ends the check.
 _COMMON = (_g_target, _g_log, _g_presence, _g_times)
-_APPROVED = (_g_review, _g_merge, _g_approval)
+_APPROVED = (_g_review, _g_delivery, _g_merge, _g_approval)
 _PIPELINES: dict[str, tuple] = {
-    "new": _COMMON + _APPROVED + (_g_main, _g_authority, _g_new),
-    "reconcile": _COMMON + _APPROVED + (_g_pins, _g_operation, _g_live, _g_publication, _g_readback, _g_pages),
+    "new": _COMMON + _APPROVED + (_g_publisher, _g_main, _g_authority, _g_new),
+    "reconcile": _COMMON + _APPROVED + (_g_pins, _g_publisher, _g_moves, _g_operation, _g_live, _g_publication, _g_readback, _g_pages),
     "repeat": (_g_target, _g_log, _g_presence, _g_repeat),
 }
