@@ -8,7 +8,12 @@ runs three checks on it, cheapest first:
    profile, lists the version.
 2. Compatibility, free: the capability row, from the catalog refreshed once in
    this run, supports each role's effort, and the context window is not
-   smaller than the current one's.
+   smaller than the current one's. On openai-codex the account lists also
+   advertise each version's efforts: every list is read before any candidate
+   can pass, and one decision per new version, across the visible rows of all
+   its predecessors' accounts, is reused for each of them. Lists that disagree,
+   or one that could not be read, refuse it; an agreed set must hold each
+   role's effort; with no advertised level the route's name rule decides.
 3. Probe: one short coding question per distinct sign-in, with fallbacks
    disabled.
 
@@ -442,12 +447,27 @@ def _no_log_records():
                 logging.disable(_quiet["prior"])
 
 
+class _AccountIds(tuple):
+    """The ids one account lists, and the efforts its visible rows advertise.
+
+    ``rows`` is ``((id, efforts), ...)``, one pair per visible row of the live
+    list, in its order with duplicates kept; each ``efforts`` is already on the
+    route's effort ladder and ``()`` is a row without level data. A reader that
+    gives ids only, as the anthropic list does, has no rows.
+    """
+
+    def __new__(cls, ids=(), rows=()):
+        listed = super().__new__(cls, ids)
+        listed.rows = tuple(rows)
+        return listed
+
+
 def _account_model_ids(provider: str, sign_in) -> tuple:
     with _no_log_records():
         listed = _SIGN_INS[(provider, _name_of(sign_in))][1](_value_of(provider, sign_in))
     if listed is None:
         raise LookupError("the account list could not be read")
-    return tuple(listed)
+    return _AccountIds(listed, getattr(listed, "rows", ()))
 
 
 def _route_efforts(provider: str, model: str) -> Optional[frozenset]:
@@ -906,6 +926,83 @@ def _probe(seams: Seams, provider: str, model: str, sign_in, effort: str, label:
     return result
 
 
+def _needed_efforts(model: _Model) -> list:
+    """Every exact effort an affected role runs ``model`` at, sorted; no effort is not one."""
+    return sorted({effort for efforts in model.efforts.values() for effort in efforts
+                   if effort not in _NO_EFFORT})
+
+
+# Providers whose live account list advertises the efforts each version accepts.
+# Every other provider's path is unchanged.
+_ADVERTISED_EFFORTS = ("openai-codex",)
+# Why the account lists' agreement refuses a new version, for the receipt's own reason field.
+_EFFORT_REFUSALS = {
+    "efforts_disagree": "The account lists disagree on which efforts the new version accepts, "
+                        "so it is not offered.",
+    "efforts_unproven": "An account list could not be read, so the efforts the new version "
+                        "accepts are not proven.",
+}
+_EFFORT_RESULTS = frozenset({*_EFFORT_REFUSALS, "effort_not_offered"})
+
+
+def _effort_facts(models: list, read: dict, lists: dict, provider: str, to_model: str) -> list:
+    """The normalized list facts on ``to_model``: one per distinct proven account of its predecessors.
+
+    A predecessor is a model of ``provider`` in use that ``to_model`` is newer
+    than. A fact is None when that account's list could not be read, else the
+    efforts each of its visible rows for ``to_model`` advertises, duplicates
+    kept. No sign-in, account or raw answer leaves here.
+    """
+    facts, seen = [], set()
+    for index, model in enumerate(models):
+        if model.provider != provider or read.get(index) is None or not _is_newer(to_model, model.model):
+            continue
+        for _label, sign_in, _roles in read[index][0]:
+            if sign_in in seen:
+                continue
+            seen.add(sign_in)
+            ids, rows = lists[(provider, sign_in)]
+            facts.append(None if ids is None else tuple(levels for slug, levels in rows if slug == to_model))
+    return facts
+
+
+def _agreement(facts: list) -> tuple:
+    """The one effort decision on a new version, from its list facts: ``(outcome, agreed efforts)``.
+
+    Nonempty advertised sets that differ refuse it, even beside an unreadable
+    list. Otherwise an unreadable list leaves it unproven: it is not a list
+    without level data. Otherwise the one nonempty set is agreed; and when no
+    row advertises a level the route's name rule decides, as before.
+    """
+    sets = {frozenset(levels) for fact in facts if fact is not None for levels in fact if levels}
+    if len(sets) > 1:
+        return "efforts_disagree", None
+    if any(fact is None for fact in facts):
+        return "efforts_unproven", None
+    if sets:
+        return "agreed", next(iter(sets))
+    return "unadvertised", None
+
+
+def _effort_refusal(model: _Model, agreement: Optional[tuple]) -> Optional[dict]:
+    """The compatibility record when the lists' agreement refuses the candidate, else None.
+
+    It only ever refuses: a candidate it lets through still needs the capability row's check.
+    """
+    if agreement is None:
+        return None
+    outcome, agreed = agreement
+    needed = _needed_efforts(model)
+    if outcome in _EFFORT_REFUSALS:
+        return {"effort": None, "context": None, "efforts": needed, "result": outcome,
+                "reason": _EFFORT_REFUSALS[outcome]}
+    missing = [effort for effort in needed if outcome == "agreed" and effort not in agreed]
+    if not missing:
+        return None
+    return {"effort": False, "context": None, "efforts": needed, "result": "effort_not_offered",
+            "reason": "The account lists do not offer the effort a role uses: " + ", ".join(missing) + "."}
+
+
 def _compatibility(model: _Model, new: Capability, old: Capability) -> dict:
     """The local check: True, False or None (unknown) per property, and why it stops.
 
@@ -913,8 +1010,7 @@ def _compatibility(model: _Model, new: Capability, old: Capability) -> dict:
     candidate's route accepts, and the candidate's context window must be
     known and not smaller than the current model's known one.
     """
-    needed = sorted({effort for efforts in model.efforts.values() for effort in efforts
-                     if effort not in _NO_EFFORT})
+    needed = _needed_efforts(model)
     found = {"effort": None, "context": None, "efforts": needed, "result": "compatible", "reason": ""}
     if new.reasoning is None:
         found.update(result="capability_unknown",
@@ -942,11 +1038,14 @@ def _compatibility(model: _Model, new: Capability, old: Capability) -> dict:
 
 
 def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: dict,
-           blocked: Optional[str], catalog: dict) -> Optional[dict]:
+           blocked: Optional[str], catalog: dict, agreement: Optional[tuple] = None) -> Optional[dict]:
     """Run the three checks on one candidate, stopping at the first that fails.
 
-    None when the run's one catalog refresh, made before its first capability
-    read, failed: no candidate is judged from an old copy of the catalog.
+    ``agreement`` is the account lists' one effort decision on ``to_model``
+    (``_agreement``); it can refuse the candidate after the account check, and
+    never lets it skip the capability row's check. None when the run's one
+    catalog refresh, made before its first capability read, failed: no
+    candidate is judged from an old copy of the catalog.
     """
     provider = model.provider
     checked = {
@@ -965,6 +1064,11 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
         return checked
     if not all(checked["account"].values()):
         checked["result"] = "not_listed"
+        return checked
+    refused = _effort_refusal(model, agreement)
+    if refused is not None:
+        checked["result"] = refused.pop("result")
+        checked["compatibility"] = refused
         return checked
     if "refreshed" not in catalog:
         catalog["refreshed"] = seams.refresh_catalog() is True
@@ -988,15 +1092,43 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
     return checked
 
 
-def _list_ids(seams: Seams, provider: str, sign_in, label: str) -> Optional[frozenset]:
+def _list_ids(seams: Seams, provider: str, sign_in, label: str) -> tuple:
+    """One account's list: ``(ids, rows)``; ids are None when it could not be read.
+
+    ``rows`` are the visible rows' advertised efforts (``_AccountIds.rows``), or
+    ``()`` when the reader gives ids only.
+    """
     try:
-        return frozenset(seams.account_models(provider, sign_in))
+        listed = seams.account_models(provider, sign_in)
+        return frozenset(listed), tuple(getattr(listed, "rows", ()))
     except Exception as exc:
         logger.warning(
             "model update check: the %s account list could not be read (%s)",
             label, type(exc).__name__,
         )
-        return None
+        return None, ()
+
+
+def _read_lists(seams: Seams, model: _Model, entry: dict, lists: dict) -> Optional[tuple]:
+    """Prove every role's own sign-ins, then read each distinct account's list once.
+
+    ``(accounts, listed)``: listed maps each account's label to its ids, None
+    when unreadable. None when a role's sign-in is not proven; ``entry`` then
+    says why. ``lists`` keeps each account's one answer for the whole run.
+    """
+    for role in model.roles:
+        names, why = seams.sign_ins(role, model.provider)
+        if names is None:
+            entry.update(result="sign_in_unproven", reason=why, role=role)
+            return None
+        model.sign_ins[role] = tuple(names)
+    # Every role is proven: each distinct account is listed and probed once.
+    accounts = _accounts(model)
+    entry["sign_ins"] = [{"sign_in": label, "roles": roles} for label, _, roles in accounts]
+    for label, sign_in, _ in accounts:
+        if (model.provider, sign_in) not in lists:
+            lists[(model.provider, sign_in)] = _list_ids(seams, model.provider, sign_in, label)
+    return accounts, {label: lists[(model.provider, sign_in)][0] for label, sign_in, _ in accounts}
 
 
 def _accounts(model: _Model) -> list:
@@ -1120,26 +1252,24 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
         # Checked before any pair is chosen: the card's one suggestion is spent.
         receipt["reason"] = "This planning card already filed its one suggestion."
         return
-    lists: dict = {}
+    lists: dict = {}  # (provider, sign-in) -> that account's one list in this run: (ids, rows)
     catalog: dict = {}  # the run's one catalog refresh, made before its first capability read
-    for model in _models_in_use(routes, roles):
-        entry = {"provider": model.provider, "model": model.model, "roles": list(model.roles)}
+    models = _models_in_use(routes, roles)
+    entries = [{"provider": model.provider, "model": model.model, "roles": list(model.roles)} for model in models]
+    read: dict = {}  # model index -> (accounts, listed), or None when a sign-in is unproven
+    agreements: dict = {}  # (provider, new version) -> the lists' one effort decision on it
+    for index, (model, entry) in enumerate(zip(models, entries)):
         receipt["models"].append(entry)
-        for role in model.roles:
-            names, why = seams.sign_ins(role, model.provider)
-            if names is None:
-                entry.update(result="sign_in_unproven", reason=why, role=role)
-                break
-            model.sign_ins[role] = tuple(names)
-        if entry.get("result"):
+        if not practice and model.provider in _ADVERTISED_EFFORTS and index not in read:
+            # Every list an effort decision compares is read before any candidate can pass.
+            for other, found in enumerate(models):
+                if found.provider == model.provider and other not in read:
+                    read[other] = _read_lists(seams, found, entries[other], lists)
+        if index not in read:
+            read[index] = _read_lists(seams, model, entry, lists)
+        if read[index] is None:
             continue
-        # Every role is proven: each distinct account is listed and probed once.
-        accounts = _accounts(model)
-        entry["sign_ins"] = [{"sign_in": label, "roles": roles} for label, _, roles in accounts]
-        for label, sign_in, _ in accounts:
-            if (model.provider, sign_in) not in lists:
-                lists[(model.provider, sign_in)] = _list_ids(seams, model.provider, sign_in, label)
-        listed = {label: lists[(model.provider, sign_in)] for label, sign_in, _ in accounts}
+        accounts, listed = read[index]
         entry["unreadable_lists"] = [label for label, ids in listed.items() if ids is None]
         candidates = _candidates(model, listed, practice)
         if candidates:
@@ -1151,7 +1281,14 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                                        month, practice)
             if blocked is None and not practice and (model.provider, to_model) in approved:
                 blocked = "already_approved"
-            checked = _check(seams, model, to_model, accounts, listed, blocked, catalog)
+            agreement = None
+            if not practice and model.provider in _ADVERTISED_EFFORTS:
+                # Decided once per provider and new version, and reused for every predecessor.
+                key = (model.provider, to_model)
+                if key not in agreements:
+                    agreements[key] = _agreement(_effort_facts(models, read, lists, *key))
+                agreement = agreements[key]
+            checked = _check(seams, model, to_model, accounts, listed, blocked, catalog, agreement)
             if checked is None:
                 receipt["reason"] = "The model catalog could not be refreshed."
                 return
@@ -1168,6 +1305,10 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                 return
     if receipt["candidates"]:
         receipt["reason"] = "No newer version passed all three checks."
+        refusals = [checked["compatibility"]["reason"] for checked in receipt["candidates"]
+                    if checked["result"] in _EFFORT_RESULTS]
+        if refusals:
+            receipt["reason"] += " " + refusals[0]
     elif any(entry.get("result") == "list_unreadable" for entry in receipt["models"]):
         receipt["reason"] = "An account list could not be read, and no newer version was found."
     else:
