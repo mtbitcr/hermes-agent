@@ -155,6 +155,11 @@ class FakeHost:
 
         return RoutePlan((), ())
 
+    def _git(self, *argv, accept=(0,)):
+        """The job script's two pinned reads, of its descriptor in PREV and in NEW: absent in both."""
+        assert argv[0] == "ls-tree" and argv[-1] == "scripts/release-jobs/model-steward-monthly.release.json"
+        return subprocess.CompletedProcess(list(argv), 0, "", "")
+
     def write_route_entries(self):
         pass
 
@@ -215,6 +220,7 @@ class Boundary:
             self.head = args[-1]
             self.moves.append(f"checkout {self.head}")
         route_file = "gateway/platforms/api_server_route_profiles.json"
+        job_descriptor = "scripts/release-jobs/model-steward-monthly.release.json"
         return self._done({
             ("rev-parse", "--verify", "HEAD"): self.head,
             ("status", "--porcelain", "--untracked-files=normal"): "",
@@ -231,6 +237,9 @@ class Boundary:
             ("ls-tree", "--name-only", NEW, route_file): f"{route_file}\n",
             ("show", f"{PREV}:{route_file}"): "{}",
             ("show", f"{NEW}:{route_file}"): "{}",
+            # The job script's two pinned reads: neither PREV nor NEW holds its descriptor.
+            ("ls-tree", "-z", "--full-tree", PREV, job_descriptor): "",
+            ("ls-tree", "-z", "--full-tree", NEW, job_descriptor): "",
         }[args])
 
     def _systemctl(self, verb, *rest):

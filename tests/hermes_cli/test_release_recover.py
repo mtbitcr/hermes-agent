@@ -152,6 +152,11 @@ class FakeHost:
 
         return RoutePlan((), ())
 
+    def _git(self, *argv, accept=(0,)):
+        """The job script's two pinned reads, of its descriptor in PREV and in NEW: absent in both."""
+        assert argv[0] == "ls-tree" and argv[-1] == "scripts/release-jobs/model-steward-monthly.release.json"
+        return subprocess.CompletedProcess(list(argv), 0, "", "")
+
     def stop_units(self, units):
         self.calls.append("stop")
         if self.modules_at_stop is None:
