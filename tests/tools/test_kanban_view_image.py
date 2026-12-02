@@ -712,27 +712,42 @@ CONDITION = re.compile(r"\b(?:if|unless|only|when|whenever|whether|until|except|
 ALTERNATIVE = re.compile(r"\b(?:or|but|unless|if|even|except|otherwise|instead|sooner|earlier|early|already|waiting|enough|whichever)\b")
 
 
-def unconditional(s: str, start: int, end: int, *, before: bool = True) -> bool:
-    """No condition or exception is attached to the directive s[start:end] in its own sentence."""
-    lead = s[:start]
-    if GUIDANCE_START in lead:
+MODAL = re.compile(r"\b(?:may|can|might|could|optional\w*|should consider|consider|is free to|are free to|feel free|allowed to|permitted to)\b")
+NEGATION = re.compile(r"\b(?:not|no|never|none|nor|neither|without|unless|cannot)\b|n't")
+
+
+def lead_of(s: str, start: int, floor: int = 0) -> str:
+    lead = s[floor:start]
+    if floor == 0 and GUIDANCE_START in lead:
         lead = lead.split(GUIDANCE_START, 1)[1]
-    return not CONDITION.search((lead if before else "") + " " + s[end:])
+    return lead
 
 
-def stated(sentences: list, pattern: str, what: str) -> None:
-    """Some sentence matches the pattern, whose first word is the action; the action is neither negated nor conditional."""
+def unconditional(s: str, start: int, end: int, *, before: bool = True, floor: int = 0) -> bool:
+    """No condition, exception or permission modal is attached to the directive s[start:end] in its own clause.
+
+    The clause runs from `floor` (the end of the previous directive in the sentence, else the guidance start) to the next ';'."""
+    lead = lead_of(s, start, floor)
+    return not CONDITION.search((lead if before else "") + " " + s[end:].split(";", 1)[0]) and not (before and MODAL.search(lead))
+
+
+def stated(sentences: list, pattern: str, what: str, after: str = "") -> None:
+    """Some sentence matches the pattern, whose first word is the action; the action is neither negated nor conditional
+    nor merely permitted. With `after`, its clause starts where the `after` directive ends in the same sentence."""
     for s in sentences:
-        if any(not negated(s, m.start()) and unconditional(s, m.start(), m.end()) for m in re.finditer(pattern, s)):
-            return
-    raise AssertionError(f"guidance: {what} is missing, negated or conditional")
+        for m in re.finditer(pattern, s):
+            prior = [p.end() for p in re.finditer(after, s) if p.end() <= m.start()] if after else []
+            if not negated(s, m.start()) and unconditional(s, m.start(), m.end(), floor=max(prior, default=0)):
+                return
+    raise AssertionError(f"guidance: {what} is missing, negated, conditional or optional")
 
 
 def check_view_once_and_record(text: str) -> None:
     sentences = guidance(text)
-    stated(sentences, r"\bview (?:each|every) usable screenshot (?:just |only )?once\b", "viewing each usable screenshot once")
+    view = r"\bview (?:each|every) usable screenshot (?:just |only )?once\b"
+    stated(sentences, view, "viewing each usable screenshot once")
     stated(sentences, r"\brecord\b[^;.]{0,40}\bobservation\b[^;.]{0,30}\bpage\b[^;.]{0,10}\bwidth\b",
-           "recording the observation for its page and width")
+           "recording the observation for its page and width", after=view)
 
 
 def check_reuse_not_reopen(text: str) -> None:
@@ -747,7 +762,7 @@ def check_reuse_not_reopen(text: str) -> None:
 
 RECOVER = r"recover (?:the|that) view"
 REPLACE = r"(?:take|capture|make) a (?:replacement|new) screenshot"
-VIEW_FAILS = r"\bviews?\b[^;.]{0,30}\bfail|\bfail\w*\b[^;.]{0,20}\bviews?\b"
+VIEW_FAILS = r"\b(?:if|when|whenever)\b[^;.,]{0,40}?\bviews?\b[^;.,]{0,30}?\bfail(?:s|ed)?\b"
 COUNTING = r"(?:count|counts|counted|counting|treat\w*|credit\w*|accept\w*)"
 
 
@@ -756,7 +771,9 @@ def check_failed_view_is_recovered_and_not_coverage(text: str) -> None:
     for s in sentences:
         for m in re.finditer(rf"(?P<one>{RECOVER}|{REPLACE})\s*,?\s*or\s+(?P<other>{RECOVER}|{REPLACE})", s):
             kinds = {bool(re.fullmatch(RECOVER, m["one"])), bool(re.fullmatch(RECOVER, m["other"]))}
-            if kinds == {True, False} and re.search(VIEW_FAILS, s[:m.start()]) \
+            trigger = re.search(VIEW_FAILS, s[:m.start()])
+            if kinds == {True, False} and trigger and not NEGATION.search(s[trigger.start():m.start()]) \
+                    and not MODAL.search(s[trigger.start():m.start()]) and not MODAL.search(lead_of(s, m.start())) \
                     and not negated(s, m.start("one")) and not negated(s, m.start("other")) \
                     and unconditional(s, m.start(), m.end(), before=False):
                 break
@@ -766,7 +783,7 @@ def check_failed_view_is_recovered_and_not_coverage(text: str) -> None:
     else:
         raise AssertionError("guidance: recovering a failed view or taking a replacement screenshot is missing, "
                              "negated, conditional or not bound to a failed view")
-    assert any(unconditional(s, m.start(), m.end(), before=False) for s in sentences for m in re.finditer(
+    assert any(unconditional(s, m.start(), m.end()) for s in sentences for m in re.finditer(
         r"\bfailed views?\b[^;.]{0,30}\b(?:not|never|n't)\b[^;.]{0,20}\bcoverage\b", s)), \
         "guidance: a failed view is not stated to be no coverage, or the statement is conditional"
     for s in sentences:
@@ -788,6 +805,7 @@ def check_offer_comes_after_full_coverage(text: str) -> None:
     s, offer = directives[0]
     workflow = re.match(r"\s+(?:through|via|using|in) the existing workflow\b", s[offer.end():])
     cover = re.search(FULL_COVERAGE, s)
+    assert not MODAL.search(lead_of(s, offer.start())), "guidance: making the offer is only permitted"
     assert offer.group() == "make the offer" and workflow and cover, \
         "guidance: an offer is not made through the existing workflow after full coverage"
     spans = sorted([(offer.start(), offer.end() + workflow.end()), (cover.start(), cover.end())])
@@ -896,6 +914,9 @@ POSITIVE_CONTROLS = [
     ("preparing-for-the-first-offer", [("For the first design offer", "When preparing for the first design offer")]),
     ("failure-of-a-screenshot-view", [("If a view fails", "When a screenshot view fails")]),
     ("multibyte-and-nul-note-before-the-offer", [(OFFER_SENTENCE, "Notes: 画像\x00の記録。 " + OFFER_SENTENCE)]),
+    ("view-only-once", [("view each usable screenshot once", "view each usable screenshot only once")]),
+    ("view-only-once-with-a-multibyte-and-nul-note", [("view each usable screenshot once", "view each usable screenshot only once"),
+                                                       ("Nothing is stored", "画像\x00 Nothing is stored")]),
 ]
 
 
@@ -979,6 +1000,15 @@ NEGATIVE_CONTROLS = [
      [(OFFER_SENTENCE, f"{OFFER_SENTENCE} But offer sooner if enough evidence is available.")]),
     ("publish-the-options-with-the-first-screenshot", check_offer_comes_after_full_coverage,
      [(OFFER_SENTENCE, f"Publish the options as soon as the first screenshot is available. {OFFER_SENTENCE}")]),
+    ("recording-is-only-permitted", check_view_once_and_record, [("once and record", "once and you may record")]),
+    ("using-the-record-is-only-permitted", check_reuse_not_reopen, [("use that recorded", "you may use that recorded")]),
+    ("recovery-is-only-permitted", check_failed_view_is_recovered_and_not_coverage,
+     [("recover the view or", "you may recover the view or")]),
+    ("the-offer-is-only-permitted", check_offer_comes_after_full_coverage, [("make the offer", "you may make the offer")]),
+    ("recovery-trigger-is-a-view-that-has-not-failed", check_failed_view_is_recovered_and_not_coverage,
+     [("If a view fails", "If a view has not failed")]),
+    ("a-failed-view-is-no-coverage-only-if-the-owner-is-not-waiting", check_failed_view_is_recovered_and_not_coverage,
+     [("a failed view does not count", "if the owner is not waiting, a failed view does not count")]),
 ]
 
 
