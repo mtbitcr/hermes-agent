@@ -123,6 +123,19 @@ def _extract_chatgpt_account_id(access_token: str) -> Optional[str]:
         return None
 
 
+def _visible_slug(item: object) -> Optional[str]:
+    """The slug of one catalog row, or None when the row has no slug or is hidden."""
+    if not isinstance(item, dict):
+        return None
+    slug = item.get("slug")
+    if not isinstance(slug, str) or not slug.strip():
+        return None
+    visibility = item.get("visibility")
+    if isinstance(visibility, str) and visibility.strip().lower() in {"hide", "hidden"}:
+        return None
+    return slug.strip()
+
+
 def _ranked_slugs(entries: object) -> List[str]:
     """Visible slugs from a Codex catalog ``models`` list, sorted by (priority, slug), deduped.
 
@@ -131,24 +144,63 @@ def _ranked_slugs(entries: object) -> List[str]:
     """
     sortable = []
     for item in entries:
-        if not isinstance(item, dict):
-            continue
-        slug = item.get("slug")
-        if not isinstance(slug, str) or not slug.strip():
-            continue
-        visibility = item.get("visibility")
-        if isinstance(visibility, str) and visibility.strip().lower() in {"hide", "hidden"}:
+        slug = _visible_slug(item)
+        if slug is None:
             continue
         priority = item.get("priority")
         rank = int(priority) if isinstance(priority, (int, float)) else 10_000
-        sortable.append((rank, slug.strip()))
+        sortable.append((rank, slug))
 
     sortable.sort()
     return _dedupe(slug for _, slug in sortable)
 
 
+def _advertised_levels(item: dict) -> tuple:
+    """The efforts one row's ``supported_reasoning_levels`` advertises, on the route's effort ladder.
+
+    Each level is an ``{"effort": ...}`` object or bare text; it is trimmed and lowercased, and a
+    name the ladder does not know is dropped. Ladder order, no repeats; ``()`` is no level data.
+    """
+    from agent.reasoning_effort import EFFORT_LADDER
+
+    levels = item.get("supported_reasoning_levels")
+    if not isinstance(levels, list):
+        return ()
+    names = set()
+    for level in levels:
+        name = level.get("effort") if isinstance(level, dict) else level
+        if isinstance(name, str):
+            names.add(name.strip().lower())
+    return tuple(effort for effort in EFFORT_LADDER if effort in names)
+
+
+def _visible_rows(entries: object) -> tuple:
+    """``(slug, advertised levels)`` for every visible row, in response order, duplicates kept."""
+    rows = []
+    for item in entries:
+        slug = _visible_slug(item)
+        if slug is not None:
+            rows.append((slug, _advertised_levels(item)))
+    return tuple(rows)
+
+
+class _LiveModelIds(list):
+    """The live list's slugs, exactly as the picker gets them, with the same response's visible rows.
+
+    ``rows`` is read only by the model update check; every other caller sees a plain list.
+    """
+
+    def __init__(self, slugs, rows=()):
+        super().__init__(slugs)
+        self.rows = tuple(rows)
+
+
 def _fetch_models_from_api(access_token: str) -> List[str]:
-    """Fetch available models from the Codex API. Returns visible models sorted by priority."""
+    """Fetch available models from the Codex API. Returns visible models sorted by priority.
+
+    One request. A readable answer also carries its visible rows and their advertised efforts
+    (``rows``, see ``_LiveModelIds``); an unreadable one is the empty list, as before.
+    """
     try:
         import httpx
         headers = {"Authorization": f"Bearer {access_token}"}
@@ -167,7 +219,7 @@ def _fetch_models_from_api(access_token: str) -> List[str]:
         logger.debug("Failed to fetch Codex models from API: %s", exc)
         return []
 
-    return _finalize_codex_models(_ranked_slugs(entries))
+    return _LiveModelIds(_finalize_codex_models(_ranked_slugs(entries)), _visible_rows(entries))
 
 
 def _read_default_model(codex_home: Path) -> Optional[str]:
