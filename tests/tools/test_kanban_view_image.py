@@ -708,21 +708,23 @@ CALL_LIMIT = re.compile(rf"\b{LIMIT_WORD}\W+(?:\w+\W+){{0,3}}?{LIMIT_UNIT}\b|\b{
 # (every/each, take/capture/make, reopen/reopening, rather than/instead of) are accepted. The last field says whether the
 # clause states a prohibition; the fifth says whether the rest of the clause must be free of a condition or exception.
 DESIGN_OFFER_RELATIONSHIPS = [
-    ("view_once_and_record",
-     r"\b(?:view|inspect) (?:each|every) usable screenshot once(?:,| and| and then)? record\w* "
-     r"(?:the|its|an?) observation for (?:its|each|the) page and width", False, True),
+    ("view_once", r"\b(?:view|inspect) (?:each|every) usable screenshot once\b", False),
+    ("record_observation", r"\brecord (?:the|its|an?) observation for (?:its|each|the) page and width\b", False),
     ("reuse_not_reopen",
      r"\b(?:use|reuse) (?:that|the|this) recorded observation (?:rather than|instead of|without) reopen(?:ing)? "
-     r"the image", False, False),
+     r"the image\b", False),
     ("recover_on_failed_view",
-     r"\bif a view fails, recover the view or (?:take|capture|make) a replacement screenshot", False, True),
+     r"\b(?:if|when) a view fails, recover the view or (?:take|capture|make) a replacement screenshot\b", False),
     ("failed_view_not_coverage",
-     r"\ba failed view (?:(?:does not|doesn't|must not) count|never counts?) as coverage", True, True),
+     r"\ba failed view (?:(?:does not|doesn't|must not) count|never counts?) as coverage\b", True),
 ]
+# The prerequisite of the offer is the full page-by-width coverage, introduced by "once" or by "after".
 DESIGN_OFFER_COVERAGE_PREREQUISITE = re.compile(
-    rf"\bonce (?:every|each) requested page (?:has|have) been {VERB} at (?:every|each) requested width\b")
+    rf"\b(?:once|after) (?:every|each) requested page (?:has|have) been {VERB} at (?:every|each) requested width\b")
 DESIGN_OFFER_STEP = re.compile(r"\bmake the offer through the existing workflow\b")
-DESIGN_OFFER_NAMES = [name for name, _, _, _ in DESIGN_OFFER_RELATIONSHIPS] + ["coverage_before_offer"]
+# A failed view that is said to count towards coverage.
+FAILED_VIEW_COUNTED = re.compile(r"\bfailed view\b.*\b(?:count\w*|coverage|covered|covers?)\b")
+DESIGN_OFFER_NAMES = [name for name, _, _ in DESIGN_OFFER_RELATIONSHIPS] + ["coverage_before_offer"]
 
 
 def normalize(text: str) -> str:
@@ -736,37 +738,47 @@ def design_offer_guidance(text: str) -> str:
     return guidance
 
 
+def negated_before(clause: str, start: int) -> bool:
+    """Whether a negation governs the action that starts at `start`, within its own comma-separated part."""
+    return bool(NEGATION.search(re.split(r"[,:]", clause[:start])[-1]))
+
+
+def permits(clause: str, pattern: re.Pattern) -> bool:
+    """Whether the clause affirmatively contains the pattern: a prohibition such as "do not send the options" does not."""
+    return any(not negated_before(clause, m.start()) for m in pattern.finditer(clause))
+
+
 # The checks cover the explicit guidance paragraph only: view once, record for page and width, reuse, recover, and the
 # page-by-width prerequisite for the offer, with what governs each action. They do not classify the rest of the
 # description. Review of the complete model-facing description checks for other contradictory prose.
 def design_offer_clauses(text: str) -> dict:
     guidance = design_offer_guidance(text)
-    sentences = re.split(r"(?<=\.) ", guidance)
     clauses = [c for s in guidance[:-1].split(". ") for c in s.split("; ")]
     found = {}
-    for name, pattern, prohibition, unconditional in DESIGN_OFFER_RELATIONSHIPS:
+    for name, pattern, prohibition in DESIGN_OFFER_RELATIONSHIPS:
         hits = [(c, m) for c in clauses for m in [re.search(pattern, c)]
-                if m and bool(NEGATION.search(c)) == prohibition]
+                if m and (prohibition or not negated_before(c, m.start()))]
         assert hits, f"design offer guidance: {name} missing"
         clause, match = hits[0]
-        if unconditional:
-            rest = clause[:match.start()] + " " + clause[match.end():]
-            assert not CONDITION.search(rest), f"design offer guidance: {name} is conditional or has an exception"
+        rest = clause[:match.start()] + " " + clause[match.end():]
+        assert not CONDITION.search(rest), f"design offer guidance: {name} is conditional or has an exception"
         found[name] = clause
-    assert all(NEGATION.search(c) for c in clauses if re.search(r"\bfailed view\b", c)), \
+    assert not any(FAILED_VIEW_COUNTED.search(c) and not NEGATION.search(c) for c in clauses), \
         "design offer guidance: failed_view_not_coverage is contradicted"
-    offer_sentences = [s for s in sentences if DESIGN_OFFER_STEP.search(s)]
-    assert len(offer_sentences) == 1, "design offer guidance: coverage_before_offer missing"
-    sentence = offer_sentences[0]
+    steps = [c for c in clauses if DESIGN_OFFER_STEP.search(c)]
+    assert steps, "design offer guidance: coverage_before_offer missing"
+    offers = [c for c in steps if permits(c, DESIGN_OFFER_STEP)]
+    assert offers, "design offer guidance: the offer is negated"
+    assert len(offers) == 1, "design offer guidance: coverage_before_offer missing"
+    sentence = offers[0]
     prerequisite, step = DESIGN_OFFER_COVERAGE_PREREQUISITE.search(sentence), DESIGN_OFFER_STEP.search(sentence)
     assert prerequisite, "design offer guidance: coverage_before_offer missing"
-    assert not NEGATION.search(sentence), "design offer guidance: the offer is negated"
     (_, first_end), (second_start, second_end) = sorted([prerequisite.span(), step.span()])
-    rest = sentence[:prerequisite.start() if prerequisite.start() < step.start() else step.start()] + " " \
-        + sentence[first_end:second_start] + " " + sentence[second_end:]
-    assert not ESCAPE.search(rest), "design offer guidance: coverage_before_offer has an alternative"
-    others = [s for s in sentences if s is not sentence]
-    assert not any(PREMATURE.search(s) or re.search(r"\bmake the offer\b", s) for s in others), \
+    rest = sentence[:min(prerequisite.start(), step.start())] + " " + sentence[first_end:second_start] + " " \
+        + sentence[second_end:]
+    assert not (ESCAPE.search(rest) or CONDITION.search(rest)), "design offer guidance: coverage_before_offer has an alternative"
+    others = [c for c in clauses if c is not sentence]
+    assert not any(permits(c, PREMATURE) or permits(c, re.compile(r"\bmake the offer\b")) for c in others), \
         "design offer guidance: an offer is allowed before coverage"
     found["coverage_before_offer"] = sentence
     return found
@@ -782,7 +794,7 @@ def assert_no_call_limit(text: str) -> None:
 
 
 def test_the_registered_description_says_to_view_each_screenshot_once_and_record_the_observation():
-    assert_design_offer_clauses(registered_description(), "view_once_and_record")
+    assert_design_offer_clauses(registered_description(), "view_once", "record_observation")
 
 
 def test_the_registered_description_says_to_use_the_record_rather_than_reopen_the_image():
@@ -853,6 +865,9 @@ EQUIVALENT_WORDING = [
                                                                        "every requested page has been checked at every requested width.")]),
     ("once-prerequisite-before-the-offer-directive-with-each", [(OFFER_SENTENCE, "Make the offer through the existing workflow once "
                                                                                  "each requested page has been viewed at each requested width.")]),
+    ("after-prerequisite", [("Once every requested page", "After every requested page")]),
+    ("view-and-record-as-two-directives", [("once and record the observation for its page and width; use",
+                                            "once. Record the observation for its page and width. Use")]),
     ("all-equivalents-together", [("every requested width", "each requested width"),
                                   ("take a replacement screenshot", "capture a replacement screenshot"),
                                   ("rather than reopening", "instead of reopening"),
@@ -873,6 +888,15 @@ UNRELATED_COPY = [
     ("offer-is-for-the-owner-before-the-prerequisite", [(OFFER_SENTENCE, f"The offer is for the owner. {OFFER_SENTENCE}")]),
     ("notes-to-1-sentence", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Keep notes to 1 sentence.")]),
     ("notes-to-1-sentence-between-clauses", [("image. If a view fails", "image. Keep notes to 1 sentence. If a view fails")]),
+    ("note-about-the-failed-view", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Keep a note about the failed view.")]),
+    ("note-about-the-failed-view-between-guidance-clauses",
+     [("image. If a view fails", "image. Keep a note about the failed view. If a view fails")]),
+    ("prohibition-of-an-early-offer", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Do not send the options before all "
+                                                          "requested widths have been covered.")]),
+    ("prohibition-of-an-early-offer-before-the-prerequisite",
+     [(OFFER_SENTENCE, f"Do not send the options before all requested widths have been covered. {OFFER_SENTENCE}")]),
+    ("prohibition-names-the-offer-step", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Do not make the offer through the existing "
+                                                             "workflow before every requested page has been checked.")]),
     ("unrelated-sentence-in-guidance", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} Keep each note short.")]),
     ("unrelated-sentence-between-guidance-clauses",
      [("image. If a view fails", "image. Keep each note short. If a view fails")]),
@@ -939,20 +963,34 @@ CONTRADICTIONS = [
     ("recovery-negated", [("recover the view", "do not recover the view")], "recover_on_failed_view"),
     ("observation-conditional-on-time", [("record the observation for its page and width;",
                                           "record the observation for its page and width if time allows;")],
-     "view_once_and_record"),
+     "(view_once|record_observation) is conditional"),
     ("observation-optional", [("and record the observation", "and optionally record the observation")],
-     "view_once_and_record"),
+     "(view_once|record_observation) is conditional"),
     ("observation-when-convenient", [("for its page and width;", "for its page and width when convenient;")],
-     "view_once_and_record"),
+     "(view_once|record_observation) is conditional"),
     ("observation-unless", [("for its page and width;", "for its page and width unless the owner is waiting;")],
-     "view_once_and_record"),
+     "(view_once|record_observation) is conditional"),
     ("observation-not-recorded", [("and record the observation for its page and width",
                                    "and do not record the observation for its page and width")],
-     "view_once_and_record missing"),
+     "(view_once|record_observation) missing"),
     ("observation-not-tied-to-page-and-width", [("for its page and width", "for the task")],
-     "view_once_and_record missing"),
+     "(view_once|record_observation) missing"),
     ("not-viewed-once", [("view each usable screenshot once", "view each usable screenshot again and again")],
-     "view_once_and_record missing"),
+     "(view_once|record_observation) missing"),
+    ("reuse-unless-double-check", [("rather than reopening the image", "rather than reopening the image unless you want "
+                                                                         "to double-check")], "reuse_not_reopen"),
+    ("reuse-when-convenient", [("rather than reopening the image", "rather than reopening the image when convenient")],
+     "reuse_not_reopen"),
+    ("reuse-you-may", [("use that recorded", "you may use that recorded")], "reuse_not_reopen"),
+    ("reuse-optionally", [("use that recorded", "optionally use that recorded")], "reuse_not_reopen"),
+    ("offer-you-may", [("make the offer through", "you may make the offer through")], "coverage_before_offer"),
+    ("offer-you-can", [("make the offer through", "you can make the offer through")], "coverage_before_offer"),
+    ("offer-optionally", [("make the offer through", "optionally make the offer through")], "coverage_before_offer"),
+    ("offer-after-prerequisite-you-may", [(OFFER_SENTENCE, "After every requested page has been checked at every "
+                                                           "requested width, you may make the offer through the existing "
+                                                           "workflow.")], "coverage_before_offer"),
+    ("failed-view-counts-toward-coverage", [(OFFER_SENTENCE, f"{OFFER_SENTENCE} A failed view counts toward coverage.")],
+     "failed_view_not_coverage"),
     ("reopen-instead-of-record", [("use that recorded observation rather than reopening the image",
                                    "reopen the image rather than use that recorded observation")],
      "reuse_not_reopen missing"),
