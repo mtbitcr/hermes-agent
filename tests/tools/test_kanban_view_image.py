@@ -696,14 +696,18 @@ DESIGN_OFFER_CLAUSES = [
      r"make the offer through the existing workflow"),
 ]
 DESIGN_OFFER_START = "for the first design offer on live pages"
+TOOL_INTRODUCTION_END = "nothing is stored or changed"
 
 
 def design_offer_clauses(text: str) -> dict:
     assert text.endswith("."), "description does not end with a sentence"
     sentences = text[:-1].split(". ")
-    starts = [i for i, s in enumerate(sentences) if s.startswith(DESIGN_OFFER_START)]
-    assert len(starts) == 1, "design offer guidance missing or repeated"
-    clauses = [c for s in sentences[starts[0]:] for c in s.split("; ")]
+    ends = [i for i, s in enumerate(sentences) if s == TOOL_INTRODUCTION_END]
+    assert len(ends) == 1, "tool introduction missing or repeated"
+    guidance = sentences[ends[0] + 1:]
+    assert guidance and guidance[0].startswith(DESIGN_OFFER_START), \
+        "design offer guidance does not directly follow the tool introduction"
+    clauses = [c for s in guidance for c in s.split("; ")]
     assert len(clauses) == len(DESIGN_OFFER_CLAUSES), f"design offer guidance has {len(clauses)} clauses"
     found = {}
     for (name, pattern), clause in zip(DESIGN_OFFER_CLAUSES, clauses):
@@ -738,6 +742,20 @@ def test_the_registered_description_says_to_cover_every_page_at_every_width_befo
 def test_the_registered_description_gives_the_clauses_in_order_with_nothing_added():
     found = design_offer_clauses(registered_description())
     assert list(found) == [name for name, _ in DESIGN_OFFER_CLAUSES]
+
+
+BASELINE_DESCRIPTION = (
+    "look at one image attached to a kanban task, with your native vision. nothing is stored or changed. "
+    "for the first design offer on live pages, view each usable screenshot once and record the observation "
+    "for its page and width; use that recorded observation rather than reopening the image. "
+    "if a view fails, recover the view or take a replacement screenshot; a failed view does not count as "
+    "coverage. once every requested page has been checked at every requested width, "
+    "make the offer through the existing workflow."
+)
+
+
+def test_the_baseline_the_controls_edit_passes_the_check():
+    assert list(design_offer_clauses(BASELINE_DESCRIPTION)) == [name for name, _ in DESIGN_OFFER_CLAUSES]
 
 
 DESIGN_OFFER_CONTROLS = [
@@ -782,8 +800,7 @@ HARMLESS_REPHRASES = [
 
 @pytest.mark.parametrize("label,old,new,name", DESIGN_OFFER_CONTROLS, ids=[c[0] for c in DESIGN_OFFER_CONTROLS])
 def test_each_edit_that_changes_who_when_or_the_exception_fails_its_clause(label, old, new, name):
-    text = registered_description()
-    design_offer_clauses(text)
+    text = BASELINE_DESCRIPTION
     assert text.count(old) == 1
     mutated = text.replace(old, new)
     assert mutated != text
@@ -793,11 +810,36 @@ def test_each_edit_that_changes_who_when_or_the_exception_fails_its_clause(label
 
 @pytest.mark.parametrize("label,old,new", HARMLESS_REPHRASES, ids=[c[0] for c in HARMLESS_REPHRASES])
 def test_a_meaning_preserving_rephrase_still_passes(label, old, new):
-    text = registered_description()
+    text = BASELINE_DESCRIPTION
     assert text.count(old) == 1
     mutated = text.replace(old, new)
     assert mutated != text
     design_offer_clauses(mutated)
+
+
+EARLY_OFFER_EXCEPTIONS = [
+    "for a quick preliminary offer, checking one page at one width is enough.",
+    "offer sooner if the owner is waiting.",
+    "a single screenshot is enough for a draft offer.",
+]
+
+
+@pytest.mark.parametrize("exception", EARLY_OFFER_EXCEPTIONS, ids=["quick-preliminary", "owner-waiting", "draft"])
+def test_an_early_offer_exception_between_the_introduction_and_the_guidance_fails_the_check(exception):
+    guidance = "for the first design offer on live pages"
+    assert BASELINE_DESCRIPTION.count(guidance) == 1
+    mutated = BASELINE_DESCRIPTION.replace(guidance, f"{exception} {guidance}")
+    assert mutated != BASELINE_DESCRIPTION
+    with pytest.raises(AssertionError, match="tool introduction"):
+        design_offer_clauses(mutated)
+
+
+def test_an_early_offer_exception_joined_to_the_end_of_the_introduction_fails_the_check():
+    mutated = BASELINE_DESCRIPTION.replace(
+        "nothing is stored or changed.", "nothing is stored or changed; offer sooner if the owner is waiting.")
+    assert mutated != BASELINE_DESCRIPTION
+    with pytest.raises(AssertionError, match="tool introduction"):
+        design_offer_clauses(mutated)
 
 
 @pytest.mark.parametrize("text", ["", "nothing about screenshots.", "no final period"],
