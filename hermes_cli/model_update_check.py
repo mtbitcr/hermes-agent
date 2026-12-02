@@ -1062,13 +1062,14 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
         "probe": [],
         "route_revisions": {role: seams.route_revision(role) for role in model.roles},
     }
-    if blocked is not None:
-        checked["result"] = blocked
-        return checked
-    if not all(checked["account"].values()):
-        checked["result"] = "not_listed"
-        return checked
     refused = _effort_refusal(model, agreement)
+    if blocked is not None or not all(checked["account"].values()):
+        checked["result"] = "not_listed" if blocked is None else blocked
+        if refused is not None and refused["result"] == "efforts_disagree":
+            # A hold or the account check refused it first; its known disagreement still shows here.
+            del refused["result"]
+            checked["compatibility"] = refused
+        return checked
     if refused is not None:
         checked["result"] = refused.pop("result")
         checked["compatibility"] = refused
