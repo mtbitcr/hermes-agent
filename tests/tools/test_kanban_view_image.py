@@ -683,85 +683,133 @@ def registered_description() -> str:
     return " ".join(schema["description"].lower().split())
 
 
-DESIGN_OFFER_DIRECTIVES = {
-    "one_pass_view": r"for the first design offer on live pages, view each usable screenshot once\b",
-    "record_observation": r"(?<=once and )record the observation for its page and width\b",
-    "use_record_not_reopen": r"(?<=; )use that recorded observation rather than reopening the image\b",
-    "recover_or_replace_failed_view": r"(?<=fails, )recover the view or take a replacement screenshot\b",
-    "failed_view_not_coverage": r"(?<=; )a failed view does not count as coverage\b",
-    "all_pages_and_widths_checked": r"(?<=\. )once every requested page has been checked at every requested width\b",
-    "offer_after_coverage": r"(?<=, )make the offer through the existing workflow\b",
-}
+DESIGN_OFFER_CLAUSES = [
+    ("view_once_and_record",
+     r"for the first design offer on live pages, view each usable screenshot once and record the observation "
+     r"for its page and width"),
+    ("reuse_not_reopen", r"use that recorded observation rather than reopen(?:ing)? the image"),
+    ("recover_on_failed_view",
+     r"if a view fails, recover the view or (?:take|capture|make) a replacement screenshot"),
+    ("failed_view_not_coverage", r"a failed view does not count as coverage"),
+    ("coverage_before_offer",
+     r"once every requested page has been checked at every requested width, "
+     r"make the offer through the existing workflow"),
+]
+DESIGN_OFFER_START = "for the first design offer on live pages"
 
 
-def directive_start(text: str, name: str) -> int:
-    match = re.search(DESIGN_OFFER_DIRECTIVES[name], text)
-    assert match, f"directive missing or negated: {name}"
-    return match.start()
+def design_offer_clauses(text: str) -> dict:
+    assert text.endswith("."), "description does not end with a sentence"
+    sentences = text[:-1].split(". ")
+    starts = [i for i, s in enumerate(sentences) if s.startswith(DESIGN_OFFER_START)]
+    assert len(starts) == 1, "design offer guidance missing or repeated"
+    clauses = [c for s in sentences[starts[0]:] for c in s.split("; ")]
+    assert len(clauses) == len(DESIGN_OFFER_CLAUSES), f"design offer guidance has {len(clauses)} clauses"
+    found = {}
+    for (name, pattern), clause in zip(DESIGN_OFFER_CLAUSES, clauses):
+        assert re.fullmatch(pattern, clause), f"clause {name} changed: {clause!r}"
+        found[name] = clause
+    return found
 
 
-def assert_directives_in_order(text: str) -> None:
-    starts = [directive_start(text, name) for name in DESIGN_OFFER_DIRECTIVES]
-    assert starts == sorted(set(starts)), "directives out of order"
+def assert_design_offer_clauses(text: str, *names: str) -> None:
+    found = design_offer_clauses(text)
+    assert set(names) <= set(found)
 
 
-def test_the_registered_description_says_to_view_each_screenshot_once():
-    assert directive_start(registered_description(), "one_pass_view") >= 0
-
-
-def test_the_registered_description_says_to_record_the_observation_by_page_and_width():
-    assert directive_start(registered_description(), "record_observation") >= 0
+def test_the_registered_description_says_to_view_each_screenshot_once_and_record_the_observation():
+    text = registered_description()
+    assert_design_offer_clauses(text, "view_once_and_record")
+    assert "usable screenshot once and record the observation for its page and width" in text
 
 
 def test_the_registered_description_says_to_use_the_record_rather_than_reopen_the_image():
-    assert directive_start(registered_description(), "use_record_not_reopen") >= 0
+    assert_design_offer_clauses(registered_description(), "reuse_not_reopen")
 
 
 def test_the_registered_description_says_a_failed_view_is_recovered_or_replaced_and_is_not_coverage():
-    text = registered_description()
-    assert directive_start(text, "recover_or_replace_failed_view") < directive_start(text, "failed_view_not_coverage")
+    assert_design_offer_clauses(registered_description(), "recover_on_failed_view", "failed_view_not_coverage")
 
 
 def test_the_registered_description_says_to_cover_every_page_at_every_width_before_the_offer():
-    text = registered_description()
-    assert directive_start(text, "failed_view_not_coverage") < directive_start(text, "all_pages_and_widths_checked")
-    assert directive_start(text, "all_pages_and_widths_checked") < directive_start(text, "offer_after_coverage")
+    assert_design_offer_clauses(registered_description(), "coverage_before_offer")
 
 
-def test_the_registered_description_gives_the_directives_in_order():
-    assert_directives_in_order(registered_description())
+def test_the_registered_description_gives_the_clauses_in_order_with_nothing_added():
+    found = design_offer_clauses(registered_description())
+    assert list(found) == [name for name, _ in DESIGN_OFFER_CLAUSES]
 
 
-BAD_REWRITES = [
+DESIGN_OFFER_CONTROLS = [
+    ("conditional recording",
+     "view each usable screenshot once and record the observation for its page and width",
+     "view each usable screenshot once and, if the owner asks, record the observation for its page and width",
+     "view_once_and_record"),
+    ("reopen to double-check",
+     "use that recorded observation rather than reopening the image",
+     "use that recorded observation rather than reopening the image, unless you want to double-check",
+     "reuse_not_reopen"),
+    ("recovery triggered by an offer", "if a view fails", "if an offer fails", "recover_on_failed_view"),
+    ("failed view counts when time is short",
+     "a failed view does not count as coverage", "a failed view does not count as coverage unless time is short",
+     "failed_view_not_coverage"),
+    ("offer sooner",
+     "make the offer through the existing workflow",
+     "make the offer through the existing workflow, but offer sooner if enough evidence is available",
+     "coverage_before_offer"),
     ("not once-viewing", "view each usable screenshot once", "not to view each usable screenshot once",
-     "one_pass_view"),
-    ("not recording", "record the observation", "do not record the observation", "record_observation"),
+     "view_once_and_record"),
+    ("not recording", "record the observation", "do not record the observation", "view_once_and_record"),
     ("reopen instead of record", "use that recorded observation rather than reopening the image",
-     "reopen the image rather than use that recorded observation", "use_record_not_reopen"),
+     "reopen the image rather than use that recorded observation", "reuse_not_reopen"),
     ("no recover or replace", "recover the view or take a replacement screenshot",
-     "not recover the view or take a replacement screenshot", "recover_or_replace_failed_view"),
+     "not recover the view or take a replacement screenshot", "recover_on_failed_view"),
     ("failed view is coverage", "a failed view does not count as coverage", "a failed view counts as coverage",
      "failed_view_not_coverage"),
     ("list instead of check", "once every requested page has been checked at every requested width",
-     "once each page and width has been listed instead of checked", "all_pages_and_widths_checked"),
+     "once each page and width has been listed instead of checked", "coverage_before_offer"),
     ("offer before coverage",
      "once every requested page has been checked at every requested width, make the offer",
      "make the offer, once every requested page has been checked at every requested width, and then",
-     "offer_after_coverage"),
+     "coverage_before_offer"),
+]
+
+HARMLESS_REPHRASES = [
+    ("capture a replacement screenshot", "take a replacement screenshot", "capture a replacement screenshot"),
+    ("reopen", "rather than reopening the image", "rather than reopen the image"),
 ]
 
 
-@pytest.mark.parametrize("label,old,new,name", BAD_REWRITES, ids=[b[0] for b in BAD_REWRITES])
-def test_each_bad_rewrite_of_the_registered_description_fails_its_directive(label, old, new, name):
+@pytest.mark.parametrize("label,old,new,name", DESIGN_OFFER_CONTROLS, ids=[c[0] for c in DESIGN_OFFER_CONTROLS])
+def test_each_edit_that_changes_who_when_or_the_exception_fails_its_clause(label, old, new, name):
     text = registered_description()
-    assert_directives_in_order(text)
+    design_offer_clauses(text)
     assert text.count(old) == 1
     mutated = text.replace(old, new)
     assert mutated != text
+    with pytest.raises(AssertionError, match=f"clause {name} changed"):
+        design_offer_clauses(mutated)
+
+
+@pytest.mark.parametrize("label,old,new", HARMLESS_REPHRASES, ids=[c[0] for c in HARMLESS_REPHRASES])
+def test_a_meaning_preserving_rephrase_still_passes(label, old, new):
+    text = registered_description()
+    assert text.count(old) == 1
+    mutated = text.replace(old, new)
+    assert mutated != text
+    design_offer_clauses(mutated)
+
+
+@pytest.mark.parametrize("text", ["", "nothing about screenshots.", "no final period"],
+                         ids=["empty", "no-guidance", "no-final-period"])
+def test_a_description_without_the_design_offer_guidance_fails_the_check(text):
     with pytest.raises(AssertionError):
-        directive_start(mutated, name)
+        design_offer_clauses(text)
+
+
+def test_extra_text_after_the_offer_sentence_fails_the_check():
     with pytest.raises(AssertionError):
-        assert_directives_in_order(mutated)
+        design_offer_clauses(registered_description() + " Offer sooner if the owner is waiting.")
 
 
 
