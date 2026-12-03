@@ -1093,13 +1093,15 @@ def test_log_state_must_match_the_request():
     stopped(run(edit(build("intent"), {"log": []})), "refused_ordering", "log")
 
 
-def test_an_issued_move_is_not_a_confirmed_move():
+def test_an_issued_move_is_not_a_confirmed_move_until_the_confirmation_is_recorded_in_the_attempt():
     receipt = edit(build("moved"), {"log.0.move": None})
     decision = run(receipt)
     stopped(decision, "stopped_missing_authority_or_proof", "move")
     assert "lookup" in decision.evidence and decision.evidence["missing"] == ["move"]
-    confirmed = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge, **MOVE_SOURCE}})
-    allowed(run(confirmed), "publish_eligible", "publish")
+    incoming = {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge, **MOVE_SOURCE}
+    confirmed = edit(receipt, {"move": incoming})
+    stopped(run(confirmed), "stopped_missing_authority_or_proof", "move")
+    allowed(run(edit(confirmed, {"log.0.move": recorded(incoming)})), "publish_eligible", "publish")
     wrong = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": STALE, "new": FACTS.merge, **MOVE_SOURCE}})
     stopped(run(wrong), "stopped_stale_head", "move")
     for bad in ({"log.0.move.old": STALE}, {"log.0.move.new": NEWER}):
@@ -1578,6 +1580,9 @@ def sweep(stage: str, receipt: dict, failures: list) -> int:
                     problem = "returned something other than a Decision"
                 elif must_refuse == "blocked" and decision.allowed:
                     problem = f"was accepted as {decision.code}"
+                elif stage == "repeat" and label == "None" and path[:3] == ("receipt", "operation", "result"):
+                    if decision.allowed or decision.code != "stopped_publication" or decision.proof is not None or "historical_proof" not in decision.evidence:
+                        problem = f"answered {decision.code} (allowed={decision.allowed}) instead of holding the stored proof as history"
                 elif must_refuse is True and (decision.allowed or decision.code not in codes or decision.proof is not None):
                     problem = f"answered {decision.code} (allowed={decision.allowed})"
             except Exception as error:
@@ -1591,7 +1596,7 @@ def sweep(stage: str, receipt: dict, failures: list) -> int:
     return calls
 
 
-def test_every_leaf_and_container_refuses_hostile_values_without_raising():
+def test_every_leaf_and_container_refuses_hostile_values_without_raising_and_a_repeats_unavailable_result_fact_is_held():
     states = {"new": build("new"), "reconcile (moved)": build("moved"), "reconcile (verified)": build("verified"),
               "reconcile (incoming move)": edit(build("moved"), {"move": incoming_move()}), "repeat": build_repeat()}
     failures, calls = [], 0
@@ -1961,11 +1966,11 @@ def test_a_confirmed_move_with_live_still_at_the_old_head_is_unexplained():
         stopped(run(edit(build("moved"), {**changes, "live.head": FACTS.l0})), "stopped_stale_head", "live")
 
 
-def test_both_confirmation_sources_that_agree_keep_the_lost_response_path_open():
+def test_only_the_recorded_confirmation_keeps_the_lost_response_path_open_whether_or_not_an_agreeing_one_arrives():
     moved = build("moved")
     allowed(run(moved), "publish_eligible", "publish")
     allowed(run(edit(moved, {"move": incoming_move()})), "publish_eligible", "publish")
-    allowed(run(edit(moved, {"move": incoming_move(), "log.0.move": None})), "publish_eligible", "publish")
+    stopped(run(edit(moved, {"move": incoming_move(), "log.0.move": None})), "stopped_missing_authority_or_proof", "move")
 
 
 def test_a_verified_decision_waits_for_the_confirmed_move_to_be_recorded_in_the_entry():
@@ -2996,14 +3001,17 @@ STOP_CHANGES = {
 }
 
 
+BEFORE_THE_IDENTITY_IS_ESTABLISHED = ("live_changed", "the_served_build_changed", "the_served_head_changed", "the_served_readback_is_missing")
+
+
 @pytest.mark.parametrize("case", sorted(STOP_CHANGES))
-def test_a_stop_after_a_failed_audit_keeps_the_rows_the_deployment_and_the_provider_report(case):
+def test_a_stop_after_a_failed_audit_keeps_the_rows_the_deployment_and_the_provider_report_with_rows_unverified_until_the_identity_is_established(case):
     receipt = edit(failed_audit_receipt(), STOP_CHANGES[case])
     decision = run(receipt)
     assert not decision.allowed and decision.proof is None
     evidence = decision.evidence
     assert [row["report"] for row in evidence["rows"]] == [row["report"] for row in receipt["audit"]["pages"]]
-    assert sum(not row["pass"] for row in evidence["rows"]) == 1
+    assert sum(not row["pass"] for row in evidence["rows"]) == (10 if case in BEFORE_THE_IDENTITY_IS_ESTABLISHED else 1)
     assert (evidence["deployment"], evidence["build"]) == (DEPLOY, BUILD)
     reported = evidence["provider_reported"]
     assert reported["state"] == "succeeded" and reported["actor"] == PUBLISHER_ACTOR and "reported by the publisher" in reported["note"]
@@ -3313,7 +3321,11 @@ def test_a_move_confirmation_that_is_not_this_attempts_issued_move_is_refused_su
     field, value = MOVE_IDENTITY[name]
     moved = build("moved", trigger=trigger)
     allowed(run(moved), *GOOD_AFTER_THE_MOVE[trigger])
-    allowed(run(edit(moved, {"log.0.move": None, "move": incoming_move()})), *GOOD_AFTER_THE_MOVE[trigger])
+    good_but_unrecorded = run(edit(moved, {"log.0.move": None, "move": incoming_move()}))
+    if trigger == "separate":
+        stopped(good_but_unrecorded, "stopped_missing_authority_or_proof", "move")
+    else:
+        allowed(good_but_unrecorded, *GOOD_AFTER_THE_MOVE[trigger])
     supplied_now = edit(moved, {"log.0.move": None, "move": incoming_move(**{field: value})})
     both = edit(moved, {"move": incoming_move(**{field: value})})
     for label, receipt in (("supplied now", supplied_now), ("also supplied now", both)):
@@ -3651,12 +3663,15 @@ def test_a_partial_failure_is_never_eligible_to_publish_again(stage, trigger):
 
 
 @pytest.mark.parametrize("name", PARTIAL_FIELDS)
-def test_a_successful_result_still_needs_every_bound_fact(name):
+def test_a_successful_result_still_needs_every_bound_fact_except_in_a_repeats_fresh_lookup(name):
     for state in ("succeeded", "running", "queued", "absent"):
         receipt = edit(build("published"), {"operation.state": state, f"operation.result.{name}": None})
         stopped(run(receipt), "refused_invalid_input", "shape")
     stopped(run(edit(build("published"), {f"operation.result.{name}": DROP})), "refused_invalid_input", "shape")
-    stopped(run(edit(build_repeat(), {f"operation.result.{name}": None})), "refused_invalid_input", "shape")
+    stopped(run(edit(build_repeat(), {f"operation.result.{name}": DROP})), "refused_invalid_input", "shape")
+    held = run(edit(build_repeat(), {f"operation.result.{name}": None}))
+    stopped(held, "stopped_publication", "publication")
+    assert len(held.evidence["historical_proof"]["rows"]) == 10 and held.evidence["provider_reported"][name] == "unknown"
 
 
 def test_a_terminal_failure_with_known_job_facts_and_no_build_is_held_in_real_fixtures(tmp_path):
@@ -4119,16 +4134,16 @@ def test_genuinely_out_of_order_history_is_still_refused_beside_a_valid_reread(c
 
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
-@pytest.mark.parametrize("at", (85, 110, 111, 150, 1000))
+@pytest.mark.parametrize("at", (85, 100, 110, 111, 150, 1000))
 def test_reads_taken_at_the_edges_of_a_saved_audit_or_after_it_verify(trigger, at):
     receipt = edit(build("verified", trigger=trigger), {f"{name}.at": T(at) for name in ("main", "live", "served", "operation", "publisher")})
     allowed(run(receipt), "verified", "store_proof")
 
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
-@pytest.mark.parametrize("at", (86, 95, 100, 109))
+@pytest.mark.parametrize("at", (86, 95, 99))
 @pytest.mark.parametrize("name", ("main", "live", "served", "operation"))
-def test_a_read_taken_while_the_saved_audit_was_running_is_refused(trigger, name, at):
+def test_a_read_taken_before_the_end_of_the_page_runs_is_refused(trigger, name, at):
     stopped(run(edit(build("verified", trigger=trigger), {f"{name}.at": T(at)})), "refused_ordering", "timestamps")
 
 
@@ -4217,11 +4232,11 @@ def test_an_unavailable_opening_observation_keeps_the_ten_rows_unverified(trigge
 
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
-def test_an_unavailable_opening_observation_is_kept_beside_every_other_stop(trigger):
+def test_an_unavailable_opening_observation_is_kept_beside_every_other_stop_and_an_earlier_stop_also_leaves_the_publisher_unestablished(trigger):
     receipt = edit(build("verified", trigger=trigger), {"audit.before": None})
     for changes, code, step, unknown in (
-        ({"served.build": "build-9"}, "stopped_publication", "readback", ["audit.before"]),
-        ({"live.head": NEWER}, "stopped_stale_head", "live", ["audit.before"]),
+        ({"served.build": "build-9"}, "stopped_publication", "readback", ["audit.before", "publisher"]),
+        ({"live.head": NEWER}, "stopped_stale_head", "live", ["audit.before", "publisher"]),
         ({"operation": None}, "stopped_missing_authority_or_proof", "operation", ["audit.before", "publisher"]),
         ({"audit.pages.2.scores.seo": 0.99, "audit.before": None}, "stopped_missing_authority_or_proof", "audit", ["audit.before"]),
     ):
@@ -4363,3 +4378,498 @@ def test_a_page_that_gave_no_response_keeps_its_run_metadata_in_real_fixtures(tm
         assert {name: row[name] for name in RUN_METADATA} == {name: supplied[(row["page"], row["form_factor"])][name] for name in RUN_METADATA}
         assert row["requested_url"] == ORIGIN + "/contact/" and row["response"]["final_url"] == "unknown"
     assert world.tally() == (1, 1, 1)
+
+
+# --- J1 (round 7): a write gate opens only on what the recorded attempt already holds; an incoming confirmation is recorded first ---
+
+
+def recorded(move: dict) -> dict:
+    """An incoming confirmation as the attempt's entry stores it: the same observation without the receipt's attempt key."""
+    return {name: value for name, value in move.items() if name != "attempt"}
+
+
+def unrecorded_incoming(move_at: int = 52):
+    """A recorded attempt whose live move landed and whose independent confirmation only arrives with the request."""
+    return edit(build("moved"), {"log.0.move": None, "move": incoming_move(FACTS, move_at, 48)})
+
+
+def test_an_incoming_confirmation_alone_never_makes_the_dispatch_eligible_and_the_caller_is_told_to_record_it():
+    receipt = unrecorded_incoming()
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", "move")
+    assert decision.action == "none" and decision.evidence["missing"] == ["move"]
+    assert decision.evidence["record_move"] == recorded(receipt["move"]) and "attempt" not in decision.evidence["record_move"] and "record" in decision.detail
+    allowed(run(edit(receipt, {"log.0.move": recorded(receipt["move"])})), "publish_eligible", "publish")
+
+
+def test_an_incoming_confirmation_stays_refused_with_every_fresh_read_current_and_with_none_supplied():
+    receipt = unrecorded_incoming()
+    for changes in ({"publish_permission.at": T(79), "publisher.at": T(79)}, {"main.at": T(90)}, {"log.0.at": T(46)}):
+        decision = run(edit(receipt, changes))
+        assert not decision.allowed and decision.action == "none" and decision.code != "publish_eligible"
+    bare = run(edit(receipt, {"move": None}))
+    stopped(bare, "stopped_missing_authority_or_proof", "move")
+    assert "lookup" in bare.evidence and "record_move" not in bare.evidence and bare.action == "none"
+
+
+def test_an_incoming_confirmation_alone_never_opens_the_dispatch_in_real_fixtures_and_a_lost_response_is_reconciled(tmp_path):
+    world = World(tmp_path, mode="succeed_response_lost")
+    caller = world.caller()
+    caller.record_intent()
+    caller.move_live(confirm=False)
+    incoming = incoming_reread(caller)
+    assert caller.log.entries()[0]["move"] is None and world.tally() == (1, 0, 0)
+    decision = run(edit(caller.receipt("reconcile"), {"move": incoming}))
+    stopped(decision, "stopped_missing_authority_or_proof", "move")
+    assert decision.evidence["record_move"] == recorded(incoming) and decision.action == "none" and world.tally() == (1, 0, 0)
+    caller.log.update(world.facts.key, move=recorded(incoming))
+    allowed(caller.decide("reconcile"), "publish_eligible", "publish")
+    for changes in ({"publisher": None}, {"publisher.at": T(40)}, {"publish_permission": None}, {"publish_permission.at": T(40)}, CONFLICTS["publisher"]):
+        stopped(run(edit(caller.receipt("reconcile"), changes)), "stopped_missing_authority_or_proof")
+    assert world.tally() == (1, 0, 0)
+    with pytest.raises(ResponseLost):
+        caller.publish()
+    assert world.tally() == (1, 1, 1) and caller.log.entries()[0]["issued"] == ["move_live", "publish"]
+    caller.__dict__.clear()
+    fresh = world.caller()
+    again = incoming_reread(fresh)
+    assert again["at"] > recorded(incoming)["at"] and again["changed_at"] == incoming["changed_at"]
+    allowed(run(edit(fresh.receipt("reconcile"), {"move": again})), "await_page_results", "run_page_checks")
+    audit = fresh.audit()
+    decision = run(edit(fresh.receipt("reconcile", audit), {"move": incoming_reread(fresh)}))
+    allowed(decision, "verified", "store_proof")
+    assert decision.proof["move"] == recorded(incoming) and world.tally() == (1, 1, 1)
+    fresh.store_proof(decision.proof)
+    allowed(fresh.decide("repeat"), "already_verified")
+    assert world.tally() == (1, 1, 1) and world.live() == world.facts.merge
+
+
+def test_in_branch_mode_an_unrecorded_confirmation_holds_the_page_checks_until_it_is_recorded_in_real_fixtures(tmp_path):
+    world = World(tmp_path, mode="succeed_response_lost", trigger="branch")
+    caller = world.caller()
+    caller.record_intent()
+    with pytest.raises(ResponseLost):
+        caller.move_live(confirm=False)
+    assert world.tally() == (1, 1, 1) and caller.log.entries()[0]["move"] is None
+    caller.__dict__.clear()
+    fresh = world.caller()
+    incoming = incoming_reread(fresh)
+    decision = run(edit(fresh.receipt("reconcile"), {"move": incoming}))
+    stopped(decision, "stopped_missing_authority_or_proof", "move")
+    assert decision.evidence["record_move"] == recorded(incoming) and decision.action == "none"
+    fresh.log.update(world.facts.key, move=recorded(incoming))
+    allowed(fresh.decide("reconcile"), "await_page_results", "run_page_checks")
+    allowed(fresh.decide("reconcile", fresh.audit()), "verified", "store_proof")
+    assert world.tally() == (1, 1, 1)
+
+
+UNRECORDED_PLACES = {
+    "move_gate": (lambda trigger: edit(build("intent", trigger=trigger), {"move": incoming_move(FACTS, 52, 48)}),
+                  {"separate": ("refused_ordering", "move"), "branch": ("refused_ordering", "move")}),
+    "dispatch_gate": (lambda trigger: edit(build("moved", trigger=trigger), {"log.0.move": None, "move": incoming_move(FACTS, 52, 48)}),
+                      {"separate": ("stopped_missing_authority_or_proof", "move"), "branch": ("await_publication", None)}),
+    "page_checks": (lambda trigger: edit(build("published", trigger=trigger), {"log.0.move": None, "move": incoming_move(FACTS, 57, 48)}),
+                    {"separate": ("stopped_missing_authority_or_proof", "move"), "branch": ("stopped_missing_authority_or_proof", "move")}),
+    "verification": (lambda trigger: edit(build("verified", trigger=trigger), {"log.0.move": None, "move": incoming_move(FACTS, 57, 48)}),
+                     {"separate": ("stopped_missing_authority_or_proof", "move"), "branch": ("stopped_missing_authority_or_proof", "move")}),
+    "repeat": (lambda trigger: edit(build_repeat(trigger=trigger), {"move": incoming_move(FACTS, 150, 48)}),
+               {"separate": ("refused_unbound_input", "evidence_set"), "branch": ("refused_unbound_input", "evidence_set")}),
+}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("place", sorted(UNRECORDED_PLACES))
+def test_no_step_is_offered_on_an_incoming_confirmation_alone_in_either_trigger_mode(place, trigger):
+    build_receipt, expected = UNRECORDED_PLACES[place]
+    decision = run(build_receipt(trigger))
+    code, step = expected[trigger]
+    assert decision.code == code and (step is None or decision.evidence["step"] == step), (decision.code, decision.detail)
+    assert decision.action in ("none", "observe_publication") and decision.proof is None and decision.code not in ("publish_eligible", "move_live_eligible", "verified")
+
+
+# --- J2 (round 7): the audit-running guard ends with the page runs; a matching closing sample is its own top-level readback ---
+
+CLOSURE_ORDERS = {"live_sample_first": (110, 105), "public_sample_first": (105, 110)}  # (public closing at, live closing at)
+
+
+def reused_closings(trigger: str, after: int, live: int) -> dict:
+    """A verified receipt whose top-level public and live readbacks are the audit's own closing samples, taken at separate times."""
+    receipt = edit(build("verified", trigger=trigger), {"audit.after.at": T(after), "audit.live.at": T(live)})
+    return edit(receipt, {"served": copy.deepcopy(receipt["audit"]["after"]), "live": copy.deepcopy(receipt["audit"]["live"])})
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("order", sorted(CLOSURE_ORDERS))
+def test_a_matching_closing_sample_serves_as_its_own_top_level_readback_whichever_closes_last(order, trigger):
+    after, live = CLOSURE_ORDERS[order]
+    receipt = reused_closings(trigger, after, live)
+    assert (receipt["served"]["at"], receipt["live"]["at"]) == (T(after), T(live))
+    decision = run(receipt)
+    allowed(decision, "verified", "store_proof")
+    proof = decision.proof
+    assert proof["verified_at"] == T(max(after, live))
+    assert (proof["audit"]["after"]["at"], proof["audit"]["live"]["at"]) == (T(after), T(live))
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("order", sorted(CLOSURE_ORDERS))
+def test_the_later_closing_sample_stays_the_verification_time_and_the_repeat_floor_when_each_is_a_top_level_readback(order, trigger):
+    after, live = CLOSURE_ORDERS[order]
+    verified = reused_closings(trigger, after, live)
+    closing = max(after, live)
+    for at in (min(after, live), closing - 1, closing):
+        stopped(run(repeat_from(verified, at=at)), "stopped_missing_authority_or_proof", "main")
+    allowed(run(repeat_from(verified, at=closing + 1)), "already_verified")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("at", (101, 105, 109))
+@pytest.mark.parametrize("name", ("main", "live", "served", "operation"))
+def test_a_read_taken_after_the_page_runs_ended_but_before_the_later_closing_sample_verifies(name, at, trigger):
+    allowed(run(edit(build("verified", trigger=trigger), {f"{name}.at": T(at)})), "verified", "store_proof")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("order", sorted(CLOSURE_ORDERS))
+@pytest.mark.parametrize("at", (86, 90, 95, 99))
+@pytest.mark.parametrize("name", ("main", "live", "served", "operation"))
+def test_a_read_taken_before_the_end_of_the_page_runs_is_refused_even_beside_matching_closing_samples(name, at, order, trigger):
+    after, live = CLOSURE_ORDERS[order]
+    stopped(run(edit(reused_closings(trigger, after, live), {f"{name}.at": T(at)})), "refused_ordering", "timestamps")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("order", sorted(CLOSURE_ORDERS))
+def test_a_closing_sample_taken_before_the_page_runs_ended_or_conflicting_is_still_refused_as_a_top_level_readback(order, trigger):
+    after, live = CLOSURE_ORDERS[order]
+    receipt = reused_closings(trigger, after, live)
+    early_public = edit(receipt, {"audit.after.at": T(95), "served.at": T(95)})
+    stopped(run(early_public), "refused_ordering", "timestamps")
+    early_live = edit(receipt, {"audit.live.at": T(95), "live.at": T(95)})
+    stopped(run(early_live), "refused_ordering", "timestamps")
+    stopped(run(edit(receipt, {"live.head": STALE, "audit.live.head": STALE})), "stopped_stale_head", "live")
+    stopped(run(edit(receipt, {"served.build": "build-other"})), "stopped_publication", "readback")
+    stopped(run(edit(receipt, {"audit.after.build": "build-other", "served.build": "build-other"})), "stopped_publication", "readback")
+    stopped(run(edit(receipt, {"audit.after.build": "build-other"})), "stopped_page_check", "audit")
+
+
+BOUNDARY_PLACES = {
+    "current_reads_against_the_page_runs": (lambda trigger: edit(build("verified", trigger=trigger), {"main.at": T(95)}), "refused_ordering", "timestamps"),
+    "closing_samples_against_the_page_run_end": (lambda trigger: edit(build("verified", trigger=trigger), {"audit.live.at": T(99)}), "refused_ordering", "timestamps"),
+    "opening_readback_against_the_page_run_start": (lambda trigger: edit(build("verified", trigger=trigger), {"audit.before.at": T(95)}), "refused_ordering", "timestamps"),
+    "reads_against_the_publication": (lambda trigger: edit(build("verified", trigger=trigger), {"served.at": T(65)}), "refused_ordering", "timestamps"),
+    "repeat_floor": (lambda trigger: repeat_from(edit(reused_closings(trigger, 105, 110), {}), at=110), "stopped_missing_authority_or_proof", "main"),
+}
+BOUNDARY_GOOD = {
+    "current_reads_against_the_page_runs": lambda trigger: edit(build("verified", trigger=trigger), {"main.at": T(105)}),
+    "closing_samples_against_the_page_run_end": lambda trigger: edit(build("verified", trigger=trigger), {"audit.live.at": T(100), "audit.after.at": T(111)}),
+    "opening_readback_against_the_page_run_start": lambda trigger: edit(build("verified", trigger=trigger), {"audit.before.at": T(90)}),
+    "reads_against_the_publication": lambda trigger: edit(build("verified", trigger=trigger), {"served.at": T(71)}),
+    "repeat_floor": lambda trigger: repeat_from(reused_closings(trigger, 105, 110), at=111),
+}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("place", sorted(BOUNDARY_PLACES))
+def test_every_place_that_classifies_an_observation_against_a_time_boundary_refuses_the_early_one_and_keeps_the_edge(place, trigger):
+    make, code, step = BOUNDARY_PLACES[place]
+    stopped(run(make(trigger)), code, step)
+    good = run(BOUNDARY_GOOD[place](trigger))
+    assert good.allowed and good.code in ("verified", "already_verified"), (place, good.code, good.detail)
+
+
+# --- J3 (round 7): a lookup after the completed audit that cannot prove success keeps the ten bound rows, unverified ---
+
+def late_lookups(full: dict) -> dict:
+    return {
+        "failed": ("failed", None),
+        "failed_with_job_facts_and_no_build": ("failed", {**full, "build": None}),
+        "queued": ("queued", None),
+        "running": ("running", None),
+        "absent": ("absent", None),
+        "unknown": ("unknown", None),
+        "unknown_with_residual_details": ("unknown", dict(full)),
+        "unknown_with_a_missing_fact": ("unknown", {**full, "build": None}),
+        "succeeded_with_the_build_unavailable": ("succeeded", {**full, "build": None}),
+        "succeeded_with_the_deployment_unavailable": ("succeeded", {**full, "deployment": None}),
+        "succeeded_with_the_finish_unavailable": ("succeeded", {**full, "finished": None}),
+        "succeeded_without_a_result": ("succeeded", None),
+    }
+
+
+LATE_LOOKUPS = late_lookups(result_record(FACTS))
+
+
+def provider_facts_kept(decision, state: str, result: dict | None) -> None:
+    reported = decision.evidence["provider_reported"]
+    assert reported["state"] == state and "reported by the publisher" in reported["note"]
+    for fact, value in (result or {}).items():
+        assert reported[fact] == ("unknown" if value is None else value), fact
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", sorted(LATE_LOOKUPS))
+def test_a_lookup_after_the_completed_audit_that_cannot_prove_success_keeps_the_ten_rows_unverified(name, trigger):
+    state, result = LATE_LOOKUPS[name]
+    receipt = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, 120, result)})
+    decision = run(receipt)
+    assert decision.code == "stopped_publication", (decision.code, decision.detail)
+    ten_rows_kept(decision, receipt)
+    evidence = decision.evidence
+    assert all(not row["pass"] and any("publisher" in text for text in row["problems"]) for row in evidence["rows"])
+    assert evidence["verification"] == {"state": "unverified", "unknown": ["publisher"]}
+    provider_facts_kept(decision, state, result)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("state", ("failed", "running", "absent", "unknown"))
+@pytest.mark.parametrize("at", (101, 105, 111, 150))
+def test_a_lookup_taken_any_time_after_the_page_runs_ended_keeps_the_rows(at, state, trigger):
+    receipt = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, at)})
+    decision = run(receipt)
+    assert decision.code == "stopped_publication", (decision.code, decision.detail)
+    ten_rows_kept(decision, receipt)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("state", ("failed", "queued", "running", "absent"))
+@pytest.mark.parametrize("at", (80, 84, 85, 86, 95, 99, 100))
+def test_a_lookup_that_is_not_strictly_after_the_page_runs_is_still_a_premature_audit(at, state, trigger):
+    decision = run(edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, at)}))
+    assert decision.code == "refused_ordering" and decision.evidence["step"] in ("audit", "timestamps"), (decision.code, decision.detail)
+    assert not decision.allowed and "rows" not in decision.evidence
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_a_partial_answer_that_is_not_after_the_audit_or_has_no_audit_is_still_invalid_input(trigger):
+    partial = {**result_record(FACTS), "build": None}
+    for state in ("succeeded", "unknown"):
+        before = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, 80, partial)})
+        stopped(run(before), "refused_invalid_input", "shape")
+        at_the_edge = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, 100, partial)})
+        stopped(run(at_the_edge), "refused_invalid_input", "shape")
+        no_audit = edit(build("published", trigger=trigger), {"operation": operation_record(FACTS, state, 80, partial)})
+        stopped(run(no_audit), "refused_invalid_input", "shape")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", ("failed", "running", "absent", "succeeded_with_the_build_unavailable"))
+def test_malformed_or_unbound_row_evidence_beside_a_later_lookup_is_still_refused(name, trigger):
+    state, result = LATE_LOOKUPS[name]
+    later = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, 120, result)})
+    stopped(run(edit(later, {"audit.pages.0.status": None})), "refused_invalid_input", "shape")
+    stopped(run(edit(later, {"audit.pages.3.scores": "not scores"})), "refused_invalid_input", "shape")
+    stopped(run(edit(later, {"audit.pages.4.attempt": "another-attempt"})), "refused_unbound_input")
+    stopped(run(edit(later, {"audit.pages": []})), "stopped_publication")
+    assert run(edit(later, {"audit.pages": []})).evidence["rows"] == []
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_a_later_unusable_lookup_keeps_the_collected_rows_and_nothing_else_happens_in_real_fixtures(tmp_path, trigger):
+    world, caller = run_to_publication(tmp_path, trigger=trigger)
+    if trigger == "separate":
+        caller.publish()
+    audit = caller.audit()
+    done = world.tally()
+    assert done == (1, 1, 1)
+    lookups = late_lookups(caller.receipt("reconcile", audit)["operation"]["result"])
+    for name in sorted(lookups):
+        state, result = lookups[name]
+        later = operation_record(world.facts, state, world.clock.tick(), result)
+        receipt = edit(caller.receipt("reconcile", audit), {"operation": later})
+        decision = run(receipt)
+        assert decision.code == "stopped_publication", (name, decision.code, decision.detail)
+        ten_rows_kept(decision, receipt)
+        assert decision.evidence["verification"] == {"state": "unverified", "unknown": ["publisher"]}
+        provider_facts_kept(decision, state, result)
+        assert world.tally() == done and world.live() == world.facts.merge, name
+    allowed(caller.decide("reconcile", audit), "verified", "store_proof")
+    assert world.tally() == done
+
+
+# --- J4 (round 7): rows pass only against an identity the operation, authority, live and public gates established ---
+
+UNESTABLISHED = {
+    "unknown_operation_with_residual_details": ({"operation.state": "unknown"}, "stopped_publication", "publication"),
+    "wrong_publisher_scope": ({"operation.account": "another-account"}, "stopped_publication", "operation"),
+    "wrong_publisher_environment": ({"operation.environment": "another-environment"}, "stopped_publication", "operation"),
+    "wrong_actor": ({"operation.result.actor": SOMEONE_ELSE}, "stopped_publication", "result"),
+    "wrong_revision": ({"operation.result.source_head": NEWER}, "stopped_publication", "result"),
+    "wrong_production_target": ({"operation.result.target": "https://another.example"}, "stopped_publication", "result"),
+    "missing_move_proof": ({"log.0.move": None}, "stopped_missing_authority_or_proof", "move"),
+    "missing_served_proof": ({"served": None}, "stopped_missing_authority_or_proof", "served"),
+    "conflicting_served_build": ({"served.build": "build-9"}, "stopped_publication", "readback"),
+    "conflicting_served_deployment": ({"served.deployment": "deploy-9"}, "stopped_publication", "readback"),
+    "conflicting_served_head": ({"served.heads": [NEWER]}, "stopped_publication", "readback"),
+    "live_not_at_the_merge": ({"live.head": NEWER}, "stopped_stale_head", "live"),
+    "an_authority_pin_for_another_revision": ({"log.0.authority.publish.revision": NEWER}, "stopped_missing_authority_or_proof", "live"),
+    "a_succeeded_operation_without_its_result": ({"operation.result": None}, "stopped_publication", "publication"),
+}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", sorted(UNESTABLISHED))
+def test_a_stop_before_the_identity_is_established_keeps_ten_unverified_rows_and_labels_the_publisher_fields(name, trigger):
+    changes, code, step = UNESTABLISHED[name]
+    receipt = edit(build("verified", trigger=trigger), changes)
+    decision = run(receipt)
+    stopped(decision, code, step)
+    ten_rows_kept(decision, receipt)
+    evidence = decision.evidence
+    assert not any(row["pass"] for row in evidence["rows"]), name
+    assert all(any("publisher" in text for text in row["problems"]) for row in evidence["rows"]), name
+    assert evidence["verification"] == {"state": "unverified", "unknown": ["publisher"]}
+    operation = receipt["operation"]
+    reported = evidence["provider_reported"]
+    assert reported["state"] == operation["state"] and "reported by the publisher" in reported["note"]
+    for fact, value in (operation["result"] or {}).items():
+        assert reported[fact] == ("unknown" if value is None else value)
+
+
+STOP_PLACES = {
+    "operation_gate": ({"operation.result.actor": SOMEONE_ELSE}, "stopped_publication", False, ["publisher"]),
+    "authority_gate": ({"log.0.authority.publish.revision": NEWER}, "stopped_missing_authority_or_proof", False, ["publisher"]),
+    "move_proof_gate": ({"log.0.move": None}, "stopped_missing_authority_or_proof", False, ["publisher"]),
+    "live_gate": ({"live.head": NEWER}, "stopped_stale_head", False, ["publisher"]),
+    "public_identity_gate": ({"served.build": "build-9"}, "stopped_publication", False, ["publisher"]),
+    "audit_readback_gate": ({"audit.after.build": "build-9"}, "stopped_page_check", True, None),
+    "audit_live_gate": ({"audit.live.head": NEWER}, "stopped_stale_head", True, None),
+    "page_gate": ({"audit.pages.2.scores.seo": 0.99}, "stopped_page_check", True, None),
+}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("place", sorted(STOP_PLACES))
+def test_every_place_that_builds_a_stop_projection_of_rows_passes_them_only_against_an_established_identity(place, trigger):
+    changes, code, established, unknown = STOP_PLACES[place]
+    receipt = edit(build("verified", trigger=trigger), changes)
+    decision = run(receipt)
+    assert decision.code == code, (decision.code, decision.detail)
+    rows = decision.evidence["rows"]
+    assert len(rows) == 10 and decision.proof is None and not decision.allowed
+    if established:
+        assert sum(row["pass"] for row in rows) >= 9 and "verification" not in decision.evidence
+    else:
+        assert not any(row["pass"] for row in rows) and decision.evidence["verification"] == {"state": "unverified", "unknown": unknown}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_the_verified_projection_and_the_stored_proof_still_pass_all_ten_rows_against_the_established_identity(trigger):
+    decision = run(build("verified", trigger=trigger))
+    allowed(decision, "verified", "store_proof")
+    assert len(decision.proof["rows"]) == 10 and all(row["outcome"] == "success" for row in decision.proof["rows"])
+    allowed(run(repeat_from(build("verified", trigger=trigger))), "already_verified")
+
+
+# --- J3 sibling (round 7): a repeat's fresh lookup that cannot prove the publication keeps the stored proof as history ---
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", sorted(LATE_LOOKUPS))
+def test_a_repeat_whose_fresh_lookup_cannot_prove_the_publication_keeps_the_stored_ten_rows_as_history(name, trigger):
+    base = repeat_from(build("verified", trigger=trigger), at=130)
+    state, result = late_lookups(base["operation"]["result"])[name]
+    decision = run(edit(base, {"operation.state": state, "operation.result": result}))
+    assert decision.code == "stopped_publication", (decision.code, decision.detail)
+    assert not decision.allowed and decision.proof is None and decision.action == "none"
+    history = decision.evidence["historical_proof"]
+    assert history == base["log"][0]["proof"] and len(history["rows"]) == 10
+    provider_facts_kept(decision, state, result)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("state", ("succeeded", "unknown"))
+@pytest.mark.parametrize("at", (80, 95, 100))
+def test_a_repeat_with_a_partial_lookup_that_is_not_after_the_stored_audit_is_still_invalid_input(at, state, trigger):
+    base = repeat_from(build("verified", trigger=trigger), at=130)
+    partial = {**base["operation"]["result"], "build": None}
+    stopped(run(edit(base, {"operation.state": state, "operation.result": partial, "operation.at": T(at)})), "refused_invalid_input", "shape")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_a_repeat_keeps_the_stored_proof_beside_every_unusable_lookup_and_adds_no_publication_in_real_fixtures(tmp_path, trigger):
+    world, caller = run_to_publication(tmp_path, trigger=trigger)
+    if trigger == "separate":
+        caller.publish()
+    verified = caller.decide("reconcile", caller.audit())
+    allowed(verified, "verified", "store_proof")
+    caller.store_proof(verified.proof)
+    done = world.tally()
+    assert done == (1, 1, 1)
+    base = caller.receipt("repeat")
+    for name, (state, result) in sorted(late_lookups(base["operation"]["result"]).items()):
+        decision = run(edit(base, {"operation.state": state, "operation.result": result}))
+        assert decision.code == "stopped_publication", (name, decision.code, decision.detail)
+        assert decision.evidence["historical_proof"] == verified.proof and not decision.allowed and decision.proof is None
+        provider_facts_kept(decision, state, result)
+        assert world.tally() == done and world.live() == world.facts.merge, name
+    again = caller.decide("repeat")
+    allowed(again, "already_verified")
+    assert again.proof == verified.proof and world.tally() == done
+
+
+# --- round 7: per-input edge cases of the new and changed inputs (empty, NUL and multibyte text, zero, negative, missing) ---
+
+BAD_VALUES = {"empty": "", "nul": "a\x00b", "multibyte": "ünï‮日本", "zero": 0, "negative": -1, "missing": None}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+def test_a_malformed_incoming_confirmation_is_refused_and_never_offered_for_recording(kind, trigger):
+    move = incoming_move(FACTS, 52, 48)
+    for field in sorted(set(move) - {"attempt"}):
+        decision = run(edit(build("moved", trigger=trigger), {"log.0.move": None, "move": {**move, field: BAD_VALUES[kind]}}))
+        assert decision.code == "refused_invalid_input" and not decision.allowed and "record_move" not in decision.evidence, (field, decision.code)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+def test_a_malformed_time_beside_reused_closing_samples_is_invalid_input(kind, trigger):
+    for path in ("audit.batch.end", "audit.live.at", "audit.after.at", "main.at"):
+        stopped(run(edit(reused_closings(trigger, 105, 110), {path: BAD_VALUES[kind]})), "refused_invalid_input", "shape")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+def test_a_malformed_later_lookup_is_invalid_input_and_an_unavailable_fact_is_kept_unknown(kind, trigger):
+    value, full = BAD_VALUES[kind], result_record(FACTS)
+    for state in ("succeeded", "unknown", "failed"):
+        for field in sorted(full):
+            receipt = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, 120, {**full, field: value})})
+            decision = run(receipt)
+            if value is None:
+                assert decision.code == "stopped_publication" and decision.evidence["provider_reported"][field] == "unknown", (state, field, decision.code)
+                ten_rows_kept(decision, receipt)
+            else:
+                assert decision.code == "refused_invalid_input" and not decision.allowed, (state, field, decision.code)
+    for path in ("operation.state", "operation.at"):
+        stopped(run(edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, "failed", 120), path: value})), "refused_invalid_input", "shape")
+
+
+PUBLISHER_READ_PLACES = {
+    "lookup_taken_before_the_page_runs_ended": (lambda trigger: edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, "failed", 95)}),
+                                                "refused_ordering", "nothing"),
+    "lookup_taken_after_the_page_runs_ended": (lambda trigger: edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, "failed", 120)}),
+                                               "stopped_publication", "rows"),
+    "lookup_with_no_audit_yet": (lambda trigger: edit(build("published", trigger=trigger), {"operation": operation_record(FACTS, "failed", 80)}),
+                                 "stopped_publication", "nothing"),
+    "repeat_lookup_not_succeeded": (lambda trigger: edit(repeat_from(build("verified", trigger=trigger), at=130), {"operation.state": "failed", "operation.result": None}),
+                                    "stopped_publication", "history"),
+    "repeat_lookup_with_a_missing_fact": (lambda trigger: edit(repeat_from(build("verified", trigger=trigger), at=130), {"operation.result.build": None}),
+                                          "stopped_publication", "history"),
+}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("place", sorted(PUBLISHER_READ_PLACES))
+def test_every_place_that_reads_a_publisher_observation_keeps_what_is_bound_and_never_verifies_or_writes(place, trigger):
+    make, code, kept = PUBLISHER_READ_PLACES[place]
+    receipt = make(trigger)
+    decision = run(receipt)
+    assert decision.code == code and not decision.allowed and decision.proof is None and decision.action in ("none", "observe_publication"), (decision.code, decision.detail)
+    if kept == "rows":
+        ten_rows_kept(decision, receipt)
+    elif kept == "history":
+        assert len(decision.evidence["historical_proof"]["rows"]) == 10
+    else:
+        assert "rows" not in decision.evidence and "historical_proof" not in decision.evidence

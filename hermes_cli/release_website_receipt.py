@@ -118,7 +118,8 @@ class Decision:
     """allowed is False for every refusal and every stop. action names the one step the caller may
     take next ("none" when there is none); proof is set only for verified and already_verified;
     evidence holds vetted references: the failed step, expected and observed heads, the operation and
-    deployment identity, every page row, and for a stop the key, approval, time and next safe read."""
+    deployment identity, every page row (passing only against an identity the earlier gates established),
+    and for a stop the key, approval, time and next safe read."""
 
     allowed: bool
     code: str
@@ -576,11 +577,10 @@ def _g_times(receipt: dict, target: dict) -> Decision | None:
         return _refuse("refused_ordering", "timestamps", f"the {early} read is recorded before {floor_name}")
     audit = receipt["audit"]
     if audit is not None:
-        opened = min(_one(audit["before"]) + _one(audit["batch"], "start"))
-        closed = max(_one(audit["batch"], "end") + _one(audit["after"]) + _one(audit["live"]))
-        inside = next((name for name, at in reads.items() if opened < at < closed), None)
+        opened, ended = min(_one(audit["before"]) + _one(audit["batch"], "start")), _epoch(audit["batch"]["end"])
+        inside = next((name for name, at in reads.items() if opened < at < ended), None)
         if inside is not None:
-            return _refuse("refused_ordering", "timestamps", f"the {inside} read is recorded while the audit was running")
+            return _refuse("refused_ordering", "timestamps", f"the {inside} read is recorded while the page runs were still in progress")
     refused = walk(_audit_tiers(receipt))
     if refused is not None:
         return refused
@@ -644,10 +644,11 @@ def _known(value: object) -> object:
     return "unknown" if value is None else value
 
 
-def _bound_evidence(receipt: dict) -> dict:
+def _bound_evidence(receipt: dict, established: bool) -> dict:
     """What the receipt already binds, kept on every stop whichever gate failed: the publisher's own report (labelled as
     reported), the expected and the observed build, every page row with its report and failure, the closing live read and,
-    on a repeat, the stored proof as history."""
+    on a repeat, the stored proof as history. The rows pass only against a deployment identity the operation, authority, live
+    and public gates established (`established`); a stop before that keeps the raw outcomes and reports, all unverified."""
     operation, audit, served, entry = receipt["operation"], receipt["audit"], receipt["served"], _entry(receipt)
     result = operation["result"] if operation is not None else None
     proof = entry["proof"] if entry is not None else None
@@ -662,10 +663,9 @@ def _bound_evidence(receipt: dict) -> dict:
         found["served_readback"] = {"heads": list(served["heads"]), "deployment": served["deployment"], "build": served["build"]}
     if audit is not None:
         found["closing_live"] = audit["live"]["head"] if audit["live"] is not None else "unknown"
-        stated = result is not None and result["deployment"] is not None and result["build"] is not None
-        identity = ([receipt["attempt"]["merge"]], result["deployment"], result["build"]) if stated else None
+        identity = ([receipt["attempt"]["merge"]], result["deployment"], result["build"]) if established else None
         found["rows"] = [_row_evidence(row, receipt["target"]["origin"], identity, audit["batch"]) for row in audit["pages"]]
-        unknown = [f"audit.{name}" for name in ("before", "after", "live") if audit[name] is None] + ([] if stated else ["publisher"])
+        unknown = [f"audit.{name}" for name in ("before", "after", "live") if audit[name] is None] + ([] if established else ["publisher"])
         if unknown:
             found["verification"] = {"state": "unverified", "unknown": unknown}
     if proof is not None:
@@ -673,7 +673,7 @@ def _bound_evidence(receipt: dict) -> dict:
     return found
 
 
-def _finish(decision: Decision, receipt: dict) -> Decision:
+def _finish(decision: Decision, receipt: dict, established: bool = False) -> Decision:
     """Every decision names its attempt, the approval it rests on, and the source and time of each record; a stop adds its
     latest time, what was never read, the next safe read-only step and everything the receipt already bound."""
     more = {
@@ -682,7 +682,7 @@ def _finish(decision: Decision, receipt: dict) -> Decision:
         "times": {name: receipt[name]["at"] for name in _SINGLE if receipt[name] is not None},
     }
     if decision.code in _NEXT:
-        more.update(_bound_evidence(receipt), next=_NEXT[decision.code], at=max(_stamps(receipt), key=_epoch, default="unknown"),
+        more.update(_bound_evidence(receipt, established), next=_NEXT[decision.code], at=max(_stamps(receipt), key=_epoch, default="unknown"),
                     unread={name: "no readback was supplied" for name in ("main", "live", "served") if receipt[name] is None})
     return replace(decision, evidence={**more, **decision.evidence})
 
@@ -701,7 +701,7 @@ def decide(receipt: object, approved_target: object) -> Decision:
     for gate in pipeline:
         decision = gate(receipt, target)
         if decision is not None:
-            return _finish(decision, receipt)
+            return _finish(decision, receipt, established=gate is _g_pages)
     return _finish(_refuse("refused_ordering", "undecided", "no supported step follows from this receipt"), receipt)
 
 
@@ -712,13 +712,29 @@ def _rows_problem(path: str, rows: list) -> str | None:
     return None if bad is None else f"{path}[{bad}] claims success without stating every response and observation fact"
 
 
+def _later_lookup(receipt: dict) -> bool:
+    """The publisher was asked again strictly after the page runs of a saved audit (a repeat's: the stored proof's) ended: an
+    unusable answer then shows what the publisher says now, not that the audit ran before the publication was proven."""
+    operation, audit, entry = receipt["operation"], receipt["audit"], _entry(receipt)
+    if operation is None:
+        return False
+    if audit is not None:
+        ended = audit["batch"]["end"]
+    elif receipt["request"] == "repeat" and entry is not None and entry["proof"] is not None:
+        ended = entry["proof"]["audit"]["end"]
+    else:
+        return False
+    return _epoch(operation["at"]) > _epoch(ended)
+
+
 def _log_problem(receipt: dict) -> str | None:
     # A verified entry carries the stored original proof and a recorded one carries none.
     bad = next((i for i, entry in enumerate(receipt["log"]) if (entry["state"] == "verified") != (entry["proof"] is not None)), None)
     if bad is not None:
         return f"log[{bad}] is not stored with exactly the proof its state needs"
     operation = receipt["operation"]
-    if operation is not None and operation["result"] is not None and operation["state"] != "failed" and None in operation["result"].values():
+    if (operation is not None and operation["result"] is not None and operation["state"] != "failed" and None in operation["result"].values()
+            and not _later_lookup(receipt)):
         return "receipt.operation.result leaves a fact unknown, which only a failed operation may"
     groups = [("receipt.audit.pages", receipt["audit"]["pages"])] if receipt["audit"] is not None else []
     groups += [(f"receipt.log[{i}].proof.rows", entry["proof"]["rows"]) for i, entry in enumerate(receipt["log"]) if entry["proof"]]
@@ -1008,7 +1024,11 @@ def _g_operation(receipt: dict, target: dict) -> Decision | None:
         return _held(receipt, "operation", "the publisher observation is not in the production scope the intent pinned", state)
     if (state == "succeeded" and result is None) or (result is not None and state not in ("succeeded", "failed")):
         return _held(receipt, "publication", "the operation's state and result contradict each other", state)
+    if state == "succeeded" and _later_lookup(receipt) and None in result.values():
+        return _held(receipt, "publication", "the publisher, asked again after the audit, leaves a fact of its result unknown: it cannot prove the publication", state)
     if audit is not None and state not in ("succeeded", "unknown"):
+        if _later_lookup(receipt):
+            return _held(receipt, "publication", f"the publisher, asked again after the audit, no longer shows a proven publication: it reports the operation {state}", state)
         return _refuse("refused_ordering", "audit", "page results exist before a proven publication")
     if result is not None and (result["source_head"] not in (None, merge) or result["target"] not in (None, target["origin"])):
         return _held(receipt, "result", "the publication is of another head or for another target", state)
@@ -1043,15 +1063,24 @@ def _g_moves(receipt: dict, target: dict) -> Decision | None:
     return None
 
 
+_MOVE_LOOKUP = "read the live ref's update record from the approved old head to the merge; write nothing"
+
+
+def _unrecorded_move(receipt: dict, phase: str, detail: str, **more: object) -> Decision:
+    """The attempt's entry holds no confirmed move: hand back an incoming one in the entry's shape to be recorded, never acted on."""
+    incoming = receipt["move"]
+    found = {"lookup": _MOVE_LOOKUP} if incoming is None else {"record_move": {name: value for name, value in incoming.items() if name != "attempt"}}
+    return _lack(receipt, "move", detail, phase, missing=["move"], **found, **more)
+
+
 def _g_confirmed(receipt: dict, moved: bool) -> Decision | None:
     """Live shows the merge: only this intent's own issued move, independently confirmed old to new, explains it."""
-    lookup = "read the live ref's update record from the approved old head to the merge; write nothing"
     if not moved:
         return _lack(receipt, "live", "live is at the merge but this attempt never issued the move: an unexplained head",
-                     "moved", conflicting=["live"], lookup=lookup)
+                     "moved", conflicting=["live"], lookup=_MOVE_LOOKUP)
     if not _moves(receipt):
         return _lack(receipt, "move", "the move was issued but no independent old-to-new update evidence was supplied",
-                     "moved", missing=["move"], lookup=lookup)
+                     "moved", missing=["move"], lookup=_MOVE_LOOKUP)
     return None
 
 
@@ -1089,6 +1118,9 @@ def _g_publication(receipt: dict, target: dict) -> Decision | None:
     if state != "absent" or by_branch:
         return _pending_conflict(receipt, entry) or _go(
             "await_publication", "observe_publication", "the publication has not finished; only read again")
+    if entry["move"] is None:
+        return _unrecorded_move(receipt, "moved", "the dispatch needs the independent move confirmation recorded in the attempt's entry "
+                                "first, so a lost publisher response can still be reconciled: record it, then ask again")
     moved = max((_epoch(move["at"]) for move in _moves(receipt)), default=-1)
     return (_g_main(receipt, target) or _g_step_facts(receipt, ("publish_permission", "publisher"), moved) or _old_heads(receipt, live=False)
             or _go("publish_eligible", "publish", "live is at the merge and main is the merge; the one publication may be dispatched"))
@@ -1118,8 +1150,8 @@ def _page_stop(receipt: dict, step: str, detail: str, **more: object) -> Decisio
 
 
 def _row_evidence(row: dict, origin: str, identity: tuple | None, batch: dict) -> dict:
-    """What one page result shows, passing or not: why it cannot count, its failed categories and its report. An unknown
-    identity (the publisher's result is unavailable) leaves the row unverified, never passing."""
+    """What one page result shows, passing or not: why it cannot count, its failed categories and its report. No identity
+    (the publisher's result is not established for the attempt) leaves the row unverified, never passing."""
     url = origin + row["page"]
     failed = {name: row["scores"].get(name) for name in CATEGORIES if row["scores"].get(name) != 1}
     report, missing, content = row["report"], row["report_missing"], row["content"]
@@ -1134,7 +1166,7 @@ def _row_evidence(row: dict, origin: str, identity: tuple | None, batch: dict) -
         (row["measured"] is not None and row["measured"] != row["form_factor"], "was measured in another form factor than its label"),
         ((row["lighthouse"], row["browser"]) != (batch["lighthouse"], batch["browser"]), "ran on other versions than the batch pins"),
         (not _epoch(batch["start"]) <= _epoch(row["at"]) <= _epoch(batch["end"]), "ran outside the audit window"),
-        (identity is None, "the publisher's result is unavailable, so its head, deployment and build cannot be checked: unverified"),
+        (identity is None, "the publisher's result is not established for this attempt, so its head, deployment and build cannot be checked: unverified"),
         (identity is not None and not unseen and ([row["head"]], row["deployment"], row["build"]) != identity,
          "is not of the published head and deployment"),
         (content["state"] == "unknown", "the content the route served was not observed"),
@@ -1204,6 +1236,9 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
     """Ten page results, one per page and form factor, each 100 in all four categories of the published build."""
     audit, result, merge = receipt["audit"], receipt["operation"]["result"], receipt["attempt"]["merge"]
     if audit is None:
+        if _entry(receipt)["move"] is None:
+            return _unrecorded_move(receipt, "after", "the publication is proven but the independent move confirmation is not recorded "
+                                    "in the attempt's entry: record it before the page checks are run")
         return _go("await_page_results", "run_page_checks", "the publication is proven; run the ten page checks",
                    deployment=result["deployment"], build=result["build"], operation=receipt["operation"]["operation"])
     identity = ([merge], result["deployment"], result["build"])
@@ -1242,8 +1277,8 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
             rows=rows, gaps=gaps, duplicated_reports=repeated, deployment=result["deployment"], build=result["build"],
         )
     if _entry(receipt)["move"] is None:
-        return _lack(receipt, "move", "the confirmed move is not recorded in the attempt's entry, so a later repeat could not check it",
-                     "after", missing=["move"], rows=rows)
+        return _unrecorded_move(receipt, "after", "the confirmed move is not recorded in the attempt's entry, so a later repeat could not check it",
+                                rows=rows)
     proof = _proof(receipt, target)
     closed = _closed_proof(proof, _entry(receipt), receipt["attempt"], target)
     if closed:
@@ -1394,6 +1429,9 @@ def _g_repeat(receipt: dict, target: dict) -> Decision | None:
     result = operation["result"]
     if operation["state"] != "succeeded" or result is None:
         return _held(receipt, "publication", "the publisher no longer reports this operation as succeeded", operation["state"])
+    if None in result.values():
+        return _held(receipt, "publication", "the publisher, asked again, leaves a fact of its result unknown: it cannot prove the publication still stands",
+                     operation["state"])
     if not _epoch(result["started"]) <= _epoch(result["finished"]) <= _epoch(operation["at"]):
         return _refuse("refused_ordering", "result", "the publisher's result times are out of order or later than its own observation")
     if (result["source_head"], result["deployment"], result["build"], result["target"]) != (merge, proof["deployment"], proof["build"], target["origin"]):
