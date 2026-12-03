@@ -14,7 +14,7 @@ response) and "repeat" (a verified attempt). Anything else is refused.
 Shapes: sha = 40 lowercase hex; digest = 64 lowercase hex; token = printable ASCII; time =
 YYYY-MM-DDTHH:MM:SSZ; reference = a token naming an immutable record held elsewhere; None marks
 evidence the caller does not have. Scores are Lighthouse category scores: exactly 1 is 100.
-Receipt keys (exact; an unknown or missing key is refused): version 5, request, target
+Receipt keys (exact; an unknown or missing key is refused): version 6, request, target
 {repository, origin}, attempt {key = "repository|origin|M", merge M}, log [entry], and the optional
 evidence records below. Each record also carries attempt (the key), source and at.
   approval     decision, version, actor, authenticated, merge, expected_live (L0), expected_served
@@ -49,9 +49,9 @@ evidence records below. Each record also carries attempt (the key), source and a
                failed state may leave any result fact None (the provider returned none of it): the
                returned facts are kept, the failure is held, never published again; every other
                state states all of them
-  audit        before, after (served records; None when no closing public readback was made: a
-               stop that keeps every row, unverified), live (the live ref read when the audit
-               closed), batch {lighthouse, browser, start, end}, pages [row]
+  audit        before, after (served records; None when that public readback was not made: a
+               stop that keeps every row, unverified; verification needs both), live (the live ref
+               read when the audit closed), batch {lighthouse, browser, start, end}, pages [row]
   row          page, form_factor, measured, outcome, requested_url, final_url, status, head,
                deployment, build, lighthouse, browser, report (digest of the raw report, or None),
                report_missing (why a failed run has no report, else None), content {identity, state
@@ -90,7 +90,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 
 PRODUCTION_ORIGIN = "https://raphael.agentsbridge.net"
-VERSION = 5
+VERSION = 6
 LIVE_REF = "refs/heads/live"
 BASE_BRANCH = "main"
 MAIN_REF = "refs/heads/main"
@@ -271,7 +271,7 @@ _ROW = {
 _RESPONSE = ("final_url", "status", "build")
 _OBSERVED_ROW = ("head", "deployment", "measured")
 _BATCH = {"lighthouse": _is_token, "browser": _is_token, "start": _is_time, "end": _is_time}
-_AUDIT = {"before": _SERVED, "after": ("opt", _SERVED), "live": ("opt", _LIVE), "batch": _BATCH, "pages": [_ROW]}
+_AUDIT = {"before": ("opt", _SERVED), "after": ("opt", _SERVED), "live": ("opt", _LIVE), "batch": _BATCH, "pages": [_ROW]}
 # The protected records a verified attempt rests on; the stored proof keeps them whole so every later check replays the same gates.
 _PROTECTED = ("review", "delivery_approval", "merge", "approval")
 _PROOF = {
@@ -342,7 +342,7 @@ _LOG_NEEDS = {"new": None, "reconcile": "recorded", "repeat": "verified"}
 _NEEDS = {
     "new": ("approval", "review", "merge", "permission", "publish_permission", "fast_forward", "main", "live", "served",
             "delivery_approval", "publisher"),
-    "reconcile": ("approval", "review", "merge", "live", "served", "operation", "delivery_approval", "publisher"),
+    "reconcile": ("approval", "review", "merge", "live", "served", "operation", "delivery_approval"),
     "repeat": ("main", "live", "served", "operation"),
 }
 # The external writes of one attempt, in the only order they can be issued, each at most once.
@@ -360,8 +360,7 @@ def _bound(receipt: dict) -> list[tuple[str, dict]]:
     found = [(name, receipt[name]) for name in _SINGLE if receipt[name] is not None]
     audit = receipt["audit"]
     if audit is not None:
-        found += [("audit.before", audit["before"])] + ([("audit.after", audit["after"])] if audit["after"] is not None else [])
-        found += [("audit.live", audit["live"])] if audit["live"] is not None else []
+        found += [(f"audit.{name}", audit[name]) for name in ("before", "after", "live") if audit[name] is not None]
         found += [(f"audit.pages[{index}]", row) for index, row in enumerate(audit["pages"])]
     return found
 
@@ -508,47 +507,94 @@ def _moves(receipt: dict) -> list[dict]:
     return [move for move in (receipt["move"], entry["move"] if entry else None) if move is not None]
 
 
-def _tiers(receipt: dict) -> list[tuple[str, list[int]]]:
-    """Observation times in the only order the sequence can happen; times inside one tier may tie. The ref
-    change comes before the publication; a separate dispatch also needs the confirmation of that change
-    first, while a branch move publishes by itself, so its confirmation may be observed after the job began."""
-    entry, audit, operation = _entry(receipt), receipt["audit"], receipt["operation"]
+def _original_move(receipt: dict) -> dict | None:
+    """The confirmation the sequence is ordered against: the durable entry's own, else the only one supplied."""
+    entry = _entry(receipt)
+    stored = entry["move"] if entry is not None else None
+    return stored if stored is not None else receipt["move"]
+
+
+def _reread_move(receipt: dict) -> dict | None:
+    """A later reading of the same update beside the durable confirmation: checked on its own, never a step of the sequence."""
+    entry = _entry(receipt)
+    return receipt["move"] if entry is not None and entry["move"] is not None else None
+
+
+def _at(receipt: dict, *names: str) -> list[int]:
+    return [_epoch(receipt[name]["at"]) for name in names if receipt[name] is not None]
+
+
+def _one(record: dict | None, name: str = "at") -> list[int]:
+    return [] if record is None or record[name] is None else [_epoch(record[name])]
+
+
+def _history_tiers(receipt: dict) -> list[tuple[str, list[int]]]:
+    """The historical actions in the only order they can happen, against the original durable evidence; times inside one
+    tier may tie. The ref change comes before the publication; a separate dispatch also needs the original confirmation of
+    that change first, while a branch move publishes by itself, so its confirmation may be observed after the job began."""
+    entry, operation = _entry(receipt), receipt["operation"]
     result = operation["result"] if operation else None
-    moves, by_branch = _moves(receipt), entry is not None and entry["trigger"] == "branch"
-
-    def at(*names: str) -> list[int]:
-        return [_epoch(receipt[name]["at"]) for name in names if receipt[name] is not None]
-
-    def one(record: dict | None, name: str = "at") -> list[int]:
-        return [] if record is None or record[name] is None else [_epoch(record[name])]
+    original, by_branch = _original_move(receipt), entry is not None and entry["trigger"] == "branch"
     return [
-        ("review", at("review", "delivery_approval")), ("merge", at("merge")), ("approval", at("approval")),
-        ("permission, fast-forward and publisher evidence", [] if entry is not None else at(*_STAGE_READS)),
-        ("intent", one(entry)),
-        ("ref change", [_epoch(move["changed_at"]) for move in moves]),
-        ("move confirmation", [] if by_branch else [_epoch(move["at"]) for move in moves]),
-        ("publication start", one(result, "started")),
-        ("publication end", one(result, "finished")), ("main, live, served and operation reads", at("main", "live", "served", "operation")),
-        ("audit opening readback", one(audit and audit["before"])), ("audit start", one(audit and audit["batch"], "start")),
-        ("audit end", one(audit and audit["batch"], "end")),
-        ("audit closing readbacks", one(audit and audit["after"]) + one(audit and audit["live"])),
+        ("review", _at(receipt, "review", "delivery_approval")), ("merge", _at(receipt, "merge")), ("approval", _at(receipt, "approval")),
+        ("permission, fast-forward and publisher evidence", [] if entry is not None else _at(receipt, *_STAGE_READS)),
+        ("intent", _one(entry)),
+        ("ref change", [_epoch(move["changed_at"]) for move in _moves(receipt)]),
+        ("move confirmation", [] if by_branch or original is None else [_epoch(original["at"])]),
+        ("publication start", _one(result, "started")), ("publication end", _one(result, "finished")),
+    ]
+
+
+def _audit_tiers(receipt: dict) -> list[tuple[str, list[int]]]:
+    audit = receipt["audit"]
+    return [
+        ("audit opening readback", _one(audit and audit["before"])), ("audit start", _one(audit and audit["batch"], "start")),
+        ("audit end", _one(audit and audit["batch"], "end")),
+        ("audit closing readbacks", _one(audit and audit["after"]) + _one(audit and audit["live"])),
     ]
 
 
 def _g_times(receipt: dict, target: dict) -> Decision | None:
-    """Every observation is at or after all earlier steps of the sequence, whatever evidence is present."""
+    """Historical actions and the audit follow the original durable evidence in order. The caller's own reads and a later
+    reading of the same update are checked separately: a corroborating observation is never a step of the sequence."""
     floor, floor_name = -1, ""
-    for name, times in _tiers(receipt):
-        if times and min(times) < floor:
-            return _refuse("refused_ordering", "timestamps", f"{name} is recorded before {floor_name}")
-        if times and max(times) > floor:
-            floor, floor_name = max(times), name
-    reads = [_epoch(receipt[name]["at"]) for name in ("main", "live", "served", "operation") if receipt[name] is not None]
-    for move in _moves(receipt):
-        if _epoch(move["at"]) < _epoch(move["changed_at"]):
+
+    def walk(tiers: list[tuple[str, list[int]]]) -> Decision | None:
+        nonlocal floor, floor_name
+        for name, times in tiers:
+            if times and min(times) < floor:
+                return _refuse("refused_ordering", "timestamps", f"{name} is recorded before {floor_name}")
+            if times and max(times) > floor:
+                floor, floor_name = max(times), name
+        return None
+    refused = walk(_history_tiers(receipt))
+    if refused is not None:
+        return refused
+    reads = {name: _epoch(receipt[name]["at"]) for name in ("main", "live", "served", "operation") if receipt[name] is not None}
+    early = next((name for name, at in reads.items() if at < floor), None)
+    if early is not None:
+        return _refuse("refused_ordering", "timestamps", f"the {early} read is recorded before {floor_name}")
+    audit = receipt["audit"]
+    if audit is not None:
+        opened = min(_one(audit["before"]) + _one(audit["batch"], "start"))
+        closed = max(_one(audit["batch"], "end") + _one(audit["after"]) + _one(audit["live"]))
+        inside = next((name for name, at in reads.items() if opened < at < closed), None)
+        if inside is not None:
+            return _refuse("refused_ordering", "timestamps", f"the {inside} read is recorded while the audit was running")
+    refused = walk(_audit_tiers(receipt))
+    if refused is not None:
+        return refused
+    original, reread = _original_move(receipt), _reread_move(receipt)
+    if original is not None:
+        if _epoch(original["at"]) < _epoch(original["changed_at"]):
             return _refuse("refused_ordering", "timestamps", "a move confirmation is observed before the ref change it reports")
-        if reads and _epoch(move["at"]) > min(reads):
+        if reads and _epoch(original["at"]) > min(reads.values()):
             return _refuse("refused_ordering", "timestamps", "the reads are recorded before the move confirmation they rely on")
+    if reread is not None:
+        if _epoch(reread["at"]) < _epoch(reread["changed_at"]):
+            return _refuse("refused_ordering", "timestamps", "a later reading of the update is observed before the ref change it reports")
+        if _epoch(reread["at"]) < _epoch(original["at"]):
+            return _refuse("refused_ordering", "timestamps", "a later reading of the update is older than its durable confirmation")
     approval = receipt["approval"]
     if _entry(receipt) is not None and approval is not None:
         early = next((name for name in _STAGE_READS if receipt[name] is not None and _epoch(receipt[name]["at"]) < _epoch(approval["at"])), None)
@@ -566,7 +612,8 @@ def _stamps(receipt: dict) -> list[str]:
     if operation is not None and operation["result"] is not None:
         found += [operation["result"][name] for name in ("started", "finished") if operation["result"][name] is not None]
     if audit is not None:
-        found += [audit["before"]["at"], audit["batch"]["start"], audit["batch"]["end"]]
+        found += [audit["batch"]["start"], audit["batch"]["end"]]
+        found += [audit["before"]["at"]] if audit["before"] is not None else []
         found += [audit["after"]["at"]] if audit["after"] is not None else []
         found += [audit["live"]["at"]] if audit["live"] is not None else []
         found += [row["at"] for row in audit["pages"]]
@@ -618,8 +665,7 @@ def _bound_evidence(receipt: dict) -> dict:
         stated = result is not None and result["deployment"] is not None and result["build"] is not None
         identity = ([receipt["attempt"]["merge"]], result["deployment"], result["build"]) if stated else None
         found["rows"] = [_row_evidence(row, receipt["target"]["origin"], identity, audit["batch"]) for row in audit["pages"]]
-        unknown = [name for name in ("after", "live") if audit[name] is None]
-        unknown = [f"audit.{name}" for name in unknown] + ([] if stated else ["publisher"])
+        unknown = [f"audit.{name}" for name in ("before", "after", "live") if audit[name] is None] + ([] if stated else ["publisher"])
         if unknown:
             found["verification"] = {"state": "unverified", "unknown": unknown}
     if proof is not None:
@@ -801,9 +847,12 @@ def _g_approval(receipt: dict, target: dict) -> Decision | None:
 
 
 def _g_publisher(receipt: dict, target: dict) -> Decision | None:
-    """Either external step needs the caller's own read of the effective trigger and of the production scope the publisher
-    acts in: the trigger is the approved one and, once an intent pins a scope, the scope is that one."""
+    """A read of the effective trigger and of the production scope the publisher acts in that the caller supplies must be the
+    approved trigger and, once an intent pins a scope, that scope: it never replaces the pin. A read not supplied is judged at
+    the two write gates only; recovery stands on the authority the intent pinned."""
     publisher, approval, entry = receipt["publisher"], receipt["approval"], _entry(receipt)
+    if publisher is None:
+        return None
     wrong = [text for bad, text in (
         (publisher["trigger"] != approval["trigger"], "the effective trigger is not the approved trigger"),
         (entry is not None and (publisher["account"], publisher["environment"]) != _scope(entry),
@@ -959,7 +1008,7 @@ def _g_operation(receipt: dict, target: dict) -> Decision | None:
         return _held(receipt, "operation", "the publisher observation is not in the production scope the intent pinned", state)
     if (state == "succeeded" and result is None) or (result is not None and state not in ("succeeded", "failed")):
         return _held(receipt, "publication", "the operation's state and result contradict each other", state)
-    if audit is not None and state != "succeeded":
+    if audit is not None and state not in ("succeeded", "unknown"):
         return _refuse("refused_ordering", "audit", "page results exist before a proven publication")
     if result is not None and (result["source_head"] not in (None, merge) or result["target"] not in (None, target["origin"])):
         return _held(receipt, "result", "the publication is of another head or for another target", state)
@@ -1097,6 +1146,8 @@ def _row_evidence(row: dict, origin: str, identity: tuple | None, batch: dict) -
         (report is None and row["outcome"] == "success", "claims success without a raw report"),
     ) if bad]
     return {"attempt": row["attempt"], "page": row["page"], "form_factor": row["form_factor"], "outcome": row["outcome"],
+            "requested_url": row["requested_url"], "source": row["source"], "at": row["at"],
+            "lighthouse": row["lighthouse"], "browser": row["browser"],
             "response": {name: _known(row[name]) for name in _RESPONSE}, "observed": {name: _known(row[name]) for name in _OBSERVED_ROW},
             "report": report, "report_missing": missing, "content": {name: "unknown" if value is None else value for name, value in content.items()},
             "pass": not problems, "problems": problems, "failed": failed}
@@ -1157,15 +1208,23 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
                    deployment=result["deployment"], build=result["build"], operation=receipt["operation"]["operation"])
     identity = ([merge], result["deployment"], result["build"])
     rows = [_row_evidence(row, target["origin"], identity, audit["batch"]) for row in audit["pages"]]
+    unavailable = [name for name in ("before", "after", "live") if audit[name] is None]
+    markers = {f"{part}_public": "unknown" for part, name in (("opening", "before"), ("closing", "after")) if name in unavailable}
+
+    def readback_stop(name: str) -> Decision | None:
+        if audit[name] is None or (audit[name]["heads"], audit[name]["deployment"], audit[name]["build"]) == identity:
+            return None
+        return _page_stop(receipt, "audit", f"the {name} readback is not the published head and deployment", rows=rows,
+                          deployment=result["deployment"], build=result["build"],
+                          audit_readback={"boundary": name, "heads": list(audit[name]["heads"]),
+                                          "deployment": audit[name]["deployment"], "build": audit[name]["build"]})
     for name in ("before", "after"):
-        if audit[name] is None:
-            return _lack(receipt, "audit", "the audit has no public readback at its close: nothing verifies the served head",
-                         "after", missing=[f"audit.{name}"] + (["audit.live"] if audit["live"] is None else []), rows=rows, closing_public="unknown")
-        if (audit[name]["heads"], audit[name]["deployment"], audit[name]["build"]) != identity:
-            return _page_stop(receipt, "audit", f"the {name} readback is not the published head and deployment", rows=rows,
-                              deployment=result["deployment"], build=result["build"],
-                              audit_readback={"boundary": name, "heads": list(audit[name]["heads"]),
-                                              "deployment": audit[name]["deployment"], "build": audit[name]["build"]})
+        stop = readback_stop(name)
+        if stop is not None:
+            return stop
+    if markers:
+        return _lack(receipt, "audit", "the audit has no public readback at its opening or close: nothing verifies the served head",
+                     "after", missing=[f"audit.{name}" for name in unavailable], rows=rows, **markers)
     live = audit["live"]
     if live is None:
         return _lack(receipt, "live", "the audit has no live ref observation at its close", "after", missing=["audit.live"], rows=rows)
