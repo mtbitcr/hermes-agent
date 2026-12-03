@@ -64,20 +64,15 @@ case $'\n'$names in
   *$'\n'sandbox-*) refuse "a build machine is running" ;;
 esac
 
-# The lock stays on descriptor 9 to the end of the script. A refusal prints one line and leaves no file behind.
+# The lock stays on descriptor 9 to the end of the script. A refusal prints one line and prunes nothing.
 lock=${TMPDIR:-/tmp}/stack_up-platform-build.lock
 lock_refused="the platform build lock is held or cannot be taken"
 if [[ -e $lock || -L $lock ]]; then
   # An existing lock is opened read-only: that never creates and never truncates it.
   [[ -f $lock ]] && { exec 9< "$lock"; } 2> /dev/null && flock --nonblock 9 2> /dev/null || refuse "$lock_refused"
 else
-  # No lock yet: lock a private file, then publish it with ln, which never replaces a lock that appeared meanwhile.
-  private=$(mktemp "$lock.XXXXXX" 2> /dev/null) || refuse "$lock_refused"
-  { exec 9< "$private"; } 2> /dev/null && flock --nonblock 9 2> /dev/null && ln "$private" "$lock" 2> /dev/null || {
-    rm -f -- "$private" 2> /dev/null
-    refuse "$lock_refused"
-  }
-  rm -f -- "$private"
+  # No lock yet: create it as the platform build does, but never truncate. A failed take can leave this empty file.
+  { exec 9>> "$lock"; } 2> /dev/null && flock --nonblock 9 2> /dev/null || refuse "$lock_refused"
 fi
 
 read_free

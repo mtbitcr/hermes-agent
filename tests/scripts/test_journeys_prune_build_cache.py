@@ -1,15 +1,16 @@
 """Tests for scripts/journeys/prune_build_cache.sh (card t_f55f0d11).
 
-The script runs against stand-ins for docker, df, rm and flock that sit first on PATH in the folder of the
+The script runs against stand-ins for docker, df and flock that sit first on PATH in the folder of the
 harness class Host (the fake Server 2). The harness fake docker refuses info, ps, builder and image, so this
 file writes its own stand-ins after the Host is built. They answer from a scripted scenario, record every
 docker and df call in the harness format (a start line and an end line of calls.jsonl) and add to the start
 line the key lock_held: true when a fresh open of the platform build lock cannot take the lock at that
-moment. The stand-ins of flock and rm write their records to files of their own (flock.log, rm.log), so the
-call sequences of calls.jsonl hold only docker and df. flock runs the real flock except in the scenario modes
-error and appears; rm removes only the private name of the lock candidate. No real docker runs and no
-server is touched: every run gets a TMPDIR of its own and a DOCKER_HOST that nothing answers. The tests
-never read the script's text.
+moment. The stand-in of flock writes its record to a file of its own (flock.log), so the call sequences of
+calls.jsonl hold only docker and df; it runs the real flock except in the scenario mode error. The tools rm,
+ln, mv, mktemp, unlink and rmdir have stand-ins that record each call as unlisted in calls.jsonl and answer 97:
+the script makes none of these calls, so a removing call of any kind fails the call record. No real docker
+runs and no server is touched: every run gets a TMPDIR of its own and a DOCKER_HOST that nothing answers. The
+tests never read the script's text.
 """
 
 from __future__ import annotations
@@ -18,7 +19,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 import shlex
 import subprocess
 import sys
@@ -77,6 +77,8 @@ LISTED = {
     ("df", ("-Pk", ROOT_PATH)): "df",
 }
 PRUNES = {"prune-72h", "prune-image", "prune-all"}
+# The script makes no call of these tools (fact 9): each has a stand-in that records the call as unlisted.
+NO_CALL_TOOLS = ("rm", "ln", "mv", "mktemp", "unlink", "rmdir")
 
 HEAD = ["security", "ps"]
 READ = ["root", "df"]
@@ -128,7 +130,7 @@ BAD_READS = {
 
 # The stand-ins: one small program, started like the harness starts its fakes, behind tiny shell wrappers.
 FAKE_SOURCE = r'''
-import fcntl, json, os, re, sys, time
+import fcntl, json, os, sys, time
 from pathlib import Path
 
 ROOT = Path(os.environ["FAKE_HOST_ROOT"])
@@ -261,26 +263,15 @@ def tool_flock(argv):
     if S["flock"] == "error":
         sys.stderr.write("flock: 9: stand-in diagnostic\n")
         return 71
-    if S["flock"] == "appears":
-        path = os.path.join(os.environ.get("TMPDIR") or "/tmp", "stack_up-platform-build.lock")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
-        (ROOT / "appeared.inode").write_text(str(os.fstat(fd).st_ino), encoding="utf-8")
-        os.close(fd)
     os.execv("/usr/bin/flock", ["/usr/bin/flock"] + argv)
-
-
-def tool_rm(argv):
-    note("rm.log", argv)
-    prefix = (os.environ.get("TMPDIR") or "/tmp") + "/stack_up-platform-build.lock."
-    if len(argv) == 3 and argv[:2] == ["-f", "--"] and re.fullmatch(re.escape(prefix) + "[A-Za-z0-9]{6}", argv[2]):
-        os.execv("/usr/bin/rm", ["/usr/bin/rm"] + argv)
-    sys.stderr.write("stand-in rm: only the removal of the private name of the lock is allowed\n")
-    return 97
 
 
 def main():
     tool, argv = sys.argv[1], sys.argv[2:]
-    sys.exit({"docker": tool_docker, "df": tool_df, "rm": tool_rm, "flock": tool_flock}[tool](argv))
+    handler = {"docker": tool_docker, "df": tool_df, "flock": tool_flock}.get(tool)
+    if handler is None:
+        sys.exit(unlisted(tool, argv, "no call of this tool is allowed"))
+    sys.exit(handler(argv))
 
 
 main()
@@ -343,7 +334,6 @@ def listing(folder: Path) -> dict[str, tuple[str, int, str]]:
 
 
 EMPTY_FILE = ("file", 0, hashlib.sha256(b"").hexdigest())
-PRIVATE_LOCK = re.compile(re.escape(LOCK_NAME) + r"\.[A-Za-z0-9]{6}")
 
 
 DEFAULT_READS = (ROOM + 1024, ROOM + 1024, ROOM + 1024)
@@ -359,7 +349,7 @@ def make_scenario(reads: tuple, over: dict) -> dict:
         "root": ["path" if read not in ROOT_BAD else read for read in reads],
         "df": [read for read in reads if read not in ROOT_BAD],
         "prune_rc": {"72h": 0, "image": 0, "all": 0}, "prune_error": PRUNE_ERROR,
-        "flock": "real",  # real | error (diagnostic, exit 71, no lock) | appears (a competitor creates the lock name)
+        "flock": "real",  # real | error (diagnostic, exit 71, no lock)
     }
     scenario.update(over)
     return scenario
@@ -385,7 +375,7 @@ class Server:
         self.count = 0
         (host.root / "prune_fakes.py").write_text(FAKE_SOURCE, encoding="utf-8")
         python = shlex.quote(sys.executable)
-        for tool in ("docker", "df", "rm", "flock"):
+        for tool in ("docker", "df", "flock", *NO_CALL_TOOLS):
             wrapper = host.root / "bin" / tool
             wrapper.write_text(f'#!/bin/sh\nexec {python} -S -E "$FAKE_HOST_ROOT/prune_fakes.py" {tool} "$@"\n',
                                encoding="utf-8")
@@ -405,17 +395,17 @@ class Server:
     def lock(self) -> Path:
         return self.tmp / LOCK_NAME
 
-    def run(self, *args: str, reads: tuple = DEFAULT_READS, tmp: Path | None = None, **over) -> subprocess.CompletedProcess:
+    def run(self, *args: str, reads: tuple = DEFAULT_READS, tmp: Path | None = None, env: dict | None = None,
+            **over) -> subprocess.CompletedProcess:
         scenario = make_scenario(reads, over)
         (self.host.root / "scenario.json").write_text(json.dumps(scenario), encoding="utf-8")
         queues = {"root": scenario["root"], "df": scenario["df"]}
         (self.host.root / "queues.json").write_text(json.dumps(queues), encoding="utf-8")
-        for name in ("flock.log", "rm.log", "appeared.inode"):
-            (self.host.root / name).unlink(missing_ok=True)
+        (self.host.root / "flock.log").unlink(missing_ok=True)
         self.used = tmp or self.tmp
         self.before = listing(self.used)
-        env = {"TMPDIR": str(self.used), "DOCKER_HOST": DOCKER_HOST}
-        return self.host.run(SCRIPT, *args, env=env)
+        run_env = {"TMPDIR": str(self.used), "DOCKER_HOST": DOCKER_HOST, **(env or {})}
+        return self.host.run(SCRIPT, *args, env=run_env)
 
     def play(self, case: Case) -> subprocess.CompletedProcess:
         """A run of the case on a clean call record and a new TMPDIR folder."""
@@ -446,16 +436,10 @@ class Server:
     def left_over(self) -> dict:
         return json.loads((self.host.root / "queues.json").read_text(encoding="utf-8"))
 
-    def records(self, name: str) -> list[list[str]]:
-        """The arguments of each call that the flock or rm stand-in recorded in the last run."""
-        path = self.host.root / name
-        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
-
     def flock_calls(self) -> list[list[str]]:
-        return self.records("flock.log")
-
-    def rm_calls(self) -> list[list[str]]:
-        return self.records("rm.log")
+        """The arguments of each call that the flock stand-in recorded in the last run."""
+        path = self.host.root / "flock.log"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
 
 
 @pytest.fixture
@@ -463,19 +447,18 @@ def srv(host: Host, tmp_path: Path) -> Server:
     return Server(host, tmp_path / "server")
 
 
-def assert_rm_and_flock_records(srv: Server) -> None:
-    """rm counts as allowed only as: -f -- <TMPDIR>/stack_up-platform-build.lock.<suffix> (the private name of
-    the lock candidate, never the bare lock name). flock is only the non-blocking take on descriptor 9."""
-    for argv in srv.rm_calls():
-        assert len(argv) == 3 and argv[:2] == ["-f", "--"], argv
-        assert argv[2].startswith(f"{srv.used}/") and PRIVATE_LOCK.fullmatch(argv[2][len(f"{srv.used}/"):]), argv
+def assert_flock_record(srv: Server) -> None:
+    """flock is only the non-blocking take on descriptor 9. The call record of calls.jsonl holds no call of rm, ln,
+    mv, mktemp, unlink or rmdir: a stand-in would have recorded it as unlisted, which every call-record check rejects."""
     for argv in srv.flock_calls():
         assert argv == ["--nonblock", "9"], argv
 
 
 def assert_refusal_changed_nothing(srv: Server, folder: dict | None = None) -> None:
-    """The harness snapshot of the fake volumes, the TMPDIR listing (of just before the run, or the given one),
-    the call record and the records of rm and flock: nothing changed and no prune ran. The harness
+    """A refusal prunes nothing and changes no Docker state: the harness snapshot of the fake volumes, the call
+    record (no prune, no call of any tool but docker and df, so no removing call) and the record of flock. The
+    TMPDIR listing is the one of just before the run, or the given one: the owner decided that the empty lock
+    file that the take of an absent lock creates may stay when that take fails. The harness
     assert_nothing_changed is not used: it admits only inspect, exec and id docker calls and would flag the
     read-only info and ps calls that a refusal makes."""
     assert snapshot(srv.host) == srv.volumes
@@ -483,7 +466,7 @@ def assert_refusal_changed_nothing(srv: Server, folder: dict | None = None) -> N
     assert listing(srv.used) == (srv.before if folder is None else folder)
     for call in srv.host.calls():
         assert label(call) not in PRUNES and call["tool"] in ("docker", "df"), call
-    assert_rm_and_flock_records(srv)
+    assert_flock_record(srv)
 
 
 # ------------------------------------------------------------------ the file and the lock name (points 3, 5, 15)
@@ -729,11 +712,12 @@ def test_each_refusal_of_steps_b_to_d_prunes_nothing_and_changes_nothing(srv: Se
     assert result.stderr == stderr
     assert result.stdout == ""
     assert srv.labels() == sequence
-    assert_refusal_changed_nothing(srv)
+    # A refused take from an absent lock leaves the empty lock file that the open created (owner decision).
+    left_by_the_open = case.lock == "free" and stderr == LOCK_REFUSED
+    assert_refusal_changed_nothing(srv, folder={LOCK_NAME: EMPTY_FILE} if left_by_the_open else None)
     if stderr != LOCK_REFUSED:
-        assert srv.flock_calls() == [] and srv.rm_calls() == []
-    if case.lock == "free":
-        assert not srv.lock.exists()
+        assert srv.flock_calls() == []
+        assert listing(srv.used) == {}
     if case.lock == "missing-tmpdir":
         assert not srv.used.exists()
 
@@ -746,7 +730,7 @@ def test_a_held_lock_is_refused_and_stays_with_its_holder(srv: Server):
         assert result.stdout == ""
         assert srv.labels() == HEAD
         assert_refusal_changed_nothing(srv)
-        assert srv.flock_calls() == [["--nonblock", "9"]] and srv.rm_calls() == []
+        assert srv.flock_calls() == [["--nonblock", "9"]]
         assert lock_is_held(srv.lock)
     assert not lock_is_held(srv.lock)
 
@@ -759,55 +743,99 @@ def test_a_lock_held_by_a_reader_is_refused_too(srv: Server):
         assert result.stdout == ""
         assert srv.labels() == HEAD
         assert_refusal_changed_nothing(srv)
-        assert srv.flock_calls() == [["--nonblock", "9"]] and srv.rm_calls() == []
+        assert srv.flock_calls() == [["--nonblock", "9"]]
 
 
-# ------------------------------------------------------------------ the take of the lock: a refusal creates nothing (points 8d, 10, 11c, 14)
+# ------------------------------------------------------------------ the take of the lock: a refusal prunes nothing (points 8d, 10, 11c, 14)
 
-TAKE_ERRORS = {"no-lock-file": "free", "stale-lock-with-text": "stale", "stale-empty-lock": "stale-empty"}
-STALE_BYTES = {"stale": b"stale\n", "stale-empty": b""}
+STALE_BYTES = {"stale-lock-with-text": b"stale\n", "stale-empty-lock": b""}
 
 
-@pytest.mark.parametrize("lock", list(TAKE_ERRORS.values()), ids=list(TAKE_ERRORS))
-def test_an_error_of_flock_refuses_with_one_line_and_changes_nothing(srv: Server, lock):
-    result = srv.play(Case(lock=lock, over={"flock": "error"}))
+@pytest.mark.parametrize("content", list(STALE_BYTES.values()), ids=list(STALE_BYTES))
+def test_an_error_of_flock_on_an_existing_lock_refuses_with_one_line_and_changes_nothing(srv: Server, content):
+    srv.lock.write_bytes(content)
+    inode = srv.lock.stat().st_ino
+    result = srv.run(flock="error")
     assert result.returncode == 1
     assert result.stderr == LOCK_REFUSED
     assert result.stdout == ""
     assert srv.labels() == HEAD
     assert_refusal_changed_nothing(srv)
     assert srv.flock_calls() == [["--nonblock", "9"]]
-    if lock == "free":
-        assert not srv.lock.exists()
-        assert len(srv.rm_calls()) == 1
-    else:
-        assert srv.lock.read_bytes() == STALE_BYTES[lock]
-        assert srv.rm_calls() == []
+    assert srv.lock.stat().st_ino == inode and srv.lock.read_bytes() == content
 
 
-def test_a_lock_that_appears_before_the_publish_is_refused_and_left_alone(srv: Server):
-    result = srv.play(Case(over={"flock": "appears"}))
+def test_an_error_of_flock_on_an_absent_lock_refuses_with_one_line_and_leaves_only_the_empty_lock_file(srv: Server):
+    """The owner's decision: the open created the shared lock file, the take failed, the empty file stays."""
+    result = srv.play(Case(over={"flock": "error"}))
     assert result.returncode == 1
     assert result.stderr == LOCK_REFUSED
     assert result.stdout == ""
-    assert srv.labels() == HEAD
+    assert srv.labels() == HEAD  # no prune call and no removing call: a stand-in would have recorded one
+    assert srv.flock_calls() == [["--nonblock", "9"]]
+    assert srv.before == {}
+    assert listing(srv.used) == {LOCK_NAME: EMPTY_FILE}
     assert_refusal_changed_nothing(srv, folder={LOCK_NAME: EMPTY_FILE})
-    assert srv.lock.stat().st_ino == int((srv.host.root / "appeared.inode").read_text(encoding="utf-8"))
-    assert srv.flock_calls() == [["--nonblock", "9"]] and len(srv.rm_calls()) == 1
     assert not lock_is_held(srv.lock)
 
 
-def test_a_run_from_an_absent_lock_publishes_exactly_the_lock_and_holds_it(srv: Server):
+def test_the_empty_lock_file_that_a_failed_take_leaves_is_taken_by_the_next_run(srv: Server):
+    assert srv.run(flock="error").returncode == 1
+    inode = srv.lock.stat().st_ino
+    assert listing(srv.tmp) == {LOCK_NAME: EMPTY_FILE}
+    srv.host.clear_calls()
+    result = srv.run()
+    assert result.returncode == 0, result.stderr
+    calls = srv.host.calls()
+    assert [label(call) for call in calls] == ROOM_ENOUGH
+    assert [call["lock_held"] for call in calls] == [False, False] + [True] * (len(calls) - 2)
+    assert srv.lock.stat().st_ino == inode and listing(srv.tmp) == {LOCK_NAME: EMPTY_FILE}
+    assert srv.flock_calls() == [["--nonblock", "9"]]
+    assert not lock_is_held(srv.lock)
+
+
+def test_a_run_from_an_absent_lock_creates_exactly_the_lock_and_holds_it(srv: Server):
     result = srv.run()
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
-    assert listing(srv.used) == {LOCK_NAME: EMPTY_FILE}
+    assert srv.before == {}
+    assert listing(srv.used) == {LOCK_NAME: EMPTY_FILE}  # exactly one new name: the empty lock file
     calls = srv.host.calls()
     assert [label(call) for call in calls] == ROOM_ENOUGH
     assert [call["lock_held"] for call in calls] == [False, False] + [True] * (len(calls) - 2)
     assert not lock_is_held(srv.lock)
-    assert srv.flock_calls() == [["--nonblock", "9"]] and len(srv.rm_calls()) == 1
-    assert_rm_and_flock_records(srv)
+    assert srv.flock_calls() == [["--nonblock", "9"]]
+
+
+# A DEBUG trap, loaded through BASH_ENV: when the script reaches its exec on descriptor 9 and the lock is still
+# absent, the file turns up first, as if a platform build had just created it. The trap leaves the marker "planted"
+# in the host folder, outside TMPDIR.
+PLANT_HOOK = rf"""trap '
+  if [[ $BASH_COMMAND == exec\ 9* && ! -e "$TMPDIR/{LOCK_NAME}" ]]; then
+    printf %s "$PLANTED" > "$TMPDIR/{LOCK_NAME}"
+    : > "$FAKE_HOST_ROOT/planted"
+  fi
+' DEBUG
+"""
+
+
+def test_a_lock_file_that_turns_up_just_before_the_open_is_not_truncated(srv: Server):
+    """The owner decided that an absent lock is created without truncation. Only a file that turns up after the
+    script saw no lock can show it, so the hook makes one turn up at the open: its bytes stay, the lock is taken."""
+    planted = b"stale\n"
+    hook = srv.host.root / "plant_lock.sh"
+    hook.write_text(PLANT_HOOK, encoding="utf-8")
+    result = srv.run(env={"BASH_ENV": str(hook), "PLANTED": planted.decode("utf-8")})
+    assert result.returncode == 0, result.stderr
+    assert (srv.host.root / "planted").exists(), "the hook found no exec to open the lock: the test hits nothing"
+    assert result.stderr == ""
+    assert srv.before == {}
+    assert listing(srv.used) == {LOCK_NAME: ("file", len(planted), hashlib.sha256(planted).hexdigest())}
+    calls = srv.host.calls()
+    assert [label(call) for call in calls] == ROOM_ENOUGH
+    assert [call["lock_held"] for call in calls] == [False, False] + [True] * (len(calls) - 2)
+    assert srv.flock_calls() == [["--nonblock", "9"]]
+    assert not lock_is_held(srv.lock)
 
 
 LOCK_CONTENTS = {
@@ -832,7 +860,7 @@ def test_a_run_on_an_existing_lock_file_leaves_its_inode_bytes_and_folder_alone(
         assert [call["lock_held"] for call in calls] == [False, False] + [True] * (len(calls) - 2)
         assert srv.lock.stat().st_ino == inode and srv.lock.read_bytes() == content
         assert listing(srv.tmp) == folder
-        assert srv.flock_calls() == [["--nonblock", "9"]] and srv.rm_calls() == []
+        assert srv.flock_calls() == [["--nonblock", "9"]]
         assert not lock_is_held(srv.lock)
 
 
@@ -845,21 +873,34 @@ ODD_TMPDIRS = {
 }
 
 
-@pytest.mark.parametrize("flock", ["real", "error"])
 @pytest.mark.parametrize("name", list(ODD_TMPDIRS.values()), ids=list(ODD_TMPDIRS))
-def test_the_private_lock_name_is_quoted_for_any_tmpdir_name(srv: Server, name, flock):
+def test_a_run_from_an_absent_lock_creates_exactly_the_lock_in_any_tmpdir_name(srv: Server, name):
     folder = srv.base / name
     folder.mkdir(parents=True)
-    result = srv.run(tmp=folder, flock=flock)
-    assert len(srv.rm_calls()) == 1
-    assert_rm_and_flock_records(srv)
-    if flock == "real":
-        assert result.returncode == 0, result.stderr
-        assert listing(folder) == {LOCK_NAME: EMPTY_FILE}
-    else:
+    result = srv.run(tmp=folder)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    assert srv.before == {}
+    assert listing(folder) == {LOCK_NAME: EMPTY_FILE}
+    assert srv.labels() == ROOM_ENOUGH
+    assert srv.flock_calls() == [["--nonblock", "9"]]
+    assert not lock_is_held(folder / LOCK_NAME)
+
+
+@pytest.mark.parametrize("name", list(ODD_TMPDIRS.values()), ids=list(ODD_TMPDIRS))
+def test_a_held_lock_is_refused_in_any_tmpdir_name(srv: Server, name):
+    folder = srv.base / name
+    folder.mkdir(parents=True)
+    with holding(folder / LOCK_NAME):
+        result = srv.run(tmp=folder)
         assert result.returncode == 1
         assert result.stderr == LOCK_REFUSED
-        assert listing(folder) == {}
+        assert result.stdout == ""
+        assert srv.labels() == HEAD
+        assert_refusal_changed_nothing(srv)
+        assert srv.flock_calls() == [["--nonblock", "9"]]
+        assert listing(folder) == {LOCK_NAME: EMPTY_FILE}
+        assert lock_is_held(folder / LOCK_NAME)
 
 
 NO_TAKE = {
@@ -875,7 +916,7 @@ def test_a_lock_path_that_is_no_regular_file_is_refused_before_any_take(srv: Ser
     result = srv.play(Case(lock=lock))
     assert result.returncode == 1
     assert result.stderr == LOCK_REFUSED
-    assert srv.flock_calls() == [] and srv.rm_calls() == []
+    assert srv.flock_calls() == []
     assert_refusal_changed_nothing(srv)
 
 
@@ -1048,11 +1089,23 @@ def all_cases() -> dict[str, Case]:
         cases[f"large-{name}"] = Case(reads=(raw, raw, raw))
     cases["zeros-then-below-the-room"] = Case(reads=(1000, "0" * 25 + str(ROOM - 1), ROOM + 200))
     cases["zeros-alone"] = Case(reads=("0" * 25,) * 3)
-    cases["lock-appears-before-the-publish"] = Case(over={"flock": "appears"})
     return cases
 
 
+@pytest.mark.parametrize("tool", NO_CALL_TOOLS)
+def test_a_call_of_a_removing_tool_is_recorded_as_unlisted(srv: Server, tool):
+    srv.run("x")  # the usage refusal makes no call and writes the scenario that the stand-ins read
+    srv.host.clear_calls()
+    result = srv.host.run(srv.host.root / "bin" / tool, "-f", "--", "name", env={"TMPDIR": str(srv.tmp)})
+    assert result.returncode == 97
+    calls = srv.host.calls()
+    assert [label(call) for call in calls] == [f"unlisted {tool} ['-f', '--', 'name']"]
+    assert calls[0]["tool"] == tool and calls[0]["rc"] == 97
+
+
 def test_only_listed_prune_commands_are_issued(srv: Server):
+    """No removing call but the three prunes: no call of rm, ln, mv, mktemp, unlink or rmdir at all, flock only as
+    --nonblock 9, and docker and df only as the listed calls."""
     cases = all_cases()
     assert len(cases) > 100
     for name, case in cases.items():
@@ -1060,10 +1113,10 @@ def test_only_listed_prune_commands_are_issued(srv: Server):
         calls = srv.host.calls()
         labels = [label(call) for call in calls]
         assert not [one for one in labels if one.startswith("unlisted")], (name, labels)
+        assert not [call for call in calls if call["tool"] in NO_CALL_TOOLS], (name, labels)
         assert all(call["rc"] != 97 for call in calls), name
         assert all(call["tool"] in ("docker", "df") for call in calls), name
-        assert_rm_and_flock_records(srv)
-        assert len(srv.rm_calls()) <= (1 if case.lock == "free" else 0), name
+        assert_flock_record(srv)
         assert not [call for call in calls if call["argv"][:2] == ["image", "prune"] and call["argv"] != PRUNE_IMAGE], name
         if "prune-all" in labels:
             at = labels.index("prune-all")
