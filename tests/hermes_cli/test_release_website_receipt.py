@@ -1,4 +1,4 @@
-"""Fixture proof for the website delivery receipt validator (hermes_cli/release_website_receipt.py), version 4.
+"""Fixture proof for the website delivery receipt validator (hermes_cli/release_website_receipt.py), version 5.
 
 The validator is pure; every side effect here belongs to a fixture. Git facts come from a disposable
 bare repository (commits made with hash-object, mktree and commit-tree under an isolated Git
@@ -214,17 +214,21 @@ def authority_pin(facts: Facts, **over: object) -> dict:
 def entry_record(facts: Facts, *, state: str = "recorded", issued: tuple = (), move: dict | None = None,
                  proof: dict | None = None, trigger: str = "separate", n: int = 45) -> dict:
     return {
-        "version": 4, "key": facts.key, "state": state, "at": T(n), "operation": OPERATION, "approval": "approval-42",
+        "version": 5, "key": facts.key, "state": state, "at": T(n), "operation": OPERATION, "approval": "approval-42",
         "approval_version": "v1", "live": facts.l0, "served": facts.s0, "trigger": trigger, "target": ORIGIN,
         "scope": {"account": ACCOUNT, "environment": ENVIRONMENT}, "authority": authority_pin(facts), "issued": list(issued),
         "move": move, "proof": proof,
     }
 
 
-def move_entry(facts: Facts, n: int = 50, changed: int | None = None) -> dict:
+# What an independent update record says about the ref change: where it happened, who made it and which issued action it is.
+MOVE_SOURCE = {"repository": REPO, "ref": LIVE_REF, "actor": MOVER, "action": "move_live", "operation": OPERATION}
+
+
+def move_entry(facts: Facts, n: int = 50, changed: int | None = None, **over: object) -> dict:
     """The independent confirmation of the live update: changed_at is when the ref changed, at is when it was observed."""
     return {"source": "live-ref-update-record", "at": T(n), "changed_at": T(n - 2 if changed is None else changed),
-            "old": facts.l0, "new": facts.merge}
+            "old": facts.l0, "new": facts.merge, **MOVE_SOURCE, **over}
 
 
 def result_record(facts: Facts, started: int = 60, finished: int = 70) -> dict:
@@ -243,11 +247,14 @@ def main_record(facts: Facts, n: int = 80, head: str | None = None) -> dict:
             "quality": {"name": "quality", "head": head, "conclusion": "success"}}
 
 
+NOW = 75  # 10:01:15: a recheck after the intent (10:00:45) and before the reads of the stage (10:01:20)
+
+
 def blank(facts: Facts, request: str) -> dict:
     """Every key of the receipt present; each evidence record is None until a builder fills it."""
     names = ("approval", "review", "delivery_approval", "merge", "permission", "publish_permission", "fast_forward", "publisher",
              "move", "main", "live", "served", "operation", "audit")
-    return {"version": 4, "request": request, "target": dict(TARGET), "attempt": {"key": facts.key, "merge": facts.merge},
+    return {"version": 5, "request": request, "target": dict(TARGET), "attempt": {"key": facts.key, "merge": facts.merge},
             "log": [], **{name: None for name in names}}
 
 
@@ -267,11 +274,13 @@ def build(stage: str, facts: Facts = FACTS, trigger: str = "separate") -> dict:
         served=served_record(facts, 80, head=facts.merge) if published else
         served_record(facts, 80, head=facts.s0, deployment="deploy-0", build="build-0"),
     )
+    local = 40 if stage == "new" else NOW
+    receipt["publisher"] = publisher_record(facts, trigger, n=local)
     if stage in ("new", "intent"):
-        receipt.update(permission=permission_record(facts, "move_live"),
-                       fast_forward={**obs(facts, 40, "git"), "old": facts.l0, "new": facts.merge, "ancestor": True})
+        receipt.update(permission=permission_record(facts, "move_live", n=local),
+                       fast_forward={**obs(facts, local, "git"), "old": facts.l0, "new": facts.merge, "ancestor": True})
     if stage in ("new", "intent", "moved"):
-        receipt["publish_permission"] = permission_record(facts, "publish")
+        receipt["publish_permission"] = permission_record(facts, "publish", n=local)
     if stage != "new":
         receipt["log"] = [entry_record(facts, issued=tuple(issued), trigger=trigger, move=move_entry(facts) if moved else None)]
         result = result_record(facts) if published else None
@@ -373,6 +382,13 @@ class Repo:
     def set_ref(self, ref: str, value: str) -> None:
         self.git("update-ref", ref, value)
 
+    def update_ref_as(self, actor: str, ref: str, new: str, old: str, message: str) -> None:
+        """A real compare-and-swap ref update whose reflog line names the acting identity and the action it was issued as."""
+        env = {**self.env, "GIT_COMMITTER_NAME": actor, "GIT_COMMITTER_EMAIL": f"{actor}@example.invalid"}
+        done = subprocess.run(["git", "--git-dir", self.path, "update-ref", "-m", message, ref, new, old], env=env, capture_output=True, text=True)
+        if done.returncode != 0:
+            pytest.fail(f"git update-ref {ref} failed ({done.returncode}): {done.stderr.strip()}")
+
     def rev_parse(self, ref: str) -> str:
         return self.git("rev-parse", "--verify", ref)
 
@@ -424,11 +440,13 @@ def is_ancestor(repo: Repo, old: str, new: str) -> bool:
     return done.returncode == 0
 
 
-def last_update(repo: Repo, ref: str = LIVE_REF) -> tuple:
-    """The newest update Git itself logged for a ref: (old, new); an independent record of a move."""
+def last_update(repo: Repo, ref: str = LIVE_REF) -> dict:
+    """The newest update Git itself logged for a ref: old, new, the acting identity and the action and operation it was issued as."""
     line = Path(repo.path, "logs", ref).read_text().splitlines()[-1]
-    old, new = line.split(" ")[:2]
-    return old, new
+    head, _, message = line.partition("\t")
+    old, new, rest = head.split(" ", 2)
+    action, _, operation = message.partition(" ")
+    return {"old": old, "new": new, "actor": rest.split(" <", 1)[0], "action": action, "operation": operation}
 
 
 def facts_for(repo: Repo, commits: dict, merge: str, *, kind: str = "merge_commit", live: str | None = None) -> Facts:
@@ -474,7 +492,7 @@ class Site:
 
 
 class Publisher:
-    """A fake publisher keyed by operation id. Modes: succeed, succeed_response_lost, succeed_serves_old, fail, unknown.
+    """A fake publisher keyed by operation id. Modes: succeed, succeed_response_lost, succeed_serves_old, fail, fail_without_build, unknown.
     calls counts every invocation before the duplicate-id check (and every failed call); publications counts completed effects."""
 
     def __init__(self, site: Site, clock: Clock, mode: str = "succeed"):
@@ -491,6 +509,11 @@ class Publisher:
             state = "failed" if self.mode == "fail" else "unknown"
             self.operations[operation] = {"state": state, "result": None}
             return state
+        if self.mode == "fail_without_build":
+            result = {"deployment": None, "build": None, "source_head": head, "target": ORIGIN, "actor": "publisher-bot",
+                      "started": T(self.clock.tick()), "finished": T(self.clock.tick())}
+            self.operations[operation] = {"state": "failed", "result": result}
+            return "failed"
         self.publications += 1
         started = self.clock.tick()
         if self.mode != "succeed_serves_old":
@@ -512,8 +535,8 @@ class RefWriter:
     def __init__(self, repo: Repo):
         self.repo, self.writes, self.changed_tick = repo, 0, 0
 
-    def move(self, new: str, old: str, tick: int) -> None:
-        self.repo.git("update-ref", "-m", "move live", LIVE_REF, new, old)
+    def move(self, new: str, old: str, tick: int, *, actor: str = MOVER, ref: str = LIVE_REF, operation: str = OPERATION) -> None:
+        self.repo.update_ref_as(actor, ref, new, old, f"move_live {operation}")
         self.writes += 1
         self.changed_tick = tick
 
@@ -606,22 +629,25 @@ class Caller:
             found["operation"] = operation_record(facts, status["state"], world.clock.tick(), status["result"])
         return found
 
-    def receipt(self, request: str, audit: dict | None = None) -> dict:
+    def receipt(self, request: str, audit: dict | None = None, *, stale: bool = False) -> dict:
+        """The caller's own permission, ancestry and configuration reads are taken now (a recheck after the intent), or with
+        stale=True are the copies it took before the intent; the readbacks of the stage follow them."""
         world, facts = self.world, self.world.facts
         receipt = blank(facts, request)
+        taken = 40 if stale else world.clock.tick()
         receipt.update(log=self.log.entries(), audit=audit, **(self.last_reads if audit is not None else self.reads(request)))
         if request != "repeat":
             receipt.update(
                 approval=approval_record(facts, world.trigger), review=review_record(facts), merge=merge_record(facts),
-                delivery_approval=delivery_approval_record(facts), publisher=publisher_record(facts, world.trigger),
-                permission=permission_record(facts, "move_live"), publish_permission=permission_record(facts, "publish"),
-                fast_forward={**obs(facts, 40, "git"), "old": facts.l0, "new": facts.merge,
+                delivery_approval=delivery_approval_record(facts), publisher=publisher_record(facts, world.trigger, n=taken),
+                permission=permission_record(facts, "move_live", n=taken), publish_permission=permission_record(facts, "publish", n=taken),
+                fast_forward={**obs(facts, taken, "git"), "old": facts.l0, "new": facts.merge,
                               "ancestor": is_ancestor(world.repo, facts.l0, facts.merge)},
             )
         return receipt
 
-    def decide(self, request: str, audit: dict | None = None):
-        return run(self.receipt(request, audit))
+    def decide(self, request: str, audit: dict | None = None, **options: object):
+        return run(self.receipt(request, audit, **options))
 
     def record_intent(self) -> None:
         self.log.record_intent(entry_record(self.world.facts, trigger=self.world.trigger, n=self.world.clock.tick()))
@@ -635,10 +661,13 @@ class Caller:
         if confirm:
             self.confirm_move()
 
-    def confirm_move(self) -> None:
-        old, new = last_update(self.world.repo)
+    def confirm_move(self, ref: str = LIVE_REF) -> None:
+        """The independent record of the update: what Git logged for the ref, with who made it and the action it was issued as."""
+        update = last_update(self.world.repo, ref)
         self.log.update(self.world.facts.key, move={"source": "git-reflog", "at": T(self.world.clock.tick()),
-                                                    "changed_at": T(self.world.writer.changed_tick), "old": old, "new": new})
+                                                    "changed_at": T(self.world.writer.changed_tick), "old": update["old"],
+                                                    "new": update["new"], "repository": REPO, "ref": ref, "actor": update["actor"],
+                                                    "action": update["action"], "operation": update["operation"]})
 
     def publish(self) -> str:
         self.log.update(self.world.facts.key, issued=["move_live", "publish"])
@@ -1067,9 +1096,9 @@ def test_an_issued_move_is_not_a_confirmed_move():
     decision = run(receipt)
     stopped(decision, "stopped_missing_authority_or_proof", "move")
     assert "lookup" in decision.evidence and decision.evidence["missing"] == ["move"]
-    confirmed = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge}})
+    confirmed = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge, **MOVE_SOURCE}})
     allowed(run(confirmed), "publish_eligible", "publish")
-    wrong = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": STALE, "new": FACTS.merge}})
+    wrong = edit(receipt, {"move": {**obs(FACTS, 52, "live-ref-update-record"), "changed_at": T(48), "old": STALE, "new": FACTS.merge, **MOVE_SOURCE}})
     stopped(run(wrong), "stopped_stale_head", "move")
     for bad in ({"log.0.move.old": STALE}, {"log.0.move.new": NEWER}):
         stopped(run(edit(build("moved"), bad)), "stopped_stale_head", "move")
@@ -1155,18 +1184,22 @@ def test_every_observation_must_follow_the_steps_before_it():
         assert decision.code == "refused_ordering" and not decision.allowed, name
 
 
-def test_permission_and_fast_forward_evidence_sit_between_the_approval_and_the_intent():
+def test_permission_and_fast_forward_evidence_may_be_read_again_after_the_intent_but_not_before_the_approval():
     intent = build("intent")
     allowed(run(intent), "move_live_eligible", "move_live")
-    ordered = {
+    before_the_approval = {
         "permission_before_the_approval": {"permission.at": T(29)}, "fast_forward_before_the_approval": {"fast_forward.at": T(29)},
-        "permission_after_the_intent": {"permission.at": T(46)}, "fast_forward_after_the_intent": {"fast_forward.at": T(46)},
-        "publish_permission_before_the_approval": {"publish_permission.at": T(29)},
-        "publish_permission_after_the_intent": {"publish_permission.at": T(46)},
+        "publish_permission_before_the_approval": {"publish_permission.at": T(29)}, "publisher_before_the_approval": {"publisher.at": T(29)},
     }
-    for name, changes in ordered.items():
+    for name, changes in before_the_approval.items():
         decision = run(edit(intent, changes))
         assert decision.code == "refused_ordering" and not decision.allowed, name
+    after_the_intent = {
+        "permission_after_the_intent": {"permission.at": T(46)}, "fast_forward_after_the_intent": {"fast_forward.at": T(46)},
+        "publish_permission_after_the_intent": {"publish_permission.at": T(46)}, "publisher_after_the_intent": {"publisher.at": T(46)},
+    }
+    for name, changes in after_the_intent.items():
+        allowed(run(edit(intent, changes)), "move_live_eligible", "move_live")
 
 
 def test_recovery_of_an_already_published_attempt_stays_read_only():
@@ -1698,7 +1731,7 @@ def test_a_version_one_receipt_or_log_entry_is_refused_cleanly():
         assert "version" in decision.detail or "documented keys" in decision.detail
     stopped(run(edit(build("new"), {"version": 1})), "refused_invalid_input", "shape")
     stopped(run(edit(build("new"), {"version": 3})), "refused_invalid_input", "shape")
-    stopped(run(edit(build("new"), {"version": 5})), "refused_invalid_input", "shape")
+    stopped(run(edit(build("new"), {"version": 6})), "refused_invalid_input", "shape")
     stopped(run(edit(build("intent"), {"log": [v1_entry()]})), "refused_invalid_input", "shape")
     stopped(run(edit(build("intent"), {"log.0.version": 1})), "refused_invalid_input", "shape")
     stopped(run(edit(build_repeat(), {"log": [v1_entry(state="verified", proof=v1_proof())]})), "refused_invalid_input", "shape")
@@ -1799,7 +1832,7 @@ OVERLAP = {
     "request_retry": ({"request": "retry"}, "request"),
     "request_resume": ({"request": "resume"}, "request"),
     "request_in_upper_case": ({"request": "NEW"}, "request"),
-    "a_new_attempt_that_carries_a_move": ({"move": {**obs(FACTS, 52, "ref-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge}}, "log"),
+    "a_new_attempt_that_carries_a_move": ({"move": {**obs(FACTS, 52, "ref-record"), "changed_at": T(48), "old": FACTS.l0, "new": FACTS.merge, **MOVE_SOURCE}}, "log"),
     "a_new_attempt_that_carries_an_audit": ({"audit": audit_record(FACTS)}, "log"),
     "a_new_attempt_that_carries_an_operation_answer": ({"operation": operation_record(FACTS, "absent")}, "log"),
 }
@@ -1834,7 +1867,7 @@ def test_refusals_add_no_ref_write_and_no_publication(tmp_path):
 
 
 def incoming_move(facts: Facts = FACTS, n: int = 52, changed: int = 48, **over: object) -> dict:
-    return {**obs(facts, n, "live-ref-update-record"), "changed_at": T(changed), "old": facts.l0, "new": facts.merge, **over}
+    return {**obs(facts, n, "live-ref-update-record"), "changed_at": T(changed), "old": facts.l0, "new": facts.merge, **MOVE_SOURCE, **over}
 
 
 def shift_times(value: object, seconds: int) -> object:
@@ -1853,7 +1886,8 @@ def earlier_attempt(seconds: int = -1000, **over: object) -> dict:
     """A valid verified entry of an earlier attempt: its own key, operation id and proof, every time moved by `seconds`."""
     other = Facts(merge=sha(0x999), head=sha(0x998), tree=sha(0x997), parents=[FACTS.base, sha(0x998)])
     entry = shift_times(build_repeat(other)["log"][0], seconds)
-    entry["operation"] = entry["proof"]["operation"] = "op-earlier"
+    entry["operation"] = entry["proof"]["operation"] = entry["move"]["operation"] = entry["proof"]["move"]["operation"] = "op-earlier"
+    entry["proof"]["records"]["approval"]["operation"] = "op-earlier"
     return {**entry, **over}
 
 
@@ -2462,8 +2496,9 @@ def history_entry(index: int, seconds: int, changes: dict | None = None, audit: 
     repeat = edit(repeat_from(edit(build("verified", other), audit or {}), other), changes or {})
     entry = shift_times(repeat["log"][0], seconds)
     entry["operation"] = f"op-history-{index}"
+    entry["move"]["operation"] = entry["operation"]
     if entry["proof"] is not None:
-        entry["proof"]["operation"] = entry["operation"]
+        entry["proof"]["operation"] = entry["proof"]["move"]["operation"] = entry["proof"]["records"]["approval"]["operation"] = entry["operation"]
     return {**entry, **over}
 
 
@@ -2474,8 +2509,8 @@ def with_history(receipt: dict, *entries: dict) -> dict:
 def with_facts(receipt: dict) -> dict:
     """The permission and ancestry reads a caller supplies again when it reconciles a recorded attempt."""
     out = copy.deepcopy(receipt)
-    out.update(permission=permission_record(FACTS, "move_live"), publish_permission=permission_record(FACTS, "publish"),
-               fast_forward={**obs(FACTS, 40, "git"), "old": FACTS.l0, "new": FACTS.merge, "ancestor": True})
+    out.update(permission=permission_record(FACTS, "move_live", n=NOW), publish_permission=permission_record(FACTS, "publish", n=NOW),
+               fast_forward={**obs(FACTS, NOW, "git"), "old": FACTS.l0, "new": FACTS.merge, "ancestor": True})
     return out
 
 
@@ -3110,3 +3145,691 @@ def test_a_permission_read_that_raised_leaves_the_fact_missing_and_nothing_is_el
         receipt["permission"] = None
     stopped(run(receipt), "stopped_missing_authority_or_proof", "permission")
     assert world.tally() == (0, 0, 0)
+
+
+# ===== rework round 5: six review findings (H1 to H6) =====
+
+PREVIEW_REF = "refs/heads/preview"
+GOOD_STEP = {"new": ("eligible_new_attempt", "record_intent"), "intent": ("move_live_eligible", "move_live"), "moved": ("publish_eligible", "publish")}
+
+
+# --- H1: a current recheck is a stage-local read; only what the intent pinned is historical ---
+
+RECHECKS = ("permission", "fast_forward", "publish_permission", "publisher")
+
+
+@pytest.mark.parametrize("trigger", ["separate", "branch"])
+def test_matching_rechecks_taken_after_the_intent_are_accepted_at_the_move_gate(trigger):
+    intent = build("intent", trigger=trigger)
+    assert {intent[name]["at"] for name in RECHECKS} == {T(NOW)} and intent["log"][0]["at"] == T(45) and intent["live"]["at"] == T(80)
+    allowed(run(intent), "move_live_eligible", "move_live")
+    for name in RECHECKS:
+        for n in (45, 46, 79, 120):
+            allowed(run(edit(intent, {f"{name}.at": T(n)})), "move_live_eligible", "move_live")
+
+
+def test_matching_rechecks_taken_after_the_move_are_accepted_at_the_publish_gate():
+    moved = build("moved")
+    assert moved["publish_permission"]["at"] == moved["publisher"]["at"] == T(NOW) and moved["log"][0]["move"]["at"] == T(50)
+    allowed(run(moved), "publish_eligible", "publish")
+    for name in ("publish_permission", "publisher"):
+        for n in (50, 51, 79, 120):
+            allowed(run(edit(moved, {f"{name}.at": T(n)})), "publish_eligible", "publish")
+
+
+COPIES = [
+    (stage, trigger, name, n)
+    for stage, trigger, names, times in (
+        ("intent", "separate", ("permission", "fast_forward", "publisher"), (40, 44)),
+        ("intent", "branch", ("permission", "fast_forward", "publisher", "publish_permission"), (40, 44)),
+        ("moved", "separate", ("publish_permission", "publisher"), (40, 44, 46, 49)),
+    )
+    for name in names for n in times
+]
+
+
+@pytest.mark.parametrize("stage,trigger,name,n", COPIES)
+def test_a_copy_read_before_the_intent_or_the_move_alone_never_makes_an_external_action_eligible(stage, trigger, name, n):
+    decision = run(edit(build(stage, trigger=trigger), {f"{name}.at": T(n)}))
+    stopped(decision, "stopped_missing_authority_or_proof", name)
+    assert decision.action == "none" and decision.evidence["stale"] == [name]
+
+
+MISMATCHING_LATER_READS = {
+    "permission_for_another_actor": ("intent", "separate", {"permission.actor": SOMEONE_ELSE}, "live"),
+    "permission_for_another_revision": ("intent", "separate", {"permission.revision": NEWER}, "live"),
+    "permission_for_a_preview_ref": ("intent", "separate", {"permission.ref": PREVIEW_REF}, "live"),
+    "fast_forward_that_is_not_an_ancestor": ("intent", "separate", {"fast_forward.ancestor": False}, "live"),
+    "fast_forward_to_another_commit": ("intent", "separate", {"fast_forward.new": NEWER}, "live"),
+    "configuration_with_another_trigger": ("intent", "separate", {"publisher.trigger": "branch"}, "publisher"),
+    "configuration_for_another_account": ("intent", "separate", {"publisher.account": "other-bot"}, "publisher"),
+    "branch_publish_permission_for_another_actor": ("intent", "branch", {"publish_permission.actor": SOMEONE_ELSE}, "live"),
+    "publish_permission_for_another_actor": ("moved", "separate", {"publish_permission.actor": SOMEONE_ELSE}, "live"),
+    "publish_permission_for_another_action": ("moved", "separate", {"publish_permission.action": "move_live"}, "live"),
+    "configuration_for_another_environment": ("moved", "separate", {"publisher.environment": "staging"}, "publisher"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MISMATCHING_LATER_READS))
+def test_a_mismatching_later_read_stops_at_the_move_and_the_publish_gate(case):
+    stage, trigger, changes, step = MISMATCHING_LATER_READS[case]
+    receipt = edit(build(stage, trigger=trigger), changes)
+    assert all(receipt[path.split(".")[0]]["at"] == T(NOW) for path in changes)
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", step)
+    assert decision.action == "none"
+
+
+RECOVERY = (
+    ("dispatched", "separate", "await_publication", "observe_publication"), ("published", "separate", "await_page_results", "run_page_checks"),
+    ("verified", "separate", "verified", "store_proof"), ("moved", "branch", "await_publication", "observe_publication"),
+    ("published", "branch", "await_page_results", "run_page_checks"), ("verified", "branch", "verified", "store_proof"),
+)
+
+
+@pytest.mark.parametrize("stage,trigger,code,action", RECOVERY)
+def test_a_matching_current_configuration_read_does_not_stop_read_only_recovery_of_a_publication(stage, trigger, code, action):
+    receipt = build(stage, trigger=trigger)
+    assert receipt["publisher"]["at"] == T(NOW) and receipt["log"][0]["at"] == T(45)
+    allowed(run(receipt), code, action)
+    for n in (46, 79, 120):
+        allowed(run(edit(receipt, {"publisher.at": T(n)})), code, action)
+    allowed(run(edit(receipt, {"publisher.at": T(40)})), code, action)
+
+
+def test_copies_read_before_the_intent_never_make_a_ref_move_or_a_dispatch_eligible_in_real_fixtures(tmp_path):
+    world = World(tmp_path)
+    caller, facts = world.caller(), world.facts
+    caller.record_intent()
+    for _ in range(2):
+        stopped(caller.decide("reconcile", stale=True), "stopped_missing_authority_or_proof", "permission")
+        assert world.tally() == (0, 0, 0) and world.live() == facts.l0
+    allowed(caller.decide("reconcile"), "move_live_eligible", "move_live")
+    assert world.tally() == (0, 0, 0)
+    caller.move_live()
+    for _ in range(2):
+        stopped(caller.decide("reconcile", stale=True), "stopped_missing_authority_or_proof", "publish_permission")
+        assert world.tally() == (1, 0, 0)
+    allowed(caller.decide("reconcile"), "publish_eligible", "publish")
+    caller.publish()
+    assert world.tally() == (1, 1, 1)
+
+
+def test_a_current_configuration_read_does_not_stop_recovery_of_a_lost_response_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path, mode="succeed_response_lost")
+    with pytest.raises(ResponseLost):
+        caller.publish()
+    assert world.tally() == (1, 1, 1)
+    for _ in range(3):
+        receipt = world.caller().receipt("reconcile")
+        assert _epoch_of(receipt["publisher"]["at"]) > _epoch_of(receipt["log"][0]["at"])
+        allowed(run(receipt), "await_page_results", "run_page_checks")
+        assert world.tally() == (1, 1, 1)
+
+
+def _epoch_of(stamp: str) -> int:
+    return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def test_reconcile_and_repeat_of_a_completed_attempt_stay_read_only_with_current_reads_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    audit = caller.audit()
+    decision = caller.decide("reconcile", audit)
+    allowed(decision, "verified", "store_proof")
+    caller.store_proof(decision.proof)
+    done = world.tally()
+    assert done == (1, 1, 1)
+    for _ in range(2):
+        again = world.caller()
+        allowed(again.decide("repeat"), "already_verified")
+        again.last_reads = again.reads("reconcile")
+        stopped(again.decide("reconcile", audit), "refused_ordering", "log")
+        assert world.tally() == done and world.live() == world.facts.merge
+
+
+# --- H2: a move confirmation states where, by whom and as which issued action the ref changed ---
+
+MOVE_IDENTITY = {
+    "another_repository": ("repository", "acme/other-site"), "a_preview_ref": ("ref", PREVIEW_REF), "the_main_ref": ("ref", MAIN_REF),
+    "another_actor": ("actor", SOMEONE_ELSE), "the_publisher_as_actor": ("actor", PUBLISHER_ACTOR),
+    "another_action": ("action", "publish"), "another_operation": ("operation", "op-other"),
+}
+GOOD_AFTER_THE_MOVE = {"separate": ("publish_eligible", "publish"), "branch": ("await_publication", "observe_publication")}
+
+
+@pytest.mark.parametrize("trigger", ["separate", "branch"])
+@pytest.mark.parametrize("name", sorted(MOVE_IDENTITY))
+def test_a_move_confirmation_that_is_not_this_attempts_issued_move_is_refused_supplied_now_or_reopened(name, trigger):
+    field, value = MOVE_IDENTITY[name]
+    moved = build("moved", trigger=trigger)
+    allowed(run(moved), *GOOD_AFTER_THE_MOVE[trigger])
+    allowed(run(edit(moved, {"log.0.move": None, "move": incoming_move()})), *GOOD_AFTER_THE_MOVE[trigger])
+    supplied_now = edit(moved, {"log.0.move": None, "move": incoming_move(**{field: value})})
+    both = edit(moved, {"move": incoming_move(**{field: value})})
+    for label, receipt in (("supplied now", supplied_now), ("also supplied now", both)):
+        decision = run(receipt)
+        stopped(decision, "stopped_missing_authority_or_proof", "move")
+        assert decision.action == "none", (name, label)
+    for stage in ("moved", "dispatched", "published", "verified"):
+        reopened = edit(build(stage, trigger=trigger), {f"log.0.move.{field}": value})
+        stopped(run(reopened), "stopped_missing_authority_or_proof", "move")
+
+
+@pytest.mark.parametrize("name", sorted(MOVE_IDENTITY))
+def test_a_historical_entry_whose_move_is_not_its_own_issued_move_is_not_trusted(name):
+    field, value = MOVE_IDENTITY[name]
+    broken = edit({"log": [history_entry(1, -1000)]}, {f"log.0.move.{field}": value, f"log.0.proof.move.{field}": value})["log"][0]
+    for stage, (code, action) in GOOD_STEP.items():
+        allowed(run(with_history(build(stage), history_entry(1, -1000))), code, action)
+        stopped(run(with_history(build(stage), broken)), "refused_unbound_input", "log")
+
+
+@pytest.mark.parametrize("name", sorted(MOVE_IDENTITY))
+def test_a_repeat_whose_stored_move_is_not_its_own_issued_move_is_not_already_verified(name):
+    field, value = MOVE_IDENTITY[name]
+    allowed(run(build_repeat()), "already_verified")
+    for changes in ({f"log.0.move.{field}": value, f"log.0.proof.move.{field}": value}, {f"log.0.move.{field}": value},
+                    {f"log.0.proof.move.{field}": value}):
+        stopped(run(edit(build_repeat(), changes)), "stopped_missing_authority_or_proof", "proof")
+
+
+def test_an_issued_move_that_never_reached_git_then_another_actors_move_is_not_publish_eligible_in_real_fixtures(tmp_path):
+    world = World(tmp_path)
+    caller, facts = world.caller(), world.facts
+    caller.record_intent()
+    caller.log.update(facts.key, issued=["move_live"])
+    stopped(caller.decide("reconcile"), "stopped_stale_head", "live")
+    world.writer.move(facts.merge, facts.l0, world.clock.tick(), actor=SOMEONE_ELSE)
+    caller.confirm_move()
+    done = world.tally()
+    assert done == (1, 0, 0) and world.live() == facts.merge and caller.log.entries()[0]["move"]["actor"] == SOMEONE_ELSE
+    for _ in range(2):
+        stopped(world.caller().decide("reconcile"), "stopped_missing_authority_or_proof", "move")
+        assert world.tally() == done
+    move = caller.log.entries()[0]["move"]
+    caller.log.update(facts.key, move=None)
+    receipt = caller.receipt("reconcile")
+    receipt["move"] = {"attempt": facts.key, **move}
+    stopped(run(receipt), "stopped_missing_authority_or_proof", "move")
+    assert world.tally() == done
+
+
+def test_a_confirmation_from_a_preview_ref_with_the_same_commits_is_not_publish_eligible_in_real_fixtures(tmp_path):
+    world = World(tmp_path)
+    caller, facts = world.caller(), world.facts
+    caller.record_intent()
+    caller.log.update(facts.key, issued=["move_live"])
+    world.repo.set_ref(PREVIEW_REF, facts.l0)
+    world.writer.move(facts.merge, facts.l0, world.clock.tick(), ref=PREVIEW_REF)
+    world.repo.set_ref(LIVE_REF, facts.merge)
+    caller.confirm_move(ref=PREVIEW_REF)
+    done = world.tally()
+    assert done == (1, 0, 0) and caller.log.entries()[0]["move"]["ref"] == PREVIEW_REF
+    for _ in range(2):
+        stopped(world.caller().decide("reconcile"), "stopped_missing_authority_or_proof", "move")
+        assert world.tally() == done
+    move = caller.log.entries()[0]["move"]
+    caller.log.update(facts.key, move=None)
+    receipt = caller.receipt("reconcile")
+    receipt["move"] = {"attempt": facts.key, **move}
+    stopped(run(receipt), "stopped_missing_authority_or_proof", "move")
+    assert world.tally() == done
+
+
+def test_an_unexplained_live_head_stays_read_only_in_real_fixtures(tmp_path):
+    world = World(tmp_path)
+    caller, facts = world.caller(), world.facts
+    caller.record_intent()
+    world.writer.move(facts.merge, facts.l0, world.clock.tick(), actor=SOMEONE_ELSE)
+    for _ in range(2):
+        decision = caller.decide("reconcile")
+        stopped(decision, "stopped_missing_authority_or_proof", "live")
+        assert decision.action == "none" and world.tally() == (1, 0, 0)
+
+
+def test_an_attempts_own_issued_move_is_confirmed_by_the_real_update_record_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    move = caller.log.entries()[0]["move"]
+    assert (move["repository"], move["ref"], move["actor"], move["action"], move["operation"]) == (REPO, LIVE_REF, MOVER, "move_live", OPERATION)
+    allowed(world.caller().decide("reconcile"), "publish_eligible", "publish")
+    assert world.tally() == (1, 0, 0)
+
+
+# --- H3: the closed proof keeps the protected records and enforces their relationships on every path ---
+
+PROTECTED_BROKEN = {
+    "check_names_the_delivery_record": ("review.check.reference", "delivery-7"),
+    "check_names_a_verdict": ("review.check.reference", "verdict-1"),
+    "verdict_names_the_delivery_record": ("review.verdicts.0.reference", "delivery-7"),
+    "verdicts_share_a_reference": ("review.verdicts.1.reference", "verdict-1"),
+    "verdicts_share_a_lens": ("review.verdicts.1.lens", "correctness"),
+    "check_is_for_another_head": ("review.check.head", NEWER),
+    "verdict_is_for_another_head": ("review.verdicts.0.head", NEWER),
+    "reviewed_head_is_replaced": ("review.delivery.head", NEWER),
+    "reviewer_is_the_implementer": ("review.verdicts.0.reviewer", "implementer-bot"),
+    "approval_record_for_another_base": ("delivery_approval.reviewed_base", NEWER),
+    "approval_record_for_another_tree": ("delivery_approval.reviewed_tree", NEWER),
+    "approval_record_for_another_head": ("delivery_approval.head", NEWER),
+    "approval_record_for_another_check": ("delivery_approval.check", "check-other"),
+    "merge_of_another_pull_request": ("merge.readback.pull_request", 99),
+    "merge_readback_names_another_commit": ("merge.readback.merge_commit", NEWER),
+    "merge_readback_shows_another_head": ("merge.readback.head", NEWER),
+    "merge_parents_are_not_base_and_head": ("merge.parents", lambda parents: parents[::-1]),
+    "merged_tree_is_not_the_reviewed_tree": ("merge.tree", NEWER),
+    "pull_request_not_merged": ("merge.readback.merged", False),
+    "merged_on_another_branch": ("merge.readback.base_branch", "release"),
+    "approval_expects_the_merge_live": ("approval.expected_live", FACTS.merge),
+}
+SUMMARY_BROKEN = {
+    "reviewed_head_replaced_by_an_unrelated_id": ("head", sha(0x555)),
+    "check_reference_names_the_delivery_record": ("review.check", "delivery-7"),
+    "check_reference_names_a_verdict": ("review.check", "verdict-1"),
+    "verdict_names_the_delivery_record": ("review.verdicts.0", "delivery-7"),
+    "delivery_reference_replaced": ("review.delivery", "delivery-other"),
+    "change_tree_replaced": ("change.tree", sha(0x556)),
+    "change_pull_request_replaced": ("change.pull_request", 99),
+    "change_kind_replaced": ("change.kind", "squash"),
+    "approval_reference_replaced": ("approval.reference", "approval-other"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(PROTECTED_BROKEN))
+def test_verification_repeat_and_historical_trust_reject_the_same_broken_protected_records(name):
+    path, value = PROTECTED_BROKEN[name]
+    verified = run(edit(build("verified"), {path: value}))
+    assert not verified.allowed and verified.code != "verified" and verified.proof is None, name
+    stored = {f"log.0.proof.records.{path}": value}
+    repeated = run(edit(build_repeat(), stored))
+    stopped(repeated, "stopped_missing_authority_or_proof", "proof")
+    assert repeated.code != "already_verified"
+    for stage, (code, action) in GOOD_STEP.items():
+        allowed(run(with_history(build(stage), history_entry(1, -1000))), code, action)
+        stopped(run(with_history(build(stage), history_entry(1, -1000, stored))), "refused_unbound_input", "log")
+
+
+@pytest.mark.parametrize("name", sorted(SUMMARY_BROKEN))
+def test_a_stored_summary_that_departs_from_the_retained_records_is_refused_on_repeat_and_in_history(name):
+    path, value = SUMMARY_BROKEN[name]
+    stored = {f"log.0.proof.{path}": value}
+    stopped(run(edit(build_repeat(), stored)), "stopped_missing_authority_or_proof", "proof")
+    for stage in GOOD_STEP:
+        stopped(run(with_history(build(stage), history_entry(1, -1000, stored))), "refused_unbound_input", "log")
+
+
+def test_the_stored_proof_retains_the_protected_review_approval_delivery_and_merge_records():
+    verified = build("verified")
+    decision = run(verified)
+    allowed(decision, "verified", "store_proof")
+    names = ("review", "delivery_approval", "merge", "approval")
+    assert decision.proof["records"] == {name: verified[name] for name in names}
+    decision.proof["records"]["review"]["check"]["reference"] = "mutated"
+    assert verified["review"]["check"]["reference"] == "check-run-1"
+    allowed(run(build_repeat()), "already_verified")
+
+
+def test_a_reopened_log_with_a_swapped_check_or_head_is_not_repeated_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    decision = caller.decide("reconcile", caller.audit())
+    allowed(decision, "verified", "store_proof")
+    caller.store_proof(decision.proof)
+    allowed(world.caller().decide("repeat"), "already_verified")
+    done = world.tally()
+    for path, value in (("review.check", "delivery-7"), ("head", sha(0x555))):
+        broken = edit({"proof": decision.proof}, {f"proof.{path}": value})["proof"]
+        caller.store_proof(broken)
+        stopped(world.caller().decide("repeat"), "stopped_missing_authority_or_proof", "proof")
+        assert world.tally() == done
+    caller.store_proof(decision.proof)
+    allowed(world.caller().decide("repeat"), "already_verified")
+
+
+# --- H4: a failed row may leave its observed commit, deployment and form factor unknown; a passing row may not ---
+
+UNKNOWN_OBSERVED = [("head",), ("deployment",), ("measured",), ("head", "deployment", "measured")]
+NO_OBSERVATION = {**NO_RESPONSE, "head": None, "deployment": None, "measured": None}
+
+
+@pytest.mark.parametrize("unknown", UNKNOWN_OBSERVED)
+def test_a_failed_row_may_leave_the_observed_commit_deployment_and_form_factor_unknown(unknown):
+    receipt = build("verified")
+    receipt["audit"]["pages"][4].update(outcome="failure", report=None, report_missing=NO_REPORT, scores={}, **{name: None for name in unknown})
+    decision = run(receipt)
+    stopped(decision, "stopped_page_check", "pages")
+    rows = decision.evidence["rows"]
+    row = rows[4]
+    assert len(rows) == 10 and sum(each["pass"] for each in rows) == 9 and row["attempt"] == FACTS.key
+    assert not row["pass"] and row["outcome"] == "failure" and row["report_missing"] == NO_REPORT
+    assert all(row["observed"][name] == "unknown" for name in unknown)
+    assert any("unknown" in text and all(name in text for name in unknown) for text in row["problems"])
+    assert decision.code != "verified" and decision.proof is None and decision.action == "none"
+
+
+def test_a_timeout_row_with_every_observation_unknown_keeps_its_row_and_reason_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    world.site.unreachable = {"/contact/"}
+    audit = caller.audit()
+    audit["pages"] = [{**row, "outcome": "failure", "report": None, "report_missing": "connection-timeout", "scores": {}, **NO_OBSERVATION}
+                      if row["page"] == "/contact/" else row for row in audit["pages"]]
+    decision = caller.decide("reconcile", audit)
+    stopped(decision, "stopped_page_check", "pages")
+    rows = decision.evidence["rows"]
+    down = [row for row in rows if row["page"] == "/contact/"]
+    assert len(rows) == 10 and len(down) == 2 and sum(row["pass"] for row in rows) == 8
+    for row in down:
+        assert row["attempt"] == world.facts.key and row["outcome"] == "failure" and not row["pass"] and row["report_missing"] == "connection-timeout"
+        assert row["response"] == {"final_url": "unknown", "status": "unknown", "build": "unknown"}
+        assert row["observed"] == {"head": "unknown", "deployment": "unknown", "measured": "unknown"}
+    assert world.tally() == (1, 1, 1)
+
+
+@pytest.mark.parametrize("field", ("head", "deployment", "measured"))
+def test_a_passing_row_with_an_unknown_observation_is_still_refused(field):
+    for receipt, prefix in ((build("verified"), "audit.pages.2"), (build_repeat(), "log.0.proof.rows.2")):
+        stopped(run(edit(receipt, {f"{prefix}.{field}": None})), "refused_invalid_input", "shape")
+
+
+@pytest.mark.parametrize("field,value", (("head", NEWER), ("deployment", "deploy-other"), ("measured", "mobile")))
+def test_a_passing_row_that_observed_another_commit_deployment_or_form_factor_still_counts_as_failed(field, value):
+    receipt = build("verified")
+    assert receipt["audit"]["pages"][0]["form_factor"] == "desktop"
+    decision = run(edit(receipt, {f"audit.pages.0.{field}": value}))
+    stopped(decision, "stopped_page_check", "pages")
+    assert not decision.evidence["rows"][0]["pass"] and sum(row["pass"] for row in decision.evidence["rows"]) == 9
+
+
+# --- H5: a missing closing public observation or an unavailable publisher lookup keeps every collected row, unverified ---
+
+
+@pytest.mark.parametrize("trigger", ["separate", "branch"])
+def test_ten_rows_with_a_missing_closing_public_observation_stop_without_verifying(trigger):
+    receipt = edit(build("verified", trigger=trigger), {"audit.after": None})
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", "audit")
+    evidence = decision.evidence
+    assert [row["report"] for row in evidence["rows"]] == [row["report"] for row in receipt["audit"]["pages"]] and len(evidence["rows"]) == 10
+    assert all(row["attempt"] == FACTS.key for row in evidence["rows"])
+    assert evidence["closing_public"] == "unknown" and evidence["missing"] == ["audit.after"]
+    assert evidence["verification"] == {"state": "unverified", "unknown": ["audit.after"]}
+    assert decision.code != "verified" and decision.proof is None and decision.action == "none"
+    both = run(edit(receipt, {"audit.live": None}))
+    stopped(both, "stopped_missing_authority_or_proof", "audit")
+    assert both.evidence["verification"] == {"state": "unverified", "unknown": ["audit.after", "audit.live"]} and len(both.evidence["rows"]) == 10
+
+
+def test_ten_rows_with_an_unavailable_publisher_lookup_keep_their_reports_unverified():
+    receipt = edit(build("verified"), {"operation": None})
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", "operation")
+    evidence = decision.evidence
+    assert [row["report"] for row in evidence["rows"]] == [row["report"] for row in receipt["audit"]["pages"]] and len(evidence["rows"]) == 10
+    assert all(row["attempt"] == FACTS.key and not row["pass"] for row in evidence["rows"])
+    assert all(any("publisher" in text for text in row["problems"]) for row in evidence["rows"])
+    assert evidence["verification"] == {"state": "unverified", "unknown": ["publisher"]} and evidence["closing_live"] == FACTS.merge
+    assert "deployment" not in evidence and "build" not in evidence
+    assert decision.code != "verified" and decision.proof is None and decision.action == "none"
+    unreadable = run(edit(receipt, {"audit.after": None}))
+    assert unreadable.evidence["verification"]["unknown"] == ["audit.after", "publisher"] and len(unreadable.evidence["rows"]) == 10
+
+
+def test_a_missing_closing_public_readback_keeps_all_ten_rows_and_never_verifies_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    audit = caller.audit()
+    audit["after"] = None
+    decision = caller.decide("reconcile", audit)
+    stopped(decision, "stopped_missing_authority_or_proof", "audit")
+    assert [row["report"] for row in decision.evidence["rows"]] == [row["report"] for row in audit["pages"]]
+    assert decision.evidence["verification"]["state"] == "unverified" and world.tally() == (1, 1, 1)
+    audit["after"] = world.site.readback(world.facts, 200)
+    allowed(caller.decide("reconcile", audit), "verified", "store_proof")
+
+
+def test_a_publisher_lookup_that_raises_keeps_the_ten_collected_rows_unverified_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path)
+    caller.publish()
+    audit = caller.audit()
+    receipt = caller.receipt("reconcile", audit)
+
+    def read_publisher() -> dict:
+        raise ConnectionError("the publisher lookup is unavailable")
+
+    try:
+        receipt["operation"] = read_publisher()
+    except ConnectionError:
+        receipt["operation"] = None
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", "operation")
+    assert [row["report"] for row in decision.evidence["rows"]] == [row["report"] for row in audit["pages"]]
+    assert decision.evidence["verification"] == {"state": "unverified", "unknown": ["publisher"]} and world.tally() == (1, 1, 1)
+
+
+# --- H6: a terminal publisher failure keeps the facts the provider returned and is never eligible to publish again ---
+
+PARTIAL_FIELDS = ("deployment", "build", "source_head", "target", "actor", "started", "finished")
+
+
+def failed_partial(*unknown: str) -> dict:
+    return edit(build("published"), {"operation.state": "failed", **{f"operation.result.{name}": None for name in unknown}})
+
+
+@pytest.mark.parametrize("unknown", [("build",), ("deployment", "build"), *[(name,) for name in PARTIAL_FIELDS], PARTIAL_FIELDS])
+def test_a_terminal_failure_with_a_partial_result_is_held_with_the_facts_the_provider_returned(unknown):
+    decision = run(failed_partial(*unknown))
+    stopped(decision, "stopped_publication", "publication")
+    reported = decision.evidence["provider_reported"]
+    result = result_record(FACTS)
+    for name in PARTIAL_FIELDS:
+        assert reported[name] == ("unknown" if name in unknown else result[name]), name
+    assert reported["state"] == "failed" and decision.evidence["provider_state"] == "failed" and decision.action == "none"
+    if "build" in unknown:
+        assert decision.evidence["build"] == "unknown"
+    if "deployment" in unknown:
+        assert decision.evidence["deployment"] == "unknown"
+
+
+@pytest.mark.parametrize("stage,trigger", [("moved", "separate"), ("moved", "branch"), ("dispatched", "separate"), ("published", "separate")])
+def test_a_partial_failure_is_never_eligible_to_publish_again(stage, trigger):
+    base = build(stage, trigger=trigger)
+    receipt = edit(base, {"operation.state": "failed", "operation.result": {**result_record(FACTS), "build": None, "deployment": None}})
+    decision = run(receipt)
+    assert not decision.allowed and decision.code == "stopped_publication" and decision.action == "none"
+    for issued in ([], ["move_live"], ["move_live", "publish"]):
+        decision = run(edit(receipt, {"log.0.issued": issued}))
+        assert not decision.allowed and decision.action != "publish" and decision.code != "publish_eligible"
+
+
+@pytest.mark.parametrize("name", PARTIAL_FIELDS)
+def test_a_successful_result_still_needs_every_bound_fact(name):
+    for state in ("succeeded", "running", "queued", "absent"):
+        receipt = edit(build("published"), {"operation.state": state, f"operation.result.{name}": None})
+        stopped(run(receipt), "refused_invalid_input", "shape")
+    stopped(run(edit(build("published"), {f"operation.result.{name}": DROP})), "refused_invalid_input", "shape")
+    stopped(run(edit(build_repeat(), {f"operation.result.{name}": None})), "refused_invalid_input", "shape")
+
+
+def test_a_terminal_failure_with_known_job_facts_and_no_build_is_held_in_real_fixtures(tmp_path):
+    world, caller = run_to_publication(tmp_path, mode="fail_without_build")
+    assert caller.publish() == "failed"
+    done = world.tally()
+    assert done == (1, 1, 0)
+    for reader in (caller, world.caller(), world.caller()):
+        decision = reader.decide("reconcile")
+        stopped(decision, "stopped_publication", "publication")
+        reported = decision.evidence["provider_reported"]
+        assert (reported["state"], reported["actor"], reported["source_head"], reported["target"]) == ("failed", PUBLISHER_ACTOR, world.facts.merge, ORIGIN)
+        assert reported["started"] < reported["finished"] and (reported["build"], reported["deployment"]) == ("unknown", "unknown")
+        assert (decision.evidence["build"], decision.evidence["deployment"]) == ("unknown", "unknown")
+        assert not decision.allowed and decision.action == "none" and world.tally() == done
+
+
+# --- version 5 refuses what version 4 stored, with no migration ---
+
+
+def without_identity(move: dict | None) -> None:
+    for name in MOVE_SOURCE:
+        if move:
+            move.pop(name)
+
+
+def as_version_four(receipt: dict) -> dict:
+    """What version 4 held: no identity on a move confirmation and no retained protected records in the stored proof."""
+    out = copy.deepcopy(receipt)
+    out["version"] = 4
+    without_identity(out["move"])
+    for entry in out["log"]:
+        entry["version"] = 4
+        without_identity(entry["move"])
+        if entry["proof"]:
+            entry["proof"].pop("records")
+            without_identity(entry["proof"]["move"])
+    return out
+
+
+def test_a_version_four_receipt_or_stored_record_is_refused_cleanly_and_never_migrated():
+    incoming = edit(build("moved"), {"log.0.move": None, "move": incoming_move()})
+    for receipt in (build("new"), build("intent"), build("moved"), build("published"), build("verified"), build_repeat(), incoming):
+        stopped(run(as_version_four(receipt)), "refused_invalid_input", "shape")
+    previous = {
+        "a_version_four_log_entry": (build("intent"), {"log.0.version": 4}),
+        "a_version_four_log_entry_of_a_repeat": (build_repeat(), {"log.0.version": 4}),
+        "a_stored_move_without_its_identity": (build("moved"), {"log.0.move": lambda move: {k: v for k, v in move.items() if k not in MOVE_SOURCE}}),
+        "an_incoming_move_without_its_identity": (incoming, {"move": lambda move: {k: v for k, v in move.items() if k not in MOVE_SOURCE}}),
+        "a_stored_proof_without_the_protected_records": (build_repeat(), {"log.0.proof.records": DROP}),
+        "a_stored_proof_move_without_its_identity": (build_repeat(), {"log.0.proof.move.actor": DROP}),
+        "a_receipt_marked_version_four": (build("verified"), {"version": 4}),
+    }
+    for name, (receipt, changes) in previous.items():
+        decision = run(edit(receipt, changes))
+        assert decision.code == "refused_invalid_input" and decision.evidence["step"] == "shape" and not decision.allowed, name
+
+
+# --- round 5, the new input positions and the survivors of the mutation self-check ---
+
+ROUND_FIVE_POSITIONS = (
+    *[("incoming_move", f"move.{name}") for name in MOVE_SOURCE],
+    *[("moved", f"log.0.move.{name}") for name in MOVE_SOURCE],
+    *[("repeat", f"log.0.proof.move.{name}") for name in MOVE_SOURCE],
+    ("repeat", "log.0.proof.records.review.delivery.reference"), ("repeat", "log.0.proof.records.review.check.reference"),
+    ("repeat", "log.0.proof.records.merge.tree"), ("repeat", "log.0.proof.records.approval.decision"),
+    ("repeat", "log.0.proof.records.delivery_approval.head"),
+    ("verified", "audit.pages.0.head"), ("verified", "audit.pages.0.deployment"), ("verified", "audit.pages.0.measured"),
+    ("repeat", "log.0.proof.rows.0.head"), ("repeat", "log.0.proof.rows.0.deployment"), ("repeat", "log.0.proof.rows.0.measured"),
+    *[("published", f"operation.result.{name}") for name in PARTIAL_FIELDS],
+    ("verified", "audit.after"),
+)
+
+
+def round_five_receipt(stage: str) -> dict:
+    if stage == "repeat":
+        return build_repeat()
+    if stage == "incoming_move":
+        return edit(build("moved"), {"log.0.move": None, "move": incoming_move()})
+    return build(stage)
+
+
+@pytest.mark.parametrize("value", sorted(HOSTILE_TEXT))
+@pytest.mark.parametrize("stage,position", ROUND_FIVE_POSITIONS)
+def test_every_round_five_position_refuses_hostile_values_and_a_missing_key(stage, position, value):
+    receipt = round_five_receipt(stage)
+    stopped(run(edit(receipt, {position: HOSTILE_TEXT[value]})), "refused_invalid_input", "shape")
+    stopped(run(edit(receipt, {position: DROP})), "refused_invalid_input", "shape")
+
+
+def test_an_unknown_value_is_refused_where_only_a_failed_run_may_leave_it_unknown():
+    for name in PARTIAL_FIELDS:
+        stopped(run(edit(build("published"), {f"operation.result.{name}": None})), "refused_invalid_input", "shape")
+    for name in MOVE_SOURCE:
+        stopped(run(edit(round_five_receipt("incoming_move"), {f"move.{name}": None})), "refused_invalid_input", "shape")
+        stopped(run(edit(build("moved"), {f"log.0.move.{name}": None})), "refused_invalid_input", "shape")
+        stopped(run(edit(build_repeat(), {f"log.0.proof.move.{name}": None})), "refused_invalid_input", "shape")
+    for name in ("head", "deployment", "measured"):
+        stopped(run(edit(build("verified"), {f"audit.pages.0.{name}": None})), "refused_invalid_input", "shape")
+        stopped(run(edit(build_repeat(), {f"log.0.proof.rows.0.{name}": None})), "refused_invalid_input", "shape")
+
+
+def test_a_move_read_that_raised_after_the_ref_changed_leaves_the_move_unconfirmed_and_adds_nothing(tmp_path):
+    world = World(tmp_path)
+    caller = world.caller()
+    caller.record_intent()
+    caller.move_live(confirm=False)
+    done = world.tally()
+    assert done == (1, 0, 0) and world.live() == world.facts.merge and caller.log.entries()[0]["move"] is None
+
+    def read_update_record() -> dict:
+        raise OSError("the update record could not be read")
+
+    for _ in range(2):
+        receipt = world.caller().receipt("reconcile")
+        try:
+            receipt["move"] = read_update_record()
+        except OSError:
+            receipt["move"] = None
+        decision = run(receipt)
+        assert not decision.allowed and decision.action == "none" and decision.code != "publish_eligible"
+        assert world.tally() == done
+
+
+def unreadable(read: str) -> dict:
+    raise ConnectionError(f"the {read} service did not answer")
+
+
+@pytest.mark.parametrize("fact", ["publisher", "permission", "fast_forward"])
+def test_a_recheck_read_that_raised_leaves_the_fact_missing_at_the_move_gate(tmp_path, fact):
+    world = World(tmp_path)
+    caller = world.caller()
+    caller.record_intent()
+    receipt = caller.receipt("reconcile")
+    allowed(run(receipt), "move_live_eligible", "move_live")
+    try:
+        receipt[fact] = unreadable(fact)
+    except ConnectionError:
+        receipt[fact] = None
+    decision = run(receipt)
+    assert not decision.allowed and decision.action == "none" and decision.code != "move_live_eligible"
+    assert world.tally() == (0, 0, 0) and world.live() == world.facts.l0
+
+
+@pytest.mark.parametrize("fact", ["publisher", "publish_permission"])
+def test_a_recheck_read_that_raised_leaves_the_fact_missing_at_the_publish_gate(tmp_path, fact):
+    world, caller = run_to_publication(tmp_path)
+    receipt = caller.receipt("reconcile")
+    allowed(run(receipt), "publish_eligible", "publish")
+    try:
+        receipt[fact] = unreadable(fact)
+    except ConnectionError:
+        receipt[fact] = None
+    decision = run(receipt)
+    assert not decision.allowed and decision.action == "none" and decision.code != "publish_eligible"
+    assert world.tally() == (1, 0, 0)
+
+
+RECORD_ORDER_BROKEN = {
+    "merge_before_the_review": {"merge.at": T(5)},
+    "review_after_the_merge": {"review.at": T(25)},
+    "delivery_approval_after_the_merge": {"delivery_approval.at": T(25)},
+    "approval_before_the_merge": {"approval.at": T(15)},
+    "approval_after_the_intent": {"approval.at": T(46)},
+}
+
+
+@pytest.mark.parametrize("name", sorted(RECORD_ORDER_BROKEN))
+def test_a_stored_proof_whose_retained_records_are_out_of_order_is_refused_on_every_path(name):
+    changes = RECORD_ORDER_BROKEN[name]
+    verified = run(edit(build("verified"), changes))
+    assert not verified.allowed and verified.proof is None and verified.code in ("refused_ordering", "refused_unbound_input")
+    stored = {f"log.0.proof.records.{path}": value for path, value in changes.items()}
+    stopped(run(edit(build_repeat(), stored)), "refused_ordering", "proof")
+    for stage in GOOD_STEP:
+        stopped(run(with_history(build(stage), history_entry(1, -1000, stored))), "refused_unbound_input", "log")
+
+
+def test_a_held_publication_keeps_the_known_job_facts_beside_the_unknown_ones():
+    result = result_record(FACTS)
+    for unknown in (("build",), ("build", "deployment"), ("source_head", "target", "actor"), ("started", "finished")):
+        evidence = run(failed_partial(*unknown)).evidence
+        for name, key in (("started", "started"), ("finished", "finished"), ("source_head", "source_head"), ("target", "result_target"),
+                          ("deployment", "deployment"), ("build", "build")):
+            assert evidence[key] == ("unknown" if name in unknown else result[name]), (unknown, name)
