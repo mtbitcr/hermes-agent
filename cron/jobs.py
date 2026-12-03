@@ -1399,13 +1399,16 @@ def load_jobs(*, repair: bool = True) -> List[Dict[str, Any]]:
 
     if not repair and (_strict_retry or not isinstance(data, dict)):
         raise ValueError("Cron job store needs repair")
+    # Repair only a read made under the cross-process file lock. A lookup
+    # before that lock, or after it timed out, returns the old form unsaved.
+    file_locked = getattr(_jobs_lock_state, "depth", 0) and _jobs_lock_state.file_locked
     # Validate the top-level JSON shape: accept a dict (expected) or a bare
     # list (auto-repair). Anything else (str/number/null) is corruption that
     # would otherwise raise an uncaught AttributeError on ``.get()`` and take
     # down the whole cron subsystem.
     if isinstance(data, dict):
         jobs = data.get("jobs", [])
-        if _strict_retry and jobs:
+        if _strict_retry and jobs and file_locked:
             # Hit control-character corruption — rewrite with proper escaping.
             save_jobs(jobs)
             logger.warning("Auto-repaired jobs.json (had invalid control characters)")
@@ -1414,7 +1417,7 @@ def load_jobs(*, repair: bool = True) -> List[Dict[str, Any]]:
     if isinstance(data, list):
         # Bare array — likely saved/edited outside save_jobs(). Wrap it back
         # into the expected {"jobs": [...]} structure.
-        if data:
+        if data and file_locked:
             save_jobs(data)
             logger.warning("Auto-repaired jobs.json (bare list wrapped as dict)")
         _record_load_stamp(pre_read_stamp)
@@ -2403,9 +2406,12 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
     """Schedule a job to run on the next scheduler tick. Accepts a job ID or name."""
     from cron.executions import active_owner_manual_jobs
 
-    with _jobs_lock():
-        job = resolve_job_ref(job_id)
-        if not job or job["id"] in active_owner_manual_jobs():
+    job = resolve_job_ref(job_id)
+    if not job:
+        return None
+    # Read the owner runs only under the file lock that update_job requires.
+    with _jobs_lock(require_file=True):
+        if job["id"] in active_owner_manual_jobs():
             return None
         return update_job(
             job["id"],

@@ -942,7 +942,7 @@ _LOCKED_WRITERS = {
     "missing_job": lambda: jobs.update_job("000000000000", {"script": "edited.py"}),
     "pause": lambda: jobs.pause_job(JOB_ID),
     "resume": lambda: jobs.resume_job(JOB_ID),
-    "trigger": lambda: jobs.trigger_job(JOB_ID),  # nested inside its own degraded section
+    "trigger": lambda: jobs.trigger_job(JOB_ID),  # refused before its read of the owner runs
     "remove": lambda: jobs.remove_job(JOB_ID),
 }
 
@@ -1086,6 +1086,228 @@ def test_console_reports_only_the_jobs_lock_error_as_busy(pilot, monkeypatch, ca
             with pytest.raises(outcome[0], match=outcome[1]):
                 engine.execute(command, confirmed=True)
     assert store.read_bytes() == before
+
+
+@contextlib.contextmanager
+def _lock_held_by_another_process(home):
+    holder = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import fcntl, sys\n"
+            "lock = open(sys.argv[1], 'a+')\n"
+            "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n",
+            str(home / "cron" / ".jobs.lock"),
+        ],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert holder.stdout.readline() == "held\n"
+        yield
+    finally:
+        holder.communicate(input="", timeout=10)
+
+
+def _write_old_store(store, form, *, empty=False):
+    """Save the pilot job as an earlier version could leave it; return the bytes."""
+    job = json.loads(store.read_text())["jobs"][0]
+    if form == "bare_array":
+        job["name"] = "Synthetic ⏸ 停止"
+        text = json.dumps([] if empty else [job], ensure_ascii=False)
+    else:
+        # Raw NUL and TAB inside strings: only json.loads(strict=False) reads them.
+        job["name"] = "Synthetic\x00⏸\t停止"
+        payload = {"jobs": [], "note": "\x00\t"} if empty else {"jobs": [job]}
+        text = json.dumps(payload, ensure_ascii=False).replace("\\u0000", "\x00").replace("\\t", "\t")
+    store.write_text(text, encoding="utf-8")
+    data, used_strict_fallback = jobs._parse_jobs_file(store)
+    assert (type(data), used_strict_fallback) == (
+        (list, False) if form == "bare_array" else (dict, True)
+    )
+    return store.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("command", "form", "case"),
+    [
+        (f"cron pause {JOB_ID}", "bare_array", "timeout"),
+        ("cron resume 'Synthetic ⏸ 停止'", "bare_array", "timeout"),
+        (f"cron run {JOB_ID}", "bare_array", "timeout"),
+        (f"cron pause {JOB_ID}", "control_char", "timeout"),
+        (f"cron resume {JOB_ID}", "control_char", "timeout"),
+        (f"cron run {JOB_ID}", "control_char", "timeout"),
+        (f"cron run {JOB_ID}", "bare_array", "zero_wait"),
+        (f"cron resume {JOB_ID}", "control_char", "negative_wait"),
+        (f"cron pause {JOB_ID}", "bare_array", "write_fails_after_open"),
+        (f"cron run {JOB_ID}", "control_char", "write_fails_after_open"),
+    ],
+    ids=[
+        "pause_bare_array", "resume_by_name_bare_array", "run_bare_array",
+        "pause_control_char", "resume_control_char", "run_control_char",
+        "run_zero_wait", "resume_negative_wait", "pause_write_fails", "run_write_fails",
+    ],
+)
+def test_console_busy_with_an_old_store_rewrites_nothing(pilot, monkeypatch, command, form, case):
+    from hermes_cli.console_engine import HermesConsoleEngine
+
+    home, store, _, _ = pilot
+    before = _write_old_store(store, form)
+    monkeypatch.setattr(
+        jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", {"zero_wait": 0.0, "negative_wait": -1.0}.get(case, 0.2),
+    )
+    if case == "write_fails_after_open":
+        def failed_replace(*_args):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        monkeypatch.setattr(jobs, "atomic_replace", failed_replace)
+    engine = HermesConsoleEngine()
+    with _lock_held_by_another_process(home):
+        result = engine.execute(command, confirmed=True)
+        assert (result.status, result.output) == ("error", _BUSY)
+        assert store.read_bytes() == before
+        assert engine.execute("history").status == "ok"
+    assert store.read_bytes() == before
+
+
+_OLD_STORE_WRITERS = {
+    "remove": lambda: jobs.remove_job(JOB_ID),
+    "edit": lambda: jobs.update_job(jobs.resolve_job_ref(JOB_ID)["id"], {"script": "edited.py"}),
+}
+
+
+@pytest.mark.parametrize("wait", [0.2, 0.0, -1.0], ids=["timeout", "zero_wait", "negative_wait"])
+@pytest.mark.parametrize("form", ["bare_array", "control_char"])
+@pytest.mark.parametrize("writer", list(_OLD_STORE_WRITERS))
+def test_writer_of_an_old_store_rewrites_nothing_without_the_jobs_file_lock(
+    pilot, monkeypatch, writer, form, wait,
+):
+    home, store, _, _ = pilot
+    before = _write_old_store(store, form)
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", wait)
+    with _lock_held_by_another_process(home):
+        with pytest.raises(OSError, match="^Cron jobs file lock is unavailable$"):
+            _OLD_STORE_WRITERS[writer]()
+    assert store.read_bytes() == before
+
+
+@pytest.mark.parametrize("form", ["bare_array", "control_char"])
+def test_cli_edit_of_an_old_store_rewrites_nothing_while_the_lock_is_held(
+    pilot, monkeypatch, capsys, form,
+):
+    home, store, _, _ = pilot
+    _write_edited_script(home)
+    before = _write_old_store(store, form)
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.2)
+    with _lock_held_by_another_process(home):
+        assert _cli_write(home, "script") == 1
+    assert "Failed to update job: Cron jobs file lock is unavailable" in capsys.readouterr().out
+    assert store.read_bytes() == before
+
+
+def test_console_run_during_an_owner_run_reports_busy_while_the_lock_is_held(pilot, monkeypatch):
+    from hermes_cli.console_engine import HermesConsoleEngine
+
+    home, store, _, start_worker = pilot
+    (home / "hold-script").touch()
+    child = start_worker("start", str(uuid4()), drop_response=True)
+    _wait_for(lambda: _effects(home) == ["started"], "manual script did not start")
+    before = store.read_bytes()
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.2)
+    engine = HermesConsoleEngine()
+    with _lock_held_by_another_process(home):
+        result = engine.execute(f"cron run {JOB_ID}", confirmed=True)
+        assert (result.status, result.output) == ("error", _BUSY)
+        assert engine.execute("history").status == "ok"
+    # Without contention the active-run guard answers as before.
+    result = engine.execute(f"cron run {JOB_ID}", confirmed=True)
+    assert (result.status, result.output) == ("error", f"Job not found: {JOB_ID}")
+    assert store.read_bytes() == before
+    (home / "release-script").touch()
+    assert _finish_worker(child) is None
+    assert jobs.get_job(JOB_ID)["next_run_at"] == SLOT.isoformat()
+
+
+def test_console_run_with_an_unreadable_ledger_reports_busy_while_the_lock_is_held(
+    pilot, monkeypatch,
+):
+    from hermes_cli.console_engine import HermesConsoleEngine
+
+    home, store, _, _ = pilot
+    executions._owner_manual_dir().mkdir(parents=True, exist_ok=True)
+    executions._ledger_path().write_bytes(b"not a ledger \x00 \xe2\x8f\xb8\n" * 64)  # its read raises
+    before = store.read_bytes()
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.2)
+    engine = HermesConsoleEngine()
+    with _lock_held_by_another_process(home):
+        result = engine.execute(f"cron run {JOB_ID}", confirmed=True)
+        assert (result.status, result.output) == ("error", _BUSY)
+        assert engine.execute("history").status == "ok"
+    assert store.read_bytes() == before
+
+
+@pytest.mark.parametrize("section", ["load_under_the_lock", "pause"])
+@pytest.mark.parametrize("form", ["bare_array", "control_char"])
+def test_old_store_is_repaired_only_under_the_jobs_file_lock(pilot, form, section):
+    _, store, _, _ = pilot
+    before = _write_old_store(store, form)
+    found = []
+    reader = threading.Thread(target=lambda: found.append(jobs.resolve_job_ref(JOB_ID)))
+    reader.start()  # a thread that never held the jobs lock
+    reader.join()
+    assert found[0]["id"] == JOB_ID == jobs.resolve_job_ref(JOB_ID)["id"]
+    assert [job["id"] for job in jobs.load_jobs()] == [JOB_ID]
+    assert store.read_bytes() == before  # a lookup outside a locked section writes nothing
+    if section == "pause":
+        assert jobs.pause_job(JOB_ID)["state"] == "paused"
+    else:
+        with jobs._jobs_lock(require_file=True):
+            assert [job["id"] for job in jobs.load_jobs()] == [JOB_ID]
+    data, used_strict_fallback = jobs._parse_jobs_file(store)
+    assert isinstance(data, dict) and used_strict_fallback is False
+    assert data["jobs"][0]["name"] == {
+        "bare_array": "Synthetic ⏸ 停止", "control_char": "Synthetic\x00⏸\t停止",
+    }[form]
+
+
+@pytest.mark.parametrize("contended", [True, False], ids=["lock_held", "lock_free"])
+@pytest.mark.parametrize(
+    ("form", "empty", "command"),
+    [
+        ("bare_array", False, "cron pause 000000000000"),
+        ("control_char", False, "cron run 000000000000"),
+        ("bare_array", True, f"cron run {JOB_ID}"),
+        ("control_char", True, f"cron resume {JOB_ID}"),
+    ],
+    ids=["missing_bare_array", "missing_control_char", "empty_bare_array", "empty_control_char"],
+)
+def test_console_reports_a_missing_job_in_an_old_store_and_rewrites_nothing(
+    pilot, monkeypatch, form, empty, command, contended,
+):
+    from hermes_cli.console_engine import HermesConsoleEngine
+
+    home, store, _, _ = pilot
+    before = _write_old_store(store, form, empty=empty)
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.2)
+    engine = HermesConsoleEngine()
+    with contextlib.ExitStack() as stack:
+        if contended:
+            stack.enter_context(_lock_held_by_another_process(home))
+        result = engine.execute(command, confirmed=True)
+    assert (result.status, result.output) == ("error", f"Job not found: {command.split()[-1]}")
+    assert store.read_bytes() == before
+
+
+@pytest.mark.parametrize("form", ["bare_array", "control_char"])
+def test_degraded_bookkeeping_still_saves_an_old_store(pilot, monkeypatch, form):
+    home, store, _, _ = pilot
+    _write_old_store(store, form)
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.2)
+    with _lock_held_by_another_process(home):
+        jobs.update_job(JOB_ID, {"last_delivery_error": "x ⏸"})
+    data, used_strict_fallback = jobs._parse_jobs_file(store)
+    assert isinstance(data, dict) and used_strict_fallback is False
+    assert data["jobs"][0]["last_delivery_error"] == "x ⏸"
 
 
 @pytest.mark.parametrize("wait", [0.2, 0.0, -1.0], ids=["timeout", "zero_wait", "negative_wait"])
