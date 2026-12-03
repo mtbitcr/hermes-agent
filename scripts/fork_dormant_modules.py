@@ -1,5 +1,8 @@
 """Regenerate tests/fork_freeze/dormant_modules.json during an upstream sync.
 
+The sync also removes each *.json file of tests/fork_freeze/dormant_modules.d, the
+entries that single cards recorded there, because the main file then holds them all.
+
 Lists every module under hermes_cli, gateway, tools, agent and cron that no live
 module imports, with the SHA-256 of its bytes, and prints the modules that are
 live only because live code loads them by name. Takes no arguments.
@@ -34,6 +37,7 @@ from collections import defaultdict
 warnings.simplefilter("ignore", SyntaxWarning)  # invalid escapes in scanned sources are not our report
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "tests", "fork_freeze", "dormant_modules.json")
+FOLDER = os.path.join(ROOT, "tests", "fork_freeze", "dormant_modules.d")
 FROZEN = ("hermes_cli", "gateway", "tools", "agent", "cron")
 TOP_SKIP = {"website", "apps", "web", "ui-tui", "tests-js", "docs"}  # the draft's top-level skips
 LAUNCHER_EXT = (".ts", ".tsx", ".js", ".mjs", ".cjs", ".sh", ".nix", ".ps1", ".cmd", ".bat")
@@ -215,12 +219,23 @@ def dormant_modules():
     return dict(dormant)
 
 
+def write_recorded_list(computed, out=None, folder=None):
+    """Write the whole list into the main file, then remove each *.json file of the folder (README stays)."""
+    out, folder = out or OUT, folder or FOLDER
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(computed, indent=2, sort_keys=True) + "\n")
+    if os.path.isdir(folder):
+        for name in sorted(os.listdir(folder)):
+            path = os.path.join(folder, name)
+            if name.endswith(".json") and os.path.isfile(path):
+                os.remove(path)
+
+
 def main():
     if sys.argv[1:]:
         sys.exit("usage: python scripts/fork_dormant_modules.py (no arguments)")
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    with open(OUT, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(json.dumps(dormant, indent=2, sort_keys=True) + "\n")
+    write_recorded_list(dormant)
 
     print(f"modules scanned={len(mods)} live={len(live)} dormant={len(mods) - len(live)} listed={len(dormant)}")
     print("live only by name (module <- live code that names it; '(import)' = imported by a module live by name):")
