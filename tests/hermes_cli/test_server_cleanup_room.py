@@ -273,9 +273,12 @@ def test_the_sync_not_available_is_checked_before_the_environment_like_g8():
 
 # --- docker_margin ---
 
+DOCKER_ROOM_BYTES = DOCKER_ROOM_KIB * 1024
 
-def df_line(avail: int, *, mount: str = "/home/raphael-runner/.local/share/docker") -> str:
-    return f"/dev/sda2 {avail + 5000} 5000 {avail} 12% {mount}\n"
+
+def df_answer(avail: int) -> str:
+    """What GNU `df --output=avail -B1` prints: the header and one number."""
+    return f"Avail\n{avail}\n"
 
 
 @dataclass
@@ -291,48 +294,88 @@ class FakeRun:
         return self.answer
 
 
-@pytest.mark.parametrize("delta", [-1, 0, 1])
-def test_docker_margin_pins_28_gib_in_kib(delta):
-    run = FakeRun(df_line(DOCKER_ROOM_KIB + delta))
-    assert docker_margin(run) == RoomMargin(unit="KiB", margin=delta)
+@pytest.mark.parametrize(
+    ("delta", "margin"),
+    [
+        (-1025, -2),
+        (-1024, -1),
+        (-1023, -1),
+        (-1, -1),
+        (0, 0),
+        (1, 0),
+        (1023, 0),
+        (1024, 1),
+    ],
+)
+def test_docker_margin_pins_28_gib_and_never_rounds_a_shortfall_up(delta, margin):
+    run = FakeRun(df_answer(DOCKER_ROOM_BYTES + delta))
+    assert docker_margin(run) == RoomMargin(unit="KiB", margin=margin)
 
 
 def test_docker_margin_below_the_room_is_a_negative_number():
-    assert docker_margin(FakeRun(df_line(20 * 1024 * 1024))).margin == -8 * 1024 * 1024
+    assert docker_margin(FakeRun(df_answer(20 * GiB))).margin == -8 * 1024 * 1024
 
 
 def test_docker_margin_with_nothing_free_is_the_whole_room_below_zero_not_unreadable():
-    result = docker_margin(FakeRun(df_line(0)))
+    result = docker_margin(FakeRun(df_answer(0)))
     assert result.margin == -DOCKER_ROOM_KIB
     assert result.unreadable is None
 
 
-def test_docker_margin_takes_the_free_space_from_the_fourth_field_not_the_third():
-    run = FakeRun("/dev/x 900 800 100 89% /var/lib/docker\n")
-    assert docker_margin(run).margin == 100 - DOCKER_ROOM_KIB
+@pytest.mark.parametrize(
+    ("avail", "margin"),
+    [
+        (-1, -DOCKER_ROOM_KIB - 1),
+        (-1024, -DOCKER_ROOM_KIB - 1),
+        (-1025, -DOCKER_ROOM_KIB - 2),
+        (-4095, -DOCKER_ROOM_KIB - 4),
+        (-4096, -DOCKER_ROOM_KIB - 4),
+    ],
+)
+def test_docker_margin_with_a_negative_value_is_the_exact_negative_margin(avail, margin):
+    result = docker_margin(FakeRun(df_answer(avail)))
+    assert result == RoomMargin(unit="KiB", margin=margin)
+    assert result.readable
 
 
-@pytest.mark.parametrize("answer", ["x 10 5 4 50% /m", "x 10 5 4 50% /m\n"])
-def test_docker_margin_accepts_the_line_with_or_without_its_newline(answer):
-    assert docker_margin(FakeRun(answer)).margin == 4 - DOCKER_ROOM_KIB
+def test_docker_margin_with_a_minus_zero_value_is_the_whole_room_below_zero():
+    assert docker_margin(FakeRun("Avail\n-0\n")).margin == -DOCKER_ROOM_KIB
 
 
-def test_docker_margin_accepts_a_multibyte_mount_point():
-    assert docker_margin(FakeRun(df_line(9, mount="/données/ü 日本")) ).margin == 9 - DOCKER_ROOM_KIB
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "Avail\n39800885248\n",
+        "Avail\n39800885248",
+        "      Avail\n39800885248\n",
+        "      Avail\n 39800885248\n",
+        "Avail\n    1234\n",
+    ],
+)
+def test_docker_margin_accepts_the_header_and_one_number_as_gnu_df_pads_them(answer):
+    number = int(answer.split("\n")[1])
+    assert docker_margin(FakeRun(answer)).margin == (number - DOCKER_ROOM_BYTES) // 1024
+
+
+def test_docker_margin_with_a_value_of_4300_digits_is_a_number_not_an_error():
+    digits = "9" * 4300
+    result = docker_margin(FakeRun(f"Avail\n{digits}\n"))
+    assert result.margin == (int(digits) - DOCKER_ROOM_BYTES) // 1024
 
 
 def test_docker_call_uses_the_runner_identity_and_a_bound_of_time():
-    run = FakeRun(df_line(DOCKER_ROOM_KIB))
+    run = FakeRun(df_answer(DOCKER_ROOM_BYTES))
     docker_margin(run)
     [(command, user, timeout)] = run.calls
     assert user == "raphael-runner"
     assert isinstance(timeout, (int, float)) and not isinstance(timeout, bool)
     assert 0 < timeout <= 300
-    assert "df -Pk" in command and "DockerRootDir" in command
+    assert "df --output=avail -B1" in command and "DockerRootDir" in command
+    assert "-Pk" not in command
 
 
 def test_docker_call_is_one_read_only_command():
-    run = FakeRun(df_line(DOCKER_ROOM_KIB))
+    run = FakeRun(df_answer(DOCKER_ROOM_BYTES))
     docker_margin(run)
     [(command, _, _)] = run.calls
     for verb in ("rm ", "prune", "mv ", "tee", ">", "docker system", "docker image", "kill"):
@@ -351,167 +394,104 @@ def test_a_call_to_server_2_that_errors_is_unreadable():
     assert_unreadable(docker_margin(FakeRun(error=OSError("no route"))), "KiB", "no route")
 
 
-HEADER = "Filesystem 1024-blocks Used Available Capacity Mounted on\n"
-
-
 @pytest.mark.parametrize(
     "answer",
     [
         "",
         "\n",
         "   \n",
-        HEADER,
-        HEADER + df_line(DOCKER_ROOM_KIB),
-        df_line(1) + df_line(2),
-        "x 10 5 4 50% /m\n\n",
-        "\nx 10 5 4 50% /m\n",
-        "x 10 5 4 50% /m\nx 10 5 4 50% /m\n",
-        "x 10 5 4 50%\n",
-        "x 10 5 4 /m\n",
-        "x 10 5 abc 50% /m\n",
-        "x 10 5 - 50% /m\n",
-        "x 10 5 --4 50% /m\n",
-        "x 10 5 +4 50% /m\n",
-        "x 10 5 4 -50% /m\n",
-        "x -10 5 4 50% /m\n",
-        "fixture 40000000 10000000 30000000 25%   \n",
-        "fixture 40000000 10000000 30000000 25% \t\n",
-        "x 10 5 " + "9" * 4301 + " 50% /m\n",
-        "x 10 5 -" + "9" * 4301 + " 50% /m\n",
-        "x 10 5 4.5 50% /m\n",
-        "x 10 5 ٤ 50% /m\n",
-        "x 10 5 4 50% /m\x00\n",
+        "Avail",
+        "Avail\n",
+        "Avail\n\n",
+        "Avail\n5\n6\n",
+        "Avail\n5\n5\n",
+        "Avail\n5\n\n",
+        "Avail\n5\nextra\n",
+        "Avail\n5\n 6",
+        "\nAvail\n5\n",
+        "Avail\n\n5\n",
+        "Avail\nAvail\n5\n",
+        "5\n",
+        "5",
+        "Used\n5\n",
+        "avail\n5\n",
+        "Available\n5\n",
+        "Avail Used\n5\n",
+        "Avail \n5\n",
+        "Avail\n5 6\n",
+        "Avail 5\n",
+        "Avail\n5 \n",
+        "Avail\n5\t\n",
+        "Avail\n\t5\n",
+        "Avail\r\n5\r\n",
+        "Avail\nabc\n",
+        "Avail\n-\n",
+        "Avail\n--4\n",
+        "Avail\n+4\n",
+        "Avail\n4.5\n",
+        "Avail\n4e3\n",
+        "Avail\n0x10\n",
+        "Avail\n1,000\n",
+        "Avail\n4-\n",
+        "Avail\n٤\n",
+        "Avail\n日本\n",
+        "Avail日本\n5\n",
+        "Avail\n5\x00\n",
+        "Avail\n\x00\n",
+        "Avail\x00\n5\n",
         "\x00",
+        "Avail\n" + "9" * 4301 + "\n",
+        "Avail\n-" + "9" * 4301 + "\n",
+        "Filesystem 1024-blocks Used Available Capacity Mounted on\nx 10 5 4 50% /m\n",
+        "x 10 5 4 50% /m\n",
         "docker: command not found\n",
         "Cannot connect to the Docker daemon\n",
         "df: '': No such file or directory\n",
-        b"x 10 5 4 50% /m\n",
+        b"Avail\n5\n",
         None,
     ],
 )
-def test_an_answer_that_is_not_one_df_data_line_is_unreadable(answer):
-    result = docker_margin(FakeRun(answer))
-    assert_unreadable(result, "KiB", "df")
-
-
-def test_docker_margin_with_a_negative_available_field_is_the_exact_negative_margin():
-    result = docker_margin(FakeRun("fixture 100 90 -4 105% /fixture\n"))
-    assert result == RoomMargin(unit="KiB", margin=-4 - DOCKER_ROOM_KIB)
-    assert result.readable
-
-
-@pytest.mark.parametrize("capacity", [100, 101, 105, 1000])
-def test_docker_margin_accepts_a_capacity_above_100_percent(capacity):
-    answer = f"fixture 100 90 7 {capacity}% /fixture\n"
-    assert docker_margin(FakeRun(answer)).margin == 7 - DOCKER_ROOM_KIB
-
-
-def test_docker_margin_with_a_minus_zero_available_field_is_the_whole_room_below_zero():
-    assert docker_margin(FakeRun("fixture 100 90 -0 100% /fixture\n")).margin == -DOCKER_ROOM_KIB
-
-
-def test_docker_margin_with_an_available_field_of_4300_digits_is_a_number_not_an_error():
-    digits = "9" * 4300
-    result = docker_margin(FakeRun(f"x 10 5 {digits} 50% /m\n"))
-    assert result.margin == int(digits) - DOCKER_ROOM_KIB
-
-
-def test_docker_margin_with_an_available_field_over_the_digit_limit_is_unreadable_not_raised():
-    result = docker_margin(FakeRun("x 10 5 " + "9" * 4301 + " 50% /m\n"))
-    assert_unreadable(result, "KiB", "df")
-
-
-def test_docker_margin_with_a_mount_point_of_only_separator_spaces_is_unreadable():
-    result = docker_margin(FakeRun("fixture 40000000 10000000 30000000 25%   \n"))
-    assert_unreadable(result, "KiB", "df")
-
-
-def test_docker_margin_with_spaces_in_the_filesystem_field_is_the_exact_margin():
-    result = docker_margin(FakeRun("my share 1000 200 800 20% /mnt/x\n"))
-    assert result == RoomMargin(unit="KiB", margin=800 - DOCKER_ROOM_KIB)
-
-
-def test_docker_margin_with_an_undefined_capacity_is_the_numeric_shortfall_not_unreadable():
-    result = docker_margin(FakeRun("fixture 0 0 0 - /fixture\n"))
-    assert result == RoomMargin(unit="KiB", margin=-DOCKER_ROOM_KIB)
-    assert result.readable
-
-
-@pytest.mark.parametrize(
-    ("answer", "available"),
-    [
-        ("my share 1000 200 800 20% /mnt/x\n", 800),
-        ("my share 1000 200 800 20% /mnt/x", 800),
-        ("a  b   c 1000 200 800 20% /mnt/x\n", 800),
-        ("fixture 100 90 -4 - /fixture\n", -4),
-        ("//srv/données 日本 100 90 7 - /mnt/ü x y\n", 7),
-        ("x 10 5 4 50% /mnt/my share\n", 4),
-        ("x y 10 5 4 50% /mnt/my share\n", 4),
-        ("fs 1 2 3 4% /m 9 9\n", 3),
-        ("x 10 5 4 50% /m 1 2 3 4%\n", 4),
-    ],
-)
-def test_docker_margin_finds_the_columns_from_the_right_of_the_row(answer, available):
-    assert docker_margin(FakeRun(answer)).margin == available - DOCKER_ROOM_KIB
-
-
-@pytest.mark.parametrize(
-    "answer",
-    [
-        "x 10 5 4 50% /m 1 2 3 4% /z\n",
-        "x 10 5 4 - /m 1 2 3 - /z\n",
-        "my share 10 5 4 50% /m 9 8 7 6% /z\n",
-        "my share 1000 200 800 20% \n",
-        "my share 1000 200 20% /mnt/x\n",
-        "my share 1000 200 abc 20% /mnt/x\n",
-        "my share 1000 200 800 20 /mnt/x\n",
-        "my share 1000 200 800 -- /mnt/x\n",
-        " my share 1000 200 800 20% /mnt/x\n",
-        "my share 1000 200 800 20% /mnt/x\nmy share 1000 200 800 20% /mnt/x\n",
-        "my\nshare 1000 200 800 20% /mnt/x\n",
-        "my\x00share 1000 200 800 20% /mnt/x\n",
-        "- 20% /mnt/x\n",
-        "1000 200 800 20% /mnt/x\n",
-        "x 10 5 " + "9" * 4301 + " - /m\n",
-    ],
-)
-def test_docker_margin_with_a_row_that_has_no_one_clear_available_field_is_unreadable(answer):
-    assert_unreadable(docker_margin(FakeRun(answer)), "KiB", "df")
+def test_an_answer_that_is_not_the_header_and_one_integer_is_unreadable(answer):
+    assert_unreadable(docker_margin(FakeRun(answer)), "KiB", "Avail")
 
 
 # --- the command of Server 2, run with fakes of docker and df ---
 
 FAKE_ROOT = "/fake/docker root"
-FAKE_HEADER = "Filesystem 1024-blocks Used Available Capacity Mounted on"
-FAKE_ROW = "fixture 40000000 10000000 30000000 25% /fixture"
+FAKE_AVAIL = 30 * GiB
 
 
-def fake_tools(tmp_path, *, docker: str, df: str) -> dict[str, str]:
-    """Fake `docker` and `df` executables in a folder put first on PATH; the real ones never run.
-
-    Each fake refuses (exit 9) an ask that is not the one `guard_docker` makes."""
+def fake_tools(tmp_path, *, docker: str | None, df: str | None) -> dict[str, str]:
+    """Fake `docker` and `df` executables in a folder that is the whole PATH; the real ones never
+    run. Each fake refuses (exit 9) an ask that is not the one the module makes, and `df` also
+    refuses a locale that is not C. A tool given as None is missing from the PATH."""
     folder = tmp_path / "fakebin"
     folder.mkdir()
     bodies = {
         "docker": (
             '[ "$1 $2 $3" = "info --format {{.DockerRootDir}}" ] || exit 9\n'
-            '[ "$#" = 3 ] || exit 9\n' + docker
+            '[ "$#" = 3 ] || exit 9\n' + (docker or "")
         ),
         "df": (
-            '[ "$1" = "-Pk" ] || exit 9\n'
+            '[ "$1" = "--output=avail" ] || exit 9\n'
+            '[ "$2" = "-B1" ] || exit 9\n'
+            '[ "$#" = 4 ] || exit 9\n'
             'for last; do :; done\n'
-            f'[ "$last" = "{FAKE_ROOT}" ] || exit 9\n' + df
+            f'[ "$last" = "{FAKE_ROOT}" ] || exit 9\n'
+            '[ "$LC_ALL" = C ] || exit 9\n' + (df or "")
         ),
     }
     for name, body in bodies.items():
+        if (docker if name == "docker" else df) is None:
+            continue
         tool = folder / name
         tool.write_text("#!/bin/sh\n" + body, encoding="utf-8")
         tool.chmod(0o755)
-    return {"PATH": f"{folder}{os.pathsep}{os.environ['PATH']}"}
+    return {"PATH": str(folder)}
 
 
 def df_prints(*lines: str, exit_code: int = 0) -> str:
-    return "".join(f"echo '{line}'\n" for line in lines) + f"exit {exit_code}\n"
+    return "".join(f"printf '%s\\n' '{line}'\n" for line in lines) + f"exit {exit_code}\n"
 
 
 def sh_run(env: dict[str, str]):
@@ -529,7 +509,7 @@ def sh_run(env: dict[str, str]):
 
 
 GOOD_DOCKER = f"echo '{FAKE_ROOT}'\nexit 0\n"
-GOOD_DF = df_prints(FAKE_HEADER, FAKE_ROW)
+GOOD_DF = df_prints("Avail", str(FAKE_AVAIL))
 
 
 def run_command(env: dict[str, str]) -> subprocess.CompletedProcess:
@@ -539,15 +519,114 @@ def run_command(env: dict[str, str]) -> subprocess.CompletedProcess:
     )  # fmt: skip
 
 
-def test_the_command_on_success_prints_exactly_the_data_row(tmp_path):
+def margin_of(tmp_path, df: str, *, docker: str | None = GOOD_DOCKER) -> RoomMargin:
+    return docker_margin(sh_run(fake_tools(tmp_path, docker=docker, df=df)))
+
+
+def test_the_command_on_success_prints_exactly_what_df_printed(tmp_path):
     done = run_command(fake_tools(tmp_path, docker=GOOD_DOCKER, df=GOOD_DF))
     assert done.returncode == 0
-    assert done.stdout == FAKE_ROW + "\n"
+    assert done.stdout == f"Avail\n{FAKE_AVAIL}\n"
 
 
-def test_the_command_on_success_gives_the_margin_through_docker_margin(tmp_path):
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=GOOD_DF)
-    assert docker_margin(sh_run(env)) == RoomMargin(unit="KiB", margin=30000000 - DOCKER_ROOM_KIB)
+def test_a_normal_answer_gives_the_margin_in_kib(tmp_path):
+    result = margin_of(tmp_path, GOOD_DF)
+    assert result == RoomMargin(unit="KiB", margin=2 * 1024 * 1024)
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+def test_the_exact_28_gib_boundary_at_minus_1_0_and_plus_1_byte(tmp_path, delta):
+    df = df_prints("Avail", str(DOCKER_ROOM_BYTES + delta))
+    result = margin_of(tmp_path, df)
+    assert result.readable
+    assert (result.margin >= 0) is (delta >= 0)
+    assert result.margin == (-1 if delta < 0 else 0)
+
+
+def test_a_negative_value_gives_the_exact_signed_margin(tmp_path):
+    result = margin_of(tmp_path, df_prints("Avail", "-5000"))
+    assert result == RoomMargin(unit="KiB", margin=(-5000 - DOCKER_ROOM_BYTES) // 1024)
+    assert result.margin == -DOCKER_ROOM_KIB - 5
+
+
+def test_a_zero_value_is_the_whole_room_below_zero(tmp_path):
+    assert margin_of(tmp_path, df_prints("Avail", "0")).margin == -DOCKER_ROOM_KIB
+
+
+def test_the_answer_padded_as_gnu_df_pads_it_gives_the_margin(tmp_path):
+    df = df_prints("      Avail", "39800885248")
+    assert margin_of(tmp_path, df).margin == (39800885248 - DOCKER_ROOM_BYTES) // 1024
+
+
+@pytest.mark.parametrize(
+    "df",
+    [
+        df_prints("Avail"),
+        df_prints("Avail", ""),
+        df_prints("Avail", "5", "6"),
+        df_prints("Avail", "5", "5"),
+        df_prints("Avail", "5", ""),
+        df_prints("Avail", "5", "", ""),
+        df_prints("Avail", "5", "extra"),
+        df_prints("", "Avail", "5"),
+        df_prints("Avail", "abc"),
+        df_prints("Avail", "4.5"),
+        df_prints("Avail", "5 6"),
+        df_prints("Avail 5"),
+        df_prints("5"),
+        df_prints("Used", "5"),
+        df_prints("Avail Used", "5"),
+        df_prints("Filesystem 1024-blocks Used Available Capacity Mounted on", "x 10 5 4 50% /m"),
+        df_prints("Avail", "日本"),
+        df_prints("Avail日本", "5"),
+        "exit 0\n",
+        "printf ''\nexit 0\n",
+        "printf '\\n'\nexit 0\n",
+        "printf 'Avail\\n5\\000\\n'\nexit 0\n",
+        "printf 'Avail\\n\\000\\n'\nexit 0\n",
+        "printf 'Avail'\nexit 0\n",
+    ],
+    ids=[
+        "header-only",
+        "header-and-blank-line",
+        "second-data-line",
+        "second-data-line-equal",
+        "trailing-blank-line",
+        "two-trailing-blank-lines",
+        "trailing-extra-line",
+        "leading-blank-line",
+        "non-numeric",
+        "decimal",
+        "two-fields-on-the-data-line",
+        "one-line-header-and-value",
+        "missing-header",
+        "different-header",
+        "header-with-an-extra-field",
+        "the-old-df-pk-answer",
+        "multibyte-value",
+        "multibyte-header",
+        "empty-answer",
+        "empty-printf",
+        "newline-only",
+        "nul-in-the-value",
+        "nul-as-the-value",
+        "header-without-newline",
+    ],
+)
+def test_the_real_command_with_an_answer_that_is_not_the_header_and_one_integer(tmp_path, df):
+    assert_unreadable(margin_of(tmp_path, df), "KiB", "Avail")
+
+
+def test_the_one_number_without_a_final_newline_is_still_the_one_number(tmp_path):
+    result = margin_of(tmp_path, "printf 'Avail\\n5'\nexit 0\n")
+    assert result.margin == (5 - DOCKER_ROOM_BYTES) // 1024
+
+
+def test_the_command_keeps_every_line_df_printed_so_the_answer_shows_the_extra_line(tmp_path):
+    df = df_prints("Avail", "5", "")
+    done = run_command(fake_tools(tmp_path, docker=GOOD_DOCKER, df=df))
+    assert done.returncode == 0
+    assert done.stdout == "Avail\n5\n\n"
 
 
 @pytest.mark.parametrize(
@@ -557,137 +636,53 @@ def test_the_command_on_success_gives_the_margin_through_docker_margin(tmp_path)
         ("exit 1\n", GOOD_DF),
         ("exit 0\n", GOOD_DF),
         ("echo\nexit 0\n", GOOD_DF),
-        (GOOD_DOCKER, df_prints(FAKE_HEADER, FAKE_ROW, exit_code=1)),
+        (None, GOOD_DF),
+        (GOOD_DOCKER, df_prints("Avail", str(FAKE_AVAIL), exit_code=1)),
+        (GOOD_DOCKER, df_prints("Avail", str(FAKE_AVAIL), exit_code=2)),
         (GOOD_DOCKER, "exit 1\n"),
+        (GOOD_DOCKER, None),
     ],
     ids=[
         "docker-info-root-then-exit-1",
         "docker-info-nothing-exit-1",
         "docker-info-nothing-exit-0",
         "docker-info-empty-line-exit-0",
-        "df-row-then-exit-1",
+        "docker-missing",
+        "df-valid-answer-then-exit-1",
+        "df-valid-answer-then-exit-2",
         "df-nothing-exit-1",
+        "df-missing",
     ],
 )
-def test_the_command_fails_when_a_read_fails_or_the_root_is_empty(tmp_path, docker, df):
-    done = run_command(fake_tools(tmp_path, docker=docker, df=df))
-    assert done.returncode != 0
-
-
-@pytest.mark.parametrize(
-    ("docker", "df"),
-    [
-        (f"echo '{FAKE_ROOT}'\nexit 1\n", GOOD_DF),
-        ("exit 0\n", GOOD_DF),
-        (GOOD_DOCKER, df_prints(FAKE_HEADER, FAKE_ROW, exit_code=1)),
-    ],
-    ids=["docker-info-fails", "empty-root", "df-fails"],
-)
-def test_docker_margin_is_unreadable_when_the_command_exits_non_zero(tmp_path, docker, df):
+def test_the_command_fails_and_docker_margin_is_unreadable_when_a_read_fails(tmp_path, docker, df):
     env = fake_tools(tmp_path, docker=docker, df=df)
+    assert run_command(env).returncode != 0
     assert_unreadable(docker_margin(sh_run(env)), "KiB", "failed")
 
 
-def test_the_command_keeps_every_data_row_and_docker_margin_reports_unreadable(tmp_path):
-    df = df_prints(FAKE_HEADER, FAKE_ROW, "other 10 5 5 50% /other")
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df)
-    done = run_command(env)
-    assert done.returncode == 0
-    assert done.stdout == FAKE_ROW + "\nother 10 5 5 50% /other\n"
-    assert_unreadable(docker_margin(sh_run(env)), "KiB", "not one df -Pk data line")
-
-
-@pytest.mark.parametrize("df", [df_prints(FAKE_HEADER), "exit 0\n"], ids=["header-only", "nothing"])
-def test_docker_margin_is_unreadable_when_df_prints_no_data_row(tmp_path, df):
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df)
-    assert_unreadable(docker_margin(sh_run(env)), "KiB", "not one df -Pk data line")
-
-
-@pytest.mark.parametrize(
-    "df",
-    [
-        df_prints(FAKE_ROW, "other 10 5 5 50% /other"),
-        df_prints("some other line", FAKE_ROW),
-        df_prints(FAKE_HEADER, FAKE_ROW, ""),
-        df_prints(FAKE_HEADER, FAKE_ROW, "", ""),
-        df_prints("", FAKE_HEADER, FAKE_ROW),
-        df_prints(FAKE_ROW),
-        df_prints(FAKE_HEADER.replace("Used", "Utilisé"), FAKE_ROW),
-        df_prints(FAKE_HEADER + " x", FAKE_ROW),
-        df_prints(FAKE_HEADER, FAKE_HEADER, FAKE_ROW),
-        df_prints(FAKE_HEADER, FAKE_ROW, FAKE_ROW),
-    ],
-    ids=[
-        "two-data-rows-no-header",
-        "non-header-line-then-data-row",
-        "header-row-then-blank-line",
-        "header-row-then-two-blank-lines",
-        "blank-line-then-header-and-row",
-        "one-data-row-no-header",
-        "header-in-another-language",
-        "header-with-an-extra-word",
-        "header-twice",
-        "header-and-two-equal-rows",
-    ],
-)
-def test_docker_margin_is_unreadable_unless_df_prints_the_header_and_one_data_row(tmp_path, df):
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df)
-    result = docker_margin(sh_run(env))
-    assert_unreadable(result, "KiB", "not one df -Pk data line")
-
-
-def test_the_command_keeps_the_blank_line_after_the_row_so_the_answer_shows_it(tmp_path):
-    df = df_prints(FAKE_HEADER, FAKE_ROW, "")
-    done = run_command(fake_tools(tmp_path, docker=GOOD_DOCKER, df=df))
-    assert done.returncode == 0
-    assert done.stdout == FAKE_ROW + "\n\n"
-
-
-def test_the_command_does_not_hide_a_header_and_row_that_end_without_a_newline(tmp_path):
-    df = f"printf '%s\\n%s' '{FAKE_HEADER}' '{FAKE_ROW}'\nexit 0\n"
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df)
-    assert docker_margin(sh_run(env)).margin == 30000000 - DOCKER_ROOM_KIB
-
-
-def test_the_command_accepts_the_header_padded_with_spaces_like_gnu_df(tmp_path):
-    padded = "Filesystem     1024-blocks      Used Available Capacity Mounted on"
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df_prints(padded, FAKE_ROW))
-    assert docker_margin(sh_run(env)).margin == 30000000 - DOCKER_ROOM_KIB
-
-
-def test_the_command_reads_the_header_in_the_c_locale_and_keeps_a_matching_row(tmp_path):
-    localized = (
-        'if [ "$LC_ALL" = C ]; then echo \'' + FAKE_HEADER + "'; else echo 'Dateisystem'; fi\n"
-        f"echo '{FAKE_ROW}'\nexit 0\n"
-    )
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=localized)
+def test_the_command_asks_df_in_the_c_locale_whatever_the_environment_says(tmp_path):
+    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=GOOD_DF)
     env["LC_ALL"] = "de_DE.UTF-8"
-    assert docker_margin(sh_run(env)).margin == 30000000 - DOCKER_ROOM_KIB
+    assert docker_margin(sh_run(env)).margin == 2 * 1024 * 1024
 
 
-@pytest.mark.parametrize(
-    ("row", "available"),
-    [("my share 1000 200 800 20% /mnt/x", 800), ("fixture 0 0 0 - /fixture", 0)],
-    ids=["filesystem-with-spaces", "undefined-capacity"],
-)
-def test_the_command_gives_the_margin_for_valid_gnu_rows_the_parser_once_refused(
-    tmp_path, row, available
-):
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df_prints(FAKE_HEADER, row))
-    assert docker_margin(sh_run(env)) == RoomMargin(unit="KiB", margin=available - DOCKER_ROOM_KIB)
+def test_the_command_reads_one_number_and_no_filesystem_name_or_mount_point():
+    command = server_cleanup_room.DOCKER_DF_COMMAND
+    assert "--output=avail" in command and "-B1" in command
+    assert "-Pk" not in command and "-P " not in command
+    assert "Filesystem" not in command and "Mounted" not in command
 
 
-def test_the_command_keeps_a_multibyte_mount_point_and_a_negative_available_field(tmp_path):
-    row = "fixture 100 90 -4 105% /données/日本"
-    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df_prints(FAKE_HEADER, row))
-    assert docker_margin(sh_run(env)).margin == -4 - DOCKER_ROOM_KIB
-
-
-def test_the_command_is_one_call_as_the_runner_with_a_bound_of_time(tmp_path):
-    run = FakeRun(df_line(DOCKER_ROOM_KIB))
+def test_the_command_is_one_call_as_the_runner_with_a_bound_of_time():
+    run = FakeRun(df_answer(DOCKER_ROOM_BYTES))
     docker_margin(run)
     assert len(run.calls) == 1
     assert run.calls[0][0] == server_cleanup_room.DOCKER_DF_COMMAND
+
+
+def test_the_old_df_pk_parser_is_gone():
+    for name in ("_df_available", "_DF_NUMBERS", "_DF_LINE_TEXT"):
+        assert not hasattr(server_cleanup_room, name)
 
 
 # --- the module only reads ---
@@ -700,7 +695,7 @@ def each_path_of_both_functions():
     yield lambda: g8_margin(FakeReader(sync_available=False))
     yield lambda: g8_margin(FakeReader(environment=None))
     yield lambda: g8_margin(FakeReader(raises={"free_disk_bytes": OSError("gone")}))
-    yield lambda: docker_margin(FakeRun(df_line(DOCKER_ROOM_KIB)))
+    yield lambda: docker_margin(FakeRun(df_answer(DOCKER_ROOM_BYTES)))
     yield lambda: docker_margin(FakeRun(error=TimeoutError("slow")))
     yield lambda: docker_margin(FakeRun(error=subprocess.TimeoutExpired("ssh", 30)))
     yield lambda: docker_margin(FakeRun(error=OSError("no route")))
@@ -755,7 +750,7 @@ loaded = set(sys.modules)
 for reader in (Reader(), Reader(sync=False), Reader(env=None), Reader(boom=True)):
     g8_margin(reader)
 for run in (
-    answer("x 10 5 4 50% /m\\n"), answer("junk"), answer(error=TimeoutError("slow")),
+    answer("Avail\\n5\\n"), answer("junk"), answer(error=TimeoutError("slow")),
     answer(error=subprocess.TimeoutExpired("ssh", 30)), answer(error=OSError("no route")),
 ):
     docker_margin(run)
@@ -779,7 +774,7 @@ def test_g8_margin_makes_no_ask_that_is_not_one_of_the_five_reads(tmp_path):
     before = sorted((p.relative_to(tmp_path), p.stat().st_mtime_ns) for p in tmp_path.rglob("*"))
     reader = FakeReader(free=1, sizes={"snap": 10}, environment=2)
     g8_margin(reader)
-    docker_margin(FakeRun(df_line(DOCKER_ROOM_KIB)))
+    docker_margin(FakeRun(df_answer(DOCKER_ROOM_BYTES)))
     assert {call[0] for call in reader.calls} <= {
         "free_disk_bytes",
         "snapshots",
@@ -799,14 +794,14 @@ def test_a_read_only_temporary_folder_is_not_touched_by_either_function(tmp_path
     try:
         monkeypatch.chdir(folder)
         assert g8_margin(FakeReader(free=1, environment=1)).margin is not None
-        assert docker_margin(FakeRun(df_line(1))).margin is not None
+        assert docker_margin(FakeRun(df_answer(1))).margin is not None
         assert list(folder.iterdir()) == []
     finally:
         folder.chmod(0o755)
 
 
 def test_each_call_of_docker_margin_asks_server_2_exactly_once():
-    run = FakeRun(df_line(DOCKER_ROOM_KIB))
+    run = FakeRun(df_answer(DOCKER_ROOM_BYTES))
     docker_margin(run)
     assert len(run.calls) == 1
 
