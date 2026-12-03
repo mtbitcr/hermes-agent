@@ -2235,7 +2235,8 @@ def test_a_changed_audit_boundary_keeps_all_ten_rows_and_the_conflicting_observe
         decision = run(edit(verified, {f"audit.{boundary}.{field}": value}))
         stopped(decision, "stopped_page_check", "audit")
         evidence = decision.evidence
-        assert len(evidence["rows"]) == 10 and all(row["pass"] for row in evidence["rows"])
+        assert len(evidence["rows"]) == 10 and not any(row["pass"] for row in evidence["rows"])
+        assert evidence["verification"] == {"state": "unverified", "unknown": [], "conflicting": [f"audit.{boundary}"]}
         assert (evidence["deployment"], evidence["build"]) == (DEPLOY, BUILD)
         assert evidence["audit_readback"] == {"boundary": boundary, **{"heads": [FACTS.merge], "deployment": DEPLOY, "build": BUILD, field: value}}
 
@@ -2366,11 +2367,13 @@ def test_repeat_refuses_intent_move_and_publication_times_that_are_out_of_order(
     stopped(run(edit(build_repeat(trigger="branch"), after_the_audit_began)), "refused_ordering", "proof")
 
 
-def test_repeat_refuses_a_current_publisher_result_with_impossible_or_different_times():
+def test_repeat_holds_on_a_current_publisher_result_with_impossible_or_different_times():
     repeat = build_repeat()
     for name, changes in {"finished_before_it_started": {"operation.result.started": T(75)},
                           "finished_after_its_own_observation": {"operation.result.finished": T(250)}}.items():
-        stopped(run(edit(repeat, changes)), "refused_ordering", "result")
+        decision = run(edit(repeat, changes))
+        stopped(decision, "stopped_publication", "result")
+        assert decision.evidence["historical_proof"] == repeat["log"][0]["proof"], name
     for name, changes in {"another_finish": {"operation.result.finished": T(71)}, "another_start": {"operation.result.started": T(61)}}.items():
         stopped(run(edit(repeat, changes)), "stopped_publication", "result")
 
@@ -3001,7 +3004,8 @@ STOP_CHANGES = {
 }
 
 
-BEFORE_THE_IDENTITY_IS_ESTABLISHED = ("live_changed", "the_served_build_changed", "the_served_head_changed", "the_served_readback_is_missing")
+BEFORE_THE_IDENTITY_IS_ESTABLISHED = ("live_changed", "the_served_build_changed", "the_served_head_changed", "the_served_readback_is_missing",
+                                      "the_closing_live_read_is_missing", "the_closing_live_read_changed")
 
 
 @pytest.mark.parametrize("case", sorted(STOP_CHANGES))
@@ -4255,7 +4259,7 @@ def test_a_mismatching_closing_readback_is_still_reported_beside_an_unavailable_
     ten_rows_kept(decision, receipt)
     evidence = decision.evidence
     assert evidence["audit_readback"] == {"boundary": "after", **{"heads": [FACTS.merge], "deployment": DEPLOY, "build": BUILD, field: value}}
-    assert evidence["verification"] == {"state": "unverified", "unknown": ["audit.before"]}
+    assert evidence["verification"] == {"state": "unverified", "unknown": ["audit.before"], "conflicting": ["audit.after"]}
 
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
@@ -4732,8 +4736,10 @@ STOP_PLACES = {
     "move_proof_gate": ({"log.0.move": None}, "stopped_missing_authority_or_proof", False, ["publisher"]),
     "live_gate": ({"live.head": NEWER}, "stopped_stale_head", False, ["publisher"]),
     "public_identity_gate": ({"served.build": "build-9"}, "stopped_publication", False, ["publisher"]),
-    "audit_readback_gate": ({"audit.after.build": "build-9"}, "stopped_page_check", True, None),
-    "audit_live_gate": ({"audit.live.head": NEWER}, "stopped_stale_head", True, None),
+    "audit_readback_gate": ({"audit.after.build": "build-9"}, "stopped_page_check", False, ["conflicting audit.after"]),
+    "audit_missing_readback_gate": ({"audit.before": None}, "stopped_missing_authority_or_proof", False, ["audit.before"]),
+    "audit_live_gate": ({"audit.live.head": NEWER}, "stopped_stale_head", False, ["conflicting audit.live"]),
+    "audit_missing_live_gate": ({"audit.live": None}, "stopped_missing_authority_or_proof", False, ["audit.live"]),
     "page_gate": ({"audit.pages.2.scores.seo": 0.99}, "stopped_page_check", True, None),
 }
 
@@ -4750,7 +4756,10 @@ def test_every_place_that_builds_a_stop_projection_of_rows_passes_them_only_agai
     if established:
         assert sum(row["pass"] for row in rows) >= 9 and "verification" not in decision.evidence
     else:
-        assert not any(row["pass"] for row in rows) and decision.evidence["verification"] == {"state": "unverified", "unknown": unknown}
+        conflicting = [name.split(" ")[1] for name in unknown if name.startswith("conflicting ")]
+        expected = {"state": "unverified", "unknown": [name for name in unknown if not name.startswith("conflicting ")],
+                    **({"conflicting": conflicting} if conflicting else {})}
+        assert not any(row["pass"] for row in rows) and decision.evidence["verification"] == expected
 
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
@@ -4873,3 +4882,380 @@ def test_every_place_that_reads_a_publisher_observation_keeps_what_is_bound_and_
         assert len(decision.evidence["historical_proof"]["rows"]) == 10
     else:
         assert "rows" not in decision.evidence and "historical_proof" not in decision.evidence
+
+
+# --- K1 (round 8): a row counts only after the operation, the identity gates and all three audit-boundary checks established the deployment ---
+
+BOUNDARIES = {
+    "opening_readback_missing": ({"audit.before": None}, ["audit.before"], []),
+    "closing_readback_missing": ({"audit.after": None}, ["audit.after"], []),
+    "closing_live_missing": ({"audit.live": None}, ["audit.live"], []),
+    "opening_and_closing_readbacks_missing": ({"audit.before": None, "audit.after": None}, ["audit.before", "audit.after"], []),
+    "all_three_missing": ({"audit.before": None, "audit.after": None, "audit.live": None}, ["audit.before", "audit.after", "audit.live"], []),
+    "opening_build_other": ({"audit.before.build": "build-9"}, [], ["audit.before"]),
+    "closing_build_other": ({"audit.after.build": "build-9"}, [], ["audit.after"]),
+    "opening_deployment_other": ({"audit.before.deployment": "deploy-9"}, [], ["audit.before"]),
+    "closing_deployment_other": ({"audit.after.deployment": "deploy-9"}, [], ["audit.after"]),
+    "opening_head_other": ({"audit.before.heads": [NEWER]}, [], ["audit.before"]),
+    "closing_head_other": ({"audit.after.heads": [NEWER]}, [], ["audit.after"]),
+    "closing_live_drifted": ({"audit.live.head": NEWER}, [], ["audit.live"]),
+    "opening_missing_closing_build_other": ({"audit.before": None, "audit.after.build": "build-9"}, ["audit.before"], ["audit.after"]),
+    "closing_live_missing_opening_build_other": ({"audit.live": None, "audit.before.build": "build-9"}, ["audit.live"], ["audit.before"]),
+    "closing_readback_missing_live_drifted": ({"audit.after": None, "audit.live.head": NEWER}, ["audit.after"], ["audit.live"]),
+}
+BOUNDARY_STOPS = ("stopped_page_check", "stopped_missing_authority_or_proof", "stopped_stale_head")
+
+
+def with_audit(stage: str, trigger: str) -> dict:
+    receipt = build(stage, trigger=trigger)
+    return receipt if receipt["audit"] is not None else edit(receipt, {"audit": audit_record(FACTS)})
+
+
+def boundary_rows_unverified(decision, receipt: dict, missing: list, conflicting: list) -> None:
+    ten_rows_kept(decision, receipt)
+    evidence = decision.evidence
+    assert not any(row["pass"] for row in evidence["rows"])
+    assert all(any("audit boundary" in text for text in row["problems"]) for row in evidence["rows"])
+    assert [(row["outcome"], row["failed"]) for row in evidence["rows"]] == [
+        ("success" if row["outcome"] == "success" else row["outcome"], {}) for row in receipt["audit"]["pages"]]
+    assert evidence["verification"] == {"state": "unverified", "unknown": missing, **({"conflicting": conflicting} if conflicting else {})}
+    result = receipt["operation"]["result"]
+    assert (evidence["deployment"], evidence["build"]) == (result["deployment"], result["build"])
+    assert evidence["provider_reported"]["state"] == "succeeded" and "reported by the publisher" in evidence["provider_reported"]["note"]
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", ("published", "verified"))
+@pytest.mark.parametrize("name", sorted(BOUNDARIES))
+def test_a_stop_at_an_audit_boundary_keeps_ten_unverified_rows_and_names_the_boundary(name, stage, trigger):
+    changes, missing, conflicting = BOUNDARIES[name]
+    receipt = edit(with_audit(stage, trigger), changes)
+    decision = run(receipt)
+    assert decision.code in BOUNDARY_STOPS, (decision.code, decision.detail)
+    boundary_rows_unverified(decision, receipt, missing, conflicting)
+    good = run(with_audit(stage, trigger))
+    allowed(good, "verified", "store_proof")
+    assert len(good.proof["rows"]) == 10 and all(row["outcome"] == "success" for row in good.proof["rows"])
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("path", ("audit.before", "audit.after", "audit.live"))
+def test_an_audit_boundary_read_that_raised_is_a_missing_observation_and_the_rows_stay_unverified(path, trigger):
+    receipt = after_a_failed_read(build("verified", trigger=trigger), path)
+    decision = run(receipt)
+    assert decision.code == "stopped_missing_authority_or_proof", (decision.code, decision.detail)
+    boundary_rows_unverified(decision, receipt, [path], [])
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+@pytest.mark.parametrize("path", ("audit.before.build", "audit.after.deployment", "audit.after.heads", "audit.live.head", "audit.before.at", "audit.live.at"))
+def test_an_audit_boundary_field_that_is_empty_zero_negative_or_not_plain_text_never_counts_a_row(path, kind, trigger):
+    value = [BAD_VALUES[kind]] if path.endswith("heads") and BAD_VALUES[kind] is not None else BAD_VALUES[kind]
+    decision = run(edit(build("verified", trigger=trigger), {path: value}))
+    assert not decision.allowed and decision.proof is None and decision.code != "verified", (decision.code, decision.detail)
+    assert not any(row["pass"] for row in decision.evidence.get("rows", [])), (decision.code, decision.detail)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_an_audit_boundary_stop_keeps_ten_unverified_rows_and_changes_nothing_in_real_fixtures(tmp_path, trigger):
+    world, caller = run_to_publication(tmp_path, trigger=trigger)
+    if trigger == "separate":
+        caller.publish()
+    audit = caller.audit()
+    done = world.tally()
+    assert done == (1, 1, 1)
+    for name in sorted(BOUNDARIES):
+        changes, missing, conflicting = BOUNDARIES[name]
+        receipt = edit(caller.receipt("reconcile", audit), changes)
+        decision = run(receipt)
+        assert decision.code in BOUNDARY_STOPS, (name, decision.code, decision.detail)
+        boundary_rows_unverified(decision, receipt, missing, conflicting)
+        assert world.tally() == done and world.live() == world.facts.merge, name
+    reopened = world.caller()
+    reopened.last_reads = caller.last_reads
+    allowed(reopened.decide("reconcile", audit), "verified", "store_proof")
+    assert world.tally() == done
+
+
+# --- K2 (round 8): a later answer that cannot prove the publication is classified, not ordered into the history ---
+
+def unusable_later_answers(full: dict, inside: str, after: str, beyond: str, early: str) -> dict:
+    """Every kind of later provider answer that cannot prove the publication, in every timing shape: `inside` is a time within the
+    page runs, `after` one after them and before the lookup, `beyond` one after the lookup, `early` one before the attempt's intent."""
+    bare = {name: None for name in full}
+    return {
+        "failed_with_a_new_finish": ("failed", {**full, "finished": after}),
+        "failed_with_reversed_times": ("failed", {**full, "started": full["finished"], "finished": full["started"]}),
+        "failed_with_a_finish_after_the_lookup": ("failed", {**full, "finished": beyond}),
+        "failed_with_a_new_start_and_no_build": ("failed", {**full, "started": after, "build": None}),
+        "unknown_with_residual_times": ("unknown", {**bare, "started": inside, "finished": after}),
+        "unknown_with_reversed_residual_times": ("unknown", {**bare, "started": after, "finished": inside}),
+        "queued_with_a_new_start": ("queued", {**bare, "started": after}),
+        "running_with_a_new_start": ("running", {**bare, "started": inside}),
+        "absent_with_residual_times": ("absent", {**bare, "started": inside, "finished": after}),
+        "succeeded_with_a_conflicting_finish": ("succeeded", {**full, "finished": inside}),
+        "succeeded_with_a_conflicting_finish_and_no_build": ("succeeded", {**full, "finished": inside, "build": None}),
+        "succeeded_with_a_finish_after_the_lookup": ("succeeded", {**full, "finished": beyond}),
+        "succeeded_with_reversed_times": ("succeeded", {**full, "started": full["finished"], "finished": full["started"]}),
+        "succeeded_with_a_new_start": ("succeeded", {**full, "started": inside, "finished": after}),
+        "succeeded_with_a_start_before_the_intent": ("succeeded", {**full, "started": early}),
+    }
+
+
+LATE_ANSWERS = unusable_later_answers(result_record(FACTS), T(95), T(115), T(125), T(40))
+PREMATURE_SHAPES = ("failed_with_a_new_finish", "failed_with_reversed_times", "failed_with_a_finish_after_the_lookup",
+                    "succeeded_with_a_conflicting_finish", "succeeded_with_a_finish_after_the_lookup", "succeeded_with_reversed_times")
+
+
+def held_with_the_provider_facts(decision, receipt: dict, state: str, result: dict) -> None:
+    assert decision.code == "stopped_publication", (decision.code, decision.detail)
+    ten_rows_kept(decision, receipt)
+    evidence = decision.evidence
+    assert all(not row["pass"] and any("publisher" in text for text in row["problems"]) for row in evidence["rows"])
+    assert evidence["verification"] == {"state": "unverified", "unknown": ["publisher"]}
+    provider_facts_kept(decision, state, result)
+    for fact in ("started", "finished"):
+        assert evidence[fact] == ("unknown" if result[fact] is None else result[fact]), fact
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", ("published", "verified"))
+@pytest.mark.parametrize("name", sorted(LATE_ANSWERS))
+def test_a_later_unusable_answer_in_any_timing_shape_holds_with_the_ten_rows_unverified_and_the_provider_facts(name, stage, trigger):
+    state, result = LATE_ANSWERS[name]
+    receipt = edit(with_audit(stage, trigger), {"operation": operation_record(FACTS, state, 120, result)})
+    held_with_the_provider_facts(run(receipt), receipt, state, result)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("at", (80, 95, 100))
+@pytest.mark.parametrize("name", PREMATURE_SHAPES)
+def test_the_same_answers_taken_before_the_page_runs_ended_stay_refused_as_premature(name, at, trigger):
+    state, result = LATE_ANSWERS[name]
+    decision = run(edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, at, result)}))
+    assert decision.code == "refused_ordering" and not decision.allowed and "rows" not in decision.evidence, (decision.code, decision.detail)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", sorted(LATE_ANSWERS))
+def test_unbound_or_malformed_row_evidence_beside_a_later_answer_in_any_timing_shape_is_still_refused(name, trigger):
+    state, result = LATE_ANSWERS[name]
+    later = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, 120, result)})
+    stopped(run(edit(later, {"audit.pages.4.attempt": "another-attempt"})), "refused_unbound_input")
+    stopped(run(edit(later, {"audit.pages.0.status": None})), "refused_invalid_input", "shape")
+    stopped(run(edit(later, {"operation.account": "another-account"})), "stopped_publication", "operation")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("at", (101, 120, 150))
+def test_a_later_succeeded_answer_with_the_same_ordered_job_times_still_verifies(at, trigger):
+    receipt = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, "succeeded", at, result_record(FACTS))})
+    allowed(run(receipt), "verified", "store_proof")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+@pytest.mark.parametrize("state", ("queued", "running", "absent", "unknown", "failed", "succeeded"))
+@pytest.mark.parametrize("field", ("started", "finished"))
+def test_a_later_answer_with_an_empty_zero_negative_or_not_plain_text_time_is_invalid_input_and_a_missing_one_is_held(field, state, kind, trigger):
+    value, full = BAD_VALUES[kind], result_record(FACTS)
+    receipt = edit(build("verified", trigger=trigger), {"operation": operation_record(FACTS, state, 120, {**full, field: value})})
+    decision = run(receipt)
+    if value is None:
+        assert decision.code == "stopped_publication", (decision.code, decision.detail)
+        ten_rows_kept(decision, receipt)
+        assert decision.evidence["provider_reported"][field] == "unknown"
+    else:
+        assert decision.code == "refused_invalid_input" and not decision.allowed, (decision.code, decision.detail)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_a_later_unusable_answer_in_every_timing_shape_keeps_the_rows_and_changes_nothing_in_real_fixtures(tmp_path, trigger):
+    world, caller = run_to_publication(tmp_path, trigger=trigger)
+    if trigger == "separate":
+        caller.publish()
+    audit = caller.audit()
+    done = world.tally()
+    assert done == (1, 1, 1)
+    full = caller.receipt("reconcile", audit)["operation"]["result"]
+    after = T(world.clock.tick())
+    observed = world.clock.tick()
+    beyond = T(world.clock.tick())
+    for name, (state, result) in sorted(unusable_later_answers(full, audit["batch"]["end"], after, beyond, T(50)).items()):
+        receipt = edit(caller.receipt("reconcile", audit), {"operation": operation_record(world.facts, state, observed, result)})
+        held_with_the_provider_facts(run(receipt), receipt, state, result)
+        assert world.tally() == done and world.live() == world.facts.merge, name
+    reopened = world.caller()
+    reopened.last_reads = caller.last_reads
+    allowed(reopened.decide("reconcile", audit), "verified", "store_proof")
+    assert world.tally() == done
+
+
+# --- K3 (round 8): a repeat's fresh result whose own times are out of order keeps the stored proof and the provider facts ---
+
+K3_REPEAT_TIMINGS = {
+    "finish_before_start": {"operation.result.started": T(70), "operation.result.finished": T(60)},
+    "finish_one_second_before_start": {"operation.result.started": T(71)},
+    "finish_after_its_own_observation": {"operation.result.finished": T(135)},
+    "start_and_finish_after_its_own_observation": {"operation.result.started": T(132), "operation.result.finished": T(135)},
+}
+K3_REPEAT_STOPS = {
+    **K3_REPEAT_TIMINGS,
+    "another_scope": {"operation.account": "another-account"},
+    "no_longer_succeeded": {"operation.state": "failed", "operation.result": None},
+    "a_fact_unknown": {"operation.result.build": None},
+    "another_revision": {"operation.result.source_head": NEWER},
+    "another_deployment": {"operation.result.deployment": "deploy-9"},
+    "another_target": {"operation.result.target": "https://another.example"},
+    "times_not_the_stored_ones": {"operation.result.started": T(61)},
+    "another_actor": {"operation.result.actor": SOMEONE_ELSE},
+}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", sorted(K3_REPEAT_STOPS))
+def test_every_contradiction_of_a_repeat_keeps_the_stored_proof_and_the_provider_facts_without_a_write(name, trigger):
+    base = repeat_from(build("verified", trigger=trigger), at=130)
+    receipt = edit(base, K3_REPEAT_STOPS[name])
+    decision = run(receipt)
+    assert decision.code == "stopped_publication", (decision.code, decision.detail)
+    assert not decision.allowed and decision.proof is None and decision.action == "none"
+    assert decision.evidence["historical_proof"] == base["log"][0]["proof"] and len(decision.evidence["historical_proof"]["rows"]) == 10
+    provider_facts_kept(decision, receipt["operation"]["state"], receipt["operation"]["result"])
+    if name in K3_REPEAT_TIMINGS:
+        assert decision.evidence["step"] == "result"
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+@pytest.mark.parametrize("field", ("started", "finished"))
+def test_a_repeat_whose_fresh_result_time_is_empty_zero_negative_or_not_plain_text_is_invalid_input_or_held(field, kind, trigger):
+    base = repeat_from(build("verified", trigger=trigger), at=130)
+    decision = run(edit(base, {f"operation.result.{field}": BAD_VALUES[kind]}))
+    if BAD_VALUES[kind] is None:
+        assert decision.code == "stopped_publication" and decision.evidence["historical_proof"] == base["log"][0]["proof"]
+        assert decision.evidence["provider_reported"][field] == "unknown"
+    else:
+        assert decision.code == "refused_invalid_input" and not decision.allowed, (decision.code, decision.detail)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_a_repeat_with_out_of_order_fresh_result_times_keeps_the_proof_and_adds_no_publication_in_real_fixtures(tmp_path, trigger):
+    world, caller = run_to_publication(tmp_path, trigger=trigger)
+    if trigger == "separate":
+        caller.publish()
+    verified = caller.decide("reconcile", caller.audit())
+    allowed(verified, "verified", "store_proof")
+    caller.store_proof(verified.proof)
+    done = world.tally()
+    assert done == (1, 1, 1)
+    reopened = world.caller()
+    base = reopened.receipt("repeat")
+    result = base["operation"]["result"]
+    beyond = T(world.clock.tick())
+    for name, changes in sorted({
+        "finish_before_start": {"operation.result.started": result["finished"], "operation.result.finished": result["started"]},
+        "finish_after_its_own_observation": {"operation.result.finished": beyond},
+        "start_and_finish_after_its_own_observation": {"operation.result.started": beyond, "operation.result.finished": beyond},
+    }.items()):
+        receipt = edit(base, changes)
+        decision = run(receipt)
+        assert decision.code == "stopped_publication" and decision.evidence["step"] == "result", (name, decision.code, decision.detail)
+        assert decision.evidence["historical_proof"] == verified.proof and not decision.allowed and decision.proof is None
+        provider_facts_kept(decision, "succeeded", receipt["operation"]["result"])
+        assert world.tally() == done and world.live() == world.facts.merge, name
+    again = reopened.decide("repeat")
+    allowed(again, "already_verified")
+    assert again.proof == verified.proof and world.tally() == done
+
+
+# --- K4 (round 8): each observation is ordered against the event it establishes; in branch mode the provider observation follows the job ---
+
+K4_BRANCH_GOOD = {
+    "operation_read_after_the_job_and_before_the_recorded_confirmation": ("published", {"operation.at": T(75), "log.0.move.at": T(78)},
+                                                                         "await_page_results", "run_page_checks"),
+    "operation_read_at_the_job_finish_before_the_recorded_confirmation": ("published", {"operation.at": T(70), "log.0.move.at": T(78)},
+                                                                          "await_page_results", "run_page_checks"),
+    "operation_read_before_a_confirmation_recorded_late": ("published", {"operation.at": T(72), "log.0.move.at": T(79)},
+                                                           "await_page_results", "run_page_checks"),
+    "the_same_beside_a_complete_audit": ("verified", {"operation.at": T(75), "log.0.move.at": T(80), "main.at": T(105), "live.at": T(105),
+                                                      "served.at": T(105)}, "verified", "store_proof"),
+}
+K4_REFUSED = {
+    "reads_of_main_live_and_public_before_the_recorded_confirmation": ("published", {"log.0.move.at": T(82)}, "refused_ordering", "timestamps"),
+    "operation_read_before_the_job_finished": ("published", {"operation.at": T(65), "log.0.move.at": T(78)}, "refused_ordering", "timestamps"),
+    "operation_read_before_the_ref_change": ("published", {"operation.at": T(47), "log.0.move.at": T(78)}, "refused_ordering", "timestamps"),
+    "confirmation_after_the_audit_start": ("verified", {"operation.at": T(75), "log.0.move.at": T(92), "main.at": T(105), "live.at": T(105),
+                                                        "served.at": T(105)}, "refused_ordering", "proof"),
+    "confirmation_before_the_ref_change_it_reports": ("published", {"log.0.move.at": T(47)}, "refused_ordering", "timestamps"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(K4_BRANCH_GOOD))
+def test_in_branch_mode_the_provider_observation_may_precede_a_confirmation_recorded_later(name):
+    stage, changes, code, action = K4_BRANCH_GOOD[name]
+    allowed(run(edit(build(stage, trigger="branch"), changes)), code, action)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", sorted(K4_REFUSED))
+def test_an_observation_that_does_not_follow_the_event_it_establishes_stays_refused(name, trigger):
+    stage, changes, code, step = K4_REFUSED[name]
+    if trigger == "separate" and name == "operation_read_before_the_job_finished":
+        changes = {**changes, "log.0.move.at": T(50)}
+    stopped(run(edit(build(stage, trigger=trigger), changes)), code, "timestamps" if trigger == "separate" and step == "proof" else step)
+
+
+@pytest.mark.parametrize("name", sorted(K4_BRANCH_GOOD))
+def test_in_separate_dispatch_the_confirmation_must_still_precede_the_job(name):
+    stage, changes, code, action = K4_BRANCH_GOOD[name]
+    stopped(run(edit(build(stage, trigger="separate"), changes)), "refused_ordering", "timestamps")
+
+
+def test_a_repeat_of_a_branch_attempt_verified_with_the_operation_read_before_the_recorded_confirmation_is_already_verified():
+    stage, changes, code, action = K4_BRANCH_GOOD["the_same_beside_a_complete_audit"]
+    verified = edit(build(stage, trigger="branch"), changes)
+    for at in (112, 200):
+        allowed(run(repeat_from(verified, at=at)), "already_verified", "none")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+@pytest.mark.parametrize("path", ("log.0.move.at", "log.0.move.changed_at", "operation.at", "operation.result.finished"))
+def test_a_confirmation_or_operation_time_that_is_empty_zero_negative_or_not_plain_text_is_invalid_input_beside_the_branch_rule(path, kind, trigger):
+    receipt = edit(build("published", trigger=trigger), {"operation.at": T(75), "log.0.move.at": T(78), path: BAD_VALUES[kind]})
+    stopped(run(receipt), "refused_invalid_input", "shape")
+
+
+def test_in_branch_mode_a_confirmation_that_is_not_recorded_durably_never_opens_the_page_checks():
+    receipt = edit(build("published", trigger="branch"), {"operation.at": T(75), "log.0.move": None, "move": incoming_move(FACTS, 78, 48)})
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", "move")
+    assert decision.action == "none" and "record_move" in decision.evidence
+
+
+@pytest.mark.parametrize("mode", ("succeed", "succeed_response_lost"))
+def test_in_branch_mode_an_operation_read_before_the_recorded_confirmation_offers_the_page_checks_in_real_fixtures(tmp_path, mode):
+    world = World(tmp_path, mode=mode, trigger="branch")
+    caller = world.caller()
+    caller.record_intent()
+    if mode == "succeed_response_lost":
+        with pytest.raises(ResponseLost):
+            caller.move_live(confirm=False)
+        caller.__dict__.clear()
+        caller = world.caller()
+    else:
+        caller.move_live(confirm=False)
+    assert world.tally() == (1, 1, 1) and caller.log.entries()[0]["move"] is None
+    status = world.publisher.status(OPERATION)
+    assert status["state"] == "succeeded"
+    observed = operation_record(world.facts, status["state"], world.clock.tick(), status["result"])
+    caller.confirm_move()
+    before = edit(caller.receipt("reconcile"), {"operation": observed})
+    allowed(run(before), "await_page_results", "run_page_checks")
+    assert world.tally() == (1, 1, 1)
+    audit = caller.audit()
+    verifying = edit(caller.receipt("reconcile", audit), {"operation": observed})
+    allowed(run(verifying), "verified", "store_proof")
+    assert world.tally() == (1, 1, 1) and world.live() == world.facts.merge
