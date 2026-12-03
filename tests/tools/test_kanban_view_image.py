@@ -677,6 +677,32 @@ def test_the_schema_requires_attachment_id_and_names_no_other_tool():
     assert named == []
 
 
+@pytest.mark.parametrize("sentence", [
+    "For the first design offer on live pages, view each usable screenshot once and record the observation "
+    "for its page and width; use that recorded observation rather than reopening the image.",
+    "If a view fails, recover the view or take a replacement screenshot; a failed view does not count as coverage.",
+    "Once every requested page has been checked at every requested width, make the offer through the existing workflow.",
+], ids=["view-once-and-reuse", "recover-failed-view", "offer-after-coverage"])
+def test_the_registered_description_holds_the_design_offer_guidance(sentence):
+    assert sentence in registry.get_schema("kanban_view_image")["description"]
+
+
+def test_the_parameters_are_unchanged():
+    schema = registry.get_schema("kanban_view_image")
+    params = schema["parameters"]
+    assert params["type"] == "object"
+    assert set(params["properties"]) == {"attachment_id"}
+    assert params["properties"]["attachment_id"] == {
+        "type": "integer", "minimum": 1, "description": "The id of the task attachment to look at."}
+    assert params["required"] == ["attachment_id"]
+
+
+def test_a_prose_edit_does_not_turn_the_parameter_check_red(monkeypatch):
+    monkeypatch.setitem(registry.get_entry("kanban_view_image").schema, "description", "Other prose.")
+    assert registry.get_schema("kanban_view_image")["description"] == "Other prose."
+    test_the_parameters_are_unchanged()
+
+
 def test_the_access_check_and_the_image_code_are_imported_not_copied():
     tool = kanban_view_image_tool
     assert tool._handle_read is kanban_tools._handle_read
