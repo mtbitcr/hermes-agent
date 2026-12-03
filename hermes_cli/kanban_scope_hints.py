@@ -3,7 +3,8 @@
 Owned paths cannot change after a card exists, so the proposer needs to see what pins
 or reads them before the card is created. Given a repository root, the owned paths and
 optionally the keys the card will change, ``find_hints`` lists the files outside the
-owned paths that match one of seven rules (rule 7 only for each ``symbols`` name given):
+owned paths that match one of rules 1 to 7 (rule 7 only for each ``symbols`` name given), and, by
+rule 8, the owned files that are on a dormant list:
 
 1. a Python file under ``tests/`` that imports a module in the owned paths; one step
    further, a test that imports a module of a test file listed by this rule (it has no
@@ -46,6 +47,17 @@ owned paths that match one of seven rules (rule 7 only for each ``symbols`` name
    of the node ("calls a named function: NAME"), after every other row of the file, in the order of
    the node (line, then column). A file that only this rule names is not a listed file for rules 5
    and 6. The count of rule 7 counts these rows; with no symbol it is 0.
+8. a dormant list: each distinct file the caller owns by name (a folder, and ``.``, gives no row; the
+   file need not exist) that is on either list of the checkout, one row per file naming each list that
+   matched (``tests/fork_dormant_skips.txt``: stripped lines, blank lines and ``#`` lines ignored, an
+   entry matches when its resolved path is the file, the file is under ``tests/`` and its name matches
+   ``test_*.py``, as ``scripts/ci/check_dormant_changed.py`` reads it; ``tests/fork_freeze/dormant_modules.json``:
+   a JSON object, the file's path is one of its keys, no value is read). A file on both lists is one row
+   and counts once. A list that is missing has no entries; a list that is there but cannot be read or parsed
+   (also: not a regular file, such as a folder, a pipe or a device, or a link or, on Windows, a reparse point anywhere on its
+   path from the checkout root, parent folders included: no link is followed or resolved, even one that stays inside the
+   checkout) is listed in ``Report.unreadable`` like any unreadable file. The two lists are read only when a file is
+   owned by name. Nothing is written. The count of rule 8 counts these rows.
 
 An owned folder owns every file in it, for every rule; ``.`` owns the whole repository
 (nothing is listed). The search only reads. It never follows a path outside the repository
@@ -63,13 +75,17 @@ from __future__ import annotations
 
 import ast
 import codecs
+import errno
+import json
 import keyword
 import mmap
 import os
 import re
+import stat
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Sequence
 
@@ -84,7 +100,10 @@ RULE_NAMES = {
     5: "saved example",
     6: "whole-answer comparison",
     7: "calls a named function",
+    8: "dormant list",
 }
+SKIP_LIST = "tests/fork_dormant_skips.txt"
+MODULE_LIST = "tests/fork_freeze/dormant_modules.json"
 EXAMPLES_DIR = "tests/contracts/owner_payloads"
 EXAMPLE_CALL = "owner_payload_example"
 EVERY_EXAMPLE = "every example of the family"
@@ -97,7 +116,7 @@ class Hint:
     (``every_example``: a rule 5 row listed because the record kind was not resolved;
     ``unresolved_line``: a rule 5 row for a test file, for the call at that line whose family
     was not resolved; a rule 6 row for a test file, for the comparison at that line; a rule 7 row,
-    for the call of ``symbol`` at that line)."""
+    for the call of ``symbol`` at that line; a rule 8 row, ``lists``: the dormant lists that name the file)."""
 
     path: str
     rules: tuple[int, ...]
@@ -106,6 +125,7 @@ class Hint:
     every_example: bool = False
     unresolved_line: int = 0
     symbol: str = ""
+    lists: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,6 +165,81 @@ def _normalize_owned(root: Path, owned: Iterable[str]) -> list[tuple[str, bool]]
             raise ValueError(f"owned path {raw!r} resolves outside the repository") from None
         result.append((rel, str(raw).endswith("/") or resolved.is_dir()))
     return result
+
+
+def _is_redirect(st) -> bool:
+    """Whether the ``lstat`` result *st* is a symbolic link or, on Windows, anything with a reparse point (a junction included)."""
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _read_list_file(root: Path, rel: str) -> bytes:
+    """The bytes of the list *rel* in the checkout *root*. No link is followed or resolved: each component below *root* is
+    checked with ``os.lstat`` and must not be a redirect, and the open refuses a link where the platform can. Raises
+    ``FileNotFoundError`` or ``NotADirectoryError`` when a component is not there, and another ``OSError`` for a list
+    that is there but is refused (a redirect on the path, not a regular file) or cannot be read."""
+    path = root
+    for name in PurePosixPath(rel).parts:
+        path = path / name
+        if _is_redirect(st := os.lstat(path)):
+            raise OSError(errno.EMLINK, "a link or redirect on the path of the list", rel)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "the list is not a regular file", rel)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:  # windows-footgun: ok — binary mode, decoded as utf-8 below
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "the list is not a regular file", rel)
+        return handle.read()
+
+
+def _load_list(root: Path, rel: str, parse) -> tuple[frozenset[str], bool]:
+    """The entries of the list *rel* in the checkout as ``parse(text)`` gives them, and whether the list could be
+    read: a missing list has no entries and counts as read; a list that is there but is refused (a link or redirect
+    anywhere on its path, a folder, a pipe or another file that is not a regular one) or cannot be read is not."""
+    try:
+        data = _read_list_file(root, rel)
+    except (FileNotFoundError, NotADirectoryError):
+        return frozenset(), True
+    except OSError:
+        return frozenset(), False
+    try:
+        return frozenset(parse(data.decode("utf-8"))), True
+    except (ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError are ValueErrors
+        return frozenset(), False
+
+
+def _skip_list_files(root: Path, text: str) -> Iterator[str]:
+    """The repository path each entry of the test skip list resolves to, read as ``check_dormant_changed.listed`` does."""
+    for line in text.splitlines():
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        try:
+            yield (root / entry).resolve().relative_to(root).as_posix()
+        except (OSError, RuntimeError, ValueError):  # a NUL, a link loop or a path outside the checkout: no match
+            continue
+
+
+def _module_list_keys(text: str) -> Iterable[str]:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("the dormant module list is not a JSON object")
+    return data.keys()
+
+
+def _dormant_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[str]]:
+    """The rule 8 rows for the owned *files* (repository paths), and the lists that could not be read."""
+    files = list(dict.fromkeys(files))
+    if not files:
+        return [], []
+    skipped, skip_ok = _load_list(root, SKIP_LIST, lambda text: _skip_list_files(root, text))
+    modules, modules_ok = _load_list(root, MODULE_LIST, _module_list_keys)
+    rows = []
+    for rel in files:
+        on_skip_list = rel.startswith("tests/") and fnmatchcase(PurePosixPath(rel).name, "test_*.py") and rel in skipped
+        lists = tuple(name for name, on in ((SKIP_LIST, on_skip_list), (MODULE_LIST, rel in modules)) if on)
+        if lists:
+            rows.append(Hint(rel, (8,), lists=lists))
+    return rows, [name for name, ok in ((SKIP_LIST, skip_ok), (MODULE_LIST, modules_ok)) if not ok]
 
 
 def _module_name(rel: str) -> str | None:
@@ -369,6 +464,7 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     if "." in owned_dirs:
         return Report((), {rule: 0 for rule in RULE_NAMES})
     owned_files = {rel for rel, is_dir in owned_paths if not is_dir}
+    dormant_rows, unreadable_lists = _dormant_hints(root, owned_files)
     unlistable: set[str] = set()
     for rel in owned_dirs:
         owned_files.update(p.relative_to(root).as_posix() for p in _walk_files(root / rel, root, unlistable))
@@ -495,17 +591,18 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     hints.extend(Hint(rel, (5,), (), False, False, line) for rel, line in unresolved)
     hints.extend(Hint(rel, (6,), (), False, False, line) for rel, lines in whole_lines.items() if rel in listed for line in lines)
     hints.extend(call_hints)
+    hints.extend(dormant_rows)
     keyed = {h.path for h in hints if 4 in h.rules}
     hints.sort(key=lambda h: (
         h.path not in keyed, h.path, h.rules == (7,), h.imports_pinning_test or h.rules == (6,), h.rules in ((5,), (6,))))
     counts = {rule: sum(rule in h.rules for h in hints) for rule in RULE_NAMES}
-    return Report(tuple(hints), counts, tuple(sorted({*unreadable, *unlistable})))
+    return Report(tuple(hints), counts, tuple(sorted({*unreadable, *unlistable, *unreadable_lists})))
 
 
 def format_report(report: Report) -> list[str]:
     """One ``path<TAB>rules`` line per hint, one ``unreadable<TAB>path`` line per file that
     could not be read or folder (``path/``) that could not be listed, then one
-    ``# rule N (...): count`` line per rule (1 to 7) and, only when some path was unreadable, a
+    ``# rule N (...): count`` line per rule (1 to 8) and, only when some path was unreadable, a
     ``# unreadable: N`` line."""
     lines = []
     for hint in report.hints:
@@ -515,6 +612,8 @@ def format_report(report: Report) -> list[str]:
                 ": " + EVERY_EXAMPLE if rule == 5 and hint.every_example else "")
             if rule == 7:
                 labels.append(f"rule 7 ({RULE_NAMES[7]}: {hint.symbol}): line {hint.unresolved_line}")
+            elif rule == 8:
+                labels.append(f"rule 8 ({RULE_NAMES[8]}: {', '.join(hint.lists)})")
             elif rule in (5, 6) and hint.unresolved_line:
                 labels.append(f"rule {rule} ({NOT_RESOLVED if rule == 5 else RULE_NAMES[6]}): line {hint.unresolved_line}")
             else:
