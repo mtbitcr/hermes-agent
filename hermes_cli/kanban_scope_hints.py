@@ -185,7 +185,7 @@ def _read_list_file(root: Path, rel: str) -> bytes:
     if not stat.S_ISREG(st.st_mode):
         raise OSError(errno.EINVAL, "the list is not a regular file", rel)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags), "rb") as handle:
+    with os.fdopen(os.open(path, flags), "rb") as handle:  # windows-footgun: ok — binary mode, decoded as utf-8 below
         if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
             raise OSError(errno.EINVAL, "the list is not a regular file", rel)
         return handle.read()
