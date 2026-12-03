@@ -703,7 +703,7 @@ def test_reviewer_contract_only_on_review_lane_runs(kanban_home):
             assert sev in review_context
         section = review_context.split("## Reviewer contract", 1)[1]
         section = section.split("##", 1)[0]
-        assert len(section) < 800
+        assert len(section) < 825
 
 
 def test_reviewer_contract_names_the_native_tool_not_the_host_cli(kanban_home):
@@ -717,6 +717,22 @@ def test_reviewer_contract_names_the_native_tool_not_the_host_cli(kanban_home):
         section = section.split("##", 1)[0]
         assert "kanban_review_findings" in section
         assert "hermes kanban review-findings" not in section
+
+
+def test_reviewer_contract_says_ci_runs_after_the_approval(kanban_home):
+    """The CI runs on the delivery pull request after the approval, so the
+    contract must not leave a reviewer waiting for a CI result."""
+    with kb.connect() as conn:
+        tid, review = _hand_off_to_review(conn, title="review lane task")
+        review_context = kb.build_worker_context(conn, tid)
+        section = review_context.split("## Reviewer contract", 1)[1]
+        section = section.split("##", 1)[0]
+        assert (
+            "The repository CI runs on the delivery pull request after your "
+            "approval, and the merge waits for it; judge the candidate on "
+            "your own checks and on the test results of the handover; a "
+            "missing CI result is not a finding."
+        ) in section
 
 
 # ---------------------------------------------------------------------------

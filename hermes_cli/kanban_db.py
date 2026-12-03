@@ -38430,7 +38430,7 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
             "still wrong. Submitting an explicitly EMPTY findings array is "
             "the only thing that approves the task. That single entry point "
             "is the only handback path — do not block or comment findings "
-            "instead."
+            "instead. The repository CI runs on the delivery pull request after your approval, and the merge waits for it; judge the candidate on your own checks and on the test results of the handover; a missing CI result is not a finding."
         )
         lines.append("")
 
