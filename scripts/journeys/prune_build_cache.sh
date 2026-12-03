@@ -25,18 +25,24 @@ prune() {
   }
 }
 
-# read_free: sets free_kib to the free KiB of Docker's data folder as a plain decimal integer, or to "" when it
-# cannot be read. Every call asks Docker and df again.
+# read_free: sets free_kib to the free KiB of Docker's data folder as decimal digits without leading zeros, of any
+# length, or to "" when it cannot be read (a failing df gives no reading). Every call asks Docker and df again.
 read_free() {
-  local root avail=""
+  local root row avail=""
   free_kib=""
   root=$(docker info --format "$fmt_root" 2> /dev/null) || return 0
   [[ -n $root ]] || return 0
-  read -r _ _ _ avail _ < <(df -Pk "$root" | tail -n 1) || true
+  row=$(df -Pk "$root" | tail -n 1) || return 0
+  read -r _ _ _ avail _ < <(printf '%s\n' "$row") || return 0
   # An explicit class: [[:digit:]] and ranges can match other digits in some locales.
-  if [[ $avail =~ ^[0123456789]{1,15}$ ]]; then
-    free_kib=$((10#$avail))
-  fi
+  [[ $avail =~ ^[0123456789]+$ ]] || return 0
+  free_kib=${avail#"${avail%%[!0]*}"}
+  free_kib=${free_kib:-0}
+}
+
+# below_room: free_kib is a number below the room. A number with more digits than the room is above it: no wrap.
+below_room() {
+  [[ -n $free_kib ]] && ((${#free_kib} <= ${#room})) && ((free_kib < room))
 }
 
 # show NAME: prints the last read, or unreadable.
@@ -58,9 +64,21 @@ case $'\n'$names in
   *$'\n'sandbox-*) refuse "a build machine is running" ;;
 esac
 
+# The lock stays on descriptor 9 to the end of the script. A refusal prints one line and leaves no file behind.
 lock=${TMPDIR:-/tmp}/stack_up-platform-build.lock
-{ exec 9>> "$lock"; } 2> /dev/null && flock --nonblock 9 ||
-  refuse "the platform build lock is held or cannot be taken"
+lock_refused="the platform build lock is held or cannot be taken"
+if [[ -e $lock || -L $lock ]]; then
+  # An existing lock is opened read-only: that never creates and never truncates it.
+  [[ -f $lock ]] && { exec 9< "$lock"; } 2> /dev/null && flock --nonblock 9 2> /dev/null || refuse "$lock_refused"
+else
+  # No lock yet: lock a private file, then publish it with ln, which never replaces a lock that appeared meanwhile.
+  private=$(mktemp "$lock.XXXXXX" 2> /dev/null) || refuse "$lock_refused"
+  { exec 9< "$private"; } 2> /dev/null && flock --nonblock 9 2> /dev/null && ln "$private" "$lock" 2> /dev/null || {
+    rm -f -- "$private" 2> /dev/null
+    refuse "$lock_refused"
+  }
+  rm -f -- "$private"
+fi
 
 read_free
 show before
@@ -69,13 +87,13 @@ prune docker builder prune --filter until=72h -f
 prune docker image prune -f
 
 read_free
-if [[ -n $free_kib ]] && ((10#$free_kib < room)); then
+if below_room; then
   prune docker builder prune -a -f
 fi
 
 read_free
 show after
-if [[ -n $free_kib ]] && ((10#$free_kib >= room)); then
+if [[ -n $free_kib ]] && ! below_room; then
   printf 'room ok\n'
 else
   printf 'room short\n'
