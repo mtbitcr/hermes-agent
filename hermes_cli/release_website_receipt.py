@@ -56,8 +56,11 @@ evidence records below. Each record also carries attempt (the key), source and a
   audit        before, after (served records; None when that public readback was not made), live (the
                live ref read when the audit closed), batch {lighthouse, browser, start, end}, pages
                [row]. A row counts only when the operation, the identity gates and all three of
-               before, after and live show the one deployment; any other stop keeps every row and
-               report, unverified, and names the missing or conflicting observation
+               before, after and live show the one deployment and the attempt log's own entry
+               already holds the move confirmation, dated no later than the audit start (equal is
+               on time; one only the incoming receipt carries, or a late one, is a named failed
+               prerequisite: every row is kept, unverified, none counts); any other stop keeps
+               every row and report, unverified, and names the missing or conflicting observation
   row          page, form_factor, measured, outcome, requested_url, final_url, status, head,
                deployment, build, lighthouse, browser, report (digest of the raw report, or None),
                report_missing (why a failed run has no report, else None), content {identity, state
@@ -527,6 +530,27 @@ def _reread_move(receipt: dict) -> dict | None:
     return receipt["move"] if entry is not None and entry["move"] is not None else None
 
 
+_MOVE_NOT_SAVED = "move_confirmation_missing_from_the_attempt_log"
+_MOVE_AFTER_AUDIT = "move_confirmation_after_the_audit_start"
+
+
+def _move_prerequisite(receipt: dict) -> tuple[str, str] | None:
+    """Why the rows of a finished page audit cannot count as passing yet: only a confirmation the attempt log's own entry already
+    holds, dated no later than the audit start (equal is on time), lets a page result count. A late one is named first, whichever
+    source supplied it; one that only the incoming receipt carries is not saved. None when no audit was run or the prerequisite holds."""
+    audit, entry = receipt["audit"], _entry(receipt)
+    if audit is None or entry is None:
+        return None
+    start, move = audit["batch"]["start"], _original_move(receipt)
+    if move is not None and _epoch(move["at"]) > _epoch(start):
+        return _MOVE_AFTER_AUDIT, (f"the move confirmation ({move['at']}) is recorded after the audit start ({start}): "
+                                   "the confirmation must be durable before any page check runs, so no page result counts")
+    if entry["move"] is None:
+        return _MOVE_NOT_SAVED, (f"the move confirmation is not recorded in the attempt's entry (audit start {start}): a page result counts only "
+                                 "against a confirmation the attempt log already holds, dated no later than the audit start, so no page result counts")
+    return None
+
+
 def _at(receipt: dict, *names: str) -> list[int]:
     return [_epoch(receipt[name]["at"]) for name in names if receipt[name] is not None]
 
@@ -569,7 +593,10 @@ def _audit_tiers(receipt: dict) -> list[tuple[str, list[int]]]:
 
 def _g_times(receipt: dict, target: dict) -> Decision | None:
     problem = _timeline_problem(receipt, provider=not _later_lookup(receipt))
-    return None if problem is None else _refuse("refused_ordering", "timestamps", problem)
+    if problem is None:
+        return None
+    blocked = _move_prerequisite(receipt)
+    return _refuse("refused_ordering", "timestamps", problem, **({} if blocked is None else _unverified_rows(receipt, blocked)))
 
 
 def _timeline_problem(receipt: dict, provider: bool) -> str | None:
@@ -688,9 +715,14 @@ def _boundary_gaps(receipt: dict, identity: tuple | None) -> tuple[list[str], li
 
 def _audit_rows(receipt: dict, established: bool) -> tuple[list[dict], dict | None]:
     """The saved audit's page rows and what keeps them unverified. A row counts only against a deployment the operation and
-    identity gates established (`established`) and the audit's own three boundary observations confirm; otherwise every row
-    keeps its raw outcome and report but is unverified, and `verification` names the missing or conflicting observation."""
+    identity gates established (`established`), the audit's own three boundary observations confirm and the attempt log's own
+    on-time move confirmation backs; otherwise every row keeps its raw outcome and report but is unverified, and `verification`
+    names the missing or conflicting observation."""
     audit, operation, merge = receipt["audit"], receipt["operation"], receipt["attempt"]["merge"]
+    blocked = _move_prerequisite(receipt) if established else None
+    if blocked is not None:
+        kept = _unverified_rows(receipt, blocked)
+        return kept["rows"], kept["verification"]
     identity = ([merge], operation["result"]["deployment"], operation["result"]["build"]) if established else None
     missing, conflicting = _boundary_gaps(receipt, identity)
     why = _NO_IDENTITY
@@ -737,6 +769,9 @@ def _bound_evidence(receipt: dict, established: bool) -> dict:
         found["rows"], verification = _audit_rows(receipt, established)
         if verification is not None:
             found["verification"] = verification
+        blocked = _move_prerequisite(receipt)
+        if blocked is not None:
+            found["prerequisite"] = blocked[0]
     if proof is not None:
         found["historical_proof"] = copy.deepcopy(proof)
     elif saved is not None:
@@ -1262,6 +1297,16 @@ def _row_evidence(row: dict, origin: str, identity: tuple | None, batch: dict, w
             "pass": not problems, "problems": problems, "failed": failed}
 
 
+def _unverified_rows(receipt: dict, blocked: tuple[str, str]) -> dict:
+    """Every page row kept with its report and raw failures but passing none, the prerequisite that failed named."""
+    name, why = blocked
+    audit = receipt["audit"]
+    rows = [_row_evidence(row, receipt["target"]["origin"], None, audit["batch"], why) for row in audit["pages"]]
+    late = name == _MOVE_AFTER_AUDIT
+    verification = {"state": "unverified", "unknown": [] if late else ["move"], **({"conflicting": ["move"]} if late else {}), "problem": why}
+    return {"rows": rows, "verification": verification, "prerequisite": name}
+
+
 def _label_order(rows: list[dict]) -> list[dict]:
     return sorted(rows, key=lambda row: _LABELS.index(f"{row['page']} {row['form_factor']}"))
 
@@ -1310,7 +1355,8 @@ def _proof(receipt: dict, target: dict) -> dict:
 
 
 def _g_pages(receipt: dict, target: dict) -> Decision | None:
-    """Ten page results, one per page and form factor, each 100 in all four categories of the published build."""
+    """Ten page results, one per page and form factor, each 100 in all four categories of the published build, counted only
+    once the attempt log itself holds the move confirmation, dated no later than the audit start."""
     audit, result, merge = receipt["audit"], receipt["operation"]["result"], receipt["attempt"]["merge"]
     if audit is None:
         if _entry(receipt)["move"] is None:
@@ -1319,12 +1365,13 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
         return _go("await_page_results", "run_page_checks", "the publication is proven; run the ten page checks",
                    deployment=result["deployment"], build=result["build"], operation=receipt["operation"]["operation"])
     identity = ([merge], result["deployment"], result["build"])
-    move = _entry(receipt)["move"]
-    if move is not None and _epoch(move["at"]) > _epoch(audit["batch"]["start"]):
-        why = (f"the move confirmation ({move['at']}) is recorded after the audit start ({audit['batch']['start']}): "
-               "the confirmation must be durable before any page check runs, so no page result counts")
-        return _refuse("refused_ordering", "proof", why, verification={"state": "unverified", "unknown": [], "conflicting": ["move"], "problem": why},
-                       rows=[_row_evidence(row, receipt["target"]["origin"], None, audit["batch"], why) for row in audit["pages"]])
+    blocked = _move_prerequisite(receipt)
+    if blocked is not None:
+        name, why = blocked
+        if name == _MOVE_AFTER_AUDIT:
+            return _refuse("refused_ordering", "proof", why, **_unverified_rows(receipt, blocked))
+        # a stop's unverified rows, verification and prerequisite come from the stop projection (_bound_evidence through _audit_rows)
+        return _unrecorded_move(receipt, "after", f"{why}: record it, then ask again")
     rows, _ = _audit_rows(receipt, True)
     unavailable = [name for name in ("before", "after", "live") if audit[name] is None]
     markers = {f"{part}_public": "unknown" for part, name in (("opening", "before"), ("closing", "after")) if name in unavailable}
@@ -1359,9 +1406,6 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
             receipt, "pages", f"{len(failed)} of {len(rows)} page results fail, {len(gaps)} are missing or duplicated, {len(repeated)} reports repeat",
             rows=rows, gaps=gaps, duplicated_reports=repeated, deployment=result["deployment"], build=result["build"],
         )
-    if _entry(receipt)["move"] is None:
-        return _unrecorded_move(receipt, "after", "the confirmed move is not recorded in the attempt's entry, so a later repeat could not check it",
-                                rows=rows)
     proof = _proof(receipt, target)
     closed = _closed_proof(proof, _entry(receipt), receipt["attempt"], target)
     if closed:

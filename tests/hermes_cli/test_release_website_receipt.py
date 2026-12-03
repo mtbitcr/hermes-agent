@@ -5651,7 +5651,9 @@ def test_l3_in_separate_dispatch_the_confirmation_stays_a_history_tier_before_th
         assert decision.code in ("verified", "stopped_page_check") and (decision.code == "verified") == (audit == "ten_passing_reports")
     else:
         stopped(decision, "refused_ordering", "timestamps")
-        assert "rows" not in decision.evidence and "move confirmation" in decision.detail
+        assert "move confirmation" in decision.detail and ("rows" in decision.evidence) == (at > 90)
+        if at > 90:
+            assert len(decision.evidence["rows"]) == 10 and not any(row["pass"] for row in decision.evidence["rows"])
 
 
 @pytest.mark.parametrize("audit", sorted(L3_AUDITS))
@@ -5842,3 +5844,402 @@ def test_l4_a_stop_of_a_new_attempt_never_shows_another_attempts_saved_proof(tri
     decision = run(edit(with_history(build("new", trigger=trigger), history_entry(1, -1000)), {"main": None}))
     stopped(decision, "stopped_missing_authority_or_proof", "main")
     assert "historical_proof" not in decision.evidence and "unverified_saved_proof" not in decision.evidence
+
+
+# --- M1 (round 10): the rows of a finished page audit pass only when the attempt log itself holds a valid move confirmation dated no later than the audit start ---
+
+M1_NOT_SAVED = "move_confirmation_missing_from_the_attempt_log"
+M1_LATE = "move_confirmation_after_the_audit_start"
+M1_AUDITS = {**L3_AUDITS, "one_page_row_missing": {"audit.pages": lambda pages: pages[:9]}}
+M1_AT = {"branch": (80, 85, 89, 90, 91, 95, 105), "separate": (55, 60, 61, 75, 90, 91, 95, 105)}
+M1_CASES = [(trigger, at) for trigger in TRIGGERS for at in M1_AT[trigger]]
+M1_WHEN = ("before", "at", "after")
+
+
+def m1_incoming(trigger: str, at: int, audit: str = "ten_passing_reports", more: dict | None = None) -> dict:
+    """A verified-stage receipt whose attempt log holds no confirmation: only the incoming receipt carries it, read at `at` (the audit starts at 90)."""
+    return edit(build("verified", trigger=trigger), {**L3_FRESH, "log.0.move": None, "move": incoming_move(FACTS, at, 48), **M1_AUDITS[audit], **(more or {})})
+
+
+def m1_saved(trigger: str, at: int, audit: str = "ten_passing_reports", more: dict | None = None) -> dict:
+    """The same evidence with the confirmation already saved in the attempt log."""
+    return confirmed(trigger, at, "ten_passing_reports", {**M1_AUDITS[audit], **(more or {})})
+
+
+def m1_where(trigger: str, at: int) -> tuple:
+    """Where an incoming-only confirmation read at `at` stops: a separate dispatch keeps it a history tier before the job (any later one is a timestamps
+    refusal), a late one is refused at the page gate, an early one is handed back to be recorded."""
+    if trigger == "separate" and at > 60:
+        return "refused_ordering", "timestamps"
+    return ("refused_ordering", "proof") if at > 90 else ("stopped_missing_authority_or_proof", "move")
+
+
+def m1_unverified(decision, receipt: dict, prerequisite: str, *, rows_name_it: bool = True) -> None:
+    """Every report reference and raw failure kept, no row passing, no proof or action, and the failed prerequisite named."""
+    assert not decision.allowed and decision.code != "verified" and decision.proof is None and decision.action == "none", (decision.code, decision.detail)
+    pages, rows = receipt["audit"]["pages"], decision.evidence["rows"]
+    assert len(rows) == len(pages) and not any(row["pass"] for row in rows)
+    for kept, page in zip(sorted(rows, key=lambda r: (r["page"], r["form_factor"])), sorted(pages, key=lambda r: (r["page"], r["form_factor"]))):
+        assert (kept["report"], kept["report_missing"], kept["outcome"]) == (page["report"], page["report_missing"], page["outcome"])
+        assert kept["failed"] == {name: page["scores"].get(name) for name in CATEGORIES if page["scores"].get(name) != 1}
+    assert decision.evidence["prerequisite"] == prerequisite
+    verification = decision.evidence["verification"]
+    assert verification["state"] == "unverified"
+    if rows_name_it:
+        assert all(any("move confirmation" in problem for problem in row["problems"]) for row in rows)
+        assert "move" in verification.get("unknown", []) + verification.get("conflicting", [])
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("trigger,at", M1_CASES)
+def test_m1_a_confirmation_held_only_by_the_incoming_receipt_counts_no_row_as_passing_and_names_the_failed_prerequisite(trigger, at, audit):
+    receipt = m1_incoming(trigger, at, audit)
+    decision = run(receipt)
+    code, step = m1_where(trigger, at)
+    stopped(decision, code, step)
+    m1_unverified(decision, receipt, M1_LATE if at > 90 else M1_NOT_SAVED)
+    assert "move confirmation" in decision.detail
+    if code == "stopped_missing_authority_or_proof":
+        assert decision.evidence["missing"] == ["move"] and decision.evidence["record_move"] == recorded(receipt["move"])
+        assert "attempt" not in decision.evidence["record_move"] and "record it, then ask again" in decision.detail and "attempt's entry" in decision.detail
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("trigger,at", M1_CASES)
+def test_m1_the_same_evidence_gives_the_same_refusal_whether_the_confirmation_is_incoming_only_or_saved_and_rows_pass_only_once_saved_in_time(trigger, at, audit):
+    incoming, saved = run(m1_incoming(trigger, at, audit)), run(m1_saved(trigger, at, audit))
+    placed = m1_where(trigger, at)
+    if at > 90 or (trigger == "separate" and at > 60):
+        assert (incoming.allowed, incoming.code, incoming.action, incoming.proof, incoming.detail) == (saved.allowed, saved.code, saved.action, saved.proof, saved.detail)
+        assert incoming.evidence["step"] == saved.evidence["step"] == placed[1]
+    if at > 90:
+        assert incoming.evidence["rows"] == saved.evidence["rows"] and incoming.evidence["verification"] == saved.evidence["verification"]
+        assert incoming.evidence["prerequisite"] == saved.evidence["prerequisite"] == M1_LATE
+    elif placed[1] != "timestamps":
+        assert not any(row["pass"] for row in incoming.evidence["rows"])
+        passing = sum(row["pass"] for row in saved.evidence["rows"]) if saved.code != "verified" else len(saved.proof["rows"])
+        assert passing == (10 if audit == "ten_passing_reports" else 9) and "prerequisite" not in saved.evidence
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_with_no_confirmation_anywhere_the_rows_stay_unverified_and_the_missing_prerequisite_is_named(trigger, audit):
+    receipt = edit(build("verified", trigger=trigger), {"log.0.move": None, "move": None, **M1_AUDITS[audit]})
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", "move")
+    m1_unverified(decision, receipt, M1_NOT_SAVED, rows_name_it=False)
+    assert decision.evidence["missing"] == ["move"] and "lookup" in decision.evidence and "record_move" not in decision.evidence
+
+
+M1_MOVE_FIELDS = sorted(set(incoming_move(FACTS)) - {"attempt"})
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+@pytest.mark.parametrize("field", M1_MOVE_FIELDS)
+def test_m1_an_incoming_confirmation_field_that_is_empty_zero_negative_missing_multibyte_or_nul_is_invalid_input_with_no_row_passing(field, kind, trigger):
+    decision = run(m1_incoming(trigger, 85, "one_score_99", {f"move.{field}": BAD_VALUES[kind]}))
+    stopped(decision, "refused_invalid_input", "shape")
+    assert not any(row["pass"] for row in decision.evidence.get("rows", [])) and "record_move" not in decision.evidence
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("whole", ({}, "", 0, -1, "a\x00b", "ünï‮日本", [], [1]), ids=("empty_record", "empty_text", "zero", "negative", "nul", "multibyte", "empty_list", "list"))
+def test_m1_an_incoming_confirmation_that_is_not_a_record_is_invalid_input_with_no_row_passing(whole, trigger):
+    decision = run(m1_incoming(trigger, 85, "one_score_99", {"move": whole}))
+    stopped(decision, "refused_invalid_input", "shape")
+    assert not any(row["pass"] for row in decision.evidence.get("rows", [])) and "record_move" not in decision.evidence
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+@pytest.mark.parametrize("field", sorted(set(move_entry(FACTS))))
+def test_m1_a_saved_confirmation_field_that_is_empty_zero_negative_missing_multibyte_or_nul_is_invalid_input_with_no_row_passing(field, kind, trigger):
+    decision = run(m1_saved(trigger, 85 if trigger == "branch" else 55, "one_score_99", {f"log.0.move.{field}": BAD_VALUES[kind]}))
+    stopped(decision, "refused_invalid_input", "shape")
+    assert not any(row["pass"] for row in decision.evidence.get("rows", []))
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("trigger,at", [("branch", 80), ("branch", 85), ("branch", 90), ("separate", 50), ("separate", 55), ("separate", 60)])
+def test_m1_a_confirmation_the_attempt_log_holds_in_time_counts_the_rows_exactly_as_before(trigger, at, audit):
+    decision = run(m1_saved(trigger, at, audit))
+    if audit == "ten_passing_reports":
+        allowed(decision, "verified", "store_proof")
+        assert len(decision.proof["rows"]) == 10 and decision.proof["move"]["at"] == T(at)
+    else:
+        stopped(decision, "stopped_page_check", "pages")
+        assert sum(row["pass"] for row in decision.evidence["rows"]) == 9 and "verification" not in decision.evidence
+    assert "prerequisite" not in decision.evidence
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("trigger,refresh", [(trigger, n) for trigger in TRIGGERS for n in (60, 85, 90)])
+def test_m1_a_matching_refresh_in_the_incoming_receipt_before_the_audit_start_is_still_accepted(trigger, refresh, audit):
+    receipt = edit(with_reread("verified", trigger, refresh), M1_AUDITS[audit])
+    assert receipt["log"][0]["move"] is not None and receipt["move"] is not None
+    decision = run(receipt)
+    if audit == "ten_passing_reports":
+        allowed(decision, "verified", "store_proof")
+        assert decision.proof["move"] == receipt["log"][0]["move"] and len(decision.proof["rows"]) == 10
+    else:
+        stopped(decision, "stopped_page_check", "pages")
+        assert sum(row["pass"] for row in decision.evidence["rows"]) == 9
+    assert "prerequisite" not in decision.evidence
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("trigger,at", [("branch", 91), ("branch", 95), ("branch", 105), ("separate", 91), ("separate", 95)])
+def test_m1_a_saved_confirmation_dated_after_the_audit_start_is_still_refused_as_before_and_now_names_its_prerequisite(trigger, at, audit):
+    receipt = m1_saved(trigger, at, audit)
+    decision = run(receipt)
+    stopped(decision, "refused_ordering", "timestamps" if trigger == "separate" else "proof")
+    m1_unverified(decision, receipt, M1_LATE)
+    assert "move confirmation" in decision.detail and ("audit start" in decision.detail or trigger == "separate")
+
+
+L3_SIBLINGS_M1 = L3_SIBLINGS
+
+
+@pytest.mark.parametrize("name", sorted(L3_SIBLINGS_M1))
+@pytest.mark.parametrize("trigger,at", [("branch", 85), ("branch", 95), ("separate", 55)])
+def test_m1_every_stop_of_the_page_gate_gives_way_to_the_confirmation_prerequisite_when_the_confirmation_is_incoming_only(trigger, at, name):
+    receipt = m1_incoming(trigger, at, more=L3_SIBLINGS_M1[name])
+    decision = run(receipt)
+    code, step = m1_where(trigger, at)
+    stopped(decision, code, step)
+    m1_unverified(decision, receipt, M1_LATE if at > 90 else M1_NOT_SAVED)
+
+
+@pytest.mark.parametrize("name", sorted(L3_SIBLINGS_M1))
+@pytest.mark.parametrize("trigger,at", [("branch", 90), ("separate", 55)])
+def test_m1_the_same_stops_keep_their_own_outcome_and_passing_rows_when_the_attempt_log_holds_the_confirmation_in_time(trigger, at, name):
+    decision = run(m1_saved(trigger, at, more=L3_SIBLINGS_M1[name]))
+    assert not decision.allowed and decision.code in ("stopped_page_check", "stopped_stale_head", "stopped_missing_authority_or_proof")
+    assert decision.evidence["step"] != "proof" and "prerequisite" not in decision.evidence
+
+
+M1_EARLIER = {
+    "the_publisher_lookup_omitted": {"operation": None},
+    "the_publisher_state_unknown": {"operation": operation_record(FACTS, "unknown", 80)},
+    "live_at_another_head": {"live.head": STALE},
+    "the_public_address_at_another_head": {"served.heads": [STALE]},
+}
+M1_HELD = {"only_in_the_incoming_receipt": M1_NOT_SAVED, "nowhere": M1_NOT_SAVED, "saved_in_time": None, "saved_after_the_audit_start": M1_LATE}
+
+
+def m1_held(trigger: str, held: str, more: dict) -> dict:
+    """A verified-stage receipt with an audit whose move confirmation is held as `held` says, stopped by an earlier gate (`more`)."""
+    if held == "nowhere":
+        return edit(build("verified", trigger=trigger), {"log.0.move": None, "move": None, **more})
+    if held == "only_in_the_incoming_receipt":
+        return m1_incoming(trigger, 85, more=more)
+    return m1_saved(trigger, 55 if held == "saved_in_time" else 95, more=more)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("held", sorted(M1_HELD))
+@pytest.mark.parametrize("name", sorted(M1_EARLIER))
+def test_m1_a_stop_of_an_earlier_gate_keeps_every_row_unverified_and_names_the_failed_prerequisite_only_when_one_failed(name, held, trigger):
+    decision = run(m1_held(trigger, held, M1_EARLIER[name]))
+    assert not decision.allowed and decision.proof is None and decision.action == "none" and decision.code != "verified"
+    rows = decision.evidence["rows"]
+    assert len(rows) == 10 and not any(row["pass"] for row in rows)
+    assert decision.evidence.get("prerequisite") == M1_HELD[held]
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_the_no_audit_path_still_needs_the_saved_confirmation_before_it_offers_the_page_checks(trigger):
+    receipt = build("published", trigger=trigger)
+    allowed(run(receipt), "await_page_results", "run_page_checks")
+    for incoming, text in ((None, "no independent old-to-new update evidence"), (incoming_move(FACTS, 57, 48), "before the page checks are run")):
+        decision = run(edit(receipt, {"log.0.move": None, "move": incoming}))
+        stopped(decision, "stopped_missing_authority_or_proof", "move")
+        assert decision.evidence["missing"] == ["move"] and text in decision.detail and decision.action == "none"
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_a_verified_result_always_carries_the_saved_confirmation_dated_no_later_than_the_audit_start(trigger):
+    receipt = m1_saved(trigger, 55)
+    decision = run(receipt)
+    allowed(decision, "verified", "store_proof")
+    assert decision.proof["move"] == receipt["log"][0]["move"] and seconds(decision.proof["move"]["at"]) <= seconds(decision.proof["audit"]["start"])
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("at", (91, 95, 105))
+def test_m1_a_repeat_never_returns_a_stored_proof_whose_confirmation_is_dated_after_its_own_audit_start(trigger, at):
+    receipt = edit(build_repeat(trigger=trigger), {"log.0.move.at": T(at), "log.0.proof.move.at": T(at)})
+    decision = run(receipt)
+    assert not decision.allowed and decision.proof is None and decision.action == "none" and decision.code != "already_verified"
+    assert decision.evidence["step"] == "proof" and "historical_proof" not in decision.evidence
+    exactly = 55 if trigger == "separate" else 90
+    on_time = run(edit(build_repeat(trigger=trigger), {"log.0.move.at": T(exactly), "log.0.proof.move.at": T(exactly)}))
+    allowed(on_time, "already_verified")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_a_repeat_with_only_an_incoming_confirmation_is_not_a_repeat_of_a_verified_attempt(trigger):
+    receipt = edit(build_repeat(trigger=trigger), {"log.0.move": None, "move": incoming_move(FACTS, 150, 48)})
+    decision = run(receipt)
+    assert not decision.allowed and decision.proof is None and decision.action == "none" and decision.code != "already_verified"
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("path", ("verification", "run_the_page_checks", "new_attempt"))
+def test_m1_a_historical_entry_whose_proof_confirmation_is_after_its_audit_start_is_not_history(trigger, path):
+    make, code, action = ENTRY_PATHS[path]
+    good = history_entry(1, -1000)
+    late = history_entry(1, -1000, changes={"log.0.move.at": T(95), "log.0.proof.move.at": T(95)})
+    allowed(run(with_history(make(), good)), code, action)
+    stopped(run(with_history(make(), late)), "refused_unbound_input", "log")
+
+
+M1_PROOF_KEYS = ["actor", "approval", "attempt", "audit", "authority", "build", "change", "deployment", "head", "intent_at", "live", "merge", "move",
+                 "operation", "published_at", "records", "review", "rows", "scope", "served", "started_at", "target", "trigger", "verified_at"]
+M1_ENTRY_KEYS = ["approval", "approval_version", "at", "authority", "issued", "key", "live", "move", "operation", "proof", "scope", "served", "state",
+                 "target", "trigger", "version"]
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_a_record_stored_by_the_previous_version_keeps_its_shape_and_still_repeats(trigger):
+    stored = build_repeat(trigger=trigger)["log"][0]
+    assert sorted(stored["proof"]) == M1_PROOF_KEYS and sorted(stored) == M1_ENTRY_KEYS and stored["version"] == 6
+    allowed(run(build_repeat(trigger=trigger)), "already_verified")
+    entry = {name: value for name, value in stored.items() if name != "proof"}
+    receipt = edit(build("verified", trigger=trigger), {"log": lambda log: [{**log[0], "version": entry["version"]}]})
+    allowed(run(receipt), "verified", "store_proof")
+
+
+def m1_real(tmp_path, trigger: str, when: str, audit: str = "ten_passing_reports", mode: str = "succeed"):
+    """The job has completed and the audit has run; the independent confirmation was read before, exactly at or after the audit start, and only
+    the incoming receipt holds it. The attempt log has none."""
+    world = World(tmp_path, trigger=trigger, mode=mode)
+    caller = world.caller()
+    caller.record_intent()
+    caller.move_live(confirm=False)
+    move = incoming_reread(caller)
+    if trigger == "separate":
+        if mode == "succeed_response_lost":
+            with pytest.raises(ResponseLost):
+                caller.publish()
+        else:
+            caller.publish()
+    page_audit = edit({"audit": caller.audit()}, {f"audit.{path[len('audit.'):]}": value for path, value in M1_AUDITS[audit].items()})["audit"]
+    if when == "after":
+        move = incoming_reread(caller)
+    elif when == "at":
+        move = {**move, "at": page_audit["batch"]["start"]}
+    receipt = caller.receipt("reconcile", page_audit)
+    if when != "before":
+        receipt = edit(receipt, caller.reads("reconcile"))
+    receipt["move"] = move
+    assert caller.log.entries()[0]["move"] is None
+    return world, caller, receipt, world.tally()
+
+
+def m1_real_outcome(trigger: str, when: str) -> tuple:
+    if trigger == "separate" and when != "before":
+        return "refused_ordering", "timestamps"
+    return ("refused_ordering", "proof") if when == "after" else ("stopped_missing_authority_or_proof", "move")
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("when", M1_WHEN)
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_in_real_fixtures_an_incoming_only_confirmation_counts_no_row_and_adds_no_write_call_or_publication(tmp_path, trigger, when, audit):
+    world, caller, receipt, done = m1_real(tmp_path, trigger, when, audit)
+    assert done == (1, 1, 1)
+    for _ in range(2):
+        decision = run(receipt)
+        stopped(decision, *m1_real_outcome(trigger, when))
+        m1_unverified(decision, receipt, M1_LATE if when == "after" else M1_NOT_SAVED)
+        assert world.tally() == done and world.live() == world.facts.merge and caller.log.entries()[0]["move"] is None
+
+
+@pytest.mark.parametrize("audit", sorted(M1_AUDITS))
+@pytest.mark.parametrize("when", M1_WHEN)
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_in_real_fixtures_saving_the_confirmation_gives_the_same_refusal_when_late_and_counts_rows_only_when_on_time(tmp_path, trigger, when, audit):
+    world, caller, receipt, done = m1_real(tmp_path, trigger, when, audit)
+    before = run(receipt)
+    caller.log.update(world.facts.key, move=recorded(receipt["move"]))
+    saved = edit(receipt, {"log": lambda _: caller.log.entries(), "move": None})
+    after = run(saved)
+    code, step = m1_real_outcome(trigger, when)
+    if code == "refused_ordering":
+        assert (after.code, after.detail, after.evidence["step"]) == (before.code, before.detail, before.evidence["step"]) == (code, before.detail, step)
+        if when == "after":
+            assert after.evidence["rows"] == before.evidence["rows"] and after.evidence["prerequisite"] == M1_LATE
+    elif audit == "ten_passing_reports":
+        allowed(after, "verified", "store_proof")
+        assert len(after.proof["rows"]) == 10 and after.proof["move"] == caller.log.entries()[0]["move"]
+    else:
+        stopped(after, "stopped_page_check", "pages")
+        assert sum(row["pass"] for row in after.evidence["rows"]) == 9
+    assert world.tally() == done
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("mode", ("succeed", "succeed_response_lost"))
+def test_m1_a_completed_attempt_gets_no_second_publication_or_ref_update_from_a_repeat_or_a_reconcile_after_an_incoming_only_stop(tmp_path, trigger, mode):
+    if trigger == "branch" and mode != "succeed":
+        pytest.skip("a branch-triggered job has no publisher response to lose")
+    world, caller, receipt, done = m1_real(tmp_path, trigger, "before", mode=mode)
+    assert done == (1, 1, 1)
+    for _ in range(2):
+        stopped(run(receipt), "stopped_missing_authority_or_proof", "move")
+        assert world.tally() == done
+    caller.log.update(world.facts.key, move=recorded(receipt["move"]))
+    saved = edit(receipt, {"log": lambda _: caller.log.entries(), "move": None})
+    verified = run(saved)
+    allowed(verified, "verified", "store_proof")
+    caller.store_proof(verified.proof)
+    for _ in range(3):
+        again = world.caller().decide("repeat")
+        allowed(again, "already_verified")
+        assert again.proof == verified.proof and world.tally() == done
+    stopped(caller.decide("reconcile", receipt["audit"]), "refused_ordering", "log")
+    stopped(run(edit(receipt, {"log": lambda _: caller.log.entries()})), "refused_ordering", "log")
+    assert world.tally() == done and world.live() == world.facts.merge
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_m1_a_confirmation_read_that_raises_leaves_the_rows_unverified_and_adds_no_write_in_real_fixtures(tmp_path, trigger, monkeypatch):
+    world, caller, receipt, done = m1_real(tmp_path, trigger, "before", "one_score_99")
+
+    def failing_read(*_args, **_kwargs):
+        raise OSError("the live ref's update record could not be read")
+
+    monkeypatch.setattr(caller, "move_record", failing_read)
+    try:
+        move = incoming_reread(caller)
+    except OSError:
+        move = None
+    assert move is None
+    decision = run(edit(receipt, {"move": move}))
+    stopped(decision, "stopped_missing_authority_or_proof", "move")
+    m1_unverified(decision, receipt, M1_NOT_SAVED, rows_name_it=False)
+    assert "lookup" in decision.evidence and "record_move" not in decision.evidence and world.tally() == done
+
+
+M1_HOSTILE = {"bad_str": lambda: BadStr("2026-12-01T10:01:25Z"), "bad_dict": BadDict, "bad_list": BadList, "bad_key": lambda: BadKey("2026-12-01T10:01:25Z")}
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(M1_HOSTILE))
+@pytest.mark.parametrize("path", ("move", "move.at", "log.0.move", "log.0.move.at", "audit.batch", "audit.batch.start"))
+def test_m1_a_hostile_object_where_the_confirmation_or_the_audit_start_is_read_is_refused_not_raised_and_counts_no_row(path, kind, trigger):
+    base = m1_saved(trigger, 55 if trigger == "separate" else 85, "one_score_99") if path.startswith("log.") else m1_incoming(trigger, 85, "one_score_99")
+    decision = run(edit(base, {path: M1_HOSTILE[kind]()}))
+    stopped(decision, "refused_invalid_input", "shape")
+    assert not any(row["pass"] for row in decision.evidence.get("rows", []))
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+def test_m1_an_audit_start_that_is_empty_zero_negative_missing_multibyte_or_nul_is_invalid_input_and_counts_no_row(kind, trigger):
+    for receipt in (m1_incoming(trigger, 85, "one_score_99"), m1_saved(trigger, 55 if trigger == "separate" else 85, "one_score_99")):
+        decision = run(edit(receipt, {"audit.batch.start": BAD_VALUES[kind]}))
+        stopped(decision, "refused_invalid_input", "shape")
+        assert not any(row["pass"] for row in decision.evidence.get("rows", []))

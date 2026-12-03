@@ -45,7 +45,7 @@
   "hermes_cli/release_owner_app_guards.py": "836051a7961489201084b339177432cb627a9b36fd3362e8d88ab329521bbf71",
   "hermes_cli/release_owner_app_host.py": "0a76e0d7cd4c69389f0e7072bdd134b30cfe82ae5fd557ca6680a5bdd7069c3f",
   "hermes_cli/release_owner_app_source.py": "dd3d514764a8e53d8cc221e9fec1c671acf0cf311f7fd92f204e155ca03b06c8",
-  "hermes_cli/release_website_receipt.py": "4a1013207e41f914b0e8bcddf34feae8dc20e08f95155bc463dea1213dbfff11",
+  "hermes_cli/release_website_receipt.py": "ccf0cce45f0445efb77aeeb793d59616dc173f8b8fca9d9bcbc46d99622e8da2",
   "hermes_cli/session_recap.py": "c3359e8434a0d0cea0a9c67c4e0c91df7c5a1e6ba25348d171c7acedaae94961",
   "hermes_cli/tools_config_cua.py": "63b5932dc157b6af3db4b9afad53f8fd8192ff30aab2a35a83a914f14b35f7b8",
   "hermes_cli/tools_config_mcp.py": "3f23e8841be6514703adf14ea16fc5c103eae59f604b6e58d17f614ab7a588da",
