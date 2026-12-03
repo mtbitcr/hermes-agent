@@ -1546,3 +1546,366 @@ def test_a_restored_card_that_the_limit_counted_is_counted_once_in_the_cumulativ
     assert _cut(result, "tasks", "total_cap") == {"source": "tasks", "shown": 29, "total": 103, "reason": "total_cap"}
     assert "Left out: 74 of 103 tasks." in result["text"]
     assert _cut(result, "tasks", "limit") == limit
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Unconfirmed earlier attempts stay in the runs source (step 21, register row 18)
+# ---------------------------------------------------------------------------------------------------------------
+
+_UNREPORTED = "completed_unreported"
+_OLD_LATEST_RUN_SQL = (
+    "SELECT id FROM task_runs WHERE id IN (SELECT MAX(id) FROM task_runs "
+    "WHERE task_id IN (SELECT value FROM json_each(?)) GROUP BY task_id) ORDER BY ended_at DESC,id DESC"
+)
+
+
+def _run(conn, task_id: str, *, status: str = _UNREPORTED, outcome: str | None = _UNREPORTED,
+         ended_at: int | None = 1_000, started_at: int = 900) -> int:
+    cursor = conn.execute(
+        "INSERT INTO task_runs (task_id,status,outcome,started_at,ended_at) VALUES (?,?,?,?,?)",
+        (task_id, status, outcome, started_at, ended_at),
+    )
+    conn.commit()
+    return cursor.lastrowid
+
+
+def _event(conn, task_id: str, run_id: int | None, kind: str = "protocol_violation",
+           payload: str | None = '{"protocol_violation": true}') -> int:
+    cursor = conn.execute(
+        "INSERT INTO task_events (task_id,run_id,kind,payload,created_at) VALUES (?,?,?,?,?)",
+        (task_id, run_id, kind, payload, 1_100),
+    )
+    conn.commit()
+    return cursor.lastrowid
+
+
+def _run_ids(result) -> list[int]:
+    return [run["id"] for run in result["sources"]["runs"]]
+
+
+def _three_attempts(root: Path, name: str = "Three Attempts"):
+    """The December case: two terminal unconfirmed attempts, then a completed one, all on one open card."""
+    project = _make(root, name)
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan the website")
+        first = _run(conn, card, ended_at=1_001)
+        second = _run(conn, card, ended_at=1_002)
+        third = _run(conn, card, status="done", outcome="completed", ended_at=1_003)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        _event(conn, card, first)
+        _event(conn, card, second)
+        _event(conn, card, third, kind="completed", payload=None)
+    return project, card, (first, second, third), events.Cursors(cursor, 0, 0)
+
+
+def test_the_baseline_of_the_three_attempt_card_kept_only_the_completed_run(root):
+    project, card, (first, second, third), _cursors = _three_attempts(root)
+    with _board(root, project.board_slug) as conn:
+        assert [row[0] for row in conn.execute(_OLD_LATEST_RUN_SQL, (json.dumps([card]),))] == [third]
+
+
+def test_both_unconfirmed_earlier_attempts_and_the_latest_run_appear_once_each_newest_first(root):
+    project, card, (first, second, third), cursors = _three_attempts(root)
+
+    result = _record().build_review_input(project, cursors, None)
+
+    assert _run_ids(result) == [third, second, first]
+    assert result["sources"]["runs"] == [
+        {"id": third, "task_id": card, "outcome": "completed", "ended_at": 1_003, "stop_class": "done"},
+        {"id": second, "task_id": card, "outcome": _UNREPORTED, "ended_at": 1_002, "stop_class": _UNREPORTED},
+        {"id": first, "task_id": card, "outcome": _UNREPORTED, "ended_at": 1_001, "stop_class": _UNREPORTED},
+    ]
+    assert _cut(result, "runs") is None
+
+
+def test_the_combined_runs_of_two_cards_follow_the_reader_order_by_end_time_then_run_id(root):
+    project = _make(root, "Two Cards")
+    with _board(root, project.board_slug) as conn:
+        a, b = _card(conn, project, "Card A"), _card(conn, project, "Card B")
+        a_early = _run(conn, a, ended_at=500)
+        b_early = _run(conn, b, ended_at=500)
+        a_late = _run(conn, a, status="done", outcome="completed", ended_at=700)
+        b_late = _run(conn, b, status="done", outcome="completed", ended_at=500)
+        running = _run(conn, a, status="running", outcome=None, ended_at=None)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        _event(conn, a, a_early)
+        _event(conn, b, b_early)
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    # Card A's latest is the running run (no end time sorts last); its earlier runs stay only when unconfirmed.
+    assert _run_ids(result) == [b_late, b_early, a_early, running]
+    assert a_late not in _run_ids(result)
+
+
+def test_a_latest_run_that_is_itself_unconfirmed_is_one_row(root):
+    project = _make(root, "Latest Unconfirmed")
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        earlier = _run(conn, card, ended_at=1_001)
+        latest = _run(conn, card, ended_at=1_002)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        _event(conn, card, earlier)
+        _event(conn, card, latest)
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    assert _run_ids(result) == [latest, earlier]
+    assert _cut(result, "runs") is None
+
+
+def test_a_latest_run_without_an_event_is_kept_and_an_earlier_one_without_an_event_is_not(root):
+    project = _make(root, "No Events")
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        _run(conn, card, ended_at=1_001)
+        latest = _run(conn, card, ended_at=1_002)
+
+    result = _record().build_review_input(project, START, None)
+
+    assert _run_ids(result) == [latest]
+
+
+def test_a_repeated_event_does_not_repeat_the_row(root):
+    project = _make(root, "Repeated Event")
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        earlier = _run(conn, card, ended_at=1_001)
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_002)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        for _ in range(3):
+            _event(conn, card, earlier)
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    assert _run_ids(result) == [latest, earlier]
+
+
+def test_events_before_and_at_the_cursor_do_not_keep_an_earlier_attempt(root):
+    project = _make(root, "Cursor Edge")
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        before, at, after = (_run(conn, card, ended_at=1_000 + n) for n in range(3))
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_010)
+        _event(conn, card, before)
+        cursor_event = _event(conn, card, at)
+    with _board(root, project.board_slug) as conn:
+        _event(conn, card, after)
+
+    result = _record().build_review_input(project, events.Cursors(cursor_event, 0, 0), None)
+
+    assert _run_ids(result) == [latest, after]
+
+
+def test_an_event_at_the_cursor_is_kept_when_the_cursor_is_one_lower(root):
+    project = _make(root, "Cursor One Lower")
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        earlier = _run(conn, card, ended_at=1_001)
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_002)
+        event = _event(conn, card, earlier)
+
+    assert _run_ids(_record().build_review_input(project, events.Cursors(event, 0, 0), None)) == [latest]
+    assert _run_ids(_record().build_review_input(project, events.Cursors(event - 1, 0, 0), None)) == [latest, earlier]
+
+
+@pytest.mark.parametrize("case", ("no_run", "foreign_card", "other_run_of_same_card", "unknown_run", "other_kind"))
+def test_a_missing_or_foreign_binding_keeps_nothing(root, case):
+    project = _make(root, "Bindings")
+    with _board(root, project.board_slug) as conn:
+        card, other = _card(conn, project, "Plan"), _card(conn, project, "Other plan")
+        earlier = _run(conn, card, ended_at=1_001)
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_002)
+        other_run = _run(conn, other, status="done", outcome="completed", ended_at=1_003)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        if case == "no_run":
+            _event(conn, card, None)
+        elif case == "foreign_card":
+            # The event is on another card but names this card's run.
+            _event(conn, other, earlier)
+        elif case == "other_run_of_same_card":
+            _event(conn, card, latest)
+        elif case == "unknown_run":
+            _event(conn, card, 987_654)
+        else:
+            _event(conn, card, earlier, kind="blocked")
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    assert earlier not in _run_ids(result)
+    assert _run_ids(result) == [other_run, latest]
+
+
+def test_an_event_on_this_card_that_names_another_cards_run_keeps_neither_card_earlier_run(root):
+    project = _make(root, "Crossed")
+    with _board(root, project.board_slug) as conn:
+        a, b = _card(conn, project, "Card A"), _card(conn, project, "Card B")
+        a_early = _run(conn, a, ended_at=1_001)
+        b_early = _run(conn, b, ended_at=1_002)
+        a_latest = _run(conn, a, status="done", outcome="completed", ended_at=1_003)
+        b_latest = _run(conn, b, status="done", outcome="completed", ended_at=1_004)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        _event(conn, a, b_early)
+        _event(conn, b, a_early)
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    assert _run_ids(result) == [b_latest, a_latest]
+
+
+@pytest.mark.parametrize("run", (
+    dict(status="done", outcome="completed"),
+    dict(status="crashed", outcome="crashed"),
+    dict(status="running", outcome=None, ended_at=None),
+    dict(status=_UNREPORTED, outcome=_UNREPORTED, ended_at=None),
+    dict(status="done", outcome=_UNREPORTED),
+))
+def test_only_a_terminal_run_with_the_unconfirmed_status_is_kept(root, run):
+    project = _make(root, "Run Kinds")
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        earlier = _run(conn, card, **{"ended_at": 1_001, **run})
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_002)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        _event(conn, card, earlier)
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    assert _run_ids(result) == [latest]
+
+
+def test_the_card_selection_is_not_widened_by_an_unconfirmed_attempt(root):
+    project = _make(root, "Selection")
+    foreign = _make(root, "Foreign Plan")
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        other_project_card = _card(conn, foreign, "Not this project")
+        recommendation = _suggestion(conn, project, "Book the room", "meeting-room")
+        own = _run(conn, card, ended_at=1_001)
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_002)
+        foreign_run = _run(conn, other_project_card, ended_at=1_003)
+        suggestion_run = _run(conn, recommendation, ended_at=1_004)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        _event(conn, card, own)
+        _event(conn, other_project_card, foreign_run)
+        _event(conn, recommendation, suggestion_run)
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    assert [task["id"] for task in result["sources"]["tasks"]] == [card]
+    assert _run_ids(result) == [latest, own]
+
+
+def test_an_event_payload_that_is_not_text_json_does_not_matter(root):
+    project = _make(root, "Odd Payloads")
+    payloads = (None, "", "not json {", "café ☃ \U0001f4a5", "nul \x00 inside", '"just a string"')
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        runs = [_run(conn, card, ended_at=1_001 + n) for n in range(len(payloads))]
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_100)
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        for run, payload in zip(runs, payloads, strict=True):
+            _event(conn, card, run, payload=payload)
+
+    result = _record().build_review_input(project, events.Cursors(cursor, 0, 0), None)
+
+    assert _run_ids(result) == [latest, *reversed(runs)]
+
+
+def test_a_project_without_runs_or_with_old_events_that_have_no_run_reads_as_before(root):
+    empty = _make(root, "No Runs")
+    with _board(root, empty.board_slug) as conn:
+        _card(conn, empty, "Plan")
+    assert _record().build_review_input(empty, START, None)["sources"]["runs"] == []
+
+    # A board written before events carried a run: the old events have no run, so no earlier attempt is kept.
+    legacy = _make(root, "Legacy Events")
+    with _board(root, legacy.board_slug) as conn:
+        card = _card(conn, legacy, "Plan")
+        _run(conn, card, ended_at=1_001)
+        latest = _run(conn, card, status="done", outcome="completed", ended_at=1_002)
+        _event(conn, card, None)
+    assert _run_ids(_record().build_review_input(legacy, START, None)) == [latest]
+
+
+def _many_attempts(root: Path, earlier: int, *, name: str, repeats: int = 2):
+    """One card with *earlier* unconfirmed attempts and an unconfirmed latest one, each with *repeats* events."""
+    project = _make(root, name)
+    with _board(root, project.board_slug) as conn:
+        card = _card(conn, project, "Plan")
+        ids = [_run(conn, card, ended_at=1_000 + n) for n in range(earlier + 1)]
+    cursor = _last_event(root, project)
+    with _board(root, project.board_slug) as conn:
+        for run in ids:
+            for _ in range(repeats):
+                _event(conn, card, run)
+    return project, list(reversed(ids)), events.Cursors(cursor, 0, 0)
+
+
+def test_one_hundred_distinct_runs_fit_the_count_limit_however_often_an_event_repeats(root):
+    project, expected, cursors = _many_attempts(root, 99, name="Hundred")
+
+    result = _record().build_review_input(project, cursors, None)
+
+    assert _run_ids(result) == expected and len(expected) == 100
+    assert _cut(result, "runs") is None
+
+
+def test_the_count_limit_cuts_the_oldest_run_and_counts_each_run_once(root):
+    project, expected, cursors = _many_attempts(root, 100, name="Hundred And One")
+
+    result = _record().build_review_input(project, cursors, None)
+
+    assert _run_ids(result) == expected[:100]
+    assert _cut(result, "runs") == {"source": "runs", "shown": 100, "total": 101, "reason": "limit"}
+    assert "Left out: 1 of 101 runs." in result["text"]
+
+
+def test_the_byte_limit_cuts_the_oldest_runs_and_counts_each_run_once(root):
+    project, expected, cursors = _many_attempts(root, 5, name="Bytes", repeats=3)
+    record = _record()
+
+    full = record.build_review_input(project, cursors, None)
+    assert _run_ids(full) == expected and len(expected) == 6
+    assert not any(cut["source"] == "runs" for cut in full["cuts"])
+
+    exact = record.build_review_input(project, cursors, None, max_bytes=full["size"])
+    assert _run_ids(exact) == expected and _cut(exact, "runs") is None
+
+    result = record.build_review_input(project, cursors, None, max_bytes=full["size"] - 1)
+    cut = _cut(result, "runs", "total_cap")
+    assert cut is not None and cut["total"] == 6 and cut["shown"] < 6
+    assert _run_ids(result) == expected[:cut["shown"]]
+    assert f"Left out: {6 - cut['shown']} of 6 runs." in result["text"]
+    assert result["size"] <= full["size"] - 1
+
+
+def test_the_count_limit_and_the_byte_limit_act_together_on_the_distinct_runs(root):
+    project, expected, cursors = _many_attempts(root, 100, name="Both Run Limits")
+    record = _record()
+    full = record.build_review_input(project, cursors, None)
+
+    result = record.build_review_input(project, cursors, None, max_bytes=full["size"] - 1)
+
+    assert _cut(result, "runs", "limit") == {"source": "runs", "shown": 100, "total": 101, "reason": "limit"}
+    cut = _cut(result, "runs", "total_cap")
+    assert cut is not None and cut["total"] == 101 and cut["shown"] < 100
+    assert _run_ids(result) == expected[:cut["shown"]]
+
+
+def test_the_extra_runs_write_nothing(root):
+    project, card, _ids, cursors = _three_attempts(root, "Writes Nothing")
+    before = _store_files(root)
+
+    _record().build_review_input(project, cursors, None)
+
+    assert _store_files(root) == before

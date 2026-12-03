@@ -9,13 +9,16 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -167,7 +170,7 @@ def test_output_without_a_test_helper_is_unchanged(repo):
     report = hints.find_hints(repo, [OWNED], [KEY])
     assert HELPER_LABEL not in "\n".join(hints.format_report(report))
     assert not any(getattr(h, "imports_pinning_test", False) for h in report.hints)
-    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 3, 5: 0, 6: 0, 7: 0}
+    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 3, 5: 0, 6: 0, 7: 0, 8: 0}
     assert _lines(report)["tests/test_pin_plain.py"] == "rule 1 (test imports owned module)"
 
 
@@ -230,7 +233,7 @@ def test_key_lists_exactly_the_files_with_that_quoted_key_first_and_prints_count
         "scripts/tool.py": (2, 3),
         "tests/test_pin_plain.py": (1,),
     }
-    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 4, 5: 0, 6: 0, 7: 0}
+    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 4, 5: 0, 6: 0, 7: 0, 8: 0}
 
     # Through the script: same order, every rule on the line, one count per rule.
     script = _load_script()
@@ -241,14 +244,14 @@ def test_key_lists_exactly_the_files_with_that_quoted_key_first_and_prints_count
     by_path = {line.split("\t")[0]: line.split("\t")[1] for line in out if line and not line.startswith("#")}
     assert "rule 1" in by_path["tests/test_pin_key.py"] and "rule 4" in by_path["tests/test_pin_key.py"]
     counts = [line for line in out if line.startswith("#")]
-    assert len(counts) == 7
-    assert [line.split(":")[-1].strip() for line in counts] == ["2", "2", "2", "4", "0", "0", "0"]
-    assert all(f"rule {n}" in line for n, line in zip((1, 2, 3, 4, 5, 6, 7), counts))
+    assert len(counts) == 8
+    assert [line.split(":")[-1].strip() for line in counts] == ["2", "2", "2", "4", "0", "0", "0", "0"]
+    assert all(f"rule {n}" in line for n, line in zip((1, 2, 3, 4, 5, 6, 7, 8), counts))
 
-    # Without a key all seven counts are still printed, rule 4 at zero.
+    # Without a key all eight counts are still printed, rule 4 at zero.
     assert script.main(["--root", str(repo), OWNED]) == 0
     counts = [line for line in capsys.readouterr().out.splitlines() if line.startswith("#")]
-    assert len(counts) == 7 and counts[3].endswith(": 0")
+    assert len(counts) == 8 and counts[3].endswith(": 0")
 
 
 def test_search_writes_nothing(repo, capsys):
@@ -312,7 +315,7 @@ def test_owned_folder_is_read_like_an_owned_file_by_each_rule(tmp_path, capsys):
 
     by_file = hints.find_hints(root, ["pkg/widget.py", "pkg/__init__.py"], [KEY])
     assert _rules(by_file) == expected
-    assert by_file.counts == {1: 1, 2: 1, 3: 1, 4: 1, 5: 0, 6: 0, 7: 0}
+    assert by_file.counts == {1: 1, 2: 1, 3: 1, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0}
     for folder in ("pkg", "pkg/", str(root / "pkg")):
         by_folder = hints.find_hints(root, [folder], [KEY])
         assert _paths(by_folder) == _paths(by_file)
@@ -322,12 +325,12 @@ def test_owned_folder_is_read_like_an_owned_file_by_each_rule(tmp_path, capsys):
     # The whole repository as the owned scope owns every file: nothing to list, all counts zero.
     for whole in (".", "./", str(root)):
         report = hints.find_hints(root, [whole], [KEY])
-        assert report.hints == () and report.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0}
+        assert report.hints == () and report.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
     script = _load_script()
     assert script.main(["--root", str(root), "--owned", ".", "--key", KEY]) == 0
     out = capsys.readouterr().out.splitlines()
     assert _output_paths("\n".join(out)) == []
-    assert [line.split(":")[-1].strip() for line in out] == ["0", "0", "0", "0", "0", "0", "0"]
+    assert [line.split(":")[-1].strip() for line in out] == ["0"] * 8
 
 
 def test_file_the_search_cannot_read_is_named_and_counted(repo, capsys):
@@ -344,9 +347,9 @@ def test_file_the_search_cannot_read_is_named_and_counted(repo, capsys):
     out = capsys.readouterr().out.splitlines()
     assert [line for line in out if "bad.txt" in line] == ["unreadable\tdata/bad.txt"]
     assert [line for line in out if line.startswith("# unreadable")] == ["# unreadable: 1"]
-    # The key matches are still first, and the seven rule counts are still printed.
+    # The key matches are still first, and the eight rule counts are still printed.
     assert _output_paths("\n".join(out))[:3] == ["config/settings.json", "docs/notes.md", "tests/test_pin_key.py"]
-    assert len([line for line in out if line.startswith("# rule")]) == 7
+    assert len([line for line in out if line.startswith("# rule")]) == 8
 
 
 def _run_cli_unprivileged(args: list[str], build, locked: dict[str, int]) -> subprocess.CompletedProcess:
@@ -425,7 +428,7 @@ def test_helper_with_a_key_hit_keeps_its_rule_4_row_and_the_counts(helper_repo):
     rows = [line for line in hints.format_report(report) if line.startswith("tests/b.py\t")]
     assert rows == [f'tests/b.py\trule 4 (quoted key: "{KEY}")', f"tests/b.py\t{HELPER_LABEL}"]
     assert [h.rules for h in report.hints if h.path == "tests/b.py"] == [(4,), ()]
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0}
 
 
 def test_helper_naming_the_owned_path_keeps_its_rule_3_row_and_the_counts(helper_repo):
@@ -434,7 +437,7 @@ def test_helper_naming_the_owned_path_keeps_its_rule_3_row_and_the_counts(helper
     rows = [line for line in hints.format_report(report) if line.startswith("tests/b.py\t")]
     assert rows == ["tests/b.py\trule 3 (names owned path)", f"tests/b.py\t{HELPER_LABEL}"]
     assert [h.rules for h in report.hints if h.path == "tests/b.py"] == [(3,), ()]
-    assert report.counts == {1: 2, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
 
 
 SAVED = "tests/contracts/owner_payloads"
@@ -591,7 +594,7 @@ def test_saved_example_with_its_own_rule_4_row_keeps_it_and_gets_a_separate_rule
     plain = hints.find_hints(saved_repo, [OWNED], ["unit_running"])
     plain_lines = hints.format_report(plain)
     own = f'{SAVED}/fam/one.json\trule 4 (quoted key: "unit_running")'
-    assert plain_lines[0] == own and plain.counts == {1: 0, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0}
+    assert plain_lines[0] == own and plain.counts == {1: 0, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0}
 
     _write(saved_repo / "tests" / "test_lit.py",
            "import hermes_cli.widget\n\n"
@@ -601,7 +604,7 @@ def test_saved_example_with_its_own_rule_4_row_keeps_it_and_gets_a_separate_rule
     assert lines[:2] == [own, f"{SAVED}/fam/one.json\t{SAVED_LABEL}"]
     assert [h.rules for h in report.hints[:2]] == [(4,), (5,)]
     assert [h.keys for h in report.hints[:2]] == [("unit_running",), ()]
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 1, 5: 1, 6: 0, 7: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 1, 5: 1, 6: 0, 7: 0, 8: 0}
     # Besides the rule 5 row and its count line, the new test file's own row is the only change.
     rest = [line for line in lines if SAVED_LABEL not in line and not line.startswith("# rule 5")]
     assert [line for line in rest if "test_lit.py" not in line and not line.startswith("# rule 1")] == [
@@ -616,7 +619,7 @@ def test_helper_row_that_calls_owner_payload_example_is_read_too(helper_repo):
     report = hints.find_hints(helper_repo, [OWNED])
     assert _lines(report)["tests/b.py"] == HELPER_LABEL
     assert _lines(report)[f"{SAVED}/fam/one.json"] == SAVED_LABEL
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 1, 6: 0, 7: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 1, 6: 0, 7: 0, 8: 0}
 
 
 def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
@@ -626,7 +629,7 @@ def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
            "    owner_payload_example('other', 'three', {})\n"
            "    return {k: owner_payload_example('fam', k, a) for k, a in answers.items()}\n")
     report = hints.find_hints(saved_repo, [OWNED])
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 3, 6: 0, 7: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 3, 6: 0, 7: 0, 8: 0}
     assert hints.RULE_NAMES[5] == "saved example"
     counts = [line for line in hints.format_report(report) if line.startswith("#")]
     assert counts == [
@@ -637,8 +640,9 @@ def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
         "# rule 5 (saved example): 3",
         "# rule 6 (whole-answer comparison): 0",
         "# rule 7 (calls a named function): 0",
+        "# rule 8 (dormant list): 0",
     ]
-    assert hints.find_hints(saved_repo, ["."]).counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0}
+    assert hints.find_hints(saved_repo, ["."]).counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
 
 
 def _one_row(saved_repo, source: str) -> dict[str, str]:
@@ -997,7 +1001,7 @@ def test_the_rule_5_count_line_equals_the_number_of_its_rows(saved_repo):
     rows = [line for line in out if not line.startswith("#") and "rule 5" in line]
     assert len(rows) == 4 and sum(1 for h in report.hints if 5 in h.rules) == 4
     assert [line for line in out if line.startswith("# rule 5")] == ["# rule 5 (saved example): 4"]
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 4, 6: 0, 7: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 4, 6: 0, 7: 0, 8: 0}
 
 
 def test_a_test_file_that_is_not_listed_gets_no_not_resolved_row(saved_repo):
@@ -1121,11 +1125,11 @@ def _six_hints(report) -> list:
     return [h for h in report.hints if 6 in h.rules]
 
 
-def test_rule_6_is_named_in_rule_names_and_has_its_count_line_last():
+def test_rule_6_is_named_in_rule_names_and_has_its_count_line_before_rule_8():
     assert hints.RULE_NAMES[6] == "whole-answer comparison"
-    assert list(hints.RULE_NAMES) == [1, 2, 3, 4, 5, 6, 7]
+    assert list(hints.RULE_NAMES) == [1, 2, 3, 4, 5, 6, 7, 8]
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-2] == "# rule 6 (whole-answer comparison): 0"
+    assert hints.format_report(report)[-3] == "# rule 6 (whole-answer comparison): 0"
 
 
 @pytest.mark.parametrize("op", ["==", "!="])
@@ -1290,10 +1294,10 @@ def test_a_test_file_with_a_syntax_error_gives_no_rule_6_row_and_rules_1_to_5_ar
     report, rows, expected = _six(saved_repo, good)
     assert rows == expected and len(rows) == 1 and report.counts[6] == 1
     assert [h.rules for h in report.hints if h.path == "tests/test_broken.py"] == [(3,)]
-    assert report.counts == {1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 1, 7: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 1, 7: 0, 8: 0}
     only_broken = hints.find_hints(saved_repo, [OWNED, WHOLE])
     assert [h for h in only_broken.hints if 6 in h.rules] == []
-    assert only_broken.counts == {1: 0, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0}
+    assert only_broken.counts == {1: 0, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
     assert "# rule 6 (whole-answer comparison): 0" in hints.format_report(only_broken)
 
 
@@ -1378,8 +1382,8 @@ def test_the_count_line_of_rule_6_equals_the_number_of_its_rows(saved_repo, caps
     all_rows = [line for line in out if RULE_6 in line and not line.startswith("#")]
     assert len(all_rows) == 4 == report.counts[6] == len(_six_hints(report))
     assert [line for line in out if line.startswith("# rule 6")] == ["# rule 6 (whole-answer comparison): 4"]
-    assert out[-2] == "# rule 6 (whole-answer comparison): 4"
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 2, 6: 4, 7: 0}
+    assert out[-3] == "# rule 6 (whole-answer comparison): 4"
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 2, 6: 4, 7: 0, 8: 0}
     # The reader prints the same lines.
     script = _load_script()
     assert script.main(["--root", str(saved_repo), "--owned", OWNED]) == 0
@@ -1471,10 +1475,10 @@ def _calls(root, source: str, *, path: str = "lib/mod.py", symbols=(SYM,), owned
     return hints.find_hints(root, list(owned), symbols=list(symbols))
 
 
-def test_rule_7_is_named_and_has_its_count_line_last():
+def test_rule_7_is_named_and_has_its_count_line_before_rule_8():
     assert hints.RULE_NAMES[7] == "calls a named function"
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-1] == COUNT_7 + "0"
+    assert hints.format_report(report)[-2] == COUNT_7 + "0"
 
 
 @pytest.mark.parametrize("path", ["tests/test_calls.py", "lib/mod.py"])
@@ -1583,7 +1587,7 @@ def test_a_call_in_an_owned_file_or_owned_folder_gives_no_row(calls_repo):
     assert _call_rows(report) == [_row_line("lib/mod.py", SYM, 1)] and report.counts[7] == 1
     assert _paths(report) == ["lib/mod.py"]
     whole = hints.find_hints(calls_repo, ["."], symbols=[SYM])
-    assert whole.hints == () and whole.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0}
+    assert whole.hints == () and whole.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
 
 
 def test_a_file_with_a_syntax_error_gives_no_rule_7_row_and_rules_1_to_6_are_as_before(calls_repo):
@@ -1720,14 +1724,14 @@ def test_with_no_symbol_the_output_has_no_rule_7_row_and_the_count_line_zero(cal
     _write(calls_repo / "lib" / "mod.py", _src("NAME(1)\nmod.NAME(2)\n"))
     report = hints.find_hints(calls_repo, [OWNED])
     assert report.hints == () and report.counts[7] == 0
-    assert hints.format_report(report)[-1] == COUNT_7 + "0"
+    assert hints.format_report(report)[-2] == COUNT_7 + "0"
     assert hints.find_hints(calls_repo, [OWNED], ()).counts[7] == 0
     assert hints.find_hints(calls_repo, [OWNED]) == hints.find_hints(calls_repo, [OWNED], symbols=())
     script = _load_script()
     assert script.main(["--root", str(calls_repo), "--owned", OWNED]) == 0
     out = capsys.readouterr().out.splitlines()
     assert not [line for line in out if f"{RULE_7}: " in line]
-    assert out[-1] == COUNT_7 + "0"
+    assert out[-2] == COUNT_7 + "0"
 
 
 def _everything_repo(root: Path) -> None:
@@ -1784,8 +1788,8 @@ def test_a_file_that_only_rule_7_names_is_not_a_listed_file_for_rules_5_and_6(tm
     root = tmp_path / "only"
     _caller_only_repo(root, "")
     report = hints.find_hints(root, [OWNED], symbols=[SYM])
-    assert hints.format_report(report) == [_row_line(CALLER_ONLY, SYM, 4), *COUNT_LINES_0, COUNT_7 + "1"]
-    assert hints.format_report(hints.find_hints(root, [OWNED])) == [*COUNT_LINES_0, COUNT_7 + "0"]
+    assert hints.format_report(report) == [_row_line(CALLER_ONLY, SYM, 4), *COUNT_LINES_0, COUNT_7 + "1", COUNT_8 + "0"]
+    assert hints.format_report(hints.find_hints(root, [OWNED])) == [*COUNT_LINES_0, COUNT_7 + "0", COUNT_8 + "0"]
 
 
 def test_the_same_test_file_listed_by_rule_3_gets_its_rule_5_and_6_rows_and_then_its_rule_7_row(tmp_path):
@@ -1799,6 +1803,7 @@ def test_the_same_test_file_listed_by_rule_3_gets_its_rule_5_and_6_rows_and_then
         _row_line(CALLER_ONLY, SYM, 5),
         *[f"# rule {n} ({hints.RULE_NAMES[n]}): {1 if n in (3, 5, 6) else 0}" for n in range(1, 7)],
         COUNT_7 + "1",
+        COUNT_8 + "0",
     ]
 
 
@@ -1854,7 +1859,7 @@ def test_the_count_line_of_rule_7_equals_the_number_of_its_rows(tmp_path, capsys
     script = _load_script()
     assert script.main(["--root", str(root), "--owned", OWNED, "--symbol", SYM]) == 0
     printed = capsys.readouterr().out.splitlines()
-    assert printed == hints.format_report(report) and printed[-1] == COUNT_7 + "5"
+    assert printed == hints.format_report(report) and printed[-2] == COUNT_7 + "5"
     assert script.main(["--root", str(root), "--owned", OWNED, "--symbol", SYM, "--symbol", "other_name", "--symbol", SYM]) == 0
     assert capsys.readouterr().out.splitlines() == printed
 
@@ -1912,7 +1917,7 @@ def test_the_script_passes_each_symbol_and_writes_nothing_into_the_repository(ca
     assert script.main(["--root", str(calls_repo), "--owned", OWNED, "--symbol", "alpha_fn", "--symbol", "beta_fn"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[:2] == [_row_line("lib/mod.py", "alpha_fn", 1), _row_line("lib/mod.py", "beta_fn", 2)]
-    assert out[-1] == COUNT_7 + "2"
+    assert out[-2] == COUNT_7 + "2"
     assert _snapshot(calls_repo) == snapshot
 
 
@@ -1928,4 +1933,856 @@ def test_the_command_with_a_symbol_lists_a_synthetic_caller_with_its_line(tmp_pa
     )
     assert run.returncode == 0, run.stderr
     assert [line for line in run.stdout.splitlines() if not line.startswith("#")] == [_row_line("scripts/caller.py", SYM, 3)]
-    assert run.stdout.splitlines()[-1] == COUNT_7 + "1"
+    assert run.stdout.splitlines()[-2] == COUNT_7 + "1"
+
+
+# ---------------------------------------------------------------------------
+# Rule 8: owned files that are on either dormant list
+# ---------------------------------------------------------------------------
+
+SKIPS = "tests/fork_dormant_skips.txt"
+MODULES = "tests/fork_freeze/dormant_modules.json"
+LABEL_8 = "rule 8 (dormant list: "
+COUNT_8 = "# rule 8 (dormant list): "
+SKIP_ROW = f"{LABEL_8}{SKIPS})"
+MODULE_ROW = f"{LABEL_8}{MODULES})"
+BOTH_ROW = f"{LABEL_8}{SKIPS}, {MODULES})"
+
+SKIP_TEXT = (
+    "# upstream tests that are dormant here\n"
+    "\n"
+    "   \t  \n"
+    "  tests/test_skipped.py  \n"
+    "\t# tests/test_commented.py\n"
+    "#tests/test_hashed.py\n"
+    "tests/test_both.py\n"
+    "tests/sub/../test_equiv.py\n"
+    "tests/helper_skipped.py\n"
+    "tests/notes_skipped.txt\n"
+    "tests/test_notes.txt\n"
+    "tests/test_never_created.py\n"
+    "tests/test_trailing.py # not a comment\n"
+    "tests/test_dir.py\n"
+    "src/test_not_under_tests.py\n"
+    "../elsewhere/tests/test_escape.py\n"
+)
+MODULE_DATA = {
+    "agent/dormant_mod.py": "d1" * 32,
+    "agent/null_valued.py": None,
+    "agent/list_valued.py": [1, 2],
+    "agent/path_valued.py": "agent/string_valued.py",
+    "pkg/value_holder.py": {"also": "agent/value_only.py"},
+    "./agent/dotted.py": "d4" * 32,
+    "tests/test_both.py": "d2" * 32,
+    "tests/helper_skipped.py": "d3" * 32,
+    "tests/sub": "d5" * 32,
+    "docs/gone.py": "d6" * 32,
+}
+DORMANT_FILES = [
+    "tests/test_skipped.py", "tests/test_commented.py", "tests/test_hashed.py", "tests/test_both.py",
+    "tests/test_equiv.py", "tests/helper_skipped.py", "tests/notes_skipped.txt", "tests/test_notes.txt",
+    "tests/test_trailing.py", "tests/test_clean.py", "src/test_not_under_tests.py",
+    "agent/dormant_mod.py", "agent/null_valued.py", "agent/list_valued.py", "agent/path_valued.py",
+    "agent/string_valued.py", "agent/value_only.py", "agent/dotted.py", "agent/live.py",
+    "pkg/value_holder.py",
+]
+
+
+@pytest.fixture
+def dormant_repo(tmp_path):
+    """One temporary checkout holding both lists, a match in each, in both, and on neither."""
+    root = tmp_path / "checkout"
+    _write(root / ".git" / "config", "")
+    for rel in DORMANT_FILES:
+        _write(root / rel, "x = 1\n")
+    (root / "tests" / "sub").mkdir()
+    (root / "tests" / "test_dir.py").mkdir()
+    _write(root / SKIPS, SKIP_TEXT)
+    _write(root / MODULES, json.dumps(MODULE_DATA, indent=2) + "\n")
+    return root
+
+
+def _rows_8(report) -> dict[str, tuple[str, ...]]:
+    return {h.path: h.lists for h in report.hints if 8 in h.rules}
+
+
+def _lines_8(report) -> list[str]:
+    return [line for line in hints.format_report(report) if f"\t{LABEL_8}" in line]
+
+
+def _rule_8(root, *owned: str):
+    return hints.find_hints(root, list(owned))
+
+
+def _raise_on_list_access(monkeypatch, name: str, error: Exception, after_open: bool) -> None:
+    """Make the open of the file *name* raise, or (*after_open*) make the read of the opened file raise."""
+    real_open, real_fdopen = os.open, os.fdopen
+    opened = []
+
+    def opening(path, *args, **kwargs):
+        if Path(os.fspath(path)).name != name:
+            return real_open(path, *args, **kwargs)
+        if not after_open:
+            raise error
+        fd = real_open(path, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def fdopen(fd, *args, **kwargs):
+        handle = real_fdopen(fd, *args, **kwargs)
+        if fd in opened:
+            opened.remove(fd)
+            handle.close()
+            raise error
+        return handle
+
+    monkeypatch.setattr(os, "open", opening)
+    monkeypatch.setattr(os, "fdopen", fdopen)
+
+
+def test_rule_8_is_named_and_its_count_line_is_printed_last_even_at_zero():
+    assert hints.RULE_NAMES[8] == "dormant list"
+    assert list(hints.RULE_NAMES)[-1] == 8
+    report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
+    assert hints.format_report(report)[-1] == COUNT_8 + "0"
+
+
+def test_a_file_on_the_test_skip_list_only_gives_one_row_naming_that_list(dormant_repo):
+    report = _rule_8(dormant_repo, "tests/test_skipped.py")
+    assert _rows_8(report) == {"tests/test_skipped.py": (SKIPS,)}
+    assert _lines_8(report) == [f"tests/test_skipped.py\t{SKIP_ROW}"]
+    assert report.counts[8] == 1 and hints.format_report(report)[-1] == COUNT_8 + "1"
+
+
+def test_a_file_on_the_dormant_module_list_only_gives_one_row_naming_that_list(dormant_repo):
+    report = _rule_8(dormant_repo, "agent/dormant_mod.py")
+    assert _rows_8(report) == {"agent/dormant_mod.py": (MODULES,)}
+    assert _lines_8(report) == [f"agent/dormant_mod.py\t{MODULE_ROW}"]
+    assert report.counts[8] == 1
+
+
+def test_a_file_on_both_lists_gives_one_row_naming_both_and_counts_once(dormant_repo):
+    report = _rule_8(dormant_repo, "tests/test_both.py")
+    assert _rows_8(report) == {"tests/test_both.py": (SKIPS, MODULES)}
+    assert _lines_8(report) == [f"tests/test_both.py\t{BOTH_ROW}"]
+    assert report.counts[8] == 1 and hints.format_report(report)[-1] == COUNT_8 + "1"
+
+
+def test_a_file_on_neither_list_gives_no_row_and_the_count_line_zero(dormant_repo, capsys):
+    report = _rule_8(dormant_repo, "tests/test_clean.py", "agent/live.py")
+    assert _rows_8(report) == {} and _lines_8(report) == [] and report.counts[8] == 0
+    assert hints.format_report(report)[-1] == COUNT_8 + "0"
+    script = _load_script()
+    assert script.main(["--root", str(dormant_repo), "--owned", "tests/test_clean.py"]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == COUNT_8 + "0"
+
+
+def test_each_supplied_file_gets_its_own_row_and_the_count_adds_them(dormant_repo):
+    report = _rule_8(dormant_repo, "tests/test_both.py", "agent/dormant_mod.py", "tests/test_skipped.py", "agent/live.py")
+    assert _rows_8(report) == {
+        "tests/test_both.py": (SKIPS, MODULES), "agent/dormant_mod.py": (MODULES,), "tests/test_skipped.py": (SKIPS,)}
+    assert report.counts[8] == 3
+
+
+@pytest.mark.parametrize("path", ["tests/test_commented.py", "tests/test_hashed.py", "tests/test_trailing.py"])
+def test_a_comment_line_and_an_entry_with_trailing_text_do_not_match(dormant_repo, path):
+    report = _rule_8(dormant_repo, path)
+    assert _rows_8(report) == {} and report.counts[8] == 0
+
+
+def test_blank_lines_and_padded_entries_are_stripped_before_they_are_read(dormant_repo):
+    assert _rows_8(_rule_8(dormant_repo, "tests/test_skipped.py")) == {"tests/test_skipped.py": (SKIPS,)}
+    _write(dormant_repo / SKIPS, "\n\n   \n\t\r\n \u3000tests/test_wide.py \r\n\n")
+    _write(dormant_repo / "tests" / "test_wide.py", "x = 1\n")
+    assert _rows_8(_rule_8(dormant_repo, "tests/test_wide.py")) == {"tests/test_wide.py": (SKIPS,)}
+
+
+@pytest.mark.parametrize("spelling", [
+    "tests/test_equiv.py", "./tests/test_equiv.py", "tests/sub/../test_equiv.py", "tests//test_equiv.py", "ABS"])
+def test_a_path_with_an_equivalent_spelling_gives_the_same_row(dormant_repo, spelling):
+    owned = str(dormant_repo / "tests" / "test_equiv.py") if spelling == "ABS" else spelling
+    report = _rule_8(dormant_repo, owned)
+    assert _rows_8(report) == {"tests/test_equiv.py": (SKIPS,)}
+    assert _lines_8(report) == [f"tests/test_equiv.py\t{SKIP_ROW}"]
+
+
+def test_the_same_file_supplied_twice_in_different_spellings_gives_one_row_and_counts_once(dormant_repo):
+    report = _rule_8(dormant_repo, "tests/test_both.py", "./tests/sub/../test_both.py", "tests/test_both.py")
+    assert _lines_8(report) == [f"tests/test_both.py\t{BOTH_ROW}"] and report.counts[8] == 1
+
+
+def test_a_skip_list_entry_in_equivalent_or_absolute_spelling_matches_the_resolved_path(dormant_repo):
+    _write(dormant_repo / SKIPS, f"tests/./sub/../test_clean.py\n{dormant_repo / 'tests' / 'test_skipped.py'}\n")
+    report = _rule_8(dormant_repo, "tests/test_clean.py", "tests/test_skipped.py", "tests/test_both.py")
+    assert _rows_8(report) == {
+        "tests/test_clean.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,), "tests/test_both.py": (MODULES,)}
+
+
+def test_the_skip_list_compares_resolved_paths_so_a_link_entry_matches_its_target(dormant_repo):
+    (dormant_repo / "tests" / "test_alias.py").symlink_to("test_clean.py")
+    _write(dormant_repo / SKIPS, "tests/test_alias.py\n")
+    for spelling in ("tests/test_clean.py", "tests/test_alias.py"):
+        assert _rows_8(_rule_8(dormant_repo, spelling)) == {"tests/test_clean.py": (SKIPS,)}
+
+
+def test_a_file_that_does_not_exist_still_reports_its_list_entry(dormant_repo):
+    assert not (dormant_repo / "tests" / "test_never_created.py").exists()
+    assert not (dormant_repo / "docs" / "gone.py").exists()
+    report = _rule_8(dormant_repo, "tests/test_never_created.py", "docs/gone.py", "docs/other_gone.py")
+    assert _rows_8(report) == {"tests/test_never_created.py": (SKIPS,), "docs/gone.py": (MODULES,)}
+
+
+@pytest.mark.parametrize("path", ["tests/helper_skipped.py"])
+def test_a_non_test_filename_on_the_skip_list_matches_only_through_the_module_list(dormant_repo, path):
+    assert _rows_8(_rule_8(dormant_repo, path)) == {path: (MODULES,)}
+
+
+@pytest.mark.parametrize("path", ["tests/notes_skipped.txt", "tests/test_notes.txt"])
+def test_a_filename_that_is_not_test_star_py_never_matches_the_skip_list(dormant_repo, path):
+    assert _rows_8(_rule_8(dormant_repo, path)) == {}
+
+
+def test_only_a_file_under_tests_can_match_the_skip_list(dormant_repo):
+    assert _rows_8(_rule_8(dormant_repo, "src/test_not_under_tests.py")) == {}
+    (dormant_repo / "tests" / "linked").symlink_to("../pkg", target_is_directory=True)
+    _write(dormant_repo / "pkg" / "test_via_link.py", "x = 1\n")
+    _write(dormant_repo / SKIPS, "tests/linked/test_via_link.py\npkg/test_via_link.py\n")
+    for spelling in ("tests/linked/test_via_link.py", "pkg/test_via_link.py"):
+        assert _rows_8(_rule_8(dormant_repo, spelling)) == {}
+
+
+def test_a_skip_list_entry_that_resolves_outside_the_worktree_matches_nothing_and_stops_nothing(dormant_repo, tmp_path):
+    _write(tmp_path / "elsewhere" / "tests" / "test_escape.py", "x = 1\n")
+    (dormant_repo / "tests" / "out").symlink_to(tmp_path / "elsewhere" / "tests", target_is_directory=True)
+    _write(dormant_repo / SKIPS, "../elsewhere/tests/test_escape.py\ntests/out/test_escape.py\n"
+                                 f"{tmp_path / 'elsewhere' / 'tests' / 'test_escape.py'}\ntests/test_skipped.py\n")
+    report = _rule_8(dormant_repo, "tests/test_skipped.py")
+    assert _rows_8(report) == {"tests/test_skipped.py": (SKIPS,)} and report.unreadable == ()
+    with pytest.raises(ValueError, match="outside the repository"):
+        _rule_8(dormant_repo, "../elsewhere/tests/test_escape.py")
+
+
+@pytest.mark.parametrize("path", [
+    "agent/null_valued.py", "agent/list_valued.py", "agent/path_valued.py", "pkg/value_holder.py", "agent/dormant_mod.py"])
+def test_the_module_list_is_read_by_its_keys_whatever_the_value(dormant_repo, path):
+    assert _rows_8(_rule_8(dormant_repo, path)) == {path: (MODULES,)}
+
+
+@pytest.mark.parametrize("path", ["agent/string_valued.py", "agent/value_only.py", "agent/dotted.py", "agent/live.py"])
+def test_a_path_that_is_only_a_value_or_not_the_exact_key_does_not_match_the_module_list(dormant_repo, path):
+    assert _rows_8(_rule_8(dormant_repo, path)) == {}
+
+
+def test_the_module_list_gives_the_same_rows_with_every_digest_changed_or_cut(dormant_repo):
+    before = _rows_8(_rule_8(dormant_repo, "agent/dormant_mod.py", "tests/helper_skipped.py"))
+    _write(dormant_repo / MODULES, json.dumps({key: 0 for key in MODULE_DATA}))
+    assert _rows_8(_rule_8(dormant_repo, "agent/dormant_mod.py", "tests/helper_skipped.py")) == before
+
+
+@pytest.mark.parametrize("owned", [["tests"], ["tests/"], ["tests/sub"], ["tests/test_dir.py"], ["agent/"], ["tests/nowhere/"]])
+def test_a_supplied_folder_gives_no_rule_8_result_even_when_a_list_names_it(dormant_repo, owned):
+    report = hints.find_hints(dormant_repo, owned)
+    assert _rows_8(report) == {} and report.counts[8] == 0 and hints.format_report(report)[-1] == COUNT_8 + "0"
+
+
+def test_a_folder_gives_no_row_for_the_files_in_it_but_a_file_named_beside_it_does(dormant_repo):
+    report = _rule_8(dormant_repo, "tests", "tests/test_skipped.py", "agent")
+    assert _rows_8(report) == {"tests/test_skipped.py": (SKIPS,)} and report.counts[8] == 1
+
+
+def test_owned_dot_stays_empty_with_all_eight_counts_zero_and_reads_no_list(dormant_repo, monkeypatch):
+    def refuse(self):
+        raise AssertionError("a list was read")
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    for owned in (["."], [".", "tests/test_skipped.py", "agent/dormant_mod.py"], ["./"]):
+        report = hints.find_hints(dormant_repo, owned)
+        assert report.hints == () and report.counts == {n: 0 for n in range(1, 9)} and report.unreadable == ()
+        assert hints.format_report(report)[-1] == COUNT_8 + "0"
+
+
+def test_a_call_that_supplies_no_file_reads_no_list(dormant_repo, monkeypatch):
+    def refuse(self):
+        raise AssertionError("a list was read")
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    report = hints.find_hints(dormant_repo, ["tests", "agent"])
+    assert _rows_8(report) == {} and report.unreadable == ()
+
+
+def test_rule_8_rows_come_in_the_report_path_order_and_rules_1_to_7_keep_rows_labels_and_counts(tmp_path):
+    root = tmp_path / "ordered"
+    _write(root / ".git" / "config", "")
+    _write(root / "agent" / "__init__.py", "")
+    _write(root / "agent" / "dormant_mod.py", "def f():\n    return 1\n")
+    _write(root / "agent" / "reader.py", "from agent.dormant_mod import f\n")
+    _write(root / "docs" / "notes.md", "See agent/dormant_mod.py.\n")
+    _write(root / "config" / "z.json", f'{{"{KEY}": 1}}\n')
+    _write(root / "tests" / "test_skipped.py", "import agent.dormant_mod\n")
+    _write(root / SKIPS, "tests/test_skipped.py\n")
+    _write(root / MODULES, '{"agent/dormant_mod.py": "d"}\n')
+    owned = ["agent/dormant_mod.py"]
+    plain = hints.find_hints(root, owned, [KEY])
+    assert plain.counts[8] == 1 and _rows_8(plain) == {"agent/dormant_mod.py": (MODULES,)}
+    both = hints.find_hints(root, ["agent/dormant_mod.py", "tests/test_skipped.py"], [KEY])
+    assert hints.format_report(both) == [
+        "config/z.json\trule 4 (quoted key: \"gadget_mode\")",
+        f"agent/dormant_mod.py\t{MODULE_ROW}",
+        "agent/reader.py\trule 2 (imports name from owned module)",
+        "docs/notes.md\trule 3 (names owned path)",
+        "tests/fork_dormant_skips.txt\trule 3 (names owned path)",
+        "tests/fork_freeze/dormant_modules.json\trule 3 (names owned path)",
+        f"tests/test_skipped.py\t{SKIP_ROW}",
+        "# rule 1 (test imports owned module): 0",
+        "# rule 2 (imports name from owned module): 1",
+        "# rule 3 (names owned path): 3",
+        "# rule 4 (quoted key): 1",
+        "# rule 5 (saved example): 0",
+        "# rule 6 (whole-answer comparison): 0",
+        "# rule 7 (calls a named function): 0",
+        "# rule 8 (dormant list): 2",
+    ]
+
+
+def test_a_hint_built_without_the_lists_field_prints_as_before():
+    old = hints.Hint("lib/a.py", (3,), ("k",), False, False, 0, "")
+    assert old.lists == ()
+    report = hints.Report((hints.Hint("lib/b.py", (1, 3)), old), {rule: 0 for rule in hints.RULE_NAMES})
+    assert hints.format_report(report)[:2] == [
+        "lib/b.py\trule 1 (test imports owned module); rule 3 (names owned path)",
+        "lib/a.py\trule 3 (names owned path)",
+    ]
+
+
+@pytest.mark.parametrize("missing, expected", [
+    ((SKIPS,), {"tests/test_both.py": (MODULES,), "agent/dormant_mod.py": (MODULES,)}),
+    ((MODULES,), {"tests/test_skipped.py": (SKIPS,), "tests/test_both.py": (SKIPS,)}),
+    (("tests/fork_freeze",), {"tests/test_skipped.py": (SKIPS,), "tests/test_both.py": (SKIPS,)}),
+    ((SKIPS, MODULES), {}),
+    (("tests",), {}),
+])
+def test_a_missing_list_has_no_entries_and_is_not_reported_unreadable(dormant_repo, missing, expected):
+    for rel in missing:
+        target = dormant_repo / rel
+        shutil.rmtree(target) if target.is_dir() else target.unlink()
+    report = _rule_8(dormant_repo, "tests/test_skipped.py", "agent/dormant_mod.py", "tests/test_both.py")
+    assert _rows_8(report) == expected and report.unreadable == ()
+    assert hints.format_report(report)[-1] == COUNT_8 + str(len(expected))
+    assert not [line for line in hints.format_report(report) if "unreadable" in line]
+
+
+def test_an_empty_skip_list_and_an_empty_module_object_have_no_entries_and_are_readable(dormant_repo):
+    _write(dormant_repo / SKIPS, "")
+    _write(dormant_repo / MODULES, "{}")
+    report = _rule_8(dormant_repo, "tests/test_both.py", "agent/dormant_mod.py")
+    assert _rows_8(report) == {} and report.unreadable == () and report.counts[8] == 0
+
+
+def _make_list_a_folder(root: Path, rel: str) -> None:
+    (root / rel).unlink()
+    (root / rel).mkdir()
+
+
+@pytest.mark.parametrize("broken, survivors", [
+    ((SKIPS,), {"tests/test_both.py": (MODULES,), "agent/dormant_mod.py": (MODULES,)}),
+    ((MODULES,), {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}),
+    ((SKIPS, MODULES), {}),
+])
+def test_a_present_list_that_is_not_a_file_is_named_as_unreadable_and_the_other_list_still_matches(dormant_repo, capsys, broken, survivors):
+    for rel in broken:
+        _make_list_a_folder(dormant_repo, rel)
+    owned = ["tests/test_both.py", "agent/dormant_mod.py", "tests/test_skipped.py"]
+    report = _rule_8(dormant_repo, *owned)
+    assert _rows_8(report) == survivors and report.unreadable == tuple(sorted(broken))
+    lines = hints.format_report(report)
+    assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{rel}" for rel in sorted(broken)]
+    assert lines[-1] == f"# unreadable: {len(broken)}" and lines[-2] == COUNT_8 + str(len(survivors))
+    script = _load_script()
+    assert script.main(["--root", str(dormant_repo), *[a for p in owned for a in ("--owned", p)]]) == 0
+    assert capsys.readouterr().out.splitlines() == lines
+
+
+@pytest.mark.parametrize("name, rel", [("fork_dormant_skips.txt", SKIPS), ("dormant_modules.json", MODULES)])
+@pytest.mark.parametrize("error", [PermissionError(13, "denied"), OSError(5, "input/output error")])
+@pytest.mark.parametrize("after_open", [False, True], ids=["open raises", "read raises after a successful open"])
+def test_a_list_whose_read_raises_is_named_as_unreadable_and_the_other_list_still_matches(dormant_repo, monkeypatch, name, rel, error, after_open):
+    _raise_on_list_access(monkeypatch, name, error, after_open)
+    report = _rule_8(dormant_repo, "tests/test_both.py", "tests/test_skipped.py", "agent/dormant_mod.py")
+    other = MODULES if rel == SKIPS else SKIPS
+    assert report.unreadable == (rel,) and all(lists == (other,) for lists in _rows_8(report).values())
+    assert _rows_8(report)["tests/test_both.py"] == (other,)
+    assert f"unreadable\t{rel}" in hints.format_report(report) and hints.format_report(report)[-1] == "# unreadable: 1"
+
+
+BAD_MODULE_LISTS = {
+    "truncated": b'{"tests/test_both.py": "d"',
+    "trailing comma": b'{"tests/test_both.py": "d",}',
+    "empty file": b"",
+    "blank file": b"  \n\t\n",
+    "array": b'["tests/test_both.py"]',
+    "string": b'"tests/test_both.py"',
+    "null": b"null",
+    "number": b"7",
+    "not utf-8": b'{"tests/test_both.py": "\xff"}',
+    "byte order mark": b'\xef\xbb\xbf{"tests/test_both.py": "d"}',
+    "nul byte": b'{"tests/test_both.py": "d"}\x00',
+    "nested too deep": b"[" * 200000,
+}
+
+
+@pytest.mark.parametrize("raw", BAD_MODULE_LISTS.values(), ids=BAD_MODULE_LISTS.keys())
+def test_a_module_list_that_cannot_be_parsed_is_unreadable_while_the_skip_list_still_gives_its_match(dormant_repo, raw):
+    (dormant_repo / MODULES).write_bytes(raw)
+    report = _rule_8(dormant_repo, "tests/test_both.py", "agent/dormant_mod.py", "tests/test_skipped.py")
+    assert _rows_8(report) == {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}
+    assert report.unreadable == (MODULES,)
+    lines = hints.format_report(report)
+    assert f"unreadable\t{MODULES}" in lines and lines[-1] == "# unreadable: 1" and lines[-2] == COUNT_8 + "2"
+
+
+def test_a_skip_list_that_is_not_utf_8_is_unreadable_and_the_module_list_still_gives_its_match(dormant_repo):
+    (dormant_repo / SKIPS).write_bytes(b"tests/test_skipped.py\n\xff\xfe\n")
+    report = _rule_8(dormant_repo, "tests/test_both.py", "tests/test_skipped.py")
+    assert _rows_8(report) == {"tests/test_both.py": (MODULES,)} and report.unreadable == (SKIPS,)
+
+
+def test_a_nul_in_a_skip_list_line_drops_that_entry_only(dormant_repo):
+    (dormant_repo / SKIPS).write_bytes(b"tests/test_skipped.py\ntests/te\x00st_clean.py\ntests/test_both.py\n")
+    report = _rule_8(dormant_repo, "tests/test_skipped.py", "tests/test_clean.py", "tests/test_both.py")
+    assert _rows_8(report) == {"tests/test_skipped.py": (SKIPS,), "tests/test_both.py": (SKIPS, MODULES)}
+    assert report.unreadable == ()
+
+
+def test_a_nul_in_a_module_key_is_a_key_that_matches_no_file(dormant_repo):
+    _write(dormant_repo / MODULES, '{"agent/a\\u0000b.py": "d", "agent/live.py": "d"}')
+    report = _rule_8(dormant_repo, "agent/live.py", "agent/dormant_mod.py")
+    assert _rows_8(report) == {"agent/live.py": (MODULES,)} and report.unreadable == ()
+
+
+def test_multibyte_names_match_in_both_lists_whether_written_directly_or_escaped(dormant_repo, capsys):
+    names = ["tests/test_café.py", "tests/test_日本語.py", "agent/über.py", "agent/\U0001f600.py", "agent/café.py"]
+    for rel in names:
+        _write(dormant_repo / rel, "x = 1\n")
+    _write(dormant_repo / SKIPS, "tests/test_caf\u00e9.py\n\u3000tests/test_\u65e5\u672c\u8a9e.py\u3000\n")
+    (dormant_repo / MODULES).write_text(
+        '{"agent/über.py": "d", "agent/\\ud83d\\ude00.py": "d", "agent/caf\\u00e9.py": "d"}', encoding="utf-8")
+    report = _rule_8(dormant_repo, *names)
+    assert _rows_8(report) == {
+        names[0]: (SKIPS,), names[1]: (SKIPS,), names[2]: (MODULES,), names[3]: (MODULES,), names[4]: (MODULES,)}
+    script = _load_script()
+    assert script.main(["--root", str(dormant_repo), *[a for p in names for a in ("--owned", p)]]) == 0
+    assert [line for line in capsys.readouterr().out.splitlines() if "rule 8 (" in line and "\t" in line] == _lines_8(report)
+
+
+def test_the_skip_list_splits_lines_the_way_the_ci_check_does(dormant_repo):
+    _write(dormant_repo / SKIPS, "tests/test_skipped.py\x0btests/test_clean.py\u2028tests/test_both.py\x0c\r\n")
+    report = _rule_8(dormant_repo, "tests/test_skipped.py", "tests/test_clean.py", "tests/test_both.py")
+    assert set(_rows_8(report)) == {"tests/test_skipped.py", "tests/test_clean.py", "tests/test_both.py"}
+
+
+LINUX = pytest.mark.linux_only
+OWNED_UNIT = ("tests/test_both.py", "agent/dormant_mod.py", "tests/test_skipped.py")
+SURVIVORS = {
+    SKIPS: {"tests/test_both.py": (MODULES,), "agent/dormant_mod.py": (MODULES,)},
+    MODULES: {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)},
+}
+
+
+def _link_list(root: Path, outside: Path, rel: str, form: str) -> None:
+    """Replace the list *rel* by a link of the given *form*. The target of the readable forms holds the list's own text."""
+    text = (root / rel).read_text(encoding="utf-8")
+    (root / rel).unlink()
+    if form == "to a file inside the checkout":
+        _write(root / "kept" / "list", text)
+        (root / rel).symlink_to(root / "kept" / "list")
+    elif form == "to a file inside the checkout, relative":
+        _write(root / "kept" / "list", text)
+        (root / rel).symlink_to("../" * (len(Path(rel).parts) - 1) + "kept/list")
+    elif form == "to a file outside the checkout":
+        _write(outside / "list", text)
+        (root / rel).symlink_to(outside / "list")
+    elif form == "to a missing file outside the checkout":
+        (root / rel).symlink_to(outside / "nowhere")
+    elif form == "to a missing file inside the checkout":
+        (root / rel).symlink_to("nowhere_inside.txt")
+    elif form == "to itself":
+        (root / rel).symlink_to(Path(rel).name)
+    elif form == "to a folder":
+        (root / rel).symlink_to(root / "agent", target_is_directory=True)
+    elif form == "to a link to a file inside the checkout":
+        _write(root / "kept" / "list", text)
+        (root / "kept" / "step").symlink_to("list")
+        (root / rel).symlink_to(root / "kept" / "step")
+    else:
+        raise AssertionError(form)
+
+
+LIST_LINK_FORMS = [
+    "to a file inside the checkout", "to a file inside the checkout, relative", "to a file outside the checkout",
+    "to a missing file outside the checkout", "to a missing file inside the checkout", "to itself", "to a folder",
+    "to a link to a file inside the checkout",
+]
+
+
+@LINUX
+@pytest.mark.parametrize("broken", [SKIPS, MODULES])
+@pytest.mark.parametrize("form", LIST_LINK_FORMS)
+def test_a_list_that_is_a_link_is_unreadable_wherever_it_points_and_the_other_list_still_matches(dormant_repo, tmp_path, broken, form):
+    _link_list(dormant_repo, tmp_path / "outside", broken, form)
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert _rows_8(report) == SURVIVORS[broken] and report.unreadable == (broken,)
+    lines = hints.format_report(report)
+    assert f"unreadable\t{broken}" in lines and lines[-2] == COUNT_8 + str(len(SURVIVORS[broken]))
+
+
+@LINUX
+def test_both_lists_that_are_links_are_both_unreadable_and_give_no_row(dormant_repo, tmp_path):
+    for rel in (SKIPS, MODULES):
+        _link_list(dormant_repo, tmp_path / "outside", rel, "to a file inside the checkout")
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert _rows_8(report) == {} and report.unreadable == (SKIPS, MODULES) and report.counts[8] == 0
+
+
+def _link_parent(root: Path, outside: Path, folder: str, form: str) -> None:
+    """Replace the folder *folder* (which holds its lists) by a link of the given *form*."""
+    if form == "to a folder inside the checkout":
+        shutil.move(str(root / folder), str(root / "kept_dir"))
+        (root / folder).symlink_to(root / "kept_dir", target_is_directory=True)
+    elif form == "to a folder inside the checkout, relative":
+        shutil.move(str(root / folder), str(root / "kept_dir"))
+        (root / folder).symlink_to("../" * (len(Path(folder).parts) - 1) + "kept_dir", target_is_directory=True)
+    elif form == "to a folder outside the checkout":
+        shutil.move(str(root / folder), str(outside))
+        (root / folder).symlink_to(outside, target_is_directory=True)
+    elif form == "to a missing folder":
+        shutil.rmtree(root / folder)
+        (root / folder).symlink_to(outside / "nowhere", target_is_directory=True)
+    elif form == "to itself":
+        shutil.rmtree(root / folder)
+        (root / folder).symlink_to(Path(folder).name, target_is_directory=True)
+    else:
+        raise AssertionError(form)
+
+
+PARENT_LINK_FORMS = [
+    "to a folder inside the checkout", "to a folder inside the checkout, relative", "to a folder outside the checkout",
+    "to a missing folder", "to itself",
+]
+
+
+@LINUX
+@pytest.mark.parametrize("form", PARENT_LINK_FORMS)
+def test_a_link_as_the_folder_of_the_module_list_makes_that_list_unreadable_and_the_skip_list_still_matches(dormant_repo, tmp_path, form):
+    _link_parent(dormant_repo, tmp_path / "outside", "tests/fork_freeze", form)
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert _rows_8(report) == SURVIVORS[MODULES] and report.unreadable == (MODULES,)
+
+
+@LINUX
+@pytest.mark.parametrize("form", PARENT_LINK_FORMS)
+def test_a_link_as_the_tests_folder_makes_both_lists_unreadable_and_the_other_rules_are_unaffected(dormant_repo, tmp_path, form):
+    _link_parent(dormant_repo, tmp_path / "outside", "tests", form)
+    report = _rule_8(dormant_repo, "agent/dormant_mod.py", "agent/live.py")
+    assert _rows_8(report) == {} and report.unreadable == (SKIPS, MODULES) and report.counts[8] == 0
+
+
+@LINUX
+def test_a_link_in_the_checkout_that_is_not_on_the_path_of_a_list_does_not_matter(dormant_repo, tmp_path):
+    (dormant_repo / "agent" / "alias.py").symlink_to("live.py")
+    (dormant_repo / "linked_agent").symlink_to("agent", target_is_directory=True)
+    (dormant_repo / "tests" / "other_link").symlink_to(tmp_path, target_is_directory=True)
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert _rows_8(report) == {
+        "tests/test_both.py": (SKIPS, MODULES), "agent/dormant_mod.py": (MODULES,), "tests/test_skipped.py": (SKIPS,)}
+    assert report.unreadable == ()
+
+
+@LINUX
+def test_the_root_may_be_given_through_a_link_because_the_root_is_not_a_component_of_the_list_path(dormant_repo, tmp_path):
+    (tmp_path / "root_link").symlink_to(dormant_repo, target_is_directory=True)
+    report = _rule_8(tmp_path / "root_link", *OWNED_UNIT)
+    assert set(_rows_8(report)) == set(OWNED_UNIT) and report.unreadable == ()
+
+
+@LINUX
+@pytest.mark.parametrize("broken", [SKIPS, MODULES])
+def test_a_list_that_is_a_device_is_unreadable_and_the_other_list_still_matches(dormant_repo, broken):
+    (dormant_repo / broken).unlink()
+    try:
+        os.mknod(dormant_repo / broken, stat.S_IFCHR | 0o600, os.makedev(1, 3))
+    except PermissionError:
+        pytest.skip("creating a device node needs root")
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert _rows_8(report) == SURVIVORS[broken] and report.unreadable == (broken,)
+
+
+@LINUX
+@pytest.mark.parametrize("broken", [SKIPS, MODULES])
+def test_a_list_that_is_a_dangling_link_is_unreadable_and_not_a_missing_list(dormant_repo, tmp_path, broken):
+    _link_list(dormant_repo, tmp_path / "outside", broken, "to a missing file inside the checkout")
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert report.unreadable == (broken,)
+    (dormant_repo / broken).unlink()
+    assert _rule_8(dormant_repo, *OWNED_UNIT).unreadable == ()
+
+
+def _swap_after_lstat(monkeypatch, name: str, swap) -> None:
+    """Run *swap(path)* once, right after the check of the list *name* by ``os.lstat`` has returned (a race)."""
+    real, done = os.lstat, []
+
+    def lstat(path, *args, **kwargs):
+        result = real(path, *args, **kwargs)
+        if Path(os.fspath(path)).name == name and not done:
+            done.append(name)
+            swap(Path(os.fspath(path)))
+        return result
+
+    monkeypatch.setattr(os, "lstat", lstat)
+
+
+@LINUX
+@pytest.mark.parametrize("broken", [SKIPS, MODULES])
+def test_a_list_swapped_for_a_link_after_the_check_is_not_followed_by_the_open(dormant_repo, monkeypatch, broken):
+    _write(dormant_repo / "kept" / "list", (dormant_repo / broken).read_text(encoding="utf-8"))
+
+    def swap(path: Path) -> None:
+        path.unlink()
+        path.symlink_to(dormant_repo / "kept" / "list")
+
+    _swap_after_lstat(monkeypatch, Path(broken).name, swap)
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert _rows_8(report) == SURVIVORS[broken] and report.unreadable == (broken,)
+
+
+@LINUX
+@pytest.mark.parametrize("broken", [SKIPS, MODULES])
+def test_a_list_swapped_for_a_named_pipe_after_the_check_does_not_hang_and_is_unreadable(dormant_repo, monkeypatch, broken):
+    def swap(path: Path) -> None:
+        path.unlink()
+        os.mkfifo(path)
+
+    _swap_after_lstat(monkeypatch, Path(broken).name, swap)
+    report = _rule_8(dormant_repo, *OWNED_UNIT)
+    assert _rows_8(report) == SURVIVORS[broken] and report.unreadable == (broken,)
+
+
+@pytest.mark.parametrize("mode, attributes, expected", [
+    (stat.S_IFLNK | 0o777, None, True),
+    (stat.S_IFLNK | 0o777, 0, True),
+    (stat.S_IFREG | 0o644, None, False),
+    (stat.S_IFREG | 0o644, 0, False),
+    (stat.S_IFREG | 0o644, stat.FILE_ATTRIBUTE_ARCHIVE, False),
+    (stat.S_IFREG | 0o644, stat.FILE_ATTRIBUTE_REPARSE_POINT, True),
+    (stat.S_IFDIR | 0o755, stat.FILE_ATTRIBUTE_DIRECTORY, False),
+    (stat.S_IFDIR | 0o755, stat.FILE_ATTRIBUTE_DIRECTORY | stat.FILE_ATTRIBUTE_REPARSE_POINT, True),
+    (stat.S_IFREG | 0o644, 0x400 | 0x20, True),
+])
+def test_a_windows_reparse_point_or_a_symbolic_link_is_a_redirect(mode, attributes, expected):
+    fake = SimpleNamespace(st_mode=mode) if attributes is None else SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+    assert stat.FILE_ATTRIBUTE_REPARSE_POINT == 0x400
+    assert hints._is_redirect(fake) is expected
+
+
+@LINUX
+def test_a_real_link_and_a_real_file_and_a_real_folder_are_told_apart_by_the_redirect_check(tmp_path):
+    _write(tmp_path / "file", "x")
+    (tmp_path / "folder").mkdir()
+    (tmp_path / "link").symlink_to("file")
+    assert [hints._is_redirect(os.lstat(tmp_path / name)) for name in ("file", "folder", "link")] == [False, False, True]
+
+
+def test_the_lists_are_read_from_the_given_root_not_from_the_current_folder(dormant_repo, tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    _write(other / SKIPS, "tests/test_clean.py\n")
+    _write(other / MODULES, '{"agent/live.py": "d"}')
+    monkeypatch.chdir(other)
+    report = _rule_8(dormant_repo, "tests/test_clean.py", "agent/live.py", "agent/dormant_mod.py")
+    assert _rows_8(report) == {"agent/dormant_mod.py": (MODULES,)}
+
+
+def test_the_rule_changes_no_list_and_writes_no_file_even_when_a_list_is_broken(dormant_repo, capsys):
+    (dormant_repo / MODULES).write_bytes(b"{")
+    snapshot = _snapshot(dormant_repo)
+    _rule_8(dormant_repo, "tests/test_both.py", "agent/dormant_mod.py")
+    script = _load_script()
+    assert script.main(["--root", str(dormant_repo), "--owned", "tests/test_both.py"]) == 0
+    capsys.readouterr()
+    assert _snapshot(dormant_repo) == snapshot
+
+
+def test_the_script_prints_the_rule_8_row_and_count_and_the_command_exits_zero(dormant_repo):
+    run = subprocess.run(
+        [sys.executable, str(SCRIPT), "--root", str(dormant_repo), "--owned", "tests/test_both.py", "--owned", "agent/live.py"],
+        env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=60,
+    )
+    assert run.returncode == 0, run.stderr
+    assert f"tests/test_both.py\t{BOTH_ROW}" in run.stdout.splitlines()
+    assert run.stdout.splitlines()[-1] == COUNT_8 + "1"
+
+
+def test_the_script_help_describes_rule_8_and_the_file_input_and_keeps_its_arguments(capsys):
+    script = _load_script()
+    with pytest.raises(SystemExit) as stop:
+        script.main(["--help"])
+    assert stop.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "rule 8" in text and "dormant list" in text and "rules 1 to 8" in text
+    assert "tests/fork_dormant_skips.txt" in text and "tests/fork_freeze/dormant_modules.json" in text
+    for option in ("--owned PATH", "--key VALUE", "--symbol NAME", "--root ROOT"):
+        assert option in text
+    with pytest.raises(SystemExit) as no_path:
+        script.main([])
+    assert no_path.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Rule 8 list loader: command-level cases for a list that is not a regular file or has a link anywhere on its path
+# ---------------------------------------------------------------------------
+
+OWNED_8 = ["tests/test_both.py", "agent/dormant_mod.py", "tests/test_skipped.py"]
+# The list that is broken, and the rows the other list still gives for OWNED_8.
+BROKEN_LIST = pytest.mark.parametrize("broken, survivors", [
+    (SKIPS, {"tests/test_both.py": (MODULES,), "agent/dormant_mod.py": (MODULES,)}),
+    (MODULES, {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}),
+])
+
+
+def _run_cli(root: Path, *owned: str) -> subprocess.CompletedProcess:
+    args = [sys.executable, str(SCRIPT), "--root", str(root)] + [a for p in owned for a in ("--owned", p)]
+    try:
+        return subprocess.run(args, env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the command did not terminate")
+
+
+def _assert_cli_report(run, rows: dict[str, tuple[str, ...]], unreadable: tuple[str, ...]) -> None:
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    rule_8 = [line for line in lines if f"\t{LABEL_8}" in line]
+    assert sorted(rule_8) == sorted(f"{path}\t{LABEL_8}{', '.join(lists)})" for path, lists in rows.items())
+    assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{rel}" for rel in sorted(unreadable)]
+    if unreadable:
+        assert lines[-1] == f"# unreadable: {len(unreadable)}" and lines[-2] == COUNT_8 + str(len(rows))
+    else:
+        assert lines[-1] == COUNT_8 + str(len(rows))
+
+
+def _replace_with_link(root: Path, rel: str, target) -> None:
+    (root / rel).unlink()
+    (root / rel).symlink_to(target)
+
+
+def _move_folder_out_and_link(root: Path, rel: str, away: Path) -> None:
+    shutil.move(str(root / rel), str(away))
+    (root / rel).symlink_to(away, target_is_directory=True)
+
+
+@LINUX
+@BROKEN_LIST
+def test_cli_a_list_that_is_a_named_pipe_is_unreadable_and_the_other_list_still_matches(dormant_repo, broken, survivors):
+    (dormant_repo / broken).unlink()
+    os.mkfifo(dormant_repo / broken)
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@LINUX
+@BROKEN_LIST
+def test_cli_a_list_link_to_a_named_pipe_inside_the_checkout_is_unreadable(dormant_repo, broken, survivors):
+    os.mkfifo(dormant_repo / "pipe")
+    _replace_with_link(dormant_repo, broken, "../" * (len(Path(broken).parts) - 1) + "pipe")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@BROKEN_LIST
+def test_cli_a_list_that_is_a_folder_is_unreadable_and_the_other_list_still_matches(dormant_repo, broken, survivors):
+    _make_list_a_folder(dormant_repo, broken)
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@LINUX
+@BROKEN_LIST
+def test_cli_a_list_that_is_a_link_to_a_list_file_inside_the_checkout_is_unreadable_not_a_match(dormant_repo, broken, survivors):
+    text = (dormant_repo / broken).read_text(encoding="utf-8")
+    _write(dormant_repo / "kept" / "list", text)
+    _replace_with_link(dormant_repo, broken, dormant_repo / "kept" / "list")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@LINUX
+@BROKEN_LIST
+@pytest.mark.parametrize("outside_name", ["outside.txt", "d\u00f6rmant_\u65e5\u672c.txt"])
+def test_cli_a_list_link_to_an_existing_file_outside_the_checkout_is_unreadable(dormant_repo, tmp_path, broken, survivors, outside_name):
+    text = (dormant_repo / broken).read_text(encoding="utf-8")
+    _write(tmp_path / outside_name, text)
+    _replace_with_link(dormant_repo, broken, tmp_path / outside_name)
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@LINUX
+@BROKEN_LIST
+def test_cli_a_list_link_to_a_missing_target_outside_the_checkout_is_unreadable(dormant_repo, tmp_path, broken, survivors):
+    _replace_with_link(dormant_repo, broken, tmp_path / "nowhere_outside.txt")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@LINUX
+@BROKEN_LIST
+def test_cli_a_dangling_list_link_inside_the_checkout_and_a_looping_one_are_unreadable(dormant_repo, broken, survivors):
+    _replace_with_link(dormant_repo, broken, "nowhere_inside.txt")
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+    _replace_with_link(dormant_repo, broken, Path(broken).name)
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, (broken,))
+
+
+@LINUX
+def test_cli_a_link_as_the_folder_of_the_module_list_is_unreadable_wherever_it_points(dormant_repo, tmp_path):
+    skips_only = {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}
+    _move_folder_out_and_link(dormant_repo, "tests/fork_freeze", tmp_path / "away")
+    assert (tmp_path / "away" / "dormant_modules.json").is_file()
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES,))
+    (dormant_repo / "tests" / "fork_freeze").unlink()
+    shutil.move(str(tmp_path / "away"), str(dormant_repo / "kept_dir"))
+    (dormant_repo / "tests" / "fork_freeze").symlink_to("../kept_dir", target_is_directory=True)
+    assert (dormant_repo / MODULES).is_file()
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES,))
+
+
+@LINUX
+def test_cli_a_link_as_the_tests_folder_makes_both_lists_unreadable(dormant_repo, tmp_path):
+    _move_folder_out_and_link(dormant_repo, "tests", tmp_path / "away")
+    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES))
+    (dormant_repo / "tests").unlink()
+    shutil.move(str(tmp_path / "away"), str(dormant_repo / "kept_tests"))
+    (dormant_repo / "tests").symlink_to("kept_tests", target_is_directory=True)
+    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES))
+
+
+@BROKEN_LIST
+def test_cli_a_missing_list_is_empty_and_not_unreadable(dormant_repo, broken, survivors):
+    (dormant_repo / broken).unlink()
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), survivors, ())
+
+
+def test_cli_a_missing_folder_above_a_list_and_a_file_where_the_folder_should_be_leave_that_list_empty(dormant_repo):
+    shutil.rmtree(dormant_repo / "tests" / "fork_freeze")
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8), {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}, ())
+    (dormant_repo / "tests" / "fork_freeze").write_text("not a folder", encoding="utf-8")
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8), {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}, ())
+
+
+def test_cli_an_empty_list_has_no_entries_and_is_not_unreadable(dormant_repo):
+    (dormant_repo / SKIPS).write_bytes(b"")
+    _assert_cli_report(
+        _run_cli(dormant_repo, *OWNED_8), {"tests/test_both.py": (MODULES,), "agent/dormant_mod.py": (MODULES,)}, ())
+
+
+@LINUX
+def test_cli_refusing_a_list_link_changes_no_file_inside_or_outside_the_checkout(dormant_repo, tmp_path):
+    _write(tmp_path / "outside.txt", "tests/test_skipped.py\n")
+    _replace_with_link(dormant_repo, SKIPS, tmp_path / "outside.txt")
+    snapshot = _snapshot(dormant_repo)
+    before = _snapshot(tmp_path)
+    _run_cli(dormant_repo, *OWNED_8)
+    assert _snapshot(dormant_repo) == snapshot and _snapshot(tmp_path) == before
