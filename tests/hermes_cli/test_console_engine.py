@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -456,6 +458,57 @@ def test_cron_pause_resume_and_run_require_confirmation(_isolate_hermes_home):
     triggered = engine.execute("cron run alpha", confirmed=True)
     assert triggered.status == "ok"
     assert "Triggered job" in triggered.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the holder takes a POSIX flock")
+@pytest.mark.parametrize("action", ["pause", "resume", "run"])
+def test_cron_mutation_reports_busy_store_and_console_keeps_running(
+    tmp_path, monkeypatch, action
+):
+    from cron import jobs
+
+    # One disposable named profile with a synthetic script-only job.
+    home = (tmp_path / "profiles" / "console-busy").resolve()
+    (home / "scripts").mkdir(parents=True)
+    (home / "scripts" / "job.py").write_text("print('synthetic')\n")
+    store = home / "cron" / "jobs.json"
+    store.parent.mkdir()
+    paused = action == "resume"
+    job = {
+        "id": "c1329dce3901", "name": "synthetic", "enabled": not paused,
+        "state": "paused" if paused else "scheduled",
+        "schedule": {"kind": "interval", "minutes": 240},
+        "next_run_at": "2035-01-03T14:00:00+00:00",
+        "repeat": {"times": None, "completed": 0}, "no_agent": True, "script": "job.py",
+    }
+    store.write_text(json.dumps({"jobs": [job]}, indent=4) + "\n")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.2)
+    before = store.read_bytes()
+    engine = HermesConsoleEngine()
+
+    holder = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            "import fcntl, sys\n"
+            "lock = open(sys.argv[1], 'a+')\n"
+            "fcntl.flock(lock, fcntl.LOCK_EX)\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n",
+            str(jobs._jobs_lock_file()),
+        ],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert holder.stdout.readline() == "held\n"
+        result = engine.execute(f"cron {action} {job['id']}", confirmed=True)
+    finally:
+        holder.communicate(input="", timeout=10)
+
+    assert result.status == "error"
+    assert result.output == "The automation store is busy. Try again in a moment."
+    assert store.read_bytes() == before
+    assert engine.execute("history").status == "ok"
 
 
 def test_repl_runs_non_interactive_lines_without_prompts(_isolate_hermes_home):
