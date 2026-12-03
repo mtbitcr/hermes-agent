@@ -3888,7 +3888,8 @@ def _run_job_script(
     if not path.is_file():
         return False, f"Script path is not a file: {path}"
 
-    script_timeout = _get_script_timeout()
+    from cron.owner_manual import owner_manual_script_limits
+    script_timeout, spawn = owner_manual_script_limits(_get_script_timeout(), subprocess.Popen)
 
     # Pick an interpreter by extension.  Bash for .sh/.bash, Python for
     # everything else.  We deliberately do NOT honour the file's own
@@ -3947,7 +3948,7 @@ def _run_job_script(
         # NEVER mutate the Python process cwd — that would leak into
         # concurrent gateway sessions (#69396).
         _script_cwd = workdir or str(path.parent)
-        proc = subprocess.Popen(
+        proc = spawn(
             argv,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -7380,7 +7381,7 @@ def tick(
             # Record the attempt before executor dispatch. Recovery classifies
             # abandoned records as unknown; it never automatically retries them.
             try:
-                execution = create_execution(job_id, source="builtin")
+                execution = create_execution(job_id, source="builtin", scheduled_instant=job.get("next_run_at"))
                 dispatched_job = dict(job, execution_id=execution["id"])
                 _ctx = contextvars.copy_context()
             except Exception as execution_err:
