@@ -63,8 +63,8 @@ def _recorded_list(main_file, folder):
     """
     main = json.loads(main_file.read_text(encoding="utf-8"))
     recorded, homes, problems = dict(main), {path: [main_file.name] for path in main}, []
-    for file in sorted(folder.glob("*.json")) if folder.is_dir() else []:
-        if not file.is_file():
+    for file in sorted(folder.iterdir()) if folder.is_dir() else []:
+        if not file.name.endswith(".json") or not file.is_file():
             continue
         label = f"{folder.name}/{file.name}"
         try:
@@ -304,7 +304,7 @@ def test_folder_files_with_multibyte_paths_are_recorded_by_their_name(monkeypatc
 
 
 def test_files_of_the_folder_that_are_not_json_files_are_ignored(monkeypatch, tmp_path):
-    folder = {"README.md": b"\xff plain words", "notes.txt": b"{", NAME_A + ".bak": b"{"}
+    folder = {"README.md": b"\xff plain words", "notes.txt": b"{", NAME_A + ".bak": b"{", "notes.JSON": b"plain text", "X.Json": b"plain text"}
     assert _check(monkeypatch, tmp_path, {PATH_A: HASH_A}, {PATH_A: HASH_A}, folder) is None
 
 
@@ -359,6 +359,8 @@ def _folder_copy(tmp_path):
     folder.mkdir()
     (folder / "README.md").write_text("words\n", encoding="utf-8")
     (folder / "notes.txt").write_text("keep\n", encoding="utf-8")
+    (folder / "notes.JSON").write_text("keep\n", encoding="utf-8")
+    (folder / "X.Json").write_text("keep\n", encoding="utf-8")
     (folder / NAME_A).write_bytes(_entry(PATH_A, HASH_A))
     (folder / "cron__modül_模块.py.json").write_bytes(b"{}")
     (folder / "broken.json").write_bytes(b"\xff\x00")
@@ -371,7 +373,7 @@ def test_writer_writes_the_whole_list_and_removes_each_json_file_of_the_folder(t
     out.write_text('{"old": "entry"}\n', encoding="utf-8")
     _dormant_script().write_recorded_list(COMPUTED, out, folder)
     assert out.read_bytes() == (json.dumps(COMPUTED, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    assert sorted(p.name for p in folder.iterdir()) == ["README.md", "dir.json", "notes.txt"]
+    assert sorted(p.name for p in folder.iterdir()) == ["README.md", "X.Json", "dir.json", "notes.JSON", "notes.txt"]
     assert (folder / "README.md").read_text(encoding="utf-8") == "words\n"
 
 
@@ -408,4 +410,4 @@ def test_sync_script_main_writes_the_computed_list_and_folds_the_folder(monkeypa
     script.main()
     capsys.readouterr()
     assert json.loads(out.read_text(encoding="utf-8")) == script.dormant_modules()
-    assert sorted(p.name for p in folder.iterdir()) == ["README.md", "dir.json", "notes.txt"]
+    assert sorted(p.name for p in folder.iterdir()) == ["README.md", "X.Json", "dir.json", "notes.JSON", "notes.txt"]
