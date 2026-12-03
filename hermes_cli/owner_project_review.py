@@ -1197,7 +1197,8 @@ def _active(
 ) -> bool:
     """Whether the Project is active as the plan defines it, past the summary's ``_eligible``.
 
-    The owner has neither paused nor archived its board, and its steward state is not "deleted". A Project whose
+    The owner has neither paused nor archived its board, its steward snapshot does not say paused (a pause that lands
+    between the two reads), and its steward state is not "deleted". A Project whose
     steward state is "complete" (owner rule of 2026-11-13) is active to "finish" a review, its open task or a stored
     review's closures. It is active to "start" one only when it was reviewed before and has news since its last
     review (``_read_news``). Without a step it is not active. A Project whose state or news cannot be read is not
@@ -1212,9 +1213,12 @@ def _active(
     from hermes_cli import owner_workspace
 
     try:
-        state = owner_workspace.project_steward_snapshot(project_id=project_id)["execution"]["state"]
+        execution = owner_workspace.project_steward_snapshot(project_id=project_id)["execution"]
     except owner_workspace.OwnerWorkspaceError as exc:
         logger.warning("project review: the state of Project %s cannot be read (%s)", project_id, exc.code)
+        return False
+    state = execution["state"]
+    if state == "paused" or execution.get("paused") is True:
         return False
     if state != "complete":
         return state != "deleted"
