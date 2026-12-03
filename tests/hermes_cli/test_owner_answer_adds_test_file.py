@@ -27,6 +27,7 @@ import pytest
 from hermes_cli import kanban_added_test_file as atf
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_owned_file_grant as grant
+from hermes_cli import kanban_owned_path_addition as addition
 from hermes_cli import owner_questions as oq
 from hermes_cli import owner_workspace as ow
 from plugins.dashboard_auth.raphael_workspace import model_policy
@@ -445,8 +446,8 @@ _REFUSED = {
     "the declared path is no test file": ("not_test_file", lambda scene, card: _forge(scene, card, path=_PAGE)),
 }
 
-# A change of the card's own list after the declaration ends the answer before the re-check runs, unless the kernel
-# recorded no scope for the card; so these refusals are reached by a card created with no owned paths.
+# A change of the card's own list after the declaration ends the answer before the re-check runs, and so does a card
+# whose scope the kernel never recorded; so the answer is never recorded with one of these refusals.
 _FULL_LIST = [f"docs/page_{number}.md" for number in range(kb._MAX_OWNED_PATHS)]
 _LIST_CHANGES = {
     "the scope is empty": ("no_write_scope", _owned("[]")),
@@ -459,15 +460,11 @@ _LIST_CHANGES = {
 }
 
 
-@pytest.mark.parametrize(
-    ("name", "recorded"),
-    [pytest.param(name, True, id=name) for name in _REFUSED]
-    + [pytest.param(name, False, id=f"{name}, on a card with no recorded scope") for name in _LIST_CHANGES],
-)
-def test_a_check_that_fails_again_is_recorded_with_its_sentence_and_adds_nothing(scene, name, recorded):
+@pytest.mark.parametrize("name", list(_REFUSED))
+def test_a_check_that_fails_again_is_recorded_with_its_sentence_and_adds_nothing(scene, name):
     """Point 6d and 19: the refusal is the answer to its stop, the sentence of its code ends the comment, the card waits."""
-    code, change = (_REFUSED if recorded else _LIST_CHANGES)[name]
-    card = scene.stopped(owned_later=not recorded)
+    code, change = _REFUSED[name]
+    card = scene.stopped()
     change(scene, card)
     before = scene.state(card)
     assert before["status"] == "blocked"
@@ -489,6 +486,20 @@ def test_a_check_that_fails_again_is_recorded_with_its_sentence_and_adds_nothing
     settled = scene.everything()
     assert scene.answer(card, 1, None) == "not_waiting"
     assert scene.everything() == settled
+
+
+@pytest.mark.parametrize("name", list(_LIST_CHANGES))
+def test_a_list_the_check_would_refuse_on_a_card_with_no_recorded_scope_is_not_recorded_as_the_answer(scene, name):
+    """Decision A: with no scope on record the answer is not_waiting, so the refusal of the re-check never consumes the stop."""
+    _code, change = _LIST_CHANGES[name]
+    card = scene.stopped(owned_later=True)
+    change(scene, card)
+    before = scene.everything()
+
+    assert scene.answer(card, 1, None) == "not_waiting"
+
+    assert scene.everything() == before
+    _still_waiting(scene, card)
 
 
 _DAMAGED = {
@@ -781,6 +792,19 @@ def _owned_now(scene: Scene, card: Card) -> str:
     return scene.conn.execute("SELECT owned_paths FROM tasks WHERE id = ?", (card.id,)).fetchone()[0]
 
 
+def _still_waiting(scene: Scene, card: Card) -> None:
+    """The stop is unanswered and current: blocked for input, its declaration is the current question, no answer on file."""
+    assert not scene.conn.in_transaction
+    assert _status(scene, card) == ("blocked", "needs_input")
+    declared = oq.current_questions(scene.conn, [card.id]).get(card.id)
+    assert declared is not None and declared[1]["stop"] == "test_file"
+    assert _stop_ref(scene.owner, card.id, declared[0]) == card.stop_ref
+    answered = scene.conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (card.id, oq.ANSWERED_EVENT),
+    ).fetchall()
+    assert [row[0] for row in answered if json.loads(row[0])["stop_ref"] == card.stop_ref] == []
+
+
 def _hand_over(scene: Scene, card: Card, owned) -> None:
     """One ``review_requested`` event, shaped as the kernel shapes the handover that parks *owned*."""
     with kb.write_txn(scene.conn):
@@ -871,14 +895,17 @@ def test_a_list_that_changed_after_the_declaration_is_not_waiting_and_the_answer
     assert scene.state(card)["owned"] == json.dumps([_CODE, _TEST])
 
 
-def test_a_card_with_no_recorded_scope_keeps_the_rule_of_round_one_for_a_list_that_changed(scene):
-    """The documented limit: with nothing recorded, the re-check and the guarded update alone judge the list."""
+def test_a_card_with_no_recorded_scope_is_not_waiting_even_when_its_list_would_pass_the_recheck(scene):
+    """Decision A: with no scope on record nothing shows that the list is the scope of the stop, so the stop is not answered."""
     card = scene.stopped(owned_later=True)
     scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE, _PAGE]), card.id)
+    before = scene.everything()
 
-    assert scene.answer(card) == "resumed"
+    assert scene.answer(card) == "not_waiting"
 
-    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE, _TEST])
+    assert scene.everything() == before
+    _still_waiting(scene, card)
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE])
 
 
 def _created_before_the_scope_was_recorded(scene: Scene, card: Card) -> None:
@@ -915,16 +942,25 @@ _UNRECORDED = {
 
 
 @pytest.mark.parametrize("name", list(_UNRECORDED))
-def test_a_card_with_no_recorded_scope_is_judged_by_the_recheck_alone_as_before(scene, name):
-    """The record stored by the previous version: a stop that has no record of the scope keeps the answer it had."""
+def test_a_card_with_no_recorded_scope_is_not_waiting_and_nothing_is_written(scene, monkeypatch, name):
+    """Decision A, and the record stored by the previous version: no scope on record, so the stop stays unanswered and current."""
     later, prepare = _UNRECORDED[name]
     card = scene.build(owned_later=later)
     prepare(scene, card)
     scene.ask(card)
+    asked, check = [], atf.check_added_test_file
+    monkeypatch.setattr(atf, "check_added_test_file", lambda *args, **kwargs: asked.append(args) or check(*args, **kwargs))
+    before = scene.everything()
+    assert oq.decision_questions(scene.conn, [card.id], scene.owner)[card.id]["stop_ref"] == card.stop_ref
 
-    assert scene.answer(card) == "resumed"
+    for choice, words in ((1, None), (1, "Please add it."), (None, None), (None, "Words only."), (2, None)):
+        assert scene.answer(card, choice, words) == "not_waiting"
 
-    assert scene.state(card)["owned"] == json.dumps([_CODE, _TEST])
+    assert scene.everything() == before
+    assert asked == []
+    _still_waiting(scene, card)
+    assert oq.decision_questions(scene.conn, [card.id], scene.owner)[card.id]["stop_ref"] == card.stop_ref
+    assert scene.state(card)["owned"] == json.dumps([_CODE])
 
 
 @pytest.mark.parametrize(
@@ -990,15 +1026,18 @@ def test_a_handover_that_recorded_no_scope_leaves_the_older_record_in_force(scen
 
 
 def test_a_handover_that_recorded_no_scope_is_the_newest_record_and_the_older_scope_no_longer_decides(scene):
-    """The kernel's record that the card held no scope is a record: a list given to it afterwards is the case of a card that had none."""
+    """The kernel's record that the card held no scope is the newest record: no scope is on record, so the older one is no help and the answer is not_waiting."""
     card = scene.build()
     _hand_over(scene, card, None)
     scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE, _PAGE]), card.id)
     scene.ask(card)
+    before = scene.everything()
 
-    assert scene.answer(card) == "resumed"
+    assert scene.answer(card) == "not_waiting"
 
-    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE, _TEST])
+    assert scene.everything() == before
+    _still_waiting(scene, card)
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE])
 
 
 @pytest.mark.parametrize("record", ["the created event", "a handover before the stop"])
@@ -1336,7 +1375,7 @@ def test_the_answer_to_each_other_stop_is_taken_as_before_and_adds_no_path(scene
     [
         pytest.param(kb._MAX_OWNED_PATHS - 1, True, "resumed", kb._MAX_OWNED_PATHS, id="one place left"),
         pytest.param(
-            kb._MAX_OWNED_PATHS, False, "recorded", kb._MAX_OWNED_PATHS,
+            kb._MAX_OWNED_PATHS, False, "not_waiting", kb._MAX_OWNED_PATHS,
             id="no place left, on a card with no recorded scope",
         ),
     ],
@@ -1348,14 +1387,16 @@ def test_a_list_with_one_place_left_takes_the_path_and_a_full_list_refuses_it(sc
     else:
         card = scene.stopped(owned_later=True)
         scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps(pages), card.id)
+    before = scene.everything()
 
     assert scene.answer(card) == answer
 
     state = scene.state(card)
     assert len(json.loads(state["owned"])) == owned
     assert (_TEST in json.loads(state["owned"])) is (answer == "resumed")
-    if answer == "recorded":
-        assert state["comments"][-1] == (oq.ANSWER_AUTHOR, _body(atf.SENTENCES["second_addition"]))
+    if answer == "not_waiting":
+        assert scene.everything() == before
+        _still_waiting(scene, card)
 
 
 @pytest.fixture
@@ -1688,3 +1729,297 @@ def test_a_request_for_changes_keeps_the_added_path_in_the_list_the_work_comes_b
     assert kb.get_task(scene.conn, card.id).owned_paths == [_CODE, _TEST]
     assert grant.granted_files(scene.conn, card.id) == frozenset({_TEST})
     assert [kind for kind, _ in scene.state(card)["events"]].count("owned_path_added") == 1
+
+
+_LONG_AGO = 40 * 24 * 3600
+_PREFIX = "Owner added one owned path: "
+_BLOB = "cd" * 20
+
+
+def _ended_pruned_and_reopened(scene: Scene, card: Card, *, prune: bool = True, handover=None) -> None:
+    """The card ends, the cleanup of the kernel prunes its old events, the dashboard reopens it, a worker claims it."""
+    assert kb.complete_task(scene.conn, card.id, summary="Done.", expected_run_id=card.run) is True
+    if prune:
+        scene.write("UPDATE task_events SET created_at = created_at - ? WHERE task_id = ?", _LONG_AGO, card.id)
+    if handover is not None:
+        _hand_over(scene, card, handover)
+    if prune:
+        assert kb.gc_events(scene.conn) > 0
+    scene.write(
+        "UPDATE tasks SET status = 'ready', claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+        "WHERE id = ? AND task_kind = 'work'", card.id,
+    )
+    claimed = kb.claim_task(scene.conn, card.id, claimer=f"{_WORKER}:3")
+    card.run = claimed.current_run_id
+    # The kernel removed the worktree when the card ended; the worker's start puts it back, on the branch that kept the work.
+    card.workspace, branch = kb._resolve_worktree_workspace(claimed)
+    kb.set_workspace_path(scene.conn, card.id, card.workspace)
+    kb.set_branch_name(scene.conn, card.id, branch)
+
+
+@pytest.mark.parametrize(
+    "reassigned",
+    [pytest.param(True, id="then reassigned to the read-only reviewer"), pytest.param(False, id="and left as it is")],
+)
+def test_a_reopened_card_whose_history_the_cleanup_pruned_is_not_waiting_and_the_stop_stays_unanswered(
+    scene, monkeypatch, reassigned,
+):
+    """Finding A with the real kernel: ended, pruned by gc_events, reopened as the dashboard does, claimed, asking."""
+    card = scene.build()
+    _ended_pruned_and_reopened(scene, card)
+    assert {kind for kind, _ in scene.state(card)["events"]} & {"created", "review_requested"} == set()
+    assert scene.state(card)["owned"] == json.dumps([_CODE])
+    scene.ask(card)
+    if reassigned:
+        assert kb.assign_task(scene.conn, card.id, _REVIEWER) is True
+        assert (scene.state(card)["status"], scene.state(card)["owned"]) == ("blocked", "[]")
+    asked, check = [], atf.check_added_test_file
+    monkeypatch.setattr(atf, "check_added_test_file", lambda *args, **kwargs: asked.append(args) or check(*args, **kwargs))
+    before = scene.everything()
+
+    for choice, words in ((1, None), (1, "Please add it."), (None, None), (None, "Words only."), (2, None)):
+        assert scene.answer(card, choice, words) == "not_waiting"
+
+    assert scene.everything() == before
+    assert asked == []
+    _still_waiting(scene, card)
+    assert scene.state(card)["owned"] == ("[]" if reassigned else json.dumps([_CODE]))
+
+
+@pytest.mark.parametrize(
+    ("stop", "choice"),
+    [pytest.param("question", 2, id="a question of the builder"), pytest.param("review_limit", 1, id="the limit of the reviews")],
+)
+def test_a_card_with_no_recorded_scope_still_takes_the_answer_to_every_other_stop(scene, stop, choice):
+    """Decision A binds the stop test_file only: the same card answers any other stop as before."""
+    card = scene.build(owned_later=True)
+    oq.declare_owner_question(
+        scene.conn, card.id, stop, _ORDINARY_QUESTION, copy.deepcopy(_ORDINARY_CHOICES), "optional",
+        board=scene.project["board"], expected_run_id=card.run,
+    )
+    card.stop_ref = _stop_ref(scene.owner, card.id, _newest_blocked(scene.conn, card.id))
+
+    assert scene.answer(card, choice, "The long one, please.") == "resumed"
+
+    assert scene.state(card)["owned"] == json.dumps([_CODE])
+
+
+def _comment(scene: Scene, task_id: str, body, author: str = oq.ANSWER_AUTHOR) -> None:
+    """One comment row as given: the text need not be UTF-8, and no event is written for it."""
+    scene.write(
+        "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, CAST(? AS TEXT), ?)",
+        task_id, author, body, int(time.time()),
+    )
+
+
+def _owner_comment(body):
+    return lambda scene, card: _comment(scene, card.id, body)
+
+
+_EARLIER_ADDITION_SHOWS = {
+    "an owned_path_added event of the card": _earlier_addition,
+    "a comment of the owner that ends with the added line": _owner_comment(_body(_added_line(_MENU, _BLOB))),
+    "the same comment with the words of the owner above the line": _owner_comment(
+        _body(_added_line(_MENU, _BLOB), "Yes, please add it.\nIt is the one check.")
+    ),
+    "a comment of the owner that holds the added line alone": _owner_comment(_added_line(_MENU, _BLOB)),
+    "a last line that starts with the prefix and goes on in its own way": _owner_comment(
+        f"The owner answered.\n{_PREFIX}whatever follows"
+    ),
+    "the added line of a path with multibyte letters": _owner_comment(_body(_added_line(_CAFE, _BLOB))),
+    "the added line after many other comments of the owner": lambda scene, card: [
+        _comment(scene, card.id, "Café 日本語 \x00 and a NUL"),
+        _comment(scene, card.id, _body("Last line.")),
+        _comment(scene, card.id, _body(_added_line(_MENU, _BLOB))),
+    ],
+    "a comment of the owner that is no UTF-8 text": _owner_comment(b"The owner wrote \xff\xfe."),
+    "a comment of the owner that holds the added line and then no UTF-8 text": _owner_comment(
+        _added_line(_MENU, _BLOB).encode("utf-8") + b"\xff"
+    ),
+    "a comment of the owner that stops inside a multibyte letter": _owner_comment("Café".encode("utf-8")[:-1]),
+}
+_NO_EARLIER_ADDITION_SHOWS = {
+    "no comment and no event": lambda scene, card: None,
+    "an answer of the owner to an ordinary question": _owner_comment(_body("Choice 1 is the long one.")),
+    "the added line in the words of the owner and a refusal sentence last": _owner_comment(
+        _body(atf.SENTENCES["not_at_base"], _added_line(_MENU, _BLOB))
+    ),
+    "the added line followed by a last line of other words": _owner_comment(f"{_added_line(_MENU, _BLOB)}\nThanks."),
+    "the prefix in the middle of the last line": _owner_comment(f"I read that {_PREFIX}{_MENU} was added."),
+    "an empty comment of the owner": _owner_comment(""),
+    "multibyte letters and NUL text in the comments of the owner": lambda scene, card: [
+        _comment(scene, card.id, "Café 日本語 🙂"),
+        _comment(scene, card.id, "words with a NUL \x00 inside\nLast line \x00"),
+        _comment(scene, card.id, f"\x00{_PREFIX}{_MENU}"),
+    ],
+    "the added line in a comment of another author": lambda scene, card: _comment(
+        scene, card.id, _body(_added_line(_MENU, _BLOB)), _WORKER,
+    ),
+    "no UTF-8 text in a comment of another author": lambda scene, card: _comment(scene, card.id, b"\xff\xfe", _WORKER),
+    "the added line in a comment of the owner on another card": lambda scene, card: _comment(
+        scene, scene.other(["docs/other_page.md"]), _body(_added_line(_MENU, _BLOB)),
+    ),
+    "no UTF-8 text in a comment of the owner on another card": lambda scene, card: _comment(
+        scene, scene.other(["docs/other_page.md"]), b"\xff\xfe",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_EARLIER_ADDITION_SHOWS))
+def test_add_owned_path_refuses_when_an_earlier_addition_cannot_be_ruled_out_and_writes_nothing(
+    scene, add_owned_path, name,
+):
+    """Finding B: the comment of the owner outlives the events the cleanup prunes, and a body nobody can read proves nothing."""
+    card = scene.stopped()
+    _EARLIER_ADDITION_SHOWS[name](scene, card)
+    before = scene.everything()
+
+    assert _call(scene, add_owned_path, card.id, _TEST) is False
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+
+
+@pytest.mark.parametrize("name", list(_NO_EARLIER_ADDITION_SHOWS))
+def test_add_owned_path_takes_the_first_path_when_nothing_shows_an_earlier_addition(scene, add_owned_path, name):
+    """Only a comment of the owner whose last line is the added line, and a body nobody can read, count as proof."""
+    card = scene.stopped()
+    _NO_EARLIER_ADDITION_SHOWS[name](scene, card)
+    before = scene.everything()
+
+    assert _call(scene, add_owned_path, card.id, _TEST) is True
+
+    after = scene.everything()
+    assert {table for table in before if before[table] != after[table]} == {"tasks", "task_events"}
+    assert _row(scene, card.id)["owned_paths"] == json.dumps([_CODE, _TEST])
+    kind, payload = scene.conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1", (card.id,),
+    ).fetchone()
+    assert (kind, json.loads(payload)) == ("owned_path_added", {"path": _TEST, **_GIVEN})
+
+
+def _deny_reading_comment_bodies(action, table, column, database, source):
+    """A read of the one column fails, as a store that cannot be read does."""
+    denied = (action, table, column) == (sqlite3.SQLITE_READ, "task_comments", "body")
+    return sqlite3.SQLITE_DENY if denied else sqlite3.SQLITE_OK
+
+
+def test_add_owned_path_lets_a_read_of_the_comments_that_raises_end_the_transaction_of_its_caller(
+    scene, add_owned_path,
+):
+    card = scene.stopped()
+    before = scene.everything()
+
+    scene.conn.set_authorizer(_deny_reading_comment_bodies)
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            _call(scene, add_owned_path, card.id)
+    finally:
+        scene.conn.set_authorizer(None)
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+    assert _call(scene, add_owned_path, card.id) is True
+
+
+def test_a_read_of_the_comments_that_raises_ends_the_answer_with_nothing_written(scene, monkeypatch):
+    """The error of the evidence reaches the caller: no answer is recorded, the stop waits, the retry works."""
+    card = scene.stopped()
+    guard = addition.add_owned_path
+
+    def failing(*args, **kwargs):
+        scene.conn.set_authorizer(_deny_reading_comment_bodies)
+        try:
+            return guard(*args, **kwargs)
+        finally:
+            scene.conn.set_authorizer(None)
+
+    monkeypatch.setattr(addition, "add_owned_path", failing)
+    before = scene.everything()
+
+    with pytest.raises(sqlite3.DatabaseError):
+        scene.answer(card)
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+    _still_waiting(scene, card)
+    monkeypatch.setattr(addition, "add_owned_path", guard)
+    assert scene.answer(card) == "resumed"
+
+
+def _added_once_ended_and_reopened(scene: Scene, *, pruned: bool) -> Card:
+    """The first addition through the real answer, then the end of the card, the cleanup if asked, and the reopen."""
+    card = scene.stopped()
+    assert scene.answer(card) == "resumed"
+    card.run = kb.claim_task(scene.conn, card.id, claimer=f"{_WORKER}:2").current_run_id
+    _commit(card.workspace, _TEST, _CHECK, "the check")
+    _ended_pruned_and_reopened(scene, card, prune=pruned, handover=[_CODE, _TEST] if pruned else None)
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _TEST])
+    return card
+
+
+def test_a_second_test_file_is_not_waiting_after_the_cleanup_pruned_the_event_of_the_first(scene):
+    """Finding B end to end: the event is gone, the scope record is still there, the comment alone stops the grant."""
+    card = _added_once_ended_and_reopened(scene, pruned=True)
+    kinds = [kind for kind, _ in scene.state(card)["events"]]
+    assert "owned_path_added" not in kinds and "created" not in kinds
+    scene.ask(card, _MENU)
+    before = scene.everything()
+
+    for choice, words in ((1, None), (1, "Yes, this one too.")):
+        assert scene.answer(card, choice, words) == "not_waiting"
+
+    assert scene.everything() == before
+    _still_waiting(scene, card)
+    state = scene.state(card)
+    assert state["owned"] == json.dumps([_CODE, _TEST])
+    assert [kind for kind, _ in state["events"] if kind == "owned_path_added"] == []
+    assert [author for author, _ in state["comments"]].count(oq.ANSWER_AUTHOR) == 1
+
+
+def test_a_second_test_file_is_refused_at_its_declaration_when_the_events_are_all_there(scene):
+    """The same flow with no cleanup: the check of the kernel refuses the declaration, as it did."""
+    card = _added_once_ended_and_reopened(scene, pruned=False)
+    assert [kind for kind, _ in scene.state(card)["events"]].count("owned_path_added") == 1
+    before = scene.everything()
+
+    with pytest.raises(ValueError) as refused:
+        scene.ask(card, _MENU)
+
+    assert str(refused.value) == f"second_addition: {atf.SENTENCES['second_addition']}"
+    assert scene.everything() == before
+
+
+def test_the_comment_of_a_real_addition_alone_makes_the_guard_refuse_a_second_path(scene, add_owned_path):
+    """Relationship: the last line the answer writes is the line the guard reads, with only the event row deleted."""
+    card = scene.stopped()
+    assert scene.answer(card) == "resumed"
+    scene.write("DELETE FROM task_events WHERE task_id = ? AND kind = ?", card.id, atf.OWNED_PATH_ADDED_EVENT_KIND)
+    scene.write("UPDATE tasks SET status = 'blocked' WHERE id = ?", card.id)
+    assert [kind for kind, _ in scene.state(card)["events"]].count("owned_path_added") == 0
+    before = scene.everything()
+
+    assert _call(scene, add_owned_path, card.id, _MENU) is False
+
+    assert scene.everything() == before
+    scene.write("DELETE FROM task_comments WHERE task_id = ? AND author = ?", card.id, oq.ANSWER_AUTHOR)
+    assert _call(scene, add_owned_path, card.id, _MENU) is True
+    assert json.loads(_row(scene, card.id)["owned_paths"]) == [_CODE, _TEST, _MENU]
+
+
+def test_the_added_line_has_one_source_and_is_the_sentence_the_previous_version_wrote():
+    assert addition.ADDED_LINE_PREFIX == _PREFIX
+    for path, blob in ((_TEST, _BLOB), (_CAFE, _BLOB), ("tests/a\x00b.py", "")):
+        assert addition.added_line(path, blob) == _added_line(path, blob)
+        assert addition.added_line(path, blob).startswith(addition.ADDED_LINE_PREFIX)
+    assert [code for code, sentence in atf.SENTENCES.items() if sentence.startswith(addition.ADDED_LINE_PREFIX)] == []
+
+
+def test_the_answer_builds_its_last_line_with_the_function_of_the_module(scene, monkeypatch):
+    card = scene.stopped()
+    blob = _git(scene.repo, "rev-parse", f"{card.base}:{_TEST}")
+    monkeypatch.setattr(addition, "added_line", lambda path, blob: f"MARK {path} {blob}")
+
+    assert scene.answer(card) == "resumed"
+
+    assert scene.state(card)["comments"][-1] == (oq.ANSWER_AUTHOR, _body(f"MARK {_TEST} {blob}"))

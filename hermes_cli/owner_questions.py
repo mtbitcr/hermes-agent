@@ -574,7 +574,8 @@ def _recorded_scope(conn: sqlite3.Connection, task_id: str, stop_event_id: int) 
     """The owned paths the kernel recorded for the card before the stop *stop_event_id*, or None when it recorded none.
 
     The newest ``created`` or ``review_requested`` event older than the stop that names the scope decides. A
-    record that cannot be read as a list of paths raises ``_NothingAdded``, so the answer is "not_waiting".
+    record that cannot be read as a list of paths raises ``_NothingAdded``, and None (no record, or a newest record
+    that says "no scope") ends in the same way: the answer is "not_waiting".
     """
     from hermes_cli import kanban_db
 
@@ -635,8 +636,10 @@ def accept_answer(
     declaration is the stop ``test_file`` (card F2) first needs the card's owned
     paths to be the scope the kernel recorded before the stop (see
     :func:`_recorded_scope`), else the call returns "not_waiting" and nothing
-    was written; a card with no recorded scope skips this. It then goes through
-    the same checks, and card F3 checks the file again in this transaction, with
+    was written; so it does for a card the kernel recorded no scope for (its
+    history may be pruned), since nothing then shows that the list is still
+    the one the stop was declared for. It then goes through the same checks,
+    and card F3 checks the file again in this transaction, with
     the blob and the base the declaration named (git does not run here). When
     the check passes, ``add_owned_path`` adds the one path to the card's owned
     paths and records one ``owned_path_added`` event, the comment gets the last
@@ -662,8 +665,11 @@ def accept_answer(
                 return "not_waiting"
             declared = current_questions(conn, [task_id]).get(task_id)
             file_stop = declared is not None and declared[1].get("stop") == "test_file"
-            recorded = _recorded_scope(conn, task_id, declared[0]) if file_stop else None
-            if recorded is not None:
+            if file_stop:
+                recorded = _recorded_scope(conn, task_id, declared[0])
+                # With no record of the scope, nothing shows that the list is still the one the stop was declared for.
+                if recorded is None:
+                    return "not_waiting"
                 stored, storage = conn.execute(
                     "SELECT CAST(owned_paths AS BLOB), typeof(owned_paths) FROM tasks WHERE id = ?", (task_id,),
                 ).fetchone()
@@ -698,10 +704,7 @@ def accept_answer(
                     conn, task_id, path, blob=checked.blob, stop_ref=stop_ref,
                     actor=owner.actor, added_at=_owner_timestamp(now),
                 ):
-                    last = (
-                        f"Owner added one owned path: {path}, at blob {checked.blob} of the card's base. "
-                        "Change only that file beyond your earlier work."
-                    )
+                    last = kanban_owned_path_addition.added_line(path, checked.blob)
                 else:
                     raise _NothingAdded
             kanban_db._append_event(conn, task_id, ANSWERED_EVENT, {

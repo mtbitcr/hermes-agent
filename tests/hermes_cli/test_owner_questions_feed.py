@@ -1526,20 +1526,56 @@ def test_a_stored_test_file_declaration_that_fails_its_check_is_not_served(owner
     assert asked_git == []
 
 
+def _running_with_scope(conn, project: dict, title: str) -> tuple[str, int]:
+    """A running card created with its scope, so that the kernel's record of its creation holds that scope."""
+    task_id = kb.create_task(
+        conn, title=title, assignee=_WORKER, project_id=project["project_id"],
+        owned_paths=["hermes_cli/sign_up_form.py"], workspace_kind="worktree", workspace_path="/work/tree",
+    )
+    claimed = kb.claim_task(conn, task_id)
+    assert claimed is not None and claimed.status == "running"
+    return task_id, claimed.current_run_id
+
+
+def _asked_a_file_with_scope(
+    conn, project: dict, title: str, *, path: str = _TEST_FILE, question: str = _FILE_QUESTION, before=None,
+) -> str:
+    """The card of ``_asked_a_file``, created with its scope, so that the answer finds the scope of its stop on record."""
+    card, run = _running_with_scope(conn, project, title)
+    # A card with no scope holds the whole repository, and the check would find the file held, so the project's other cards get a scope of their own.
+    _shift(
+        conn, "UPDATE tasks SET owned_paths = ? WHERE project_id = ? AND id != ? AND owned_paths IS NULL",
+        json.dumps(["docs/unrelated_page.md"]), project["project_id"], card,
+    )
+    _shift(
+        conn, "UPDATE tasks SET base_commit = ?, workspace_path = ? WHERE id = ?",
+        _BASE, "/work/tree", card,
+    )
+    if before is not None:
+        before(conn, card)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(atf, "_git_read_base_entry", lambda *_args, **_kwargs: _AT_BASE)
+        oq.declare_owner_question(
+            conn, card, "test_file", question, None, None,
+            path=path, board=project["board"], expected_run_id=run,
+        )
+    return card
+
+
 def test_an_answer_to_a_test_file_stop_adds_its_one_file_or_is_recorded_with_its_refusal(owner):
     """An answer to a test file stop adds its one file and resumes the card while the file still holds, and else is recorded with the sentence of the refusal, adds nothing and leaves the card waiting; the checks before it are those of every stop."""
     project = _project(owner)
     with _board(project) as conn:
         control = _asked(conn, project, "Asked stop")
-        card = _asked_a_file(conn, project, "Needs a check")
-        again = _asked_a_file(conn, project, "Needs the same check")
-        designing = _asked_a_file(
+        card = _asked_a_file_with_scope(conn, project, "Needs a check")
+        again = _asked_a_file_with_scope(conn, project, "Needs the same check")
+        designing = _asked_a_file_with_scope(
             conn, project, "Needs a choice",
             before=lambda each_conn, each_card: kb._append_event(
                 each_conn, each_card, "design_options_declared", {"question": _QUESTION, "options": []},
             ),
         )
-        waiting = _asked_a_file(
+        waiting = _asked_a_file_with_scope(
             conn, project, "Needs a file",
             before=lambda each_conn, each_card: kb._append_event(
                 each_conn, each_card, "named_inputs_declared",
