@@ -47,6 +47,14 @@ def _dormant_modules():
     return _dormant_script().dormant_modules()
 
 
+class _Members(list):
+    """The (name, value) pairs of one JSON object, repeated names kept."""
+
+
+def _reject_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
 def _recorded_list(main_file, folder):
     """The recorded list: the main file united with each *.json file of the folder.
 
@@ -56,16 +64,19 @@ def _recorded_list(main_file, folder):
     main = json.loads(main_file.read_text(encoding="utf-8"))
     recorded, homes, problems = dict(main), {path: [main_file.name] for path in main}, []
     for file in sorted(folder.glob("*.json")) if folder.is_dir() else []:
+        if not file.is_file():
+            continue
         label = f"{folder.name}/{file.name}"
         try:
-            entries = json.loads(file.read_text(encoding="utf-8"))
+            members = json.loads(file.read_text(encoding="utf-8"), object_pairs_hook=_Members, parse_constant=_reject_constant)
         except (OSError, ValueError, RecursionError):
             problems.append(f"{label} (not valid JSON)")
             continue
-        if not isinstance(entries, dict):
+        if not isinstance(members, _Members):
             problems.append(f"{label} (not one JSON object with exactly one entry)")
             continue
-        if len(entries) != 1:
+        entries = dict(members)
+        if len(members) != 1:
             problems.append(f"{label} (not one JSON object with exactly one entry)")
         else:
             expected = next(iter(entries)).replace("/", "__") + ".json"
@@ -135,8 +146,10 @@ def _check(monkeypatch, tmp_path, current, main, folder_files):
     if folder_files is not None:
         folder.mkdir()
         for name, content in folder_files.items():
-            if content is None:
+            if isinstance(content, dict):
                 (folder / name).mkdir()
+                for inner, inner_content in content.items():
+                    (folder / name / inner).write_bytes(inner_content)
             else:
                 (folder / name).write_bytes(content)
     monkeypatch.setitem(globals(), "DORMANT_MAIN", main_file)
@@ -199,6 +212,14 @@ INVALID_JSON = {
     "NUL byte": b'{"hermes_cli/mod_a.py": "' + b"a" * 63 + b'\x00"}',
     "NUL only": b"\x00",
     "nested too deep": b"[" * 100_000,
+    "NaN at top level": b"NaN",
+    "Infinity at top level": b"Infinity",
+    "-Infinity at top level": b"-Infinity",
+    "NaN as the hash": b'{"hermes_cli/mod_a.py": NaN}',
+    "Infinity as the hash": b'{"hermes_cli/mod_a.py": Infinity}',
+    "-Infinity as the hash": b'{"hermes_cli/mod_a.py": -Infinity}',
+    "NaN nested": b'{"hermes_cli/mod_a.py": {"x": [NaN]}}',
+    "NaN as the path": b'{NaN: "a"}',
 }
 
 
@@ -210,15 +231,48 @@ def test_folder_file_with_invalid_json_fails(monkeypatch, tmp_path, content):
 
 
 def test_folder_file_that_cannot_be_read_fails_as_invalid_json(monkeypatch, tmp_path):
-    assert _check(monkeypatch, tmp_path, {}, {}, {NAME_A: None}) == [
+    real_read_text = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == NAME_A:
+            raise OSError("cannot read")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    assert _check(monkeypatch, tmp_path, {}, {}, {NAME_A: _entry(PATH_A, HASH_A)}) == [
         f"dormant_modules.d/{NAME_A} (not valid JSON)",
     ]
+
+
+def test_directory_named_like_a_json_file_is_ignored(monkeypatch, tmp_path):
+    folder = {NAME_A: _entry(PATH_A, HASH_A), "notes.json": {"README.md": b"notes"}, "empty.json": {}}
+    assert _check(monkeypatch, tmp_path, {PATH_A: HASH_A}, {}, folder) is None
 
 
 def test_folder_file_with_two_entries_fails(monkeypatch, tmp_path):
     two = json.dumps({PATH_A: HASH_A, PATH_B: HASH_B}).encode("utf-8")
     current = {PATH_A: HASH_A, PATH_B: HASH_B}
     assert _check(monkeypatch, tmp_path, current, {}, {NAME_A: two}) == [
+        f"dormant_modules.d/{NAME_A} (not one JSON object with exactly one entry)",
+    ]
+
+
+REPEATED_MEMBERS = {
+    "correct hash last": b'{"hermes_cli/mod_a.py": "' + b"b" * 64 + b'", "hermes_cli/mod_a.py": "' + b"a" * 64 + b'"}',
+    "correct hash first": b'{"hermes_cli/mod_a.py": "' + b"a" * 64 + b'", "hermes_cli/mod_a.py": "' + b"b" * 64 + b'"}',
+    "same hash twice": b'{"hermes_cli/mod_a.py": "' + b"a" * 64 + b'", "hermes_cli/mod_a.py": "' + b"a" * 64 + b'"}',
+    "escaped spelling of the same name": b'{"hermes_cli/mod_a.py": "' + b"b" * 64 + b'", "hermes_cli\\/mod_a.py": "' + b"a" * 64 + b'"}',
+}
+
+
+@pytest.mark.parametrize("content", REPEATED_MEMBERS.values(), ids=REPEATED_MEMBERS.keys())
+def test_folder_file_with_a_repeated_member_name_fails(monkeypatch, tmp_path, content):
+    problems = _check(monkeypatch, tmp_path, {PATH_A: HASH_A}, {}, {NAME_A: content})
+    assert f"dormant_modules.d/{NAME_A} (not one JSON object with exactly one entry)" in problems
+
+
+def test_folder_file_with_a_repeated_member_name_and_the_correct_hash_last_fails_with_that_one_problem(monkeypatch, tmp_path):
+    assert _check(monkeypatch, tmp_path, {PATH_A: HASH_A}, {}, {NAME_A: REPEATED_MEMBERS["correct hash last"]}) == [
         f"dormant_modules.d/{NAME_A} (not one JSON object with exactly one entry)",
     ]
 
