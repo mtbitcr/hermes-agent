@@ -1,14 +1,17 @@
 """Compose, store and read the owner's rules of a card.
 
-Real imports against a temporary HERMES_HOME and the kernel's own write path. A fault is injected only where a fact
-asks for a failing write or a failing read: ``os.write`` for the staged file, a trigger for the row and the event
-insert, ``kanban_db.read_attachment_bytes`` for a read that raises, the attachment cap, and the time zone.
+Real imports against a temporary HERMES_HOME and the kernel's own write path. A caller writes inside
+``OwnerRuleScope``, which it opens before its own ``kanban_db.write_txn`` and ends after it. A fault is injected only
+where a fact asks for a failing write or a failing read: ``os.write`` for the staged file,
+``kanban_db._write_exclusive_stage_blob`` and ``kanban_db._append_event`` for a call that raises, a trigger for the row
+and the event insert, ``kanban_db.read_attachment_bytes`` for a read that raises, the attachment cap, and the time zone.
 The template pin (``test_rule_text_is_exact_for_each_kind``) types its expected texts literally from the facts file;
 every other assertion states a relationship.
 """
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import inspect
@@ -24,7 +27,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import owner_rules
-from hermes_cli.owner_questions import WORDS_LIMIT
+from hermes_cli.owner_questions import MAX_CHOICE_LENGTH, WORDS_LIMIT, _plain_text
 from hermes_cli.owner_text import check_owner_text
 
 ADDED_AT = 1796342399  # 2026-12-03 23:59:59 UTC, the last second of its UTC date
@@ -120,6 +123,29 @@ NOT_PLAIN = (
     "Edit /etc/passwd before the next run.",
 )
 
+# A choice the platform's served-choice check refuses although the generic prose check may take it: it wraps the one
+# choice line of the template, is longer than a choice may be, or carries no letter or digit.
+NOT_A_SERVED_CHOICE = (
+    "Accept the limit.\nShip the work as it is.",
+    "Accept the limit.\r\nShip the work as it is.",
+    "Accept the limit.\u2028Ship the work as it is.",
+    "Accept the limit and ship the work as it is.\n",
+    "\nAccept the limit and ship the work as it is.",
+    ("Accept it. " * 15)[: MAX_CHOICE_LENGTH + 1],
+    "?",
+    "- - -",
+    "…",
+)
+
+# Choices a served choice may be: written exactly as received.
+SERVED_CHOICES = (
+    CHOICE,
+    "Behalte die Grenze — naïve café 日本語",
+    ("Accept it. " * 15)[:MAX_CHOICE_LENGTH],
+    "42",
+    'Accept "the limit" and it\'s done.',
+)
+
 # Words exactly as an owner may send them: the module must not escape, trim or change any character.
 WORDS_CASES = (
     'He said "no" and then "never".',
@@ -161,10 +187,18 @@ def _arguments(**overrides) -> dict:
     return arguments
 
 
+@contextlib.contextmanager
+def _caller(conn):
+    """The caller's side of a write: the scope opens BEFORE its own immediate write transaction and ends AFTER it."""
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        with kb.write_txn(conn):
+            yield scope
+
+
 def _record(conn, card, **overrides) -> dict:
-    """One rule written the way a caller writes it: inside its own immediate write transaction, committed at the end."""
-    with kb.write_txn(conn):
-        return owner_rules.record_owner_rule(conn, card, **_arguments(**overrides))
+    """One rule written the way a caller writes it: scope first, then its own immediate write transaction, committed."""
+    with _caller(conn) as scope:
+        return owner_rules.record_owner_rule(scope, card, **_arguments(**overrides))
 
 
 def _card(conn, title="a card") -> str:
@@ -264,6 +298,15 @@ def _table_counts(conn) -> dict:
     return {name: conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0] for name in tables}
 
 
+def _deny_reads_of(table):
+    """A sqlite authorizer under which every read of *table* raises sqlite3.DatabaseError and nothing else changes."""
+
+    def authorizer(action, arg1, arg2, dbname, source):
+        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_READ and arg1 == table else sqlite3.SQLITE_OK
+
+    return authorizer
+
+
 _ABORT_ROW_TRIGGER = """
 CREATE TRIGGER hermes_test_abort_attachment_row
 BEFORE INSERT ON task_attachments
@@ -340,15 +383,15 @@ def test_record_writes_one_attachment_and_one_event_in_the_callers_transaction(k
     try:
         counts_before = _table_counts(conn)
         kinds_before = _event_kinds(conn, card)
-        with kb.write_txn(conn):
-            result = owner_rules.record_owner_rule(conn, card, **_arguments(words=WORDS))
+        with _caller(conn) as scope:
+            result = owner_rules.record_owner_rule(scope, card, **_arguments(words=WORDS))
             assert conn.in_transaction, "the module opened, committed and rolled back nothing of its own"
             attachments = kb.list_attachments(conn, card)
             assert [a.filename for a in attachments] == ["owner-rule-1.md"]
-            assert _event_kinds(conn, card)[len(kinds_before):] == ["attached", "owner_rule_added"]
+            assert _event_kinds(conn, card)[len(kinds_before):] == ["owner_rule_added"], "one event and no receipt"
             counts_now = _table_counts(conn)
             assert {t: counts_now[t] - counts_before[t] for t in counts_now if counts_now[t] != counts_before[t]} == {
-                "task_attachments": 1, "task_events": 2,
+                "task_attachments": 1, "task_events": 1,
             }
             # the caller's connection sees its pending rows; a second connection sees none of them before the commit
             assert len(_rule_events(conn, card)) == 1
@@ -361,24 +404,28 @@ def test_record_writes_one_attachment_and_one_event_in_the_callers_transaction(k
         assert data == _compose(number=1, words=WORDS).encode("utf-8")
         attachment = attachments[0]
         assert result == {"number": 1, "attachment_id": attachment.id, "fingerprint": _sha256(data)}
-        assert _rule_events(other, card) == [
+        event = _rule_events(other, card)
+        assert event == [
             {
                 "number": 1, "stop_ref": STOP_REF, "kind": "limit",
                 "attachment_id": attachment.id, "fingerprint": _sha256(data),
             }
         ]
+        assert sorted(event[0]) == ["attachment_id", "fingerprint", "kind", "number", "stop_ref"]
+        assert event[0]["fingerprint"] == _sha256(data)
         assert [a.id for a in kb.list_attachments(other, card)] == [attachment.id]
-        # the one other new event is the kernel's own receipt of this very attachment
-        assert _payloads(other, card, "attached") == [
-            {
-                "attachment_id": attachment.id, "filename": attachment.filename,
-                "requested_filename": attachment.filename, "size": attachment.size, "by": attachment.uploaded_by,
-            }
-        ]
+        # exactly one new event: the kernel's own receipt of the attachment is not written
+        assert _event_kinds(other, card)[len(kinds_before):] == ["owner_rule_added"]
+        assert _payloads(other, card, "attached") == []
         assert Path(attachment.stored_path) == _rule_path(card, 1).resolve()
+        assert Path(attachment.stored_path).is_absolute()
         assert attachment.size == len(data)
         assert attachment.content_type == "text/markdown"
         assert attachment.uploaded_by == "raphael"
+        row = other.execute(
+            "SELECT filename, created_at, source_attachment_id FROM task_attachments WHERE id = ?", (attachment.id,),
+        ).fetchone()
+        assert tuple(row) == ("owner-rule-1.md", ADDED_AT, None), "dated by the second that dates the rule text"
         assert _stored_names(card) == ["owner-rule-1.md"]
         assert owner_rules.owner_rules_section(other, card) == _section(data.decode("utf-8"))
     finally:
@@ -387,27 +434,28 @@ def test_record_writes_one_attachment_and_one_event_in_the_callers_transaction(k
     # the module never opens a transaction: a call outside the caller's transaction is refused and writes nothing
     bare = _card(conn, "no transaction")
     before = _state(conn, bare)
-    assert not conn.in_transaction
-    with pytest.raises(RuntimeError):
-        owner_rules.record_owner_rule(conn, bare, **_arguments())
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        assert not conn.in_transaction
+        with pytest.raises(RuntimeError):
+            owner_rules.record_owner_rule(scope, bare, **_arguments())
+        assert not conn.in_transaction
     assert not conn.in_transaction
     assert _state(conn, bare) == before
     _assert_nothing_stored(conn, bare)
 
 
 def test_a_failed_transaction_leaves_no_attachment_and_no_event(kanban_home, conn, monkeypatch):
-    # (1) the caller raises after the call returned: the rows vanish with the caller's rollback
+    # (1) the caller raises after the call returned: the rows vanish with the caller's rollback and the scope, which
+    # ends after the transaction, removes the file: nothing is left as soon as the caller's block is left
     card = _card(conn, "the caller fails")
     with pytest.raises(_CallerFailed):
-        with kb.write_txn(conn):
-            owner_rules.record_owner_rule(conn, card, **_arguments(finding="The first attempt is rolled back."))
+        with _caller(conn) as scope:
+            owner_rules.record_owner_rule(scope, card, **_arguments(finding="The first attempt is rolled back."))
+            assert _stored_names(card) == ["owner-rule-1.md"], "the premise: the call did stage its file"
             raise _CallerFailed()
-    rows, events, names = _state(conn, card)
-    assert rows == []
-    assert [e for e in events if e[1] in ("owner_rule_added", "attached")] == []
+    _assert_nothing_stored(conn, card)
     assert owner_rules.owner_rules_section(conn, card) == ""
-    assert set(names) <= {"owner-rule-1.md"}, "at most the one unreferenced file of the rolled-back write"
-    # the next rule write on the card removes any such leftover before it stages its own
+    # nothing of the rolled-back write stands in the way of the next one
     second = "The second attempt is committed."
     assert _record(conn, card, finding=second)["number"] == 1
     assert _stored_names(card) == ["owner-rule-1.md"]
@@ -427,11 +475,11 @@ def test_a_failed_transaction_leaves_no_attachment_and_no_event(kanban_home, con
         return real_write(fd, data)
 
     with pytest.raises(OSError) as raised:
-        with kb.write_txn(conn):
+        with _caller(conn) as scope:
             with monkeypatch.context() as patch:
                 patch.setattr(kb.os, "write", failing_write)
                 try:
-                    owner_rules.record_owner_rule(conn, card, **_arguments())
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
                 except OSError:
                     assert conn.in_transaction, "the failed call left the caller's transaction to the caller"
                     assert _stored_names(card) == [], "no staged file is left"
@@ -445,9 +493,9 @@ def test_a_failed_transaction_leaves_no_attachment_and_no_event(kanban_home, con
     conn.execute(_ABORT_ROW_TRIGGER)
     try:
         with pytest.raises(sqlite3.DatabaseError):
-            with kb.write_txn(conn):
+            with _caller(conn) as scope:
                 try:
-                    owner_rules.record_owner_rule(conn, card, **_arguments())
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
                 except sqlite3.DatabaseError:
                     assert conn.in_transaction
                     assert _stored_names(card) == [], "no staged file is left"
@@ -457,14 +505,14 @@ def test_a_failed_transaction_leaves_no_attachment_and_no_event(kanban_home, con
     _assert_nothing_stored(conn, card)
     assert owner_rules.owner_rules_section(conn, card) == ""
 
-    # (4) the event insert fails, after the attachment row and its receipt were written
+    # (4) the event insert fails, after the attachment row was written
     card = _card(conn, "the event insert fails")
     conn.execute(_ABORT_RULE_EVENT_TRIGGER)
     try:
         with pytest.raises(sqlite3.DatabaseError):
-            with kb.write_txn(conn):
+            with _caller(conn) as scope:
                 try:
-                    owner_rules.record_owner_rule(conn, card, **_arguments())
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
                 except sqlite3.DatabaseError:
                     assert conn.in_transaction
                     assert _stored_names(card) == [], "no staged file is left"
@@ -477,6 +525,289 @@ def test_a_failed_transaction_leaves_no_attachment_and_no_event(kanban_home, con
     assert _record(conn, card)["number"] == 1
     assert _stored_names(card) == ["owner-rule-1.md"]
     assert _rule_path(card, 1).read_bytes() == _compose(number=1).encode("utf-8")
+
+
+def test_a_caller_rollback_leaves_no_attachment_no_event_and_no_file(kanban_home, conn):
+    # (a) an explicit ROLLBACK, with no exception anywhere
+    card = _card(conn, "explicit rollback")
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        conn.execute("BEGIN IMMEDIATE")
+        owner_rules.record_owner_rule(scope, card, **_arguments())
+        assert _stored_names(card) == ["owner-rule-1.md"], "the premise: the call did stage its file"
+        conn.execute("ROLLBACK")
+    _assert_nothing_stored(conn, card)
+    assert owner_rules.owner_rules_section(conn, card) == ""
+
+    # (b) two writes in one rolled-back transaction
+    card = _card(conn, "two writes")
+    with pytest.raises(_CallerFailed):
+        with _caller(conn) as scope:
+            first = owner_rules.record_owner_rule(scope, card, **_arguments(finding=_finding(1)))
+            second = owner_rules.record_owner_rule(scope, card, **_arguments(finding=_finding(2)))
+            assert (first["number"], second["number"]) == (1, 2)
+            assert _stored_names(card) == ["owner-rule-1.md", "owner-rule-2.md"], "the premise: both files are staged"
+            raise _CallerFailed()
+    _assert_nothing_stored(conn, card)
+    assert owner_rules.owner_rules_section(conn, card) == ""
+    assert _record(conn, card)["number"] == 1, "the rolled-back numbers were never taken"
+
+
+def test_a_rolled_back_savepoint_inside_a_committed_transaction_keeps_the_committed_rule_only(kanban_home, conn):
+    card = _card(conn)
+    with _caller(conn) as scope:
+        kept = owner_rules.record_owner_rule(scope, card, **_arguments(finding=_finding(1)))
+        conn.execute("SAVEPOINT second_rule")
+        owner_rules.record_owner_rule(scope, card, **_arguments(finding=_finding(2)))
+        assert _stored_names(card) == ["owner-rule-1.md", "owner-rule-2.md"], "the premise: both files are staged"
+        conn.execute("ROLLBACK TO second_rule")
+        conn.execute("RELEASE second_rule")
+    rows, events, names = _state(conn, card)
+    assert [(row[0], row[1]) for row in rows] == [(kept["attachment_id"], "owner-rule-1.md")]
+    assert [json.loads(event[2])["number"] for event in events if event[1] == "owner_rule_added"] == [1]
+    assert [event for event in events if event[1] == "attached"] == []
+    assert names == ["owner-rule-1.md"]
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1, finding=_finding(1)).encode("utf-8")
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1, finding=_finding(1)))
+
+
+def test_an_error_raised_after_a_successful_commit_keeps_the_rule(kanban_home, conn):
+    card = _card(conn)
+    with pytest.raises(_CallerFailed):
+        with owner_rules.OwnerRuleScope(conn) as scope:
+            with kb.write_txn(conn):
+                result = owner_rules.record_owner_rule(scope, card, **_arguments(words=WORDS))
+            assert not conn.in_transaction, "the premise: the transaction is committed"
+            raise _CallerFailed()
+    text = _compose(number=1, words=WORDS)
+    rows, events, names = _state(conn, card)
+    assert [row[0] for row in rows] == [result["attachment_id"]]
+    assert [json.loads(event[2])["number"] for event in events if event[1] == "owner_rule_added"] == [1]
+    assert names == ["owner-rule-1.md"]
+    assert _rule_path(card, 1).read_bytes() == text.encode("utf-8")
+    assert owner_rules.owner_rules_section(conn, card) == _section(text)
+
+
+@pytest.mark.parametrize("step", ["stage", "row", "event"])
+def test_a_call_that_raises_leaves_nothing_after_the_caller_rolls_back(kanban_home, conn, monkeypatch, step):
+    card = _card(conn, f"the {step} step fails")
+    real_append_event = kb._append_event
+
+    def failing_stage(dest_dir, safe_name, payload):
+        raise OSError(errno.ENOSPC, "simulated full disk")
+
+    def failing_append_event(connection, task_id, kind, payload=None, **kwargs):
+        if kind == "owner_rule_added":
+            raise sqlite3.OperationalError("simulated storage fault on the owner rule event")
+        return real_append_event(connection, task_id, kind, payload, **kwargs)
+
+    error = {"stage": OSError, "row": sqlite3.DatabaseError, "event": sqlite3.OperationalError}[step]
+    with monkeypatch.context() as patch:
+        if step == "stage":
+            patch.setattr(kb, "_write_exclusive_stage_blob", failing_stage)
+        elif step == "event":
+            patch.setattr(kb, "_append_event", failing_append_event)
+        else:
+            conn.execute(_ABORT_ROW_TRIGGER)
+        try:
+            with pytest.raises(error):
+                with _caller(conn) as scope:
+                    try:
+                        owner_rules.record_owner_rule(scope, card, **_arguments())
+                    except error:
+                        assert conn.in_transaction, "the failed call left the caller's transaction to the caller"
+                        assert _stored_names(card) == [], "no staged file is left"
+                        raise
+        finally:
+            if step == "row":
+                conn.execute("DROP TRIGGER hermes_test_abort_attachment_row")
+    _assert_nothing_stored(conn, card)
+    assert owner_rules.owner_rules_section(conn, card) == ""
+    assert _record(conn, card)["number"] == 1, "nothing of the failed call stands in the way of the retry"
+    assert _stored_names(card) == ["owner-rule-1.md"]
+
+
+@pytest.mark.parametrize("table", ["task_events", "task_attachments"])
+def test_a_read_of_the_writer_that_raises_leaves_nothing_behind(kanban_home, conn, monkeypatch, table):
+    # the number is read from the events and the name is checked against the attachment rows, both before anything is
+    # staged: the database error is not hidden and not even the kernel's staged write is tried
+    card = _card(conn, f"the read of {table} fails")
+    staged = []
+    real_stage = kb._write_exclusive_stage_blob
+
+    def spy(*args, **kwargs):
+        staged.append(args)
+        return real_stage(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "_write_exclusive_stage_blob", spy)
+    root = kb.attachments_root()
+    before = (_state(conn, card), _table_counts(conn), _tree(root))
+    conn.set_authorizer(_deny_reads_of(table))
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            with _caller(conn) as scope:
+                owner_rules.record_owner_rule(scope, card, **_arguments())
+    finally:
+        conn.set_authorizer(None)
+    assert staged == []
+    assert (_state(conn, card), _table_counts(conn), _tree(root)) == before
+    _assert_nothing_stored(conn, card)
+    assert _record(conn, card)["number"] == 1, "nothing of the failed call stands in the way of the retry"
+    assert _stored_names(card) == ["owner-rule-1.md"]
+
+
+def test_a_caller_that_swallows_a_failed_call_and_commits_keeps_what_the_call_had_already_written(
+    kanban_home, conn, monkeypatch,
+):
+    card = _card(conn)
+    real_append_event = kb._append_event
+
+    def failing_append_event(connection, task_id, kind, payload=None, **kwargs):
+        if kind == "owner_rule_added":
+            raise sqlite3.OperationalError("simulated storage fault on the owner rule event")
+        return real_append_event(connection, task_id, kind, payload, **kwargs)
+
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        with kb.write_txn(conn):
+            with monkeypatch.context() as patch:
+                patch.setattr(kb, "_append_event", failing_append_event)
+                with pytest.raises(sqlite3.OperationalError):
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
+    rows, events, names = _state(conn, card)
+    assert [row[1] for row in rows] == ["owner-rule-1.md"], "the row the failed call had written is committed"
+    assert [event for event in events if event[1] == "owner_rule_added"] == []
+    assert names == [], "the failed call removed the file it had staged"
+    assert owner_rules.owner_rules_section(conn, card) == ""
+
+
+def test_a_write_outside_an_active_scope_or_a_transaction_is_refused_before_anything_is_checked(
+    kanban_home, conn, monkeypatch,
+):
+    card = _card(conn)
+    staged = []
+    real_stage = kb._write_exclusive_stage_blob
+
+    def spy(*args, **kwargs):
+        staged.append(args)
+        return real_stage(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "_write_exclusive_stage_blob", spy)
+    root = kb.attachments_root()
+
+    def snapshot():
+        return _state(conn, card), _table_counts(conn), _tree(root)
+
+    before = snapshot()
+    never_entered = owner_rules.OwnerRuleScope(conn)
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        pass
+    exited = scope
+    # a good form, bad forms and an unknown card alike: the scope is checked first
+    attempts = (
+        (card, _arguments()), (card, _arguments(kind="other")), (card, _arguments(finding=None, words=5)),
+        ("t_00000000", _arguments()), (None, _arguments()),
+    )
+    # no scope at all, and the connection where the first version took it: neither is an OwnerRuleScope
+    for label, refused_scope in (
+        ("never entered", never_entered), ("exited", exited), ("none", None), ("a connection", conn),
+    ):
+        with kb.write_txn(conn):
+            for task_id, arguments in attempts:
+                with pytest.raises(RuntimeError):
+                    owner_rules.record_owner_rule(refused_scope, task_id, **arguments)
+            assert conn.in_transaction
+        assert snapshot() == before, label
+    # an active scope but no open transaction
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        for task_id, arguments in attempts:
+            with pytest.raises(RuntimeError):
+                owner_rules.record_owner_rule(scope, task_id, **arguments)
+        assert not conn.in_transaction
+    assert snapshot() == before
+    assert staged == [], "not even the kernel's staged write was tried"
+
+
+def test_a_scope_opens_outside_a_transaction_once_and_a_second_use_is_refused(kanban_home, conn):
+    card = _card(conn)
+    # inside a transaction: refused, and the transaction is left as it was
+    with kb.write_txn(conn):
+        with pytest.raises(RuntimeError):
+            owner_rules.OwnerRuleScope(conn).__enter__()
+        assert conn.in_transaction
+    # a second use of the same scope, after its end
+    used = owner_rules.OwnerRuleScope(conn)
+    with used:
+        pass
+    with pytest.raises(RuntimeError):
+        used.__enter__()
+    # a second entry while the scope is active leaves the first entry as it was
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        with pytest.raises(RuntimeError):
+            scope.__enter__()
+        with kb.write_txn(conn):
+            result = owner_rules.record_owner_rule(scope, card, **_arguments())
+    assert result["number"] == 1
+    assert _stored_names(card) == ["owner-rule-1.md"]
+    # a scope that wrote and ended cannot be used again, and its rule stays
+    with pytest.raises(RuntimeError):
+        scope.__enter__()
+    with kb.write_txn(conn):
+        with pytest.raises(RuntimeError):
+            owner_rules.record_owner_rule(scope, card, **_arguments(finding=_finding(2)))
+    assert _stored_names(card) == ["owner-rule-1.md"]
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+
+def test_a_scope_that_ends_while_the_transaction_is_open_raises_and_keeps_the_file(kanban_home, conn):
+    card = _card(conn)
+    with pytest.raises(RuntimeError):
+        with owner_rules.OwnerRuleScope(conn) as scope:
+            conn.execute("BEGIN IMMEDIATE")
+            owner_rules.record_owner_rule(scope, card, **_arguments())
+    assert conn.in_transaction, "the scope neither commits nor rolls back the caller's transaction"
+    assert _stored_names(card) == ["owner-rule-1.md"], "the outcome is not known: the file is kept"
+    conn.execute("COMMIT")
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+    # an error that was already on its way is chained to the refusal, not hidden by it
+    card = _card(conn, "the error is chained")
+    with pytest.raises(RuntimeError) as raised:
+        with owner_rules.OwnerRuleScope(conn) as scope:
+            conn.execute("BEGIN IMMEDIATE")
+            owner_rules.record_owner_rule(scope, card, **_arguments())
+            raise _CallerFailed()
+    assert isinstance(raised.value.__context__, _CallerFailed)
+    assert _stored_names(card) == ["owner-rule-1.md"]
+    conn.execute("COMMIT")
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+
+def test_a_scope_that_cannot_read_the_outcome_raises_and_keeps_the_file(kanban_home, conn):
+    card = _card(conn)
+    other = kb.connect()
+    try:
+        with pytest.raises(sqlite3.ProgrammingError):
+            with owner_rules.OwnerRuleScope(other) as scope:
+                with kb.write_txn(other):
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
+                other.close()
+    finally:
+        other.close()
+    # the transaction was committed and the file is kept: nothing is removed on a guess
+    assert _stored_names(card) == ["owner-rule-1.md"]
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+    # the query of the outcome itself fails: the error is not hidden and the file is kept the same way
+    card = _card(conn, "the outcome query fails")
+    try:
+        with pytest.raises(sqlite3.DatabaseError):
+            with owner_rules.OwnerRuleScope(conn) as scope:
+                with kb.write_txn(conn):
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
+                conn.set_authorizer(_deny_reads_of("task_attachments"))
+    finally:
+        conn.set_authorizer(None)
+    assert _stored_names(card) == ["owner-rule-1.md"]
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
 
 
 def test_rules_are_numbered_in_order_per_card(kanban_home, conn):
@@ -503,19 +834,27 @@ def test_rules_are_numbered_in_order_per_card(kanban_home, conn):
     )
     assert owner_rules.owner_rules_section(conn, second) == _section(_compose(number=1))
 
-    # a number held by an attachment of the card whose event was removed is never reused
+    # the number comes from the index of events only. A rule whose event was removed leaves its attachment behind: the
+    # name is taken, so the next write is refused as a collision and writes nothing
     card = _card(conn, "records removed")
     _record(conn, card)
     _record(conn, card)
     conn.execute("DELETE FROM task_events WHERE id = ?", (_rule_event_id(conn, card, 2),))
     assert [p["number"] for p in _rule_events(conn, card)] == [1]
-    assert _record(conn, card)["number"] == 3
-    # and a number held by an event whose attachment was removed is never reused either
+    before = _state(conn, card)
+    with pytest.raises(FileExistsError):
+        _record(conn, card)
+    assert _state(conn, card) == before
+    # once the stale attachment is gone the sequence goes on from the index, with no gap
+    stale = next(a.id for a in kb.list_attachments(conn, card) if a.filename == "owner-rule-2.md")
+    assert kb.delete_attachment(conn, stale) is not None
+    assert _record(conn, card)["number"] == 2
+    # a number held by an event whose attachment was removed is never reused either: the event keeps it
     attachment_id = _rule_events(conn, card)[-1]["attachment_id"]
     assert kb.delete_attachment(conn, attachment_id) is not None
-    assert not _rule_path(card, 3).exists()
-    assert _record(conn, card)["number"] == 4
-    assert [p["number"] for p in _rule_events(conn, card)] == [1, 3, 4]
+    assert not _rule_path(card, 2).exists()
+    assert _record(conn, card)["number"] == 3
+    assert [p["number"] for p in _rule_events(conn, card)] == [1, 2, 3]
 
 
 def test_a_rule_whose_bytes_do_not_match_its_fingerprint_is_not_served(kanban_home, conn):
@@ -599,7 +938,7 @@ def test_the_rules_section_is_bounded_and_keeps_every_rule_number(kanban_home, c
         section = owner_rules.owner_rules_section(conn, card)
     assert section == _section(_older([1, 2, 3, 4]), *(text[n] for n in range(5, 13)))
     assert [n for n in text if text[n] in section] == list(range(5, 13)), "the 8 newest, and no more"
-    assert reads == [f"owner-rule-{n}.md" for n in range(12, 4, -1)], "newest first, and no read after the 8th"
+    assert sorted(reads) == sorted(f"owner-rule-{n}.md" for n in range(1, 13)), "every rule is read and checked, once"
     assert _visible_numbers(section) == list(range(1, 13))
 
     # unreadable rules among the newest do not count as inlined: the 8 newest READABLE ones are inlined
@@ -612,9 +951,61 @@ def test_the_rules_section_is_bounded_and_keeps_every_rule_number(kanban_home, c
     assert [n for n in text if text[n] in section] == list(range(3, 11))
     assert _visible_numbers(section) == list(range(1, 13))
 
-    # an older rule is only named, never read: damage to it changes nothing in the section
+    # an older rule is read and checked too: damage to it is named, and the rule leaves the line of the older rules
     _rule_path(card, 1).write_bytes(b"damaged")
-    assert owner_rules.owner_rules_section(conn, card) == section
+    assert owner_rules.owner_rules_section(conn, card) == _section(
+        _older([2]), _cannot_read(1), *(text[n] for n in range(3, 11)), _cannot_read(11), _cannot_read(12),
+    )
+
+
+def _older_numbers(section: str) -> list[int]:
+    """The numbers of the one line that names the older rules, which stay attached only; [] when there is no line."""
+    lines = [line for line in section.split("\n") if line.startswith("Older owner rules of this work stay attached only: ")]
+    assert len(lines) <= 1
+    return [int(n) for n in re.findall(r"\d+", lines[0])] if lines else []
+
+
+def test_every_rule_is_read_and_checked_on_each_read_so_older_damage_is_named(kanban_home, conn):
+    card = _card(conn, "ten rules")
+    text = {}
+    for number in range(1, 11):
+        _record(conn, card, finding=_finding(number))
+        text[number] = _compose(number=number, finding=_finding(number))
+    assert owner_rules.owner_rules_section(conn, card) == _section(_older([1, 2]), *(text[n] for n in range(3, 11)))
+
+    # an older rule whose file is missing and another whose bytes were modified: each is named by its number while the
+    # 8 newer readable rules are inlined, and neither stands in the line of the older rules (no such line is written)
+    _rule_path(card, 1).unlink()
+    changed = text[2].encode("utf-8").replace(b"real problem", b"REAL problem", 1)
+    assert changed != text[2].encode("utf-8")
+    _rule_path(card, 2).write_bytes(changed)
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_cannot_read(1), _cannot_read(2), *(text[n] for n in range(3, 11)))
+    assert _older_numbers(section) == []
+    assert "REAL problem" not in section
+    assert _visible_numbers(section) == list(range(1, 11))
+
+    # two newer rules: two readable rules are now older than the 8 inlined ones, and only they are listed as attached
+    for number in (11, 12):
+        _record(conn, card, finding=_finding(number))
+        text[number] = _compose(number=number, finding=_finding(number))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([3, 4]), _cannot_read(1), _cannot_read(2), *(text[n] for n in range(5, 13)))
+    assert _older_numbers(section) == [3, 4]
+    assert [n for n in text if text[n] in section] == list(range(5, 13))
+    assert _visible_numbers(section) == list(range(1, 13))
+
+    # an unreadable rule at the newest end is not inlined, and the 8 newest readable rules still are
+    card = _card(conn, "the newest is damaged")
+    text = {}
+    for number in range(1, 11):
+        _record(conn, card, finding=_finding(number))
+        text[number] = _compose(number=number, finding=_finding(number))
+    _rule_path(card, 10).unlink()
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([1]), *(text[n] for n in range(2, 10)), _cannot_read(10))
+    assert text[10] not in section
+    assert _visible_numbers(section) == list(range(1, 11))
 
 
 def test_a_card_without_rules_gives_an_empty_section(kanban_home, conn):
@@ -695,6 +1086,8 @@ def _bad_forms():
     for field in ("finding", "choice"):
         for i, value in enumerate(("", "   ", "\n\t ", None, 5, b"text", ["text"], *NOT_PLAIN)):
             add(f"{field}-{i}", **{field: value})
+    for i, value in enumerate(NOT_A_SERVED_CHOICE):
+        add(f"choice-not-served-{i}", choice=value)
     words_forms = (
         "", "x" * (WORDS_LIMIT + 1), "\U0001f680" * (WORDS_LIMIT + 1), 5, b"words", ["words"], "lone surrogate \ud800",
     )
@@ -739,20 +1132,23 @@ def test_any_other_form_is_refused_before_any_write(kanban_home, conn, monkeypat
     monkeypatch.setattr(kb, "_write_exclusive_stage_blob", spy)
     before = snapshot()
 
-    def refused():
-        with pytest.raises(error):
-            owner_rules.record_owner_rule(conn, task_id, **arguments)
-        # nothing was staged and no row, event, file or folder was made, as seen before the caller's transaction ends
-        assert snapshot() == before
-        assert staged == []
+    # the call goes through an entered scope, opened before the caller's own transaction like a caller opens it
+    with owner_rules.OwnerRuleScope(conn) as scope:
 
-    if in_transaction:
-        with kb.write_txn(conn):
+        def refused():
+            with pytest.raises(error):
+                owner_rules.record_owner_rule(scope, task_id, **arguments)
+            # nothing was staged and no row, event, file or folder was made, as seen before the caller's transaction ends
+            assert snapshot() == before
+            assert staged == []
+
+        if in_transaction:
+            with kb.write_txn(conn):
+                refused()
+                assert conn.in_transaction
+        else:
             refused()
-            assert conn.in_transaction
-    else:
-        refused()
-        assert not conn.in_transaction
+            assert not conn.in_transaction
     assert snapshot() == before
     assert _stored_names(card) == []
 
@@ -801,9 +1197,11 @@ def test_without_now_the_rule_is_dated_by_the_current_utc_second(kanban_home, co
     card = _card(conn)
     with monkeypatch.context() as patch:
         patch.setattr(time, "time", lambda: ADDED_AT + 0.9)
-        with kb.write_txn(conn):
-            owner_rules.record_owner_rule(conn, card, stop_ref=STOP_REF, kind="stop", finding=FINDING, choice=CHOICE)
+        with _caller(conn) as scope:
+            owner_rules.record_owner_rule(scope, card, stop_ref=STOP_REF, kind="stop", finding=FINDING, choice=CHOICE)
     assert _rule_path(card, 1).read_bytes() == _compose(number=1, kind="stop", added_at=ADDED_AT).encode("utf-8")
+    # the row is dated by the same second as the text of the rule
+    assert conn.execute("SELECT created_at FROM task_attachments WHERE task_id = ?", (card,)).fetchone()[0] == ADDED_AT
 
 
 def test_words_are_limited_in_code_points_not_bytes():
@@ -820,12 +1218,12 @@ def test_the_empty_string_as_words_is_refused_and_none_means_no_words(kanban_hom
         _compose(words="")
     assert "Owner's words" not in _compose(words=None)
     card = _card(conn)
-    with kb.write_txn(conn):
+    with _caller(conn) as scope:
         with pytest.raises(ValueError):
-            owner_rules.record_owner_rule(conn, card, **_arguments(words=""))
+            owner_rules.record_owner_rule(scope, card, **_arguments(words=""))
     _assert_nothing_stored(conn, card)
-    with kb.write_txn(conn):
-        owner_rules.record_owner_rule(conn, card, stop_ref=STOP_REF, kind="stop", finding=FINDING, choice=CHOICE, now=ADDED_AT)
+    with _caller(conn) as scope:
+        owner_rules.record_owner_rule(scope, card, stop_ref=STOP_REF, kind="stop", finding=FINDING, choice=CHOICE, now=ADDED_AT)
     assert "Owner's words" not in _rule_path(card, 1).read_text(encoding="utf-8")
 
 
@@ -873,6 +1271,13 @@ def test_the_module_has_no_public_function_that_rewrites_or_removes_a_rule():
         if inspect.isfunction(value) and value.__module__ == owner_rules.__name__ and not name.startswith("_")
     )
     assert public == ["compose_owner_rule", "owner_rules_section", "record_owner_rule"]
+    # the one public class is the caller's scope, which has no public method: it is entered and left, nothing else
+    classes = sorted(
+        name for name, value in vars(owner_rules).items()
+        if inspect.isclass(value) and value.__module__ == owner_rules.__name__ and not name.startswith("_")
+    )
+    assert classes == ["OwnerRuleScope"]
+    assert [name for name in vars(owner_rules.OwnerRuleScope) if not name.startswith("_")] == []
 
 
 def test_a_missing_file_a_missing_row_and_a_foreign_row_are_named_not_served(kanban_home, conn):
@@ -1046,9 +1451,9 @@ def test_a_rule_above_the_attachment_cap_is_refused_before_any_write(kanban_home
             _compose(number=1)
         root = kb.attachments_root()
         before = (_state(conn, card), _tree(root))
-        with kb.write_txn(conn):
+        with _caller(conn) as scope:
             with pytest.raises(kb.AttachmentTooLarge):
-                owner_rules.record_owner_rule(conn, card, **_arguments())
+                owner_rules.record_owner_rule(scope, card, **_arguments())
             assert (_state(conn, card), _tree(root)) == before
         _assert_nothing_stored(conn, card)
         assert _tree(root) == before[1], "not even a folder was made"
@@ -1069,22 +1474,172 @@ def test_a_rule_above_the_attachment_cap_is_refused_before_any_write(kanban_home
         assert _compose(number=2, words=rockets) == text
 
 
-def test_a_stray_file_of_the_next_number_is_removed_before_staging(kanban_home, conn):
+def _plant_rule_event(conn, card, payload) -> None:
+    """An index event written behind the module's back, with *payload* as its raw payload column."""
+    conn.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, ?, ?, ?)",
+        (card, "owner_rule_added", payload, ADDED_AT),
+    )
+
+
+# Raw payloads of an index event that holds no valid rule number (a whole number of at least 1, no flag).
+NO_VALID_NUMBER = (
+    None, "", "not json", "[9]", "null", "{}", '{"number": null}', '{"number": 0}', '{"number": -4}',
+    '{"number": true}', '{"number": false}', '{"number": "9"}', '{"number": 9.0}', '{"number": [9]}',
+)
+
+
+def test_the_number_comes_from_the_valid_index_events_of_the_card_only(kanban_home, conn):
+    card = _card(conn)
+    other = _card(conn, "another card")
+    for payload in NO_VALID_NUMBER:
+        _plant_rule_event(conn, card, payload)
+    # an entry without a valid number holds no number: the first rule is number 1
+    assert _record(conn, card)["number"] == 1
+    # an event of another kind never counts, whatever its payload says
+    conn.execute(
+        "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, 'commented', ?, ?)",
+        (card, json.dumps({"number": 50}), ADDED_AT),
+    )
+    assert _record(conn, card, finding=_finding(2))["number"] == 2
+    # the highest valid number of the index decides, and it is the card's own: the next number is one more than it
+    _plant_rule_event(conn, card, json.dumps({"number": 7}))
+    assert _record(conn, card, finding=_finding(8))["number"] == 8
+    assert _rule_path(card, 8).read_bytes() == _compose(number=8, finding=_finding(8)).encode("utf-8")
+    assert _record(conn, other)["number"] == 1
+
+
+def test_an_ordinary_attachment_with_the_name_of_a_rule_is_a_collision_and_never_a_number(kanban_home, conn):
+    card = _card(conn)
+    other = _card(conn, "another card")
+    ordinary = b"an ordinary attachment of the card that only has the name of a rule"
+    attachment_id = kb.store_attachment_bytes(
+        conn, card, "owner-rule-1.md", ordinary, content_type="text/plain", uploaded_by="worker",
+    )
+    kb.store_attachment_bytes(conn, other, "owner-rule-1.md", ordinary, content_type="text/plain", uploaded_by="worker")
+    path = _rule_path(card, 1)
+
+    def attachment():
+        stat = path.stat()
+        return path.read_bytes(), stat.st_ino, stat.st_mtime_ns, kb.get_attachment(conn, attachment_id)
+
+    kept = attachment()
+    state = _state(conn, card)
+    root = kb.attachments_root()
+    tree = _tree(root)
+    # with no rule event there is no rule: the section is empty although a file has the name of a rule
+    assert _rule_events(conn, card) == []
+    assert owner_rules.owner_rules_section(conn, card) == ""
+
+    for _ in range(2):
+        with pytest.raises(FileExistsError) as refused:
+            _record(conn, card)
+        message = str(refused.value)
+        # a plain message: one argument, no error number, no path of the machine
+        assert refused.value.args == (message,)
+        assert refused.value.filename is None
+        assert "owner-rule-1.md" in message
+        assert os.sep not in message and str(root) not in message
+        assert _state(conn, card) == state
+        assert _tree(root) == tree, "no second file, no folder"
+        assert attachment() == kept, "the ordinary attachment is not removed, replaced or touched"
+        assert _rule_events(conn, card) == []
+        assert owner_rules.owner_rules_section(conn, card) == ""
+
+    # the name was never taken for a number: with the ordinary attachment gone, the first rule is number 1
+    kb.delete_attachment(conn, attachment_id)
+    assert _stored_names(card) == []
+    assert _record(conn, card)["number"] == 1
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1).encode("utf-8")
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+    # the name is taken per card: a card with no such attachment is not blocked by the attachment of another card
+    clean = _card(conn, "a clean card")
+    assert _record(conn, clean)["number"] == 1
+
+
+def test_a_file_with_the_name_of_a_rule_and_no_row_is_a_collision_and_is_never_removed(kanban_home, conn):
     card = _card(conn)
     directory = kb.task_attachments_dir(card)
     directory.mkdir(parents=True)
     stray = directory / "owner-rule-1.md"
-    stray.write_bytes(b"left behind by a write whose caller died before the commit")
-    result = _record(conn, card)
-    assert result["number"] == 1
-    assert _stored_names(card) == ["owner-rule-1.md"]
-    assert [a.filename for a in kb.list_attachments(conn, card)] == ["owner-rule-1.md"]
-    assert stray.read_bytes() == _compose(number=1).encode("utf-8")
-    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
-    # the file of a rule that was written is never taken for a leftover
+    stray.write_bytes(b"a file of somebody else that no attachment row holds")
+    root = kb.attachments_root()
+
+    def snapshot():
+        stat = stray.stat()
+        return _state(conn, card), _tree(root), stray.read_bytes(), stat.st_ino, stat.st_mtime_ns
+
+    before = snapshot()
+    for _ in range(2):
+        with pytest.raises(FileExistsError) as refused:
+            _record(conn, card)
+        message = str(refused.value)
+        assert refused.value.args == (message,) and refused.value.filename is None
+        assert "owner-rule-1.md" in message and os.sep not in message and str(root) not in message
+        # the numbered copy the kernel staged for the call is gone again, and only that one
+        assert snapshot() == before
+        assert _stored_names(card) == ["owner-rule-1.md"]
+    assert owner_rules.owner_rules_section(conn, card) == ""
+    # the foreign file is not renumbered around: once it is removed by hand, the first rule is number 1
+    stray.unlink()
+    assert _record(conn, card)["number"] == 1
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1).encode("utf-8")
+
+
+def test_a_collision_does_not_advance_the_sequence(kanban_home, conn):
+    card = _card(conn)
+    _record(conn, card, finding=_finding(1))
     _record(conn, card, finding=_finding(2))
-    assert stray.read_bytes() == _compose(number=1).encode("utf-8")
-    assert _stored_names(card) == ["owner-rule-1.md", "owner-rule-2.md"]
+    ordinary_id = kb.store_attachment_bytes(
+        conn, card, "owner-rule-3.md", b"ordinary", content_type="text/plain", uploaded_by="worker",
+    )
+    state = _state(conn, card)
+    for _ in range(2):
+        with pytest.raises(FileExistsError):
+            _record(conn, card, finding=_finding(3))
+        assert _state(conn, card) == state
+    assert [p["number"] for p in _rule_events(conn, card)] == [1, 2]
+    kb.delete_attachment(conn, ordinary_id)
+    assert _record(conn, card, finding=_finding(3))["number"] == 3
+    assert [p["number"] for p in _rule_events(conn, card)] == [1, 2, 3]
+    assert owner_rules.owner_rules_section(conn, card) == _section(
+        *(_compose(number=n, finding=_finding(n)) for n in (1, 2, 3))
+    )
+
+
+def test_a_choice_is_one_served_line_and_is_written_exactly_as_received(kanban_home, conn):
+    for choice in NOT_A_SERVED_CHOICE:
+        # the premise: the platform's served-choice check refuses it, and so does the composer
+        with pytest.raises(ValueError):
+            _plain_text(choice, "the choice", limit=MAX_CHOICE_LENGTH, sentence=True)
+        with pytest.raises(ValueError):
+            _compose(choice=choice)
+    card = _card(conn)
+    served = {}
+    for number, choice in enumerate(SERVED_CHOICES, start=1):
+        _plain_text(choice, "the choice", limit=MAX_CHOICE_LENGTH, sentence=True)
+        _record(conn, card, choice=choice, finding=_finding(number))
+        data = _rule_path(card, number).read_bytes()
+        served[number] = _compose(number=number, finding=_finding(number), choice=choice)
+        assert data == served[number].encode("utf-8")
+        assert data.decode("utf-8").split("\n")[2] == "Owner's choice: " + choice
+    assert owner_rules.owner_rules_section(conn, card) == _section(*(served[n] for n in sorted(served)))
+
+
+def test_the_one_line_check_of_a_choice_does_not_reach_the_finding_or_the_words(kanban_home, conn):
+    # the finding keeps its plain-words check, however long or wrapped it is; the owner's words stay quoted as sent
+    wrapped = "The loop drops the last item.\nThe batch is lost."
+    long_finding = ("The loop drops the last item of the batch. " * 6).strip()
+    assert len(long_finding) > MAX_CHOICE_LENGTH
+    with pytest.raises(ValueError):
+        _plain_text(wrapped, "the finding", limit=MAX_CHOICE_LENGTH, sentence=True)
+    for finding in (wrapped, long_finding):
+        assert "Finding: " + finding + "\n" in _compose(finding=finding)
+    words = "It is rare.\nI accept it. " + "x" * 200
+    assert 'Owner\'s words: "' + words + '"\n' in _compose(words=words)
+    card = _card(conn)
+    _record(conn, card, finding=wrapped, words=words)
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1, finding=wrapped, words=words).encode("utf-8")
 
 
 def test_a_rule_is_stored_under_an_absolute_path_when_the_attachments_root_is_relative(
@@ -1093,6 +1648,12 @@ def test_a_rule_is_stored_under_an_absolute_path_when_the_attachments_root_is_re
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HERMES_KANBAN_ATTACHMENTS_ROOT", "pinned/attachments")
     card = _card(conn)
+    # a write the caller rolls back leaves no file under the relative root either
+    with pytest.raises(_CallerFailed):
+        with _caller(conn) as scope:
+            owner_rules.record_owner_rule(scope, card, **_arguments())
+            raise _CallerFailed()
+    _assert_nothing_stored(conn, card)
     result = _record(conn, card)
     stored = Path(kb.get_attachment(conn, result["attachment_id"]).stored_path)
     assert stored.is_absolute()
@@ -1133,11 +1694,21 @@ def _traced(conn, call):
 
 def test_the_module_issues_no_transaction_statement_and_a_read_writes_nothing(kanban_home, conn):
     card = _card(conn)
+    scope = owner_rules.OwnerRuleScope(conn)
+    entered = _traced(conn, scope.__enter__)
+    assert not _TRANSACTION_VERBS & set(entered)
+    assert set(entered) <= {"SELECT"}
     with kb.write_txn(conn):
-        written = _traced(conn, lambda: owner_rules.record_owner_rule(conn, card, **_arguments()))
+        written = _traced(conn, lambda: owner_rules.record_owner_rule(scope, card, **_arguments()))
         assert conn.in_transaction
     assert "INSERT" in written, "the premise: the trace sees the writes of the call"
     assert not _TRANSACTION_VERBS & set(written)
+    assert set(written) <= {"SELECT", "INSERT"}
+    # the end of the scope, after the caller's commit, only looks at the outcome
+    left = _traced(conn, lambda: scope.__exit__(None, None, None))
+    assert left, "the premise: the trace sees the reads of the scope"
+    assert set(left) <= {"SELECT"}
+    assert not conn.in_transaction
 
     read = _traced(conn, lambda: owner_rules.owner_rules_section(conn, card))
     assert read, "the premise: the trace sees the reads of the call"
@@ -1178,7 +1749,24 @@ def test_a_rule_is_written_and_read_on_the_board_of_its_card_under_a_worker_envi
         ("worker", cards["worker"][1], boards["worker"]),
         ("other", cards["other"][0], boards["other"]),
     ]
+    # the proof does not use the module: one plain connection per database file, and the disk
+    def count(label, sql, *args):
+        plain = sqlite3.connect(str(db[label]))
+        try:
+            return plain.execute(sql, args).fetchone()[0]
+        finally:
+            plain.close()
+
+    def events(label, kind=None):
+        if kind is None:
+            return count(label, "SELECT COUNT(*) FROM task_events")
+        return count(label, "SELECT COUNT(*) FROM task_events WHERE kind = ?", kind)
+
+    def rows(label):
+        return count(label, "SELECT COUNT(*) FROM task_attachments")
+
     for label, card, board in calls:
+        events_before, rows_before = events(label), rows(label)
         connection = kb.connect(db_path=db[label])
         try:
             result = _record(connection, card, board=board, words=WORDS)
@@ -1188,17 +1776,26 @@ def test_a_rule_is_written_and_read_on_the_board_of_its_card_under_a_worker_envi
             )
         finally:
             connection.close()
+        # one write: one attachment row and one event, not two
+        assert (events(label) - events_before, rows(label) - rows_before) == (1, 1)
 
-    # the proof does not use the module: one plain connection per database file, and the disk
-    def events(label, kind):
-        plain = sqlite3.connect(str(db[label]))
-        try:
-            return plain.execute("SELECT COUNT(*) FROM task_events WHERE kind = ?", (kind,)).fetchone()[0]
-        finally:
-            plain.close()
+    # a write the caller rolls back, with the scope outside its transaction, leaves no row, no event and no file
+    label, card, board = "other", cards["other"][1], boards["other"]
+    before = (events(label), rows(label))
+    connection = kb.connect(db_path=db[label])
+    try:
+        with pytest.raises(_CallerFailed):
+            with _caller(connection) as scope:
+                owner_rules.record_owner_rule(scope, card, **_arguments(board=board))
+                raise _CallerFailed()
+        assert _stored_names(card, board=board) == []
+    finally:
+        connection.close()
+    assert (events(label), rows(label)) == before
 
     assert [events(label, "owner_rule_added") for label in ("worker", "other", "default")] == [2, 1, 0]
-    assert [events(label, "attached") for label in ("worker", "other", "default")] == [2, 1, 0]
+    assert [events(label, "attached") for label in ("worker", "other", "default")] == [0, 0, 0]
+    assert [rows(label) for label in ("worker", "other", "default")] == [2, 1, 0]
     expected = {
         ("worker-board", cards["worker"][0]), ("worker-board", cards["worker"][1]), ("other-board", cards["other"][0]),
     }
