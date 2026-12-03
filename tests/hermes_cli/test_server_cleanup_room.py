@@ -426,6 +426,59 @@ def test_docker_margin_with_a_mount_point_of_only_separator_spaces_is_unreadable
     assert_unreadable(result, "KiB", "df")
 
 
+def test_docker_margin_with_spaces_in_the_filesystem_field_is_the_exact_margin():
+    result = docker_margin(FakeRun("my share 1000 200 800 20% /mnt/x\n"))
+    assert result == RoomMargin(unit="KiB", margin=800 - DOCKER_ROOM_KIB)
+
+
+def test_docker_margin_with_an_undefined_capacity_is_the_numeric_shortfall_not_unreadable():
+    result = docker_margin(FakeRun("fixture 0 0 0 - /fixture\n"))
+    assert result == RoomMargin(unit="KiB", margin=-DOCKER_ROOM_KIB)
+    assert result.readable
+
+
+@pytest.mark.parametrize(
+    ("answer", "available"),
+    [
+        ("my share 1000 200 800 20% /mnt/x\n", 800),
+        ("my share 1000 200 800 20% /mnt/x", 800),
+        ("a  b   c 1000 200 800 20% /mnt/x\n", 800),
+        ("fixture 100 90 -4 - /fixture\n", -4),
+        ("//srv/données 日本 100 90 7 - /mnt/ü x y\n", 7),
+        ("x 10 5 4 50% /mnt/my share\n", 4),
+        ("x y 10 5 4 50% /mnt/my share\n", 4),
+        ("fs 1 2 3 4% /m 9 9\n", 3),
+        ("x 10 5 4 50% /m 1 2 3 4%\n", 4),
+    ],
+)
+def test_docker_margin_finds_the_columns_from_the_right_of_the_row(answer, available):
+    assert docker_margin(FakeRun(answer)).margin == available - DOCKER_ROOM_KIB
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "x 10 5 4 50% /m 1 2 3 4% /z\n",
+        "x 10 5 4 - /m 1 2 3 - /z\n",
+        "my share 10 5 4 50% /m 9 8 7 6% /z\n",
+        "my share 1000 200 800 20% \n",
+        "my share 1000 200 20% /mnt/x\n",
+        "my share 1000 200 abc 20% /mnt/x\n",
+        "my share 1000 200 800 20 /mnt/x\n",
+        "my share 1000 200 800 -- /mnt/x\n",
+        " my share 1000 200 800 20% /mnt/x\n",
+        "my share 1000 200 800 20% /mnt/x\nmy share 1000 200 800 20% /mnt/x\n",
+        "my\nshare 1000 200 800 20% /mnt/x\n",
+        "my\x00share 1000 200 800 20% /mnt/x\n",
+        "- 20% /mnt/x\n",
+        "1000 200 800 20% /mnt/x\n",
+        "x 10 5 " + "9" * 4301 + " - /m\n",
+    ],
+)
+def test_docker_margin_with_a_row_that_has_no_one_clear_available_field_is_unreadable(answer):
+    assert_unreadable(docker_margin(FakeRun(answer)), "KiB", "df")
+
+
 # --- the command of Server 2, run with fakes of docker and df ---
 
 FAKE_ROOT = "/fake/docker root"
@@ -548,6 +601,80 @@ def test_the_command_keeps_every_data_row_and_docker_margin_reports_unreadable(t
 def test_docker_margin_is_unreadable_when_df_prints_no_data_row(tmp_path, df):
     env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df)
     assert_unreadable(docker_margin(sh_run(env)), "KiB", "not one df -Pk data line")
+
+
+@pytest.mark.parametrize(
+    "df",
+    [
+        df_prints(FAKE_ROW, "other 10 5 5 50% /other"),
+        df_prints("some other line", FAKE_ROW),
+        df_prints(FAKE_HEADER, FAKE_ROW, ""),
+        df_prints(FAKE_HEADER, FAKE_ROW, "", ""),
+        df_prints("", FAKE_HEADER, FAKE_ROW),
+        df_prints(FAKE_ROW),
+        df_prints(FAKE_HEADER.replace("Used", "Utilisé"), FAKE_ROW),
+        df_prints(FAKE_HEADER + " x", FAKE_ROW),
+        df_prints(FAKE_HEADER, FAKE_HEADER, FAKE_ROW),
+        df_prints(FAKE_HEADER, FAKE_ROW, FAKE_ROW),
+    ],
+    ids=[
+        "two-data-rows-no-header",
+        "non-header-line-then-data-row",
+        "header-row-then-blank-line",
+        "header-row-then-two-blank-lines",
+        "blank-line-then-header-and-row",
+        "one-data-row-no-header",
+        "header-in-another-language",
+        "header-with-an-extra-word",
+        "header-twice",
+        "header-and-two-equal-rows",
+    ],
+)
+def test_docker_margin_is_unreadable_unless_df_prints_the_header_and_one_data_row(tmp_path, df):
+    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df)
+    result = docker_margin(sh_run(env))
+    assert_unreadable(result, "KiB", "not one df -Pk data line")
+
+
+def test_the_command_keeps_the_blank_line_after_the_row_so_the_answer_shows_it(tmp_path):
+    df = df_prints(FAKE_HEADER, FAKE_ROW, "")
+    done = run_command(fake_tools(tmp_path, docker=GOOD_DOCKER, df=df))
+    assert done.returncode == 0
+    assert done.stdout == FAKE_ROW + "\n\n"
+
+
+def test_the_command_does_not_hide_a_header_and_row_that_end_without_a_newline(tmp_path):
+    df = f"printf '%s\\n%s' '{FAKE_HEADER}' '{FAKE_ROW}'\nexit 0\n"
+    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df)
+    assert docker_margin(sh_run(env)).margin == 30000000 - DOCKER_ROOM_KIB
+
+
+def test_the_command_accepts_the_header_padded_with_spaces_like_gnu_df(tmp_path):
+    padded = "Filesystem     1024-blocks      Used Available Capacity Mounted on"
+    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df_prints(padded, FAKE_ROW))
+    assert docker_margin(sh_run(env)).margin == 30000000 - DOCKER_ROOM_KIB
+
+
+def test_the_command_reads_the_header_in_the_c_locale_and_keeps_a_matching_row(tmp_path):
+    localized = (
+        'if [ "$LC_ALL" = C ]; then echo \'' + FAKE_HEADER + "'; else echo 'Dateisystem'; fi\n"
+        f"echo '{FAKE_ROW}'\nexit 0\n"
+    )
+    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=localized)
+    env["LC_ALL"] = "de_DE.UTF-8"
+    assert docker_margin(sh_run(env)).margin == 30000000 - DOCKER_ROOM_KIB
+
+
+@pytest.mark.parametrize(
+    ("row", "available"),
+    [("my share 1000 200 800 20% /mnt/x", 800), ("fixture 0 0 0 - /fixture", 0)],
+    ids=["filesystem-with-spaces", "undefined-capacity"],
+)
+def test_the_command_gives_the_margin_for_valid_gnu_rows_the_parser_once_refused(
+    tmp_path, row, available
+):
+    env = fake_tools(tmp_path, docker=GOOD_DOCKER, df=df_prints(FAKE_HEADER, row))
+    assert docker_margin(sh_run(env)) == RoomMargin(unit="KiB", margin=available - DOCKER_ROOM_KIB)
 
 
 def test_the_command_keeps_a_multibyte_mount_point_and_a_negative_available_field(tmp_path):
