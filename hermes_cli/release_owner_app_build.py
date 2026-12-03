@@ -10,6 +10,10 @@ log. It never holds a line of the log, a value of the environment or the text of
 build saw. The caller removes the build folder and the log. A refused image stays on the host until card 8 removes
 old images.
 
+When docker times out or fails, its whole process group, with the build client that shares the log, is ended before
+the log's lines are counted. The log's mode is set on its descriptor, as the caller's file-creation mask filters the
+mode a new file is made with.
+
 Nothing calls this module yet: the release run starts it at the owner app's build (card 9). Every import is made at
 load.
 """
@@ -17,7 +21,9 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -27,6 +33,10 @@ from hermes_cli.release_owner_app_guards import IMAGE, OwnerAppReader
 
 BUILD_RESERVE_BYTES = 6 * 1024**3  # one build keeps 6 GiB free above G8's own need: the owner's answer to plan Q2
 BUILD_SECONDS = 1800
+# A killed process can still finish a write to the log after the kill, so the log is counted once no process of the
+# build's group is left. The wait for that ends after this at most, long beside the moment a kill takes: a process
+# that has ended stays in the group until its parent reaps it, and one in an uninterruptible wait ends when it does.
+GROUP_END_SECONDS = 5
 REVISION_LABEL = "org.opencontainers.image.revision"
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -52,19 +62,42 @@ class BuildResult:
 def _build(archive: str | os.PathLike[str], commit: str, image: str, log: int) -> tuple[str, str]:
     """The one docker build: the archive is its standard input, the log its standard output and standard error.
 
-    Returns no reason when docker exits with zero, else the reason and its exit code, error number or limit.
+    Docker leads a process group of its own, which the processes it starts, its build client among them, are in.
+    Returns no reason when docker exits with zero, else the reason and its exit code, error number or limit, after a
+    docker that timed out or failed is ended with its group.
     """
     argv = ["docker", "build", "--build-arg", f"SOURCE_REVISION={commit}", "--tag", image, "-"]
     try:
         with open(archive, "rb") as context:
-            done = subprocess.run(argv, stdin=context, stdout=log, stderr=log, timeout=BUILD_SECONDS, check=False)
-    except subprocess.TimeoutExpired:  # run has killed docker and waited for it
-        return "timed_out", f"limit {BUILD_SECONDS} s"
+            docker = subprocess.Popen(argv, stdin=context, stdout=log, stderr=log, start_new_session=True)
     except OSError as error:  # docker, or the archive it reads, could not be opened
         return "not_launched", f"errno {error.errno}"
-    if done.returncode:
-        return "build_failed", f"exit code {done.returncode}"
-    return "", ""
+    try:
+        code = docker.wait(timeout=BUILD_SECONDS)
+    except subprocess.TimeoutExpired:
+        code = None
+    except BaseException:  # a stop in the middle of the build is the caller's (point 16): docker is not left building
+        docker.kill()
+        raise
+    if code == 0:
+        return "", ""
+    _end(docker)
+    if code is None:
+        return "timed_out", f"limit {BUILD_SECONDS} s"
+    return "build_failed", f"exit code {code}"
+
+
+def _end(docker: subprocess.Popen) -> None:
+    """Kill docker's process group, then wait until no process of it is left, GROUP_END_SECONDS at most."""
+    end = time.monotonic() + GROUP_END_SECONDS
+    try:
+        os.killpg(docker.pid, signal.SIGKILL)
+        while time.monotonic() < end:
+            docker.poll()  # reaps docker once it has ended: until then, it is in its group
+            os.killpg(docker.pid, 0)  # raises ProcessLookupError when no process of the group is left
+            time.sleep(0.01)
+    except ProcessLookupError:
+        pass
 
 
 def _lines(log: int) -> int:
@@ -109,6 +142,12 @@ def build_image(
         log_fd = os.open(log, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
     except (OSError, ValueError):  # the path exists or cannot be made: an empty path or a NUL in it included
         log_fd = None
+    else:
+        try:
+            os.fchmod(log_fd, 0o600)  # the caller's file-creation mask filters the mode open made the file with
+        except OSError:  # the log cannot be made private: it is closed, and docker does not start
+            os.close(log_fd)
+            log_fd = None
     if log_fd is None:
         raise BuildRefused("log_exists")
     image = f"{IMAGE}:{commit}"

@@ -1,9 +1,11 @@
 """Card 3: the owner app's image built from its merge commit, run against a stand-in docker and a stand-in reader.
 
 The stand-in docker is the only docker on PATH, so no test can reach a real image build, container or server. It
-records every call it gets, what it read on its standard input and where its output went. The stand-in reader answers
-G8's reads and Docker's free space from numbers each test sets, and records every read in the same timeline as the
-docker calls, so each test asserts the exact steps of the build, in order, and the result or refusal they end in.
+records every call it gets, what it read on its standard input, where its output went, and the file-creation mask
+and the process group it ran with; it can start a second process that shares its output, as docker's build client
+does. The stand-in reader answers G8's reads and Docker's free space from numbers each test sets, and records every
+read in the same timeline as the docker calls, so each test asserts the exact steps of the build, in order, and the
+result or refusal they end in.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -62,6 +65,9 @@ FAILED_OUTPUT = [
     (2, f"#4 STAND_IN_TOKEN={SECRET}\n".encode()),
     (1, b"ERROR: the last line has no newline"),
 ]
+# The last line of docker's build client, a second process that shares the log and cancels its build when docker
+# has gone away, as the Buildx client of Docker 29.1.3 does.
+LAST_LINE = b"#9 ERROR: canceled: the build client has lost docker\n"
 DOCKERFILE = b"FROM scratch\nARG SOURCE_REVISION\nLABEL org.opencontainers.image.revision=$SOURCE_REVISION\n"
 
 STAND_IN_DOCKER = r'''
@@ -74,6 +80,8 @@ import sys
 import time
 
 FOLDER = os.environ["STAND_IN_DOCKER_FOLDER"]
+# The file-creation mask docker inherited, recorded; the stand-in's own files stay readable to their owner.
+UMASK = os.umask(0o022)
 
 
 def path(name):
@@ -93,7 +101,21 @@ if args[:1] == ["build"]:
 
     seen = {"stdin": where(0), "stdout": where(1), "stderr": where(2),
             "stdout_mode": stat.S_IMODE(os.fstat(1).st_mode), "pid": os.getpid(),
+            "group": os.getpgrp(), "session": os.getsid(0), "umask": UMASK,
             "input": sys.stdin.buffer.read().hex()}
+    if state.get("client"):
+        # A second process that shares the log, as docker's build client does: when docker has gone away, which the
+        # end of a pipe that only docker holds open tells it, it takes the given delay to cancel, then writes a line.
+        watch, held = os.pipe()
+        client = os.fork()
+        if not client:
+            os.close(held)
+            os.read(watch, 1)
+            time.sleep(state["client"]["delay"])
+            os.write(2, bytes.fromhex(state["client"]["line"]))
+            os._exit(0)
+        os.close(watch)
+        seen["client"] = client
     with open(path("seen.json"), "w", encoding="utf-8") as file:
         json.dump(seen, file)
     if state.get("log_limit") is not None:  # the log takes no more bytes than this, as on a full disk
@@ -297,6 +319,35 @@ def entries(folder: Path) -> dict:
     return found
 
 
+def running_in(group: int) -> list[int]:
+    """The processes of `group` that have not ended, as /proc shows them: one that has ended has closed its files."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            state, _parent, its_group = (entry / "stat").read_bytes().rpartition(b")")[2].split()[:3]
+        except OSError:  # it ended while /proc was read
+            continue
+        if int(its_group) == group and state not in (b"Z", b"X"):
+            found.append(int(entry.name))
+    return found
+
+
+def descriptors_on(path: Path) -> list[int]:
+    """The descriptors this process holds open on the file at `path`."""
+    target = path.stat()
+    found = []
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            status = os.fstat(int(name))
+        except OSError:  # the descriptor the listing used, closed by now
+            continue
+        if (status.st_dev, status.st_ino) == (target.st_dev, target.st_ino):
+            found.append(int(name))
+    return found
+
+
 # --- the build: one docker call, the archive on its input, the new log as its output (points 10 and 21 a) ---
 
 
@@ -330,16 +381,16 @@ def test_a_commit_of_40_lowercase_hex_is_built_under_its_own_tag(stand_in, archi
 
 
 def test_the_build_call_ends_after_build_seconds(stand_in, archive, log, monkeypatch):
-    calls = []
-    run = subprocess.run
+    waits = []
+    wait = subprocess.Popen.wait
 
-    def recorded(argv, **options):
-        calls.append((argv, options))
-        return run(argv, **options)
+    def recorded(process, timeout=None):
+        waits.append((process.args, timeout))
+        return wait(process, timeout)
 
-    monkeypatch.setattr(subprocess, "run", recorded)
+    monkeypatch.setattr(subprocess.Popen, "wait", recorded)
     build(archive, log, StandInReader(stand_in))
-    [timeout] = [options.get("timeout") for argv, options in calls if argv == BUILD_CALL]
+    [timeout] = [timeout for argv, timeout in waits if argv == BUILD_CALL]
     assert timeout == 1800
 
 
@@ -511,6 +562,49 @@ def test_a_log_folder_the_build_cannot_write_refuses_log_exists_before_any_docke
     assert not log.exists()
 
 
+@pytest.mark.parametrize(
+    "mask", [0o400, 0o200, 0o777, 0o000], ids=["owner read masked", "owner write masked", "all masked", "none masked"]
+)
+def test_the_log_is_0600_before_docker_runs_whatever_file_creation_mask_the_caller_has(
+    stand_in, archive, log, monkeypatch, mask
+):
+    (stand_in.folder / "timeline.jsonl").touch()  # made under the usual mask, so the timeline stays readable
+    umask, masks = os.umask, []
+    monkeypatch.setattr(os, "umask", lambda value: masks.append(value) or umask(value))
+    previous = umask(mask)
+    try:
+        result = build(archive, log, StandInReader(stand_in))
+    finally:
+        kept = umask(previous)
+    assert result == BuildResult(IMAGE, FREE_BEFORE, FREE_AFTER)
+    assert (kept, masks) == (mask, [])  # the caller's mask is left as it was, and the build sets none
+    seen = stand_in.seen()
+    assert seen["umask"] == mask  # docker ran under the caller's mask, with its log already of mode 0600
+    assert seen["stdout_mode"] == stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert log.read_bytes() == b"".join(data for _fd, data in OUTPUT)
+
+
+def test_a_log_whose_mode_cannot_be_set_is_closed_and_refuses_log_exists_before_any_docker_call(
+    stand_in, archive, log, monkeypatch
+):
+    asked = []
+
+    def refused_mode(fd, mode):
+        status = os.fstat(fd)
+        asked.append(((status.st_dev, status.st_ino), mode))
+        raise OSError(errno.EPERM, UNREADABLE)
+
+    monkeypatch.setattr(os, "fchmod", refused_mode)
+    refused = refusal(stand_in, archive, log)
+    assert (refused.reason, str(refused)) == ("log_exists", "log_exists")
+    made = log.stat()
+    assert asked == [((made.st_dev, made.st_ino), 0o600)]  # asked of the descriptor of the new log ...
+    assert descriptors_on(log) == []  # ... which is closed
+    assert stand_in.steps() == [ROOM_CHECK, FREE_READ]
+    assert not (stand_in.folder / "seen.json").exists()
+    assert log.read_bytes() == b""  # the caller removes the log (17 b)
+
+
 # --- the docker call: not launched, failed, timed out (points 13 d to 13 f, 15 and 21 c) ---
 
 
@@ -623,6 +717,101 @@ def test_a_build_that_runs_longer_than_its_limit_is_ended_and_refused_timed_out(
         os.kill(stand_in.seen()["pid"], 0)
 
 
+# --- the build's process group: ended before the log is counted (points 10 d, 13 e, 13 f and 15) ---
+
+
+@pytest.mark.parametrize(
+    "state, message",
+    [({"sleep": 600}, "timed_out: limit 2 s, log lines 2"), ({"exit": 1}, "build_failed: exit code 1, log lines 2")],
+    ids=["timed out", "exit code 1"],
+)
+def test_a_build_that_ends_in_a_refusal_ends_its_whole_process_group_before_the_log_is_counted(
+    stand_in, archive, log, monkeypatch, state, message
+):
+    # Docker's build client shares the log; left alone, it would write its last line 30 s after docker went away.
+    monkeypatch.setattr(release_owner_app_build, "BUILD_SECONDS", 2)
+    stand_in.set(**state, client={"delay": 30, "line": LAST_LINE.hex()})
+    refused = refusal(stand_in, archive, log)
+    seen = stand_in.seen()
+    assert seen["client"] > 0 and seen["group"] == seen["session"] == seen["pid"]  # docker leads a group of its own
+    assert running_in(seen["pid"]) == []  # no process of the group is left, the build client included
+    assert str(refused) == message
+    assert log.read_bytes() == b"".join(data for _fd, data in OUTPUT)  # the completed log, as it was counted
+
+
+def test_a_last_line_the_build_client_writes_after_docker_is_killed_is_counted(stand_in, archive, log, monkeypatch):
+    # The kill reaches docker first, and the build client writes its last line while it handles docker's exit.
+    monkeypatch.setattr(release_owner_app_build, "BUILD_SECONDS", 2)
+    killpg = os.killpg
+
+    def docker_first(group, sig):
+        if sig == signal.SIGKILL:
+            os.kill(group, sig)  # the group's id is docker's process id
+        else:
+            killpg(group, sig)
+
+    monkeypatch.setattr(os, "killpg", docker_first)
+    stand_in.set(sleep=600, client={"delay": 0.3, "line": LAST_LINE.hex()})
+    refused = refusal(stand_in, archive, log)
+    assert running_in(stand_in.seen()["pid"]) == []
+    assert (refused.reason, str(refused)) == ("timed_out", "timed_out: limit 2 s, log lines 3")
+    assert log.read_bytes() == b"".join(data for _fd, data in OUTPUT) + LAST_LINE
+
+
+def test_the_wait_for_the_group_ends_after_group_end_seconds_when_a_process_of_it_never_ends(
+    stand_in, archive, log, monkeypatch
+):
+    monkeypatch.setattr(release_owner_app_build, "GROUP_END_SECONDS", 0.5)
+    signals, started = [], time.monotonic()
+
+    def never_ends(group, sig):  # a group with a process in it that no kill ends
+        assert time.monotonic() - started < 10, "the wait for the group does not end"
+        signals.append(sig)
+
+    monkeypatch.setattr(os, "killpg", never_ends)
+    stand_in.set(exit=1)
+    refused = refusal(stand_in, archive, log)
+    waited = time.monotonic() - started
+    assert str(refused) == "build_failed: exit code 1, log lines 2"
+    assert signals[0] == signal.SIGKILL and set(signals[1:]) == {0} and len(signals) > 2
+    assert 0.5 <= waited < 5
+
+
+def test_a_build_that_succeeds_ends_no_process_of_its_group(stand_in, archive, log, monkeypatch):
+    # Its log is not counted, so nothing waits for the group, and no process is ended.
+    signals = []
+    monkeypatch.setattr(os, "killpg", lambda group, sig: signals.append(sig))
+    monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append(sig))
+    assert build(archive, log, StandInReader(stand_in)) == BuildResult(IMAGE, FREE_BEFORE, FREE_AFTER)
+    assert signals == []
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_a_stop_in_the_middle_of_the_build_kills_docker_alone_and_reaches_the_caller(
+    stand_in, archive, log, monkeypatch, stop
+):
+    # The stop is the caller's to handle (point 16); docker is not left building, and no log is counted.
+    wait, building, groups = subprocess.Popen.wait, [], []
+
+    def stopped(process, timeout=None):
+        if process.args != BUILD_CALL:
+            return wait(process, timeout)
+        building.append(process)
+        raise stop()
+
+    monkeypatch.setattr(subprocess.Popen, "wait", stopped)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: groups.append(sig))
+    stand_in.set(sleep=600)
+    with pytest.raises(stop):
+        build(archive, log, StandInReader(stand_in))
+    [docker] = building
+    try:
+        assert wait(docker, 10) == -signal.SIGKILL
+    finally:
+        docker.kill()  # no stand-in is left building when the assertion fails
+    assert groups == []
+
+
 # --- the image: its revision label is the commit (points 10 e, 13 g, 13 h and 21 d) ---
 
 
@@ -680,10 +869,11 @@ def test_the_readings_before_and_after_the_build_are_returned_as_read(stand_in, 
 @pytest.mark.parametrize(
     "state, reason",
     [
-        ({}, None), ({"exit": 1}, "build_failed"), ({"makes_image": False}, "no_image"),
-        ({"labels": {}}, "label_differs"),
+        ({}, None), ({"exit": 1}, "build_failed"),
+        ({"exit": 1, "client": {"delay": 30, "line": LAST_LINE.hex()}}, "build_failed"),
+        ({"makes_image": False}, "no_image"), ({"labels": {}}, "label_differs"),
     ],
-    ids=["built", "build_failed", "no_image", "label_differs"],
+    ids=["built", "build_failed", "build_failed with a build client", "no_image", "label_differs"],
 )
 def test_the_build_imports_nothing_after_the_module_loaded(stand_in, archive, log, monkeypatch, state, reason):
     stand_in.set(**state)
