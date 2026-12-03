@@ -7566,6 +7566,114 @@ def test_run_prompt_submit_delivers_completion_observed_by_poll(monkeypatch, tmp
         process_registry._poll_observed.discard(event["session_id"])
 
 
+def _drain_queue_until(q, expected_ids, budget=15.0, poll=0.02, clock=time.monotonic):
+    """Collect events by session_id until expected_ids are all seen; deliveries observed at or after the deadline are not credited."""
+    import queue as _queue_mod
+
+    queued: dict = {}
+    deadline = clock() + budget
+    while set(queued) != set(expected_ids):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        try:
+            evt = q.get(timeout=min(poll, remaining))
+        except _queue_mod.Empty:
+            continue
+        if clock() >= deadline:
+            break
+        queued[evt["session_id"]] = evt
+    return queued
+
+
+class _ScriptedDrainQueue:
+    """Fake queue: get() advances a fake clock; a delivery is observed `lag` s after its arrival."""
+
+    def __init__(self, start, arrivals, lag=0.0):
+        self.now = start
+        self.lag = lag
+        self.arrivals = list(arrivals)  # (arrival_time, event), ascending
+        self.timeouts = []
+
+    def clock(self):
+        return self.now
+
+    def get(self, timeout):
+        import queue as _queue_mod
+
+        self.timeouts.append(timeout)
+        if self.arrivals and self.arrivals[0][0] <= self.now + timeout:
+            when, evt = self.arrivals.pop(0)
+            self.now = max(self.now, when) + self.lag
+            return evt
+        self.now += timeout
+        raise _queue_mod.Empty
+
+
+_DRAIN_EXPECTED = {"proc_batch_2", "proc_batch_3"}
+
+
+def test_drain_queue_until_credits_deliveries_before_deadline():
+    q = _ScriptedDrainQueue(
+        0.0,
+        [(0.5, {"session_id": "proc_batch_2"}), (0.97, {"session_id": "proc_batch_3"})],
+        lag=0.015,
+    )
+    drained = _drain_queue_until(q, _DRAIN_EXPECTED, budget=1.0, poll=0.5, clock=q.clock)
+    assert set(drained) == _DRAIN_EXPECTED
+    assert q.now < 1.0
+
+
+def test_drain_queue_until_rejects_delivery_observed_after_deadline():
+    # Like the review probe: the last read starts before the deadline but returns after it.
+    q = _ScriptedDrainQueue(
+        0.0,
+        [(0.5, {"session_id": "proc_batch_2"}), (0.99, {"session_id": "proc_batch_3"})],
+        lag=0.015,
+    )
+    drained = _drain_queue_until(q, _DRAIN_EXPECTED, budget=1.0, poll=0.5, clock=q.clock)
+    assert q.now > 1.0
+    assert set(drained) == {"proc_batch_2"}
+    assert set(drained) != _DRAIN_EXPECTED
+
+
+def test_drain_queue_until_caps_each_read_to_remaining_budget():
+    q = _ScriptedDrainQueue(100.0, [])
+    assert _drain_queue_until(q, _DRAIN_EXPECTED, budget=0.5, poll=0.375, clock=q.clock) == {}
+    assert q.timeouts == [0.375, 0.125]
+
+
+@pytest.mark.parametrize("budget", [0, -1.0])
+def test_drain_queue_until_zero_or_negative_budget_never_reads(budget):
+    q = _ScriptedDrainQueue(0.0, [(0.0, {"session_id": "proc_batch_2"})])
+    assert _drain_queue_until(q, _DRAIN_EXPECTED, budget=budget, clock=q.clock) == {}
+    assert q.timeouts == []
+
+
+def test_drain_queue_until_empty_queue_returns_nothing_after_budget():
+    q = _ScriptedDrainQueue(0.0, [])
+    assert _drain_queue_until(q, _DRAIN_EXPECTED, budget=1.0, poll=0.25, clock=q.clock) == {}
+    assert q.now >= 1.0
+
+
+def test_drain_queue_until_propagates_read_errors():
+    class _BrokenQueue:
+        def get(self, timeout):
+            raise RuntimeError("queue broke")
+
+    with pytest.raises(RuntimeError, match="queue broke"):
+        _drain_queue_until(_BrokenQueue(), _DRAIN_EXPECTED)
+
+
+def test_drain_queue_until_drains_real_queue_with_real_clock():
+    import queue as _queue_mod
+
+    q: _queue_mod.Queue = _queue_mod.Queue()
+    for sid in ("proc_batch_2", "proc_batch_3"):
+        q.put({"session_id": sid})
+    assert set(_drain_queue_until(q, _DRAIN_EXPECTED)) == _DRAIN_EXPECTED
+
+
 def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_threading(
     monkeypatch, tmp_path
 ):
@@ -7580,6 +7688,7 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
     threads = []
     nested_started = threading.Event()
     release_nested = threading.Event()
+    release_expired = threading.Event()
     turns = []
 
     def _recording_thread(*args, **kwargs):
@@ -7592,7 +7701,11 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
             turns.append(prompt)
             if "proc_batch_1" in prompt:
                 nested_started.set()
-                if not release_nested.wait(timeout=5):
+                # Backstop only: the test body sets release_nested in its finally, so this
+                # must outlast the body's own waits even on a loaded runner. The gateway
+                # swallows worker exceptions, so expiry is signalled via release_expired.
+                if not release_nested.wait(timeout=60):
+                    release_expired.set()
                     raise TimeoutError("notification turn was not released")
             return {"final_response": "", "messages": []}
 
@@ -7625,8 +7738,8 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
     try:
         server._run_prompt_submit("rid-a", "sid_a", session, "session-a-turn")
 
-        assert nested_started.wait(timeout=5)
-        threads[0].join(timeout=5)
+        assert nested_started.wait(timeout=15)
+        threads[0].join(timeout=15)
         assert not threads[0].is_alive()
         # Membership, not order: the completion_queue is process-global, and
         # notification pollers leaked by earlier session.init tests in this
@@ -7636,28 +7749,21 @@ def test_run_prompt_submit_requeues_all_unstarted_notifications_with_real_thread
         # queued (never consumed) while batch_1's turn is in flight — so drain
         # with a deadline (an event may be transiently held by a poller
         # mid-cycle) and assert exactly {batch_2, batch_3} come back.
-        queued: dict = {}
-        deadline = time.time() + 5.0
-        while time.time() < deadline and set(queued) != {
-            "proc_batch_2",
-            "proc_batch_3",
-        }:
-            try:
-                evt = isolated_queue.get(timeout=0.1)
-            except _queue_mod.Empty:
-                continue
-            queued[evt["session_id"]] = evt
+        queued = _drain_queue_until(isolated_queue, {"proc_batch_2", "proc_batch_3"})
         assert set(queued) == {"proc_batch_2", "proc_batch_3"}
     finally:
         release_nested.set()
         for thread in threads:
-            thread.join(timeout=5)
+            thread.join(timeout=15)
         server._sessions.pop("sid_a", None)
         while not isolated_queue.empty():
             isolated_queue.get_nowait()
         for event in events:
             process_registry._completion_consumed.discard(event["session_id"])
             process_registry._poll_observed.discard(event["session_id"])
+    assert not release_expired.is_set(), "notification turn was never released before its 60s backstop expired"
+    stuck = [thread.name for thread in threads if thread.is_alive()]
+    assert not stuck, f"worker threads still alive after bounded join: {stuck}"
 
 
 def test_run_prompt_submit_delivers_completion_owned_through_compression_lineage(
