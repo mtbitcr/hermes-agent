@@ -570,6 +570,43 @@ class _NothingAdded(Exception):
     """The path could not be added: the transaction of the answer rolls back and the answer is "not_waiting"."""
 
 
+def _recorded_scope(conn: sqlite3.Connection, task_id: str, stop_event_id: int) -> list[str] | None:
+    """The owned paths the kernel recorded for the card before the stop *stop_event_id*, or None when it recorded none.
+
+    The newest ``created`` or ``review_requested`` event older than the stop that names the scope decides. A
+    record that cannot be read as a list of paths raises ``_NothingAdded``, so the answer is "not_waiting".
+    """
+    from hermes_cli import kanban_db
+
+    rows = conn.execute(
+        "SELECT kind, CAST(payload AS BLOB) FROM task_events"
+        " WHERE task_id = ? AND kind IN ('created', 'review_requested') AND id < ? ORDER BY id DESC",
+        (task_id, stop_event_id),
+    ).fetchall()
+    for kind, raw in rows:
+        if raw is None:
+            continue
+        try:
+            payload = json.loads(str(raw, "utf-8"))
+        except (ValueError, RecursionError):
+            raise _NothingAdded from None
+        if not isinstance(payload, dict):
+            raise _NothingAdded
+        key = "owned_paths" if kind == "created" else kanban_db._REVIEW_SCOPE_PATHS_KEY
+        if key not in payload:
+            continue
+        paths = payload[key]
+        if paths is None:
+            return None
+        if not isinstance(paths, list):
+            raise _NothingAdded
+        try:
+            return kanban_db.normalize_owned_paths(paths)
+        except ValueError:
+            raise _NothingAdded from None
+    return None
+
+
 def accept_answer(
     conn: sqlite3.Connection, task_id: str, stop_ref: str, choice: int | None, words: str | None,
     *, owner: Any,
@@ -595,8 +632,11 @@ def accept_answer(
     Returns "resumed", or "recorded" when the card is parked for re-approval
     instead; or "not_waiting" or "not_allowed", and then nothing was
     written. A stop takes one answer only. The answer to a card whose current
-    declaration is the stop ``test_file`` (card F2) goes through the same
-    checks, and then card F3 checks the file again in this transaction, with
+    declaration is the stop ``test_file`` (card F2) first needs the card's owned
+    paths to be the scope the kernel recorded before the stop (see
+    :func:`_recorded_scope`), else the call returns "not_waiting" and nothing
+    was written; a card with no recorded scope skips this. It then goes through
+    the same checks, and card F3 checks the file again in this transaction, with
     the blob and the base the declaration named (git does not run here). When
     the check passes, ``add_owned_path`` adds the one path to the card's owned
     paths and records one ``owned_path_added`` event, the comment gets the last
@@ -621,6 +661,21 @@ def accept_answer(
             if question is None or question["stop_ref"] != stop_ref:
                 return "not_waiting"
             declared = current_questions(conn, [task_id]).get(task_id)
+            file_stop = declared is not None and declared[1].get("stop") == "test_file"
+            recorded = _recorded_scope(conn, task_id, declared[0]) if file_stop else None
+            if recorded is not None:
+                stored, storage = conn.execute(
+                    "SELECT CAST(owned_paths AS BLOB), typeof(owned_paths) FROM tasks WHERE id = ?", (task_id,),
+                ).fetchone()
+                # The bytes of a BLOB are no list to the kernel, whatever they hold.
+                try:
+                    live = None if storage == "blob" else kanban_db._decode_owned_paths(
+                        None if stored is None else str(stored, "utf-8"),
+                    )
+                except (ValueError, RecursionError):
+                    live = None
+                if live != recorded:
+                    return "not_waiting"
             chosen = next((served for served in question["choices"] if served["n"] == choice), None)
             if choice is not None and chosen is None:
                 return "not_waiting"
@@ -628,7 +683,7 @@ def accept_answer(
             if (words if question["words"] == "required" else choice) is None:
                 return "not_allowed"
             last, refused = None, False
-            if declared is not None and declared[1].get("stop") == "test_file":
+            if file_stop:
                 path, blob, base = declared[1]["path"], declared[1]["blob"], declared[1]["base"]
                 # Git does not run inside this transaction: the declaration is the one reader of the base.
                 checked = kanban_added_test_file.check_added_test_file(

@@ -19,6 +19,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -158,8 +159,14 @@ class Scene:
         with kb.write_txn(self.conn):
             self.conn.execute(sql, params)
 
-    def build(self, title: str = "Builder", *, owned=(_CODE,), review: bool = False) -> Card:
-        """A running card in its own git worktree, with its earlier work committed."""
+    def build(
+        self, title: str = "Builder", *, owned=(_CODE,), review: bool = False, owned_later: bool = False,
+    ) -> Card:
+        """A running card in its own git worktree, with its earlier work committed.
+
+        With *owned_later* the card is created with no owned paths and one operator write gives it *owned*
+        at once, so the kernel's record of its creation holds no scope.
+        """
         self.count += 1
         # A card with no scope holds the whole repository, and the check would find the file held.
         self.write(
@@ -168,9 +175,11 @@ class Scene:
         )
         card = kb.create_task(
             self.conn, title=title, assignee=_WORKER, project_id=self.project["project_id"],
-            owned_paths=list(owned), workspace_kind="worktree", workspace_path=str(self.repo),
-            branch_name=f"feature/sign-up-{self.count}", requires_review=review,
+            owned_paths=None if owned_later else list(owned), workspace_kind="worktree",
+            workspace_path=str(self.repo), branch_name=f"feature/sign-up-{self.count}", requires_review=review,
         )
+        if owned_later:
+            self.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps(list(owned)), card)
         run = kb.claim_task(self.conn, card, claimer=f"{_WORKER}:1")
         workspace, branch = kb._resolve_worktree_workspace(run)
         kb.set_workspace_path(self.conn, card, workspace)
@@ -222,16 +231,20 @@ class Scene:
         return {"status": status, "block_kind": block_kind, "owned": owned, "events": events, "comments": comments}
 
     def everything(self) -> dict:
-        """Every row of every table of the board."""
+        """Every row of every table of the board, text as bytes, so that text that is no UTF-8 compares too."""
         names = [
             name for (name,) in self.conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
             ).fetchall()
         ]
-        return {
-            name: [tuple(row) for row in self.conn.execute(f'SELECT * FROM "{name}"').fetchall()]
-            for name in names
-        }
+        factory, self.conn.text_factory = self.conn.text_factory, bytes
+        try:
+            return {
+                name: [tuple(row) for row in self.conn.execute(f'SELECT * FROM "{name}"').fetchall()]
+                for name in names
+            }
+        finally:
+            self.conn.text_factory = factory
 
     def other(self, owned) -> str:
         """Another open card of the same Project."""
@@ -308,24 +321,27 @@ def test_the_kernel_grants_exactly_the_added_path_and_it_is_the_last_entry_of_th
 
 
 @pytest.mark.parametrize(
-    ("stored", "expected"),
+    ("owned", "stored", "expected"),
     [
+        pytest.param([_CODE, _PAGE], None, [_CODE, _PAGE, _TEST], id="a list of two"),
         pytest.param(
-            json.dumps([_CODE, _PAGE]), [_CODE, _PAGE, _TEST], id="a list of two",
-        ),
-        pytest.param(
-            json.dumps([f" {_CODE} ", _PAGE, _CODE], indent=2), [_CODE, _PAGE, _TEST],
+            [_CODE, _PAGE], json.dumps([f" {_CODE} ", _PAGE, _CODE], indent=2), [_CODE, _PAGE, _TEST],
             id="a list the previous version stored padded, repeated and indented",
         ),
         pytest.param(
-            json.dumps([_CODE, "tests/hermes_cli/test_sign_up_form.pyc"]),
+            [_CODE, "tests/hermes_cli/test_sign_up_form.pyc"], None,
             [_CODE, "tests/hermes_cli/test_sign_up_form.pyc", _TEST], id="a longer name that starts like the path",
+        ),
+        pytest.param(
+            [_CODE, "docs/日本語.md"], None, [_CODE, "docs/日本語.md", _TEST], id="a name with multibyte letters",
         ),
     ],
 )
-def test_the_path_goes_at_the_end_of_the_normalized_list_the_card_held(scene, stored, expected):
-    card = scene.stopped()
-    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", stored, card.id)
+def test_the_path_goes_at_the_end_of_the_normalized_list_the_card_held(scene, owned, stored, expected):
+    """The card is created with the list and keeps it: only the stored text may differ, never the list."""
+    card = scene.stopped(owned=owned)
+    if stored is not None:
+        scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", stored, card.id)
 
     assert scene.answer(card) == "resumed"
 
@@ -425,22 +441,33 @@ _REFUSED = {
     "the worktree is gone": (
         "not_at_base", lambda scene, card: scene.write("UPDATE tasks SET workspace_path = NULL WHERE id = ?", card.id),
     ),
+    "an earlier addition": ("second_addition", _earlier_addition),
+    "the declared path is no test file": ("not_test_file", lambda scene, card: _forge(scene, card, path=_PAGE)),
+}
+
+# A change of the card's own list after the declaration ends the answer before the re-check runs, unless the kernel
+# recorded no scope for the card; so these refusals are reached by a card created with no owned paths.
+_FULL_LIST = [f"docs/page_{number}.md" for number in range(kb._MAX_OWNED_PATHS)]
+_LIST_CHANGES = {
     "the scope is empty": ("no_write_scope", _owned("[]")),
     "the scope is NULL": ("whole_repository", _owned(None)),
     "the scope is the whole project": ("whole_repository", _owned(json.dumps(["."]))),
     "the scope does not decode": ("whole_repository", _owned("not json at all")),
     "the scope holds the path": ("already_owned", _owned(json.dumps([_CODE, _TEST]))),
     "the scope holds the folder of the path": ("already_owned", _owned(json.dumps(["tests/hermes_cli"]))),
-    "an earlier addition": ("second_addition", _earlier_addition),
-    "the declared path is no test file": ("not_test_file", lambda scene, card: _forge(scene, card, path=_PAGE)),
+    "the scope has no place left": ("second_addition", _owned(json.dumps(_FULL_LIST))),
 }
 
 
-@pytest.mark.parametrize("name", list(_REFUSED))
-def test_a_check_that_fails_again_is_recorded_with_its_sentence_and_adds_nothing(scene, name):
+@pytest.mark.parametrize(
+    ("name", "recorded"),
+    [pytest.param(name, True, id=name) for name in _REFUSED]
+    + [pytest.param(name, False, id=f"{name}, on a card with no recorded scope") for name in _LIST_CHANGES],
+)
+def test_a_check_that_fails_again_is_recorded_with_its_sentence_and_adds_nothing(scene, name, recorded):
     """Point 6d and 19: the refusal is the answer to its stop, the sentence of its code ends the comment, the card waits."""
-    code, change = _REFUSED[name]
-    card = scene.stopped()
+    code, change = (_REFUSED if recorded else _LIST_CHANGES)[name]
+    card = scene.stopped(owned_later=not recorded)
     change(scene, card)
     before = scene.state(card)
     assert before["status"] == "blocked"
@@ -732,6 +759,414 @@ def test_a_card_that_changes_between_the_read_and_the_guarded_update_is_not_wait
     assert scene.everything() == before
 
 
+# ---------------------------------------------------------------------------
+# The scope of the declaration is the scope of the answer (review finding 1; facts 10.4 and 16)
+# ---------------------------------------------------------------------------
+
+
+def _owned_text(raw):
+    """The stored list as the text given; bytes need not be UTF-8, which the driver cannot read back as text."""
+    return lambda scene, card: scene.write(
+        "UPDATE tasks SET owned_paths = CAST(? AS TEXT) WHERE id = ?", raw, card.id,
+    )
+
+
+def _status(scene: Scene, card: Card) -> tuple:
+    """The status and the kind of the stop, read without the list, which a test may have made unreadable."""
+    return tuple(scene.conn.execute("SELECT status, block_kind FROM tasks WHERE id = ?", (card.id,)).fetchone())
+
+
+def _owned_now(scene: Scene, card: Card) -> str:
+    """The stored list as text, read without the events of the card, which a test may have made unreadable."""
+    return scene.conn.execute("SELECT owned_paths FROM tasks WHERE id = ?", (card.id,)).fetchone()[0]
+
+
+def _hand_over(scene: Scene, card: Card, owned) -> None:
+    """One ``review_requested`` event, shaped as the kernel shapes the handover that parks *owned*."""
+    with kb.write_txn(scene.conn):
+        kb._append_event(scene.conn, card.id, "review_requested", kb._review_scope_event_fields(owned, False))
+
+
+def _event_id(scene: Scene, card: Card, kind: str) -> int:
+    (event_id,) = scene.conn.execute(
+        "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = ?", (card.id, kind),
+    ).fetchone()
+    return event_id
+
+
+def _store_payload(scene: Scene, event_id: int, raw) -> None:
+    """The payload of one event as given: NULL, or text that need not be UTF-8."""
+    scene.write("UPDATE task_events SET payload = CAST(? AS TEXT) WHERE id = ?", raw, event_id)
+
+
+def _insert_event(scene: Scene, card: Card, kind: str, raw) -> None:
+    scene.write(
+        "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, CAST(? AS TEXT), ?)",
+        card.id, kind, raw, int(time.time()),
+    )
+
+
+def test_a_card_reassigned_to_the_read_only_reviewer_before_the_answer_is_not_waiting_and_nothing_is_written(
+    scene, monkeypatch,
+):
+    """Finding 1 with its real writer: the narrowing commits before the answer opens its transaction."""
+    card = scene.stopped()
+    asked, check = [], atf.check_added_test_file
+    monkeypatch.setattr(atf, "check_added_test_file", lambda *args, **kwargs: asked.append(args) or check(*args, **kwargs))
+
+    assert kb.assign_task(scene.conn, card.id, _REVIEWER) is True
+
+    narrowed = scene.state(card)
+    assert (narrowed["status"], narrowed["owned"]) == ("blocked", "[]")
+    assert ("assigned", {"assignee": _REVIEWER, "read_only_scope_enforced": True}) in narrowed["events"]
+    before = scene.everything()
+    for choice, words in ((1, None), (1, "Please add it."), (None, None), (None, "Words only."), (2, None)):
+        assert scene.answer(card, choice, words) == "not_waiting"
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+    assert asked == []
+    assert (scene.state(card)["status"], scene.state(card)["owned"]) == ("blocked", "[]")
+
+
+_STILL_ELIGIBLE = {
+    "the code file and the unrelated page": _owned(json.dumps([_CODE, _PAGE])),
+    "the unrelated page alone": _owned(json.dumps([_PAGE])),
+    "another test file instead of the code file": _owned(json.dumps([_MENU])),
+}
+_UNREADABLE_LISTS = {
+    "the scope is text that is no UTF-8": _owned_text(b'["hermes_cli/sign_up_form.py\xff"]'),
+    "the scope has a NUL in a name": _owned_text(json.dumps([_CODE + "\x00"])),
+    "the scope nests too deeply": _owned_text("[" * 100_000),
+    "the scope is an object": _owned(json.dumps({"paths": [_CODE]})),
+    "the scope is a text": _owned(json.dumps(_CODE)),
+    "the scope holds a number": _owned(json.dumps([_CODE, 5])),
+    "the scope leaves the repository": _owned(json.dumps([_CODE, "../outside.py"])),
+    "the scope is the same list stored as a BLOB": lambda scene, card: scene.write(
+        "UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE]).encode(), card.id,
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [pytest.param(change, id=f"{name}, which the re-check would let pass") for name, change in _STILL_ELIGIBLE.items()]
+    + [pytest.param(change, id=f"{name}, which the re-check refuses") for name, (_, change) in _LIST_CHANGES.items()]
+    + [pytest.param(change, id=f"{name}, which the re-check cannot read") for name, change in _UNREADABLE_LISTS.items()],
+)
+def test_a_list_that_changed_after_the_declaration_is_not_waiting_and_the_answer_is_not_used_up(scene, change):
+    """Facts 10.4 and 16: the scope of the declaration is the scope of the answer, whatever the re-check would say."""
+    card = scene.stopped()
+    change(scene, card)
+    assert _status(scene, card) == ("blocked", "needs_input")
+    before = scene.everything()
+
+    for choice, words in ((1, None), (1, "Please add it."), (None, None), (2, None)):
+        assert scene.answer(card, choice, words) == "not_waiting"
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+    _owned(json.dumps([_CODE]))(scene, card)
+    assert scene.answer(card) == "resumed"
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _TEST])
+
+
+def test_a_card_with_no_recorded_scope_keeps_the_rule_of_round_one_for_a_list_that_changed(scene):
+    """The documented limit: with nothing recorded, the re-check and the guarded update alone judge the list."""
+    card = scene.stopped(owned_later=True)
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE, _PAGE]), card.id)
+
+    assert scene.answer(card) == "resumed"
+
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE, _TEST])
+
+
+def _created_before_the_scope_was_recorded(scene: Scene, card: Card) -> None:
+    """The record of a card created by the version before the kernel wrote the scope down: no such key."""
+    event_id = _event_id(scene, card, "created")
+    (raw,) = scene.conn.execute("SELECT payload FROM task_events WHERE id = ?", (event_id,)).fetchone()
+    record = json.loads(raw)
+    del record["owned_paths"]
+    _store_payload(scene, event_id, json.dumps(record))
+
+
+def _created_and_handed_over_before_the_scope_was_recorded(scene: Scene, card: Card) -> None:
+    """Both records of a card of the version before the scope was recorded: no key in either."""
+    _created_before_the_scope_was_recorded(scene, card)
+    _insert_event(scene, card, "review_requested", json.dumps({"reviewer": _REVIEWER}))
+
+
+_UNRECORDED = {
+    "a card created with no owned paths and given its list by an operator write": (True, lambda scene, card: None),
+    "a created event of the version before the scope was recorded": (False, _created_before_the_scope_was_recorded),
+    "a created event with no payload": (
+        False, lambda scene, card: _store_payload(scene, _event_id(scene, card, "created"), None),
+    ),
+    "no created event": (
+        False, lambda scene, card: scene.write("DELETE FROM task_events WHERE id = ?", _event_id(scene, card, "created")),
+    ),
+    "a handover of a card that held no scope, created with none": (
+        True, lambda scene, card: _hand_over(scene, card, None),
+    ),
+    "a card and its handover of the version before the scope was recorded": (
+        False, _created_and_handed_over_before_the_scope_was_recorded,
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_UNRECORDED))
+def test_a_card_with_no_recorded_scope_is_judged_by_the_recheck_alone_as_before(scene, name):
+    """The record stored by the previous version: a stop that has no record of the scope keeps the answer it had."""
+    later, prepare = _UNRECORDED[name]
+    card = scene.build(owned_later=later)
+    prepare(scene, card)
+    scene.ask(card)
+
+    assert scene.answer(card) == "resumed"
+
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _TEST])
+
+
+@pytest.mark.parametrize(
+    ("live", "answer"),
+    [
+        pytest.param([_CODE, _PAGE], "resumed", id="the list the handover recorded"),
+        pytest.param([_CODE], "not_waiting", id="the list the card was created with"),
+    ],
+)
+def test_the_scope_a_handover_recorded_before_the_stop_wins_over_the_scope_the_card_was_created_with(
+    scene, live, answer,
+):
+    card = scene.build()
+    _hand_over(scene, card, [_CODE, _PAGE])
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps(live), card.id)
+    scene.ask(card)
+    before = scene.everything()
+
+    assert scene.answer(card) == answer
+
+    if answer == "not_waiting":
+        assert scene.everything() == before
+    else:
+        assert scene.state(card)["owned"] == json.dumps([*live, _TEST])
+
+
+@pytest.mark.parametrize(
+    ("live", "answer"),
+    [
+        pytest.param([_CODE], "resumed", id="the list the card was created with"),
+        pytest.param([_CODE, _PAGE], "not_waiting", id="the list the later handover recorded"),
+    ],
+)
+def test_the_scope_a_handover_recorded_after_the_stop_is_ignored(scene, live, answer):
+    card = scene.stopped()
+    _hand_over(scene, card, [_CODE, _PAGE])
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps(live), card.id)
+    before = scene.everything()
+
+    assert scene.answer(card) == answer
+
+    if answer == "not_waiting":
+        assert scene.everything() == before
+    else:
+        assert scene.state(card)["owned"] == json.dumps([*live, _TEST])
+
+
+@pytest.mark.parametrize(
+    ("live", "answer"),
+    [
+        pytest.param([_CODE], "resumed", id="the list the card was created with"),
+        pytest.param([_CODE, _PAGE], "not_waiting", id="another list"),
+    ],
+)
+def test_a_handover_that_recorded_no_scope_leaves_the_older_record_in_force(scene, live, answer):
+    """The event of a handover without the key is no record: the newest event that carries the key decides."""
+    card = scene.build()
+    _insert_event(scene, card, "review_requested", json.dumps({"reviewer": _REVIEWER}))
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps(live), card.id)
+    scene.ask(card)
+
+    assert scene.answer(card) == answer
+
+
+def test_a_handover_that_recorded_no_scope_is_the_newest_record_and_the_older_scope_no_longer_decides(scene):
+    """The kernel's record that the card held no scope is a record: a list given to it afterwards is the case of a card that had none."""
+    card = scene.build()
+    _hand_over(scene, card, None)
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE, _PAGE]), card.id)
+    scene.ask(card)
+
+    assert scene.answer(card) == "resumed"
+
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE, _TEST])
+
+
+@pytest.mark.parametrize("record", ["the created event", "a handover before the stop"])
+def test_a_scope_recorded_as_read_only_is_a_recorded_scope(scene, record):
+    """The empty list is a record, not a missing one: a list an operator wrote later is not the scope that was recorded."""
+    if record == "the created event":
+        card = scene.build(owned=())
+    else:
+        card = scene.build()
+        _hand_over(scene, card, [])
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE]), card.id)
+    scene.ask(card)
+    before = scene.everything()
+
+    assert scene.answer(card) == "not_waiting"
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+
+
+def test_the_scope_a_real_handover_parked_and_the_return_restored_is_the_scope_of_the_stop(scene, monkeypatch):
+    """The kernel's own park and restore pair keeps the list equal to the newest record of it."""
+    monkeypatch.setattr(model_policy, "reviewer_profile_ids", lambda: (_REVIEWER,))
+    card = scene.build(review=True)
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE, _PAGE]), card.id)
+    kb.request_review(scene.conn, card.id, summary="Ready.", reviewer=_REVIEWER, expected_run_id=card.run)
+    review = kb.claim_review_task(scene.conn, card.id, claimer=f"{_REVIEWER}:1")
+    changed, _ = kb.request_changes(
+        scene.conn, card.id, reason="Please rename the check.", expected_run_id=review.current_run_id,
+    )
+    assert changed is True
+    card.run = kb.claim_task(scene.conn, card.id, claimer=f"{_WORKER}:2").current_run_id
+    assert kb.get_task(scene.conn, card.id).owned_paths == [_CODE, _PAGE]
+    # The request for changes opened a follow-up item with no scope, which would hold the whole repository.
+    scene.write(
+        "UPDATE tasks SET owned_paths = ? WHERE project_id = ? AND owned_paths IS NULL",
+        json.dumps([_PAGE]), scene.project["project_id"],
+    )
+    scene.ask(card)
+
+    assert scene.answer(card) == "resumed"
+
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE, _TEST])
+
+
+def _damaged_records(key: str) -> dict:
+    """Payloads that are no record of a scope: the text as stored, bytes where it need not be UTF-8."""
+    return {
+        "a text": json.dumps({key: _CODE}),
+        "a number": json.dumps({key: 5}),
+        "zero": json.dumps({key: 0}),
+        "a negative number": json.dumps({key: -1}),
+        "a truth value": json.dumps({key: True}),
+        "an object": json.dumps({key: {_CODE: True}}),
+        "a list with a number": json.dumps({key: [_CODE, 5]}),
+        "a list with an empty name": json.dumps({key: [_CODE, ""]}),
+        "a list with a path that climbs": json.dumps({key: [_CODE, "../outside.py"]}),
+        "a list with the whole repository and more": json.dumps({key: [".", _CODE]}),
+        "a list with too many paths": json.dumps({key: [*_FULL_LIST, _CODE]}),
+        "a list with a NUL in a name": json.dumps({key: [_CODE + "\x00"]}),
+        "a payload that is a list": json.dumps([_CODE]),
+        "a payload that is a text": json.dumps(_CODE),
+        "a payload that is no JSON": "not json at all",
+        "empty text": "",
+        "multibyte text that is no JSON": "日本語 🙂 owned paths",
+        "a NUL after the JSON": json.dumps({key: [_CODE]}) + "\x00",
+        "a NUL inside a string of the JSON": '{"' + key + '": ["' + _CODE + '\x00"]}',
+        "bytes that are not UTF-8": b'{"' + key.encode() + b'": ["hermes_cli/sign_up_form.py\xff"]}',
+        "a multibyte letter cut in half": json.dumps({key: [_CODE, "docs/日本語"]}, ensure_ascii=False).encode()[:-4],
+        "nesting that is too deep": "[" * 100_000,
+    }
+
+
+_DAMAGED_CREATED = _damaged_records("owned_paths")
+_DAMAGED_HANDOVER = _damaged_records(kb._REVIEW_SCOPE_PATHS_KEY)
+_HANDOVER_KINDS = [
+    "a text", "a list with a number", "a list with a path that climbs", "a payload that is no JSON",
+    "bytes that are not UTF-8", "nesting that is too deep",
+]
+
+
+@pytest.mark.parametrize("name", list(_DAMAGED_CREATED))
+def test_a_damaged_record_of_the_scope_in_the_created_event_is_not_waiting_and_writes_nothing(scene, name):
+    """Evidence that cannot be read fails closed: no exception, no open transaction, no write."""
+    card = scene.stopped()
+    _store_payload(scene, _event_id(scene, card, "created"), _DAMAGED_CREATED[name])
+    before = scene.everything()
+
+    assert scene.answer(card) == "not_waiting"
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+    assert _status(scene, card) == ("blocked", "needs_input")
+
+
+@pytest.mark.parametrize("name", _HANDOVER_KINDS)
+def test_a_damaged_record_of_the_scope_in_a_handover_before_the_stop_is_not_waiting_and_writes_nothing(scene, name):
+    card = scene.build()
+    _hand_over(scene, card, [_CODE])
+    scene.ask(card)
+    _store_payload(scene, _event_id(scene, card, "review_requested"), _DAMAGED_HANDOVER[name])
+    before = scene.everything()
+
+    assert scene.answer(card) == "not_waiting"
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+    assert _status(scene, card) == ("blocked", "needs_input")
+
+
+def test_a_damaged_record_older_than_the_record_that_decides_does_not_matter(scene):
+    card = scene.build()
+    _store_payload(scene, _event_id(scene, card, "created"), "not json at all")
+    _hand_over(scene, card, [_CODE])
+    scene.ask(card)
+
+    assert scene.answer(card) == "resumed"
+
+    assert _owned_now(scene, card) == json.dumps([_CODE, _TEST])
+
+
+def test_a_read_of_the_recorded_scope_that_raises_ends_the_answer_with_nothing_written(scene, monkeypatch):
+    """A store that cannot be read is no answer: the error reaches the caller and the transaction rolls back."""
+    card = scene.stopped()
+    read = oq._recorded_scope
+
+    def deny(action, table, column, database, source):
+        denied = (action, table, column) == (sqlite3.SQLITE_READ, "task_events", "payload")
+        return sqlite3.SQLITE_DENY if denied else sqlite3.SQLITE_OK
+
+    def failing(*args, **kwargs):
+        scene.conn.set_authorizer(deny)
+        try:
+            return read(*args, **kwargs)
+        finally:
+            scene.conn.set_authorizer(None)
+
+    monkeypatch.setattr(oq, "_recorded_scope", failing)
+    before = scene.everything()
+
+    with pytest.raises(sqlite3.Error):
+        scene.answer(card)
+
+    assert scene.everything() == before
+    assert not scene.conn.in_transaction
+    monkeypatch.setattr(oq, "_recorded_scope", read)
+    assert scene.answer(card) == "resumed"
+
+
+@pytest.mark.parametrize(
+    ("stop", "choice"),
+    [pytest.param("question", 2, id="a question of the builder"), pytest.param("review_limit", 1, id="the limit of the reviews")],
+)
+def test_a_change_of_the_list_leaves_the_answer_to_every_other_stop_as_it_was(scene, stop, choice):
+    """Point 7: only the stop test_file holds its answer to the scope of its declaration."""
+    card = scene.build()
+    oq.declare_owner_question(
+        scene.conn, card.id, stop, _ORDINARY_QUESTION, copy.deepcopy(_ORDINARY_CHOICES), "optional",
+        board=scene.project["board"], expected_run_id=card.run,
+    )
+    card.stop_ref = _stop_ref(scene.owner, card.id, _newest_blocked(scene.conn, card.id))
+    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps([_CODE, _PAGE]), card.id)
+
+    assert scene.answer(card, choice, "The long one, please.") == "resumed"
+
+    assert scene.state(card)["owned"] == json.dumps([_CODE, _PAGE])
+
+
 _FAILING = {
     "the event of the addition": ("task_events", "owned_path_added"),
     "the event of the answer": ("task_events", oq.ANSWERED_EVENT),
@@ -897,16 +1332,22 @@ def test_the_answer_to_each_other_stop_is_taken_as_before_and_adds_no_path(scene
 
 
 @pytest.mark.parametrize(
-    ("held", "answer", "owned"),
+    ("held", "recorded", "answer", "owned"),
     [
-        pytest.param(kb._MAX_OWNED_PATHS - 1, "resumed", kb._MAX_OWNED_PATHS, id="one place left"),
-        pytest.param(kb._MAX_OWNED_PATHS, "recorded", kb._MAX_OWNED_PATHS, id="no place left"),
+        pytest.param(kb._MAX_OWNED_PATHS - 1, True, "resumed", kb._MAX_OWNED_PATHS, id="one place left"),
+        pytest.param(
+            kb._MAX_OWNED_PATHS, False, "recorded", kb._MAX_OWNED_PATHS,
+            id="no place left, on a card with no recorded scope",
+        ),
     ],
 )
-def test_a_list_with_one_place_left_takes_the_path_and_a_full_list_refuses_it(scene, held, answer, owned):
-    card = scene.stopped()
+def test_a_list_with_one_place_left_takes_the_path_and_a_full_list_refuses_it(scene, held, recorded, answer, owned):
     pages = [f"docs/page_{number}.md" for number in range(held)]
-    scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps(pages), card.id)
+    if recorded:
+        card = scene.stopped(owned=pages)
+    else:
+        card = scene.stopped(owned_later=True)
+        scene.write("UPDATE tasks SET owned_paths = ? WHERE id = ?", json.dumps(pages), card.id)
 
     assert scene.answer(card) == answer
 
