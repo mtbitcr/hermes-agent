@@ -1167,8 +1167,10 @@ def test_the_move_needs_current_main_too():
 def test_finished_audit_needs_reads_not_older_than_the_publication():
     verified = build("verified")
     allowed(run(verified), "verified", "store_proof")
-    for name in ("live", "served", "operation", "main"):
+    for name in ("served", "operation"):
         stopped(run(edit(verified, {f"{name}.at": T(65)})), "refused_ordering", "timestamps")
+    for name in ("live", "main"):
+        allowed(run(edit(verified, {f"{name}.at": T(65)})), "verified", "store_proof")
 
 
 def test_every_observation_must_follow_the_steps_before_it():
@@ -1181,7 +1183,6 @@ def test_every_observation_must_follow_the_steps_before_it():
         "audit_window_before_the_opening_readback": {"audit.batch.start": T(80)},
         "audit_window_ends_before_it_starts": {"audit.batch.end": T(89)},
         "closing_readback_before_the_window_ends": {"audit.after.at": T(99)},
-        "opening_readback_before_the_reads": {"audit.before.at": T(79)},
     }
     for name, changes in ordered.items():
         decision = run(edit(verified, changes))
@@ -2855,7 +2856,7 @@ def test_a_repeat_refuses_a_stored_proof_that_is_not_a_complete_closed_original(
         stopped(decision, "refused_ordering", "proof")
     else:
         stopped(decision, "stopped_missing_authority_or_proof", "proof")
-        assert decision.evidence["historical_proof"]["merge"] == FACTS.merge
+        assert "historical_proof" not in decision.evidence and decision.evidence["unverified_saved_proof"]["state"] == "unverified"
 
 
 @pytest.mark.parametrize("path", sorted(ENTRY_PATHS))
@@ -4124,7 +4125,7 @@ HISTORY_DISORDER = {
     "intent_after_the_original_confirmation": {"log.0.at": T(55)},
     "audit_opened_after_its_window_started": {"audit.before.at": T(95)},
     "audit_closed_before_its_window_ended": {"audit.after.at": T(95)},
-    "reads_before_the_publication_ended": {"main.at": T(65)},
+    "reads_before_the_publication_ended": {"served.at": T(65)},
     "reads_inside_the_audit": {"live.at": T(95)},
 }
 
@@ -4145,7 +4146,7 @@ def test_reads_taken_at_the_edges_of_a_saved_audit_or_after_it_verify(trigger, a
 
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
-@pytest.mark.parametrize("at", (86, 95, 99))
+@pytest.mark.parametrize("at", (91, 95, 99))
 @pytest.mark.parametrize("name", ("main", "live", "served", "operation"))
 def test_a_read_taken_before_the_end_of_the_page_runs_is_refused(trigger, name, at):
     stopped(run(edit(build("verified", trigger=trigger), {f"{name}.at": T(at)})), "refused_ordering", "timestamps")
@@ -4535,7 +4536,7 @@ def test_a_read_taken_after_the_page_runs_ended_but_before_the_later_closing_sam
 
 @pytest.mark.parametrize("trigger", TRIGGERS)
 @pytest.mark.parametrize("order", sorted(CLOSURE_ORDERS))
-@pytest.mark.parametrize("at", (86, 90, 95, 99))
+@pytest.mark.parametrize("at", (91, 95, 99))
 @pytest.mark.parametrize("name", ("main", "live", "served", "operation"))
 def test_a_read_taken_before_the_end_of_the_page_runs_is_refused_even_beside_matching_closing_samples(name, at, order, trigger):
     after, live = CLOSURE_ORDERS[order]
@@ -5259,3 +5260,585 @@ def test_in_branch_mode_an_operation_read_before_the_recorded_confirmation_offer
     verifying = edit(caller.receipt("reconcile", audit), {"operation": observed})
     allowed(run(verifying), "verified", "store_proof")
     assert world.tally() == (1, 1, 1) and world.live() == world.facts.merge
+
+
+# --- L1 (round 9, K2/K4): a read is ordered against the event it proves, not against the publisher's terminal time ---
+
+NO_BUILD = {"deployment": None, "build": None}
+SUCCESS_STAGES = {"published": ("await_page_results", "run_page_checks"), "verified": ("verified", "store_proof")}
+
+
+def failed_job(trigger: str, reads: int = 65, observed: int = 80, started: int = 60, finished: int = 70, changes: dict | None = None) -> dict:
+    """A dispatched receipt whose issued job failed without a build: snapshots of main, live and the public baseline taken at
+    `reads`, the provider's own observation of the failure at `observed`."""
+    result = {**result_record(FACTS, started, finished), **NO_BUILD}
+    return edit(build("dispatched", trigger=trigger), {"operation.state": "failed", "operation.result": result, "operation.at": T(observed),
+                                                        "main.at": T(reads), "live.at": T(reads), "served.at": T(reads), **(changes or {})})
+
+
+def held_failure(decision, reads: int, observed: int = 80, early: tuple | None = None) -> None:
+    """The terminal failure and the pre-terminal snapshots, each with its own time, survive in the hold (`early`: one read, its time)."""
+    stopped(decision, "stopped_publication", "publication")
+    evidence = decision.evidence
+    assert (evidence["provider_state"], evidence["started"], evidence["finished"]) == ("failed", T(60), T(70))
+    assert evidence["observed"] == {"main": FACTS.merge, "live": FACTS.merge, "served": [FACTS.s0]}
+    assert evidence["served_readback"]["deployment"] == "deploy-0" and evidence["served_readback"]["build"] == "build-0"
+    expected = {"main": T(reads), "live": T(reads), "served": T(reads), "operation": T(observed), **({early[0]: T(early[1])} if early else {})}
+    assert {name: evidence["times"][name] for name in expected} == expected and evidence["provider_reported"]["state"] == "failed"
+    assert (evidence["provider_reported"]["build"], evidence["provider_reported"]["deployment"]) == ("unknown", "unknown")
+    assert (evidence["build"], evidence["deployment"]) == ("unknown", "unknown")
+    assert decision.action == "none" and not decision.allowed
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("reads", (50, 51, 55, 59, 60, 61, 65, 69, 70, 71, 80))
+def test_l1_a_failed_job_keeps_the_terminal_failure_and_the_snapshots_taken_before_it_ended(reads, trigger):
+    held_failure(run(failed_job(trigger, reads)), reads)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("reads", (50, 59, 60, 69))
+@pytest.mark.parametrize("name", ("main", "live", "served"))
+def test_l1_one_early_snapshot_beside_later_ones_is_kept_with_its_own_time(name, reads, trigger):
+    decision = run(failed_job(trigger, 80, changes={f"{name}.at": T(reads)}))
+    held_failure(decision, 80, early=(name, reads))
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("reads", (30, 44, 47, 48, 49))
+@pytest.mark.parametrize("name", ("main", "live", "served"))
+def test_l1_a_snapshot_taken_before_the_move_confirmation_is_still_refused_and_names_both_events(name, reads, trigger):
+    decision = run(failed_job(trigger, 80, changes={f"{name}.at": T(reads)}))
+    stopped(decision, "refused_ordering", "timestamps")
+    assert any(event in decision.detail for event in ("move confirmation", "ref change", "intent", "approval", "recorded before"))
+    assert "before" in decision.detail
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("observed", (55, 59, 60, 65, 69))
+def test_l1_the_providers_observation_must_follow_the_job_it_reports(observed, trigger):
+    decision = run(failed_job(trigger, 55, observed))
+    stopped(decision, "refused_ordering", "timestamps")
+    assert "operation read" in decision.detail and "publication end" in decision.detail
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("observed", (70, 71, 80))
+def test_l1_the_providers_observation_at_or_after_the_job_end_is_held_with_the_earlier_snapshots(observed, trigger):
+    held_failure(run(failed_job(trigger, 55, observed)), 55, observed)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("observed,good", ((58, False), (59, False), (60, True), (61, True)))
+def test_l1_the_providers_observation_must_follow_the_job_start_even_for_an_instant_job(observed, good, trigger):
+    decision = run(failed_job(trigger, 55, observed, started=60, finished=60))
+    if good:
+        stopped(decision, "stopped_publication", "publication")
+        assert decision.evidence["times"]["operation"] == T(observed) and decision.evidence["times"]["main"] == T(55)
+    else:
+        stopped(decision, "refused_ordering", "timestamps")
+        assert "operation read" in decision.detail and "publication start" in decision.detail
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", sorted(SUCCESS_STAGES))
+@pytest.mark.parametrize("name", ("main", "live"))
+@pytest.mark.parametrize("at", (50, 51, 55, 59, 60, 65, 69, 70, 71))
+def test_l1_a_matching_git_sample_taken_while_the_successful_job_ran_is_accepted_beside_the_public_readback(at, name, stage, trigger):
+    code, action = SUCCESS_STAGES[stage]
+    allowed(run(edit(build(stage, trigger=trigger), {f"{name}.at": T(at)})), code, action)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", sorted(SUCCESS_STAGES))
+def test_l1_both_git_samples_taken_while_the_successful_job_ran_are_accepted_and_the_proof_keeps_their_times(stage, trigger):
+    decision = run(edit(build(stage, trigger=trigger), {"main.at": T(65), "live.at": T(65)}))
+    allowed(decision, *SUCCESS_STAGES[stage])
+    if stage == "verified":
+        assert decision.proof["verified_at"] == T(110) and decision.proof["audit"]["live"]["at"] == T(110)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", sorted(SUCCESS_STAGES))
+@pytest.mark.parametrize("name", ("main", "live"))
+@pytest.mark.parametrize("at", (30, 44, 47, 49))
+def test_l1_a_git_sample_before_the_move_confirmation_is_refused_for_a_success_too(at, name, stage, trigger):
+    stopped(run(edit(build(stage, trigger=trigger), {f"{name}.at": T(at)})), "refused_ordering", "timestamps")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", sorted(SUCCESS_STAGES))
+@pytest.mark.parametrize("name", ("served", "operation"))
+@pytest.mark.parametrize("at,good", ((55, False), (65, False), (69, False), (70, True), (71, True)))
+def test_l1_the_public_identity_read_and_the_provider_observation_of_a_success_must_follow_the_publication_end(at, good, name, stage, trigger):
+    decision = run(edit(build(stage, trigger=trigger), {f"{name}.at": T(at)}))
+    if good:
+        allowed(decision, *SUCCESS_STAGES[stage])
+    else:
+        stopped(decision, "refused_ordering", "timestamps")
+        assert f"the {name} read" in decision.detail and "publication end" in decision.detail
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_l1_a_success_stays_unverified_without_the_post_publication_readback_and_the_closing_audit(trigger):
+    during = {"main.at": T(65), "live.at": T(65)}
+    published = build("published", trigger=trigger)
+    assert run(edit(published, during)).code == "await_page_results"
+    for name, changes in {
+        "no_public_identity_read": {"served": None},
+        "a_baseline_public_read_after_the_publication": {"served": served_record(FACTS, 80, head=FACTS.s0, deployment="deploy-0", build="build-0")},
+        "only_a_baseline_public_read_before_the_end": {"served": served_record(FACTS, 65, head=FACTS.s0, deployment="deploy-0", build="build-0")},
+        "a_stale_live": {"live.head": STALE},
+    }.items():
+        decision = run(edit(published, {**during, **changes}))
+        assert not decision.allowed and decision.code != "await_page_results" and decision.proof is None, (name, decision.code)
+    verified = build("verified", trigger=trigger)
+    allowed(run(edit(verified, during)), "verified", "store_proof")
+    for name, changes in {
+        "no_audit": {"audit": None},
+        "no_closing_live_sample": {"audit.live": None},
+        "a_drifted_closing_live_sample": {"audit.live.head": STALE},
+        "a_changed_closing_readback": {"audit.after.build": "build-other"},
+        "no_public_identity_read": {"served": None},
+        "a_baseline_public_read_before_the_end": {"served": served_record(FACTS, 65, head=FACTS.s0, deployment="deploy-0", build="build-0")},
+    }.items():
+        decision = run(edit(verified, {**during, **changes}))
+        assert not (decision.allowed and decision.code == "verified") and decision.proof is None, (name, decision.code)
+
+
+def move_without_job(caller: Caller) -> None:
+    """The ref move and its durable confirmation with no job yet: the fake publisher answers synchronously, so a branch
+    job is started by the test itself, after the independent reads."""
+    world, facts = caller.world, caller.world.facts
+    caller.log.update(facts.key, issued=["move_live"])
+    world.writer.move(facts.merge, facts.l0, world.clock.tick())
+    caller.confirm_move()
+
+
+def start_job(caller: Caller) -> str:
+    world = caller.world
+    return caller.publish() if world.trigger == "separate" else world.publisher.publish(OPERATION, world.facts.merge)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_l1_a_failed_job_after_independent_reads_is_held_with_its_snapshots_and_no_write_in_real_fixtures(tmp_path, trigger):
+    world = World(tmp_path, mode="fail_without_build", trigger=trigger)
+    caller = world.caller()
+    caller.record_intent()
+    move_without_job(caller)
+    snapshots = caller.reads("reconcile")
+    assert start_job(caller) == "failed"
+    done = world.tally()
+    assert done == (1, 1, 0)
+    for reader in (caller, world.caller(), world.caller()):
+        decision = run(edit(reader.receipt("reconcile"), {name: snapshots[name] for name in ("main", "live", "served")}))
+        stopped(decision, "stopped_publication", "publication")
+        assert decision.evidence["provider_state"] == "failed" and decision.evidence["observed"]["served"] == [world.facts.s0]
+        assert [decision.evidence["times"][name] for name in ("main", "live", "served")] == [snapshots[name]["at"] for name in ("main", "live", "served")]
+        assert decision.evidence["times"]["operation"] > decision.evidence["finished"] and not decision.allowed
+        assert world.tally() == done and world.live() == world.facts.merge
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_l1_git_samples_taken_before_a_job_ended_verify_and_reconcile_and_repeat_add_no_write_in_real_fixtures(tmp_path, trigger):
+    world = World(tmp_path, mode="succeed_response_lost", trigger=trigger)
+    caller = world.caller()
+    caller.record_intent()
+    move_without_job(caller)
+    snapshots = caller.reads("reconcile")
+    with pytest.raises(ResponseLost):
+        start_job(caller)
+    caller.__dict__.clear()
+    caller = world.caller()
+    done = world.tally()
+    assert done == (1, 1, 1)
+    audit = caller.audit()
+    verifying = edit(caller.receipt("reconcile", audit), {name: snapshots[name] for name in ("main", "live")})
+    assert snapshots["main"]["at"] < json.loads(json.dumps(verifying["operation"]["result"]["started"])) < verifying["operation"]["at"]
+    verified = run(verifying)
+    allowed(verified, "verified", "store_proof")
+    assert world.tally() == done
+    caller.store_proof(verified.proof)
+    reopened = world.caller()
+    again = reopened.decide("repeat")
+    allowed(again, "already_verified")
+    assert again.proof == verified.proof and world.tally() == done
+    for request in ("reconcile", "repeat"):
+        decision = world.caller().decide(request)
+        assert decision.action == "none" and decision.code in ("already_verified", "stopped_missing_authority_or_proof", "refused_ordering")
+        assert world.tally() == done and world.live() == world.facts.merge
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", ("intent", "moved"))
+@pytest.mark.parametrize("name", ("main", "live", "served"))
+@pytest.mark.parametrize("at", (30, 44))
+def test_l1_a_read_before_the_intent_is_refused_whether_or_not_a_move_was_confirmed_yet(at, name, stage, trigger):
+    stopped(run(edit(build(stage, trigger=trigger), {f"{name}.at": T(at)})), "refused_ordering", "timestamps")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", ("main", "live", "served"))
+@pytest.mark.parametrize("at", (55, 65))
+def test_l1_a_baseline_read_is_still_refused_while_the_job_has_not_ended_when_it_claims_to_follow_the_publication(at, name, trigger):
+    decision = run(edit(build("published", trigger=trigger), {"operation.at": T(at), f"{name}.at": T(at)}))
+    stopped(decision, "refused_ordering", "timestamps")
+    assert "the operation read" in decision.detail or f"the {name} read" in decision.detail
+
+
+# --- L2 (round 9, J2/K4): "page runs in progress" is the actual page-run start and end; the opening and closing observations are ordered on their own ---
+
+READS = ("main", "live", "served", "operation")
+L2_PATHS = ("audit.batch.start", "audit.batch.end", "audit.before.at", "audit.after.at", "audit.live.at", "main.at", "live.at", "served.at", "operation.at",
+            "operation.result.started", "operation.result.finished")
+
+
+def seconds(stamp: str) -> int:
+    return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")) - calendar.timegm(time.strptime(T(0), "%Y-%m-%dT%H:%M:%SZ"))
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("name", READS)
+@pytest.mark.parametrize("at,good", ((80, True), (85, True), (86, True), (88, True), (89, True), (90, True), (91, False), (95, False), (99, False),
+                                     (100, True), (101, True), (109, True), (110, True)))
+def test_l2_a_read_is_in_progress_only_strictly_between_the_actual_start_and_end_of_the_page_runs(at, good, name, trigger):
+    decision = run(edit(build("verified", trigger=trigger), {f"{name}.at": T(at)}))
+    if good:
+        allowed(decision, "verified", "store_proof")
+    else:
+        stopped(decision, "refused_ordering", "timestamps")
+        assert f"the {name} read" in decision.detail and "page runs" in decision.detail
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("path,at,good", (
+    ("audit.before.at", 85, True), ("audit.before.at", 89, True), ("audit.before.at", 90, True), ("audit.before.at", 91, False), ("audit.before.at", 95, False),
+    ("audit.after.at", 99, False), ("audit.after.at", 100, True), ("audit.after.at", 101, True),
+    ("audit.live.at", 99, False), ("audit.live.at", 100, True), ("audit.live.at", 101, True),
+))
+def test_l2_the_opening_observation_must_precede_the_runs_and_both_closing_ones_must_follow_them(path, at, good, trigger):
+    decision = run(edit(build("verified", trigger=trigger), {path: T(at)}))
+    if good:
+        allowed(decision, "verified", "store_proof")
+    else:
+        stopped(decision, "refused_ordering", "timestamps")
+        assert "audit" in decision.detail and "recorded before" in decision.detail
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("at,good", ((60, False), (69, False), (70, True), (71, True), (79, True), (80, True), (81, True)))
+def test_l2_the_opening_readback_follows_the_publication_end_and_may_precede_or_follow_the_other_reads(at, good, trigger):
+    decision = run(edit(build("verified", trigger=trigger), {"audit.before.at": T(at)}))
+    if good:
+        allowed(decision, "verified", "store_proof")
+    else:
+        stopped(decision, "refused_ordering", "timestamps")
+        assert "audit opening readback" in decision.detail and "publication end" in decision.detail
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+@pytest.mark.parametrize("path", L2_PATHS)
+def test_l2_every_time_the_audit_window_and_read_checks_compare_is_invalid_input_when_empty_zero_negative_missing_or_not_plain_text(path, kind, trigger):
+    stopped(run(edit(build("verified", trigger=trigger), {path: BAD_VALUES[kind]})), "refused_invalid_input", "shape")
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_l2_a_refresh_after_the_opening_snapshot_and_before_the_page_runs_verifies_in_real_fixtures(tmp_path, trigger):
+    world = World(tmp_path, trigger=trigger)
+    caller = world.caller()
+    caller.record_intent()
+    caller.move_live()
+    if trigger == "separate":
+        assert caller.publish() == "succeeded"
+    done = world.tally()
+    assert done == (1, 1, 1)
+    audit = caller.audit()
+    opened, started = seconds(audit["before"]["at"]), seconds(audit["batch"]["start"])
+    assert opened < started - 1
+    receipt = caller.receipt("reconcile", audit)
+    for at, good in ((opened + 1, True), (started - 1, True), (started, True), (started + 1, False)):
+        refreshed = edit(receipt, {f"{name}.at": T(at) for name in READS})
+        decision = run(refreshed)
+        assert decision.allowed == good and decision.code == ("verified" if good else "refused_ordering"), (at, decision.code, decision.detail)
+        assert world.tally() == done and world.live() == world.facts.merge
+    reopened = world.caller()
+    verified = run(edit(receipt, {f"{name}.at": T(opened + 1) for name in READS}))
+    reopened.store_proof(verified.proof)
+    again = reopened.decide("repeat")
+    allowed(again, "already_verified")
+    assert again.proof == verified.proof and world.tally() == done
+
+
+# --- L3 (round 9, K1/K4): the durable-confirmation deadline (confirmation <= audit start) holds before any row is projected as passing ---
+
+L3_AUDITS = {
+    "ten_passing_reports": {},
+    "one_score_99": {"audit.pages.2.scores.seo": 0.99},
+    "one_report_missing": {"audit.pages.5": lambda row: {**row, "outcome": "failure", "report": None, "report_missing": NO_REPORT, "scores": {}}},
+}
+L3_FRESH = {"operation.at": T(75), "main.at": T(105), "live.at": T(105), "served.at": T(105)}
+
+
+def confirmed(trigger: str, at: int, audit: str = "ten_passing_reports", more: dict | None = None) -> dict:
+    """A verified-stage receipt whose durable confirmation was recorded at `at` (the audit starts at 90); the provider read at 75 precedes it."""
+    return edit(build("verified", trigger=trigger), {**L3_FRESH, "log.0.move.at": T(at), **L3_AUDITS[audit], **(more or {})})
+
+
+def unverified_for_timing(decision, receipt: dict) -> None:
+    """A refusal that keeps every report reference but passes no row, and names the two events that are out of order."""
+    stopped(decision, "refused_ordering", "proof")
+    assert "move confirmation" in decision.detail and "audit start" in decision.detail
+    rows = decision.evidence["rows"]
+    assert len(rows) == 10 and not any(row["pass"] for row in rows)
+    assert sorted(row["report"] or "" for row in rows) == sorted(page["report"] or "" for page in receipt["audit"]["pages"])
+    assert sorted(row["report_missing"] or "" for row in rows) == sorted(page["report_missing"] or "" for page in receipt["audit"]["pages"])
+    assert all(any("move confirmation" in problem and "audit start" in problem for problem in row["problems"]) for row in rows)
+    verification = decision.evidence["verification"]
+    assert verification["state"] == "unverified" and verification["conflicting"] == ["move"]
+    assert "move confirmation" in verification["problem"] and "audit start" in verification["problem"]
+
+
+@pytest.mark.parametrize("audit", sorted(L3_AUDITS))
+@pytest.mark.parametrize("at", (80, 88, 89, 90))
+def test_l3_in_branch_mode_a_confirmation_at_or_before_the_audit_start_keeps_the_ordinary_outcome_and_its_passing_rows(at, audit):
+    decision = run(confirmed("branch", at, audit))
+    if audit == "ten_passing_reports":
+        allowed(decision, "verified", "store_proof")
+        assert len(decision.proof["rows"]) == 10
+    else:
+        stopped(decision, "stopped_page_check", "pages")
+        assert sum(row["pass"] for row in decision.evidence["rows"]) == 9 and "verification" not in decision.evidence
+
+
+@pytest.mark.parametrize("audit", sorted(L3_AUDITS))
+@pytest.mark.parametrize("at", (91, 92, 95, 100, 105))
+def test_l3_in_branch_mode_a_confirmation_after_the_audit_start_is_refused_with_every_row_unverified_and_the_defect_named(at, audit):
+    receipt = confirmed("branch", at, audit)
+    unverified_for_timing(run(receipt), receipt)
+
+
+L3_SIBLINGS = {
+    "a_changed_closing_readback": {"audit.after.build": "build-other"},
+    "a_changed_opening_readback": {"audit.before.deployment": "deploy-other"},
+    "a_missing_opening_readback": {"audit.before": None},
+    "a_missing_closing_readback": {"audit.after": None},
+    "a_drifted_closing_live_ref": {"audit.live.head": STALE},
+    "a_missing_closing_live_ref": {"audit.live": None},
+    "a_score_99_and_a_changed_closing_readback": {"audit.after.build": "build-other", "audit.pages.2.scores.seo": 0.99},
+}
+
+
+@pytest.mark.parametrize("name", sorted(L3_SIBLINGS))
+@pytest.mark.parametrize("at", (91, 100))
+def test_l3_every_stop_of_the_page_gate_gives_way_to_the_confirmation_deadline_in_branch_mode(at, name):
+    receipt = confirmed("branch", at, more=L3_SIBLINGS[name])
+    unverified_for_timing(run(receipt), receipt)
+
+
+@pytest.mark.parametrize("name", sorted(L3_SIBLINGS))
+def test_l3_the_same_stops_keep_their_own_outcome_when_the_confirmation_is_in_time(name):
+    decision = run(confirmed("branch", 90, more=L3_SIBLINGS[name]))
+    assert not decision.allowed and decision.code in ("stopped_page_check", "stopped_stale_head", "stopped_missing_authority_or_proof")
+    assert decision.evidence["step"] != "proof"
+
+
+@pytest.mark.parametrize("audit", sorted(L3_AUDITS))
+@pytest.mark.parametrize("at,good", ((58, True), (59, True), (60, True), (61, False), (89, False), (91, False)))
+def test_l3_in_separate_dispatch_the_confirmation_stays_a_history_tier_before_the_job(at, good, audit):
+    decision = run(confirmed("separate", at, audit))
+    if good:
+        assert decision.code in ("verified", "stopped_page_check") and (decision.code == "verified") == (audit == "ten_passing_reports")
+    else:
+        stopped(decision, "refused_ordering", "timestamps")
+        assert "rows" not in decision.evidence and "move confirmation" in decision.detail
+
+
+@pytest.mark.parametrize("audit", sorted(L3_AUDITS))
+@pytest.mark.parametrize("operation", (50, 60, 75, 80, 88, 90))
+def test_l3_the_branch_provider_read_need_not_follow_the_confirmation(operation, audit):
+    decision = run(confirmed("branch", 90, audit, {"operation.at": T(operation)}))
+    assert decision.code == ("verified" if audit == "ten_passing_reports" else "stopped_page_check") or operation < 70
+    if operation >= 70:
+        assert decision.code != "refused_ordering"
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+def test_l3_a_confirmation_time_that_is_empty_zero_negative_missing_or_not_plain_text_is_invalid_input_before_the_deadline_check(kind, trigger):
+    stopped(run(confirmed(trigger, 88, "one_score_99", {"log.0.move.at": BAD_VALUES[kind]})), "refused_invalid_input", "shape")
+
+
+@pytest.mark.parametrize("audit", sorted(L3_AUDITS))
+def test_l3_a_late_confirmation_in_real_fixtures_refuses_with_unverified_rows_and_adds_no_write(tmp_path, audit):
+    world = World(tmp_path, trigger="branch")
+    caller = world.caller()
+    caller.record_intent()
+    caller.move_live(confirm=False)
+    done = world.tally()
+    assert done == (1, 1, 1) and caller.log.entries()[0]["move"] is None
+    page_audit = caller.audit()
+    page_audit = edit({"audit": page_audit}, {f"audit.{path[len('audit.'):]}": value for path, value in L3_AUDITS[audit].items()})["audit"]
+    caller.confirm_move()
+    receipt = edit(caller.receipt("reconcile", page_audit), caller.reads("reconcile"))
+    assert seconds(receipt["log"][0]["move"]["at"]) > seconds(page_audit["batch"]["start"])
+    unverified_for_timing(run(receipt), receipt)
+    assert world.tally() == done and world.live() == world.facts.merge
+    again = world.caller()
+    again.last_reads = caller.reads("reconcile")
+    unverified_for_timing(run(edit(again.receipt("reconcile", page_audit), {})), receipt)
+    assert world.tally() == done
+
+
+@pytest.mark.parametrize("audit", sorted(L3_AUDITS))
+def test_l3_a_confirmation_recorded_in_time_keeps_the_ordinary_outcome_in_real_fixtures(tmp_path, audit):
+    world = World(tmp_path, trigger="branch")
+    caller = world.caller()
+    caller.record_intent()
+    caller.move_live()
+    done = world.tally()
+    page_audit = edit({"audit": caller.audit()}, {f"audit.{path[len('audit.'):]}": value for path, value in L3_AUDITS[audit].items()})["audit"]
+    decision = run(caller.receipt("reconcile", page_audit))
+    if audit == "ten_passing_reports":
+        allowed(decision, "verified", "store_proof")
+    else:
+        stopped(decision, "stopped_page_check", "pages")
+        assert sum(row["pass"] for row in decision.evidence["rows"]) == 9
+    assert world.tally() == done
+
+
+# --- L4 (round 9, H3/K3): a saved proof is historical proof only after its own closure is validated ---
+
+L4_OTHER_ATTEMPTS = {
+    "a_whole_proof_of_another_attempt": lambda: {"log.0.proof": history_entry(1, 0)["proof"]},
+    "a_proof_naming_another_attempt_key": lambda: {"log.0.proof.attempt": OTHER_KEY},
+    "a_proof_naming_another_merge": lambda: {"log.0.proof.merge": NEWER},
+    "a_proof_naming_another_operation": lambda: {"log.0.proof.operation": "op-another"},
+    "a_proof_for_another_production_target": lambda: {"log.0.proof.target": PREVIEW},
+}
+L4_CASES = sorted([*CLOSED_BROKEN, *L4_OTHER_ATTEMPTS])
+L4_READS = ("operation", "main", "live", "served")
+
+
+def l4_saved_row(case: str, trigger: str) -> dict:
+    changes = CLOSED_BROKEN[case][0](FACTS) if case in CLOSED_BROKEN else L4_OTHER_ATTEMPTS[case]()
+    return edit(build_repeat(trigger=trigger), changes)
+
+
+def l4_unverified(decision, receipt: dict, problem: str) -> None:
+    evidence = decision.evidence
+    assert "historical_proof" not in evidence, evidence.get("historical_proof")
+    saved = evidence["unverified_saved_proof"]
+    assert saved["state"] == "unverified" and saved["problem"] == problem and saved["record"] == receipt["log"][0]["proof"], saved
+    assert evidence["expected"]["head"] == "unknown", evidence["expected"]
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("case", L4_CASES)
+def test_l4_a_repeat_stopped_at_the_proof_check_does_not_return_the_rejected_row_as_historical_proof(case, trigger):
+    receipt = l4_saved_row(case, trigger)
+    decision = run(receipt)
+    assert not decision.allowed and decision.proof is None and decision.action == "none"
+    assert decision.code in ("stopped_missing_authority_or_proof", "refused_ordering") and decision.evidence["step"] == "proof", (decision.code, decision.detail)
+    assert "historical_proof" not in decision.evidence
+    if decision.code == "stopped_missing_authority_or_proof":
+        l4_unverified(decision, receipt, decision.detail)
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("missing", L4_READS)
+@pytest.mark.parametrize("case", L4_CASES)
+def test_l4_a_missing_read_before_the_proof_check_does_not_label_the_rejected_row_historical_and_names_its_problem(case, missing, trigger):
+    full = l4_saved_row(case, trigger)
+    problem = run(full).detail
+    receipt = edit(full, {missing: None})
+    decision = run(receipt)
+    stopped(decision, "stopped_missing_authority_or_proof", missing)
+    assert decision.evidence["missing"] == [missing]
+    l4_unverified(decision, receipt, problem)
+    if missing == "operation":
+        assert "deployment" not in decision.evidence and "build" not in decision.evidence
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("missing", L4_READS)
+def test_l4_a_valid_saved_proof_stays_historical_proof_on_a_missing_read(missing, trigger):
+    base = build_repeat(trigger=trigger)
+    proof = base["log"][0]["proof"]
+    decision = run(edit(base, {missing: None}))
+    stopped(decision, "stopped_missing_authority_or_proof", missing)
+    assert decision.evidence["historical_proof"] == proof and "unverified_saved_proof" not in decision.evidence
+    assert decision.evidence["expected"]["head"] == FACTS.head
+    if missing == "operation":
+        assert (decision.evidence["deployment"], decision.evidence["build"]) == (proof["deployment"], proof["build"])
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("case", sorted(REPEAT_STOP_CHANGES))
+def test_l4_a_valid_saved_proof_stays_historical_proof_when_current_evidence_is_unusable(case, trigger):
+    base = build_repeat(trigger=trigger)
+    decision = run(edit(base, REPEAT_STOP_CHANGES[case]))
+    assert not decision.allowed and decision.proof is None
+    assert decision.evidence["historical_proof"] == base["log"][0]["proof"] and "unverified_saved_proof" not in decision.evidence
+    assert decision.evidence["expected"]["head"] == FACTS.head
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_l4_the_unverified_record_is_a_copy_and_the_receipt_is_not_touched(trigger):
+    receipt = edit(l4_saved_row("a_whole_proof_of_another_attempt", trigger), {"operation": None})
+    before = copy.deepcopy(receipt)
+    decision = run(receipt)
+    decision.evidence["unverified_saved_proof"]["record"]["rows"].clear()
+    assert receipt == before
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("stage", ("intent", "moved", "dispatched", "published", "verified"))
+def test_l4_a_recorded_attempt_carries_no_saved_proof_so_a_reconcile_has_nothing_to_label(stage, trigger):
+    receipt = edit(build(stage, trigger=trigger), {"log.0.proof": build_repeat(trigger=trigger)["log"][0]["proof"]})
+    decision = run(receipt)
+    stopped(decision, "refused_invalid_input", "shape")
+    assert "historical_proof" not in decision.evidence and "unverified_saved_proof" not in decision.evidence
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_l4_a_saved_row_of_another_attempt_is_not_historical_proof_in_real_fixtures_and_adds_no_write(tmp_path, trigger):
+    world, caller = run_to_publication(tmp_path, trigger=trigger)
+    if trigger == "separate":
+        caller.publish()
+    verified = caller.decide("reconcile", caller.audit())
+    allowed(verified, "verified", "store_proof")
+    caller.store_proof(verified.proof)
+    done = world.tally()
+    assert done == (1, 1, 1)
+    base = world.caller().receipt("repeat")
+    wrong = edit(base, {"log.0.proof": history_entry(1, 0)["proof"]})
+    for name, changes in sorted({"all_reads_present": {}, "provider_lookup_unavailable": {"operation": None}}.items()):
+        receipt = edit(wrong, changes)
+        decision = run(receipt)
+        assert not decision.allowed and decision.proof is None and decision.action == "none", name
+        l4_unverified(decision, receipt, run(wrong).detail)
+        assert world.tally() == done and world.live() == world.facts.merge, name
+    kept = edit(base, {"operation": None})
+    decision = run(kept)
+    stopped(decision, "stopped_missing_authority_or_proof", "operation")
+    assert decision.evidence["historical_proof"] == verified.proof and "unverified_saved_proof" not in decision.evidence
+    assert world.tally() == done
+    again = world.caller().decide("repeat")
+    allowed(again, "already_verified")
+    assert again.proof == verified.proof and world.tally() == done
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+@pytest.mark.parametrize("kind", sorted(BAD_VALUES))
+def test_l4_a_saved_proof_text_that_is_empty_zero_negative_missing_multibyte_or_nul_is_invalid_input_and_labels_nothing(kind, trigger):
+    decision = run(edit(build_repeat(trigger=trigger), {"log.0.proof.actor": BAD_VALUES[kind]}))
+    stopped(decision, "refused_invalid_input", "shape")
+    assert "historical_proof" not in decision.evidence and "unverified_saved_proof" not in decision.evidence
+
+
+@pytest.mark.parametrize("trigger", TRIGGERS)
+def test_l4_a_stop_of_a_new_attempt_never_shows_another_attempts_saved_proof(trigger):
+    decision = run(edit(with_history(build("new", trigger=trigger), history_entry(1, -1000)), {"main": None}))
+    stopped(decision, "stopped_missing_authority_or_proof", "main")
+    assert "historical_proof" not in decision.evidence and "unverified_saved_proof" not in decision.evidence

@@ -535,22 +535,27 @@ def _one(record: dict | None, name: str = "at") -> list[int]:
     return [] if record is None or record[name] is None else [_epoch(record[name])]
 
 
-def _history_tiers(receipt: dict, provider: bool) -> list[tuple[str, list[int]]]:
-    """The historical actions in the only order they can happen, against the original durable evidence; times inside one
-    tier may tie. The ref change comes before the publication; a separate dispatch also needs the original confirmation of
-    that change first, while a branch move publishes by itself, so its confirmation may be observed after the job began. The
-    publisher's own start and finish join the history only with `provider`: a later lookup's are classified, not ordered."""
-    entry, operation = _entry(receipt), receipt["operation"]
-    result = operation["result"] if operation else None
-    original, by_branch = _original_move(receipt), entry is not None and entry["trigger"] == "branch"
+def _history_tiers(receipt: dict) -> list[tuple[str, list[int]]]:
+    """The actions up to the ref change in the only order they can happen, against the original durable evidence; times
+    inside one tier may tie. A separate dispatch also needs the original confirmation of the change before the job, while a
+    branch move publishes by itself, so its confirmation may be observed after the job began."""
+    entry, original = _entry(receipt), _original_move(receipt)
+    by_branch = entry is not None and entry["trigger"] == "branch"
     return [
         ("review", _at(receipt, "review", "delivery_approval")), ("merge", _at(receipt, "merge")), ("approval", _at(receipt, "approval")),
         ("permission, fast-forward and publisher evidence", [] if entry is not None else _at(receipt, *_STAGE_READS)),
         ("intent", _one(entry)),
         ("ref change", [_epoch(move["changed_at"]) for move in _moves(receipt)]),
         ("move confirmation", [] if by_branch or original is None else [_epoch(original["at"])]),
-        ("publication start", _one(result, "started") if provider else []), ("publication end", _one(result, "finished") if provider else []),
     ]
+
+
+def _publication_tiers(receipt: dict) -> list[tuple[str, list[int]]]:
+    """The publisher's own start and finish: they join the history only for an answer that is part of it (a later lookup's
+    are classified, not ordered)."""
+    operation = receipt["operation"]
+    result = operation["result"] if operation else None
+    return [("publication start", _one(result, "started")), ("publication end", _one(result, "finished"))]
 
 
 def _audit_tiers(receipt: dict) -> list[tuple[str, list[int]]]:
@@ -570,8 +575,10 @@ def _g_times(receipt: dict, target: dict) -> Decision | None:
 def _timeline_problem(receipt: dict, provider: bool) -> str | None:
     """How the receipt's times break the order of the sequence, or None. Historical actions and the audit follow the original
     durable evidence in order. The caller's own reads and a later reading of the same update are checked separately: a
-    corroborating observation is never a step of the sequence. Each read is ordered against the event it establishes: the
-    provider's observation of a branch-triggered job follows the job, not the Git confirmation recorded beside it."""
+    corroborating observation is never a step of the sequence. Each read is ordered against the event it establishes: a Git
+    or public sample proves the confirmed move, so it follows the move, not the job's end (before a job ended it is a
+    snapshot); the public identity read of a success and the provider's observation follow the job; the provider's
+    observation of a branch-triggered job follows the job, not the Git confirmation recorded beside it."""
     floor, floor_name = -1, ""
 
     def walk(tiers: list[tuple[str, list[int]]]) -> str | None:
@@ -582,17 +589,24 @@ def _timeline_problem(receipt: dict, provider: bool) -> str | None:
             if times and max(times) > floor:
                 floor, floor_name = max(times), name
         return None
-    refused = walk(_history_tiers(receipt, provider))
+    refused = walk(_history_tiers(receipt))
+    if refused is not None:
+        return refused
+    moved, moved_name = floor, floor_name
+    refused = walk(_publication_tiers(receipt)) if provider else None
     if refused is not None:
         return refused
     reads = {name: _epoch(receipt[name]["at"]) for name in ("main", "live", "served", "operation") if receipt[name] is not None}
-    early = next((name for name, at in reads.items() if at < floor), None)
-    if early is not None:
-        return f"the {early} read is recorded before {floor_name}"
+    operation = receipt["operation"]
+    succeeded = provider and operation is not None and operation["state"] == "succeeded"
+    for name, at in reads.items():
+        after, event = (floor, floor_name) if name == "operation" or (name == "served" and succeeded) else (moved, moved_name)
+        if at < after:
+            return f"the {name} read is recorded before {event}"
     audit = receipt["audit"]
     if audit is not None:
-        opened, ended = min(_one(audit["before"]) + _one(audit["batch"], "start")), _epoch(audit["batch"]["end"])
-        inside = next((name for name, at in reads.items() if opened < at < ended), None)
+        started, ended = _epoch(audit["batch"]["start"]), _epoch(audit["batch"]["end"])
+        inside = next((name for name, at in reads.items() if started < at < ended), None)
         if inside is not None:
             return f"the {inside} read is recorded while the page runs were still in progress"
     refused = walk(_audit_tiers(receipt))
@@ -690,14 +704,25 @@ def _audit_rows(receipt: dict, established: bool) -> tuple[list[dict], dict | No
     return rows, {"state": "unverified", "unknown": unknown, **({"conflicting": conflicting} if conflicting else {})}
 
 
+def _saved(receipt: dict) -> tuple[dict | None, str | None]:
+    """The selected attempt's stored proof and why it is not that attempt's closed original (None when it is): only a proof that
+    passes the one closure check is history, on every stop and whichever gate stopped it."""
+    entry = _entry(receipt)
+    proof = entry["proof"] if entry is not None else None
+    closed = _closed_proof(proof, entry, receipt["attempt"], receipt["target"]) if proof is not None else None
+    return proof, closed[1] if closed else None
+
+
 def _bound_evidence(receipt: dict, established: bool) -> dict:
     """What the receipt already binds, kept on every stop whichever gate failed: the publisher's own report (labelled as
     reported), the expected and the observed build, every page row with its report and failure, the closing live read and,
-    on a repeat, the stored proof as history. The rows pass only against a deployment identity the operation, authority, live
-    and public gates established (`established`); a stop before that keeps the raw outcomes and reports, all unverified."""
-    operation, audit, served, entry = receipt["operation"], receipt["audit"], receipt["served"], _entry(receipt)
+    on a repeat, the stored proof as history once it is closed (a record that is not stays apart as an unverified saved proof,
+    never history). The rows pass only against a deployment identity the operation, authority, live and public gates
+    established (`established`); a stop before that keeps the raw outcomes and reports, all unverified."""
+    operation, audit, served = receipt["operation"], receipt["audit"], receipt["served"]
     result = operation["result"] if operation is not None else None
-    proof = entry["proof"] if entry is not None else None
+    saved, problem = _saved(receipt)
+    proof = saved if problem is None else None
     found: dict = {}
     if operation is not None:
         found["provider_reported"] = {"operation": operation["operation"], "state": operation["state"], "note": _PROVIDER_NOTE,
@@ -714,6 +739,8 @@ def _bound_evidence(receipt: dict, established: bool) -> dict:
             found["verification"] = verification
     if proof is not None:
         found["historical_proof"] = copy.deepcopy(proof)
+    elif saved is not None:
+        found["unverified_saved_proof"] = {"state": "unverified", "problem": problem, "record": copy.deepcopy(saved)}
     return found
 
 
@@ -818,11 +845,11 @@ def _expected(receipt: dict, phase: str = "before") -> dict:
 
 
 def _reviewed_head(receipt: dict) -> str:
-    """The reviewed head: the review's, else the one the attempt's stored proof kept, else unknown."""
-    entry = _entry(receipt)
+    """The reviewed head: the review's, else the one the attempt's closed stored proof kept, else unknown."""
     if receipt["review"] is not None:
         return receipt["review"]["delivery"]["head"]
-    return entry["proof"]["head"] if entry is not None and entry["proof"] is not None else "unknown"
+    saved, problem = _saved(receipt)
+    return saved["head"] if saved is not None and problem is None else "unknown"
 
 
 def _stale(receipt: dict, step: str, detail: str, phase: str | None = None, **more: object) -> Decision:
@@ -1292,6 +1319,12 @@ def _g_pages(receipt: dict, target: dict) -> Decision | None:
         return _go("await_page_results", "run_page_checks", "the publication is proven; run the ten page checks",
                    deployment=result["deployment"], build=result["build"], operation=receipt["operation"]["operation"])
     identity = ([merge], result["deployment"], result["build"])
+    move = _entry(receipt)["move"]
+    if move is not None and _epoch(move["at"]) > _epoch(audit["batch"]["start"]):
+        why = (f"the move confirmation ({move['at']}) is recorded after the audit start ({audit['batch']['start']}): "
+               "the confirmation must be durable before any page check runs, so no page result counts")
+        return _refuse("refused_ordering", "proof", why, verification={"state": "unverified", "unknown": [], "conflicting": ["move"], "problem": why},
+                       rows=[_row_evidence(row, receipt["target"]["origin"], None, audit["batch"], why) for row in audit["pages"]])
     rows, _ = _audit_rows(receipt, True)
     unavailable = [name for name in ("before", "after", "live") if audit[name] is None]
     markers = {f"{part}_public": "unknown" for part, name in (("opening", "before"), ("closing", "after")) if name in unavailable}
