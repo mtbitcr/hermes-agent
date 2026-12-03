@@ -40,7 +40,9 @@ from pathlib import Path
 from typing import Any
 
 from agent import estop
-from hermes_cli import release_guards, release_host_actions, release_ledger, release_runner, release_unit
+from hermes_cli import (
+    release_guards, release_host_actions, release_job_script, release_ledger, release_runner, release_unit,
+)
 from hermes_cli.config import (
     DEFAULT_CONFIG,
     _ENV_REF_RE,
@@ -98,6 +100,8 @@ _LAST_FINISHED_SQL = (
 )
 # How long a read of the release record waits while a writer keeps it out, before it refuses.
 _BUSY_TIMEOUT_MS = 1000
+# How long one byte-exact git read of a pinned job script file may take, as the live reader's own.
+_GIT_READ_TIMEOUT_SECONDS = 60
 # The host lock that run and recover share, a file in the root home (see _locked).
 _LOCK = ".release.lock"
 # The owner journeys, started once after a release (see _start_journeys). Their settings are the
@@ -338,7 +342,7 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
             release_ledger.begin_release(conn, batch_id, prev=pins.prev, new=pins.new)
         except (ValueError, sqlite3.Error) as error:
             return _refuse(f"batch {batch_id} could not begin its release ({error})")
-        refusals, result = [], None
+        refusals, result, job_script = [], None, None
         try:
             actions.fetch(pins.new)
             actions.save_config_snapshot(pins.new)
@@ -351,6 +355,9 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
                 actions.planned_routes = _snapshot_plan(
                     get_default_hermes_root(), settings, reader, pins
                 )
+                # The batch's job script move, bound to NEW and checked before any pause: an
+                # invalid or mismatched one refuses here, with nothing changed.
+                job_script = _job_script(get_default_hermes_root(), settings, reader, pins)
             # The publication refuses an owner's pause written since that read, too.
             if not refusals and not _pause(reason, token):
                 refusals.append("the platform is already paused")
@@ -359,7 +366,8 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
                 _drain(reader, pins, merges, settings["drain_poll_seconds"], host)
                 tier = max(m["tier"] if m["tier_recorded"] else 2 for m in batch["members"])
                 _hold(token, host.stopped)
-                result = run_release(host, pins, tier, merges)
+                moved = {} if job_script is None else {"job_script": job_script}
+                result = run_release(host, pins, tier, merges, **moved)
                 if result.outcome != "refused" and not host.cut_over:
                     # At its first unit stop the pause was not the release's own: nothing moved.
                     result = None
@@ -880,13 +888,25 @@ def _recover(batch_id: int) -> int:
             )
             outcome = "failed"
         else:
-            result = release_runner.recover(host, pins, saved=saved)
-            _print_readbacks(result.readbacks)
-            if result.error:
-                print(f"The checked-out version did not read back ({result.error}).")
-                for error in result.restore_errors:
-                    print(f"    Going back, a step failed too: {error}")
-            outcome = result.outcome
+            # The trees decide the batch's job script move. A move needs the default snapshot root,
+            # as its release did, and its own record, where it stopped.
+            try:
+                job_script = release_job_script.recovery(
+                    root, pins.new, _job_script_plan(reader, pins), _snapshot_root(root, settings)
+                )
+            except (Exception, KeyboardInterrupt) as error:
+                # its prior or published file is not identified: it is kept, a person decides
+                print(f"The job script record could not be read ({type(error).__name__}: {error}).")
+                outcome = "failed"
+            else:
+                moved = {} if job_script is None else {"job_script": job_script}
+                result = release_runner.recover(host, pins, saved=saved, **moved)
+                _print_readbacks(result.readbacks)
+                if result.error:
+                    print(f"The checked-out version did not read back ({result.error}).")
+                    for error in result.restore_errors:
+                        print(f"    Going back, a step failed too: {error}")
+                outcome = result.outcome
         release_ledger.finish_release(conn, batch_id, outcome=outcome)
         paused = " The platform stays paused." if outcome == "failed" else ""
         _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused}")
@@ -1215,6 +1235,53 @@ def _snapshot_plan(
             where = f"profiles/{profile.name}/config.yaml"
             raise OSError(f"the configuration snapshot {saved.name} holds {where}, not a file")
     return reader.route_plan(pins.prev, pins.new, from_snapshot=True)
+
+
+def _job_script(
+    root: Path, settings: dict[str, Any], reader: LiveHostReader, pins: Pins
+) -> release_job_script.JobScriptMove | None:
+    """The accepted batch's job script move from the pinned PREV and NEW trees, bound to NEW and
+    checked against its authority and baseline; None when the trees ask for none."""
+    return release_job_script.bind(root, pins.new, _job_script_plan(reader, pins), _snapshot_root(root, settings))
+
+
+def _job_script_plan(reader: LiveHostReader, pins: Pins) -> release_job_script.JobScriptPlan:
+    """What the accepted PREV and NEW trees ask, from their pinned entries in the reader's own
+    checkout with no transport (S-H): the same reads for every release and every recovery.
+
+    The two listings go through the reader's git. A blob is read as bytes, exactly as stored, in
+    the checkout that git names: the reader's text output turns a carriage return into a line
+    feed, which no encoding back can undo."""
+    checkout: list[str] = []
+
+    def git(*argv: str) -> bytes:
+        if argv[0] != "cat-file":
+            return reader._git(*argv).stdout.encode("utf-8", "surrogateescape")
+        if not checkout:
+            checkout.append(reader._git("rev-parse", "--show-toplevel").stdout.removesuffix("\n"))
+        return _git_bytes(checkout[0], *argv)
+
+    return release_job_script.read_plan(git, pins.prev, pins.new)
+
+
+def _git_bytes(checkout: str, *argv: str) -> bytes:
+    """One local git read in ``checkout``, its output as git wrote it. As in the live reader's own
+    reads, no transport is allowed and no optional lock is taken; a failure names the command
+    only, never an object."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", checkout, "--no-optional-locks", *argv],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_READ_TIMEOUT_SECONDS,
+            check=False,
+            env={**os.environ, "GIT_ALLOW_PROTOCOL": ""},
+        )
+    except subprocess.TimeoutExpired as error:
+        raise subprocess.TimeoutExpired(["git", argv[0]], error.timeout) from None
+    if done.returncode:
+        raise subprocess.CalledProcessError(done.returncode, ["git", argv[0]])
+    return done.stdout
 
 
 def _record() -> tuple[list[dict[str, Any]], str | None, int | None]:

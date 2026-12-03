@@ -93,6 +93,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from hermes_cli import kanban_owned_file_grant
 from hermes_cli import kanban_provider_stops as _provider_stops
 from hermes_cli.gitlock import clear_stale_index_lock
 from hermes_cli.kanban_archived_followups import archive_recorded_review_followups
@@ -19244,6 +19245,8 @@ def _claimer_id() -> str:
 
 _RESPONSIBILITY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
 _OWNED_PATH_FORBIDDEN_RE = re.compile(r"[\\:*?\[\]\x00-\x1f\x7f]")
+# The Workspace's Next.js route folder: "[slug]" is admitted as a literal, non-final component.
+_OWNED_PATH_LITERAL_SLUG_RE = re.compile(r"(?:^|(?<=/))\[slug\](?=/)")
 _MAX_OWNED_PATHS = 64
 _MAX_OWNED_PATH_LENGTH = 512
 _MAX_RECEIPT_CHANGED_PATHS = 256
@@ -19304,7 +19307,9 @@ def normalize_owned_paths(value: Optional[Iterable[str]]) -> Optional[list[str]]
         if path == ".":
             canonical = path
         else:
-            if path.startswith("/") or _OWNED_PATH_FORBIDDEN_RE.search(path):
+            if path.startswith("/") or _OWNED_PATH_FORBIDDEN_RE.search(
+                _OWNED_PATH_LITERAL_SLUG_RE.sub("", path)
+            ):
                 raise ValueError(
                     f"owned_paths[{index}] must be a literal relative POSIX path"
                 )
@@ -32048,11 +32053,11 @@ def _materialize_remote_worktree_handoff(
                 ]
                 if not staged_paths:
                     raise WorktreeScopeError("patch attachment produced no staged changes")
-                outside = [
-                    path
-                    for path in staged_paths
-                    if not _path_is_owned(path, task.owned_paths)
-                ]
+                outside = kanban_owned_file_grant.outside_paths(
+                    staged_paths,
+                    task.owned_paths,
+                    kanban_owned_file_grant.granted_files(conn, task_id),
+                )
                 if outside:
                     preview = ", ".join(outside[:8])
                     raise WorktreeScopeError(
@@ -33114,7 +33119,11 @@ def release_run_sandbox_orphan_cleanup(
 def _path_is_owned(path: str, owned_paths: list[str]) -> bool:
     if "." in owned_paths:
         return True
-    return any(path == owner or path.startswith(f"{owner}/") for owner in owned_paths)
+    # An entry that holds the literal "[slug]" folder owns that one file, never a path below it.
+    return any(
+        path == owner or ("[" not in owner and path.startswith(f"{owner}/"))
+        for owner in owned_paths
+    )
 
 
 def _mutating_parent_head_receipts(
@@ -33316,7 +33325,9 @@ def _verify_scoped_worktree_completion(
         for item in raw_names.split(b"\0")
         if item
     ]
-    outside = [path for path in changed_paths if not _path_is_owned(path, owned_paths)]
+    outside = kanban_owned_file_grant.outside_paths(
+        changed_paths, owned_paths, kanban_owned_file_grant.granted_files(conn, task_id)
+    )
     if outside:
         preview = ", ".join(outside[:8])
         suffix = " …" if len(outside) > 8 else ""
@@ -38419,7 +38430,7 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
             "still wrong. Submitting an explicitly EMPTY findings array is "
             "the only thing that approves the task. That single entry point "
             "is the only handback path — do not block or comment findings "
-            "instead."
+            "instead. The repository CI runs on the delivery pull request after your approval, and the merge waits for it; judge the candidate on your own checks and on the test results of the handover; a missing CI result is not a finding."
         )
         lines.append("")
 

@@ -9,6 +9,9 @@ import pytest
 
 from hermes_cli import kanban as kanban_cli
 from hermes_cli import kanban_db as kb
+from hermes_cli import owner_workspace as ow
+from plugins.dashboard_auth.raphael_workspace import model_policy
+from tests.hermes_cli import test_owner_workspace as owner_harness
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -925,5 +928,318 @@ def test_large_receipt_keeps_bounded_path_evidence(tmp_path, monkeypatch):
         assert receipt["changed_path_count"] == 2
         assert receipt["changed_paths_truncated"] is True
         assert len(receipt["changed_paths_sha256"]) == 64
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# The Workspace's Next.js route folder "[slug]": an entry that holds it is one exact file
+# ---------------------------------------------------------------------------
+
+# The two Workspace files (Workspace base c034c565), used unchanged as literal inputs.
+ROUTE_TEST = "src/app/api/raphael/projects/[slug]/retry/route.test.ts"
+ROUTE = "src/app/api/raphael/projects/[slug]/retry/route.ts"
+LITERAL_ROUTES = [ROUTE_TEST, ROUTE]
+# Fixture names for the five other approved file scopes; the real five are not in the card.
+FIVE_OTHER = [
+    "src/lib/raphael/projects.ts",
+    "src/lib/raphael/retry.ts",
+    "src/app/projects/page.tsx",
+    "tests/retry.test.ts",
+    "README.md",
+]
+WITH_FIVE_OTHER = [*FIVE_OTHER[:2], ROUTE_TEST, *FIVE_OTHER[2:4], ROUTE, FIVE_OTHER[4]]
+BRACKET_FORMS_STILL_REFUSED = {
+    "slug-last": "src/app/api/raphael/projects/[slug]",
+    "slug-alone": "[slug]",
+    "slug-file": "src/app/[slug].ts",
+    "slug-dot-folder": "src/app/[slug].ts/route.ts",
+    "text-before": "src/app/x[slug]/route.ts",
+    "text-after": "src/app/[slug]x/route.ts",
+    "upper-case": "src/app/[SLUG]/route.ts",
+    "other-name": "src/app/[id]/route.ts",
+    "character-class": "tests/[ab]/test_a.py",
+    "double": "src/app/[[slug]]/route.ts",
+    "catch-all": "src/app/[...slug]/route.ts",
+    "unbalanced-open": "src/app/[slug/route.ts",
+    "unbalanced-close": "src/app/slug]/route.ts",
+    "bracket-in-file-name": "src/app/[slug]/route[1].ts",
+    "trailing-slash": "src/app/[slug]/retry/",
+}
+OLD_RULES_BESIDE_SLUG = {
+    "backslash": "src/[slug]/a\\b.ts",
+    "colon": "src/[slug]/a:b.ts",
+    "star": "src/[slug]/*",
+    "question-mark": "src/[slug]/route.?s",
+    "nul": "src/[slug]/route\x00.ts",
+    "control": "src/[slug]/route\x1f.ts",
+    "delete": "src/[slug]/route\x7f.ts",
+    "absolute": "/src/[slug]/route.ts",
+    "dot": "src/./[slug]/route.ts",
+    "dot-dot": "src/[slug]/../route.ts",
+    "empty-segment": "src//[slug]/route.ts",
+    "git-folder": ".git/[slug]/config",
+    "too-long": "src/[slug]/" + "a" * 502,
+}
+
+
+@pytest.mark.parametrize(
+    "owned",
+    [[ROUTE_TEST], [ROUTE], LITERAL_ROUTES, WITH_FIVE_OTHER],
+    ids=["route-test", "route", "both", "both-with-five-other-scopes"],
+)
+def test_a_literal_slug_route_path_comes_back_unchanged(owned):
+    assert kb.normalize_owned_paths(owned) == owned
+
+
+def test_a_literal_slug_route_path_keeps_the_other_list_rules():
+    assert kb.normalize_owned_paths([ROUTE, ROUTE_TEST, ROUTE]) == [ROUTE, ROUTE_TEST]
+    assert kb.normalize_owned_paths(["src/[slug]/[slug]/测试.ts"]) == ["src/[slug]/[slug]/测试.ts"]
+    assert kb.normalize_owned_paths(["src/[slug]/" + "a" * 501]) == ["src/[slug]/" + "a" * 501]
+    with pytest.raises(ValueError, match="cannot be combined"):
+        kb.normalize_owned_paths([".", ROUTE])
+    with pytest.raises(ValueError, match="at most 64"):
+        kb.normalize_owned_paths([f"src/[slug]/f{n}.ts" for n in range(65)])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [*BRACKET_FORMS_STILL_REFUSED.values(), *OLD_RULES_BESIDE_SLUG.values()],
+    ids=[*BRACKET_FORMS_STILL_REFUSED, *OLD_RULES_BESIDE_SLUG],
+)
+def test_every_other_bracket_form_and_old_rule_is_still_refused(path):
+    with pytest.raises(ValueError):
+        kb.normalize_owned_paths([path])
+    with pytest.raises(ValueError):
+        kb.normalize_owned_paths([ROUTE, path])
+
+
+@pytest.fixture
+def owner():
+    """The real owner proposal harness of test_owner_workspace.py, for these tests only."""
+    with owner_harness._temporarily_patch(
+        model_policy, "configured_assignment_for", owner_harness._configured_anthropic
+    ):
+        yield ow.OwnerContext(actor="default", profile="default", session="run_owt")
+
+
+def _route_plan(owner, tmp_path, owned_paths, key: str):
+    setup = owner_harness._bootstrap_board(owner)
+    owner_harness._project_repo(tmp_path, owner, setup["project_id"])
+    args = owner_harness._project_plan_args(
+        setup,
+        [{
+            "action": "add",
+            "reason": "Retry the Workspace request inside its approved files.",
+            "title": "Workspace route retry",
+            "body": "Change only the approved route files.",
+            "assignee": "default",
+            "execution_tier": "routine",
+            "risk_tier": 1,
+            "responsibility": "R10",
+            "existing_parents": [],
+            "new_parents": [],
+            "owned_paths": owned_paths,
+        }],
+        idempotency_key=key,
+    )
+    return setup, args
+
+
+@pytest.mark.parametrize(
+    "owned",
+    [[ROUTE_TEST], [ROUTE], WITH_FIVE_OTHER],
+    ids=["route-test", "route", "both-with-five-other-scopes"],
+)
+def test_the_owner_proposal_stores_a_literal_route_scope_unchanged(owner, tmp_path, owned):
+    setup, args = _route_plan(owner, tmp_path, list(owned), "workspace-route-scope")
+    approver = owner_harness._with_approver(owner.session)
+    result = owner_harness._commit_project_plan(owner, **args)
+    approver.join()
+
+    assert result["ok"] is True
+    with kb.connect(board=setup["board"]) as conn:
+        stored = [kb.get_task(conn, task_id).owned_paths for task_id in result["created_task_ids"]]
+    assert stored == [owned]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        BRACKET_FORMS_STILL_REFUSED["slug-last"],
+        BRACKET_FORMS_STILL_REFUSED["character-class"],
+        BRACKET_FORMS_STILL_REFUSED["catch-all"],
+        OLD_RULES_BESIDE_SLUG["star"],
+    ],
+)
+def test_the_owner_proposal_refuses_another_bracket_form_before_approval(owner, tmp_path, path):
+    setup, args = _route_plan(owner, tmp_path, [ROUTE, path], "workspace-route-refused")
+
+    with pytest.raises(ow.OwnerWorkspaceError) as excinfo:
+        owner_harness._commit_project_plan(owner, **args)
+
+    assert excinfo.value.code == "invalid_ownership_scope"
+    with kb.connect(board=setup["board"]) as conn:
+        assert conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE title = 'Workspace route retry'"
+        ).fetchone()[0] == 0
+
+
+def _route_repo(tmp_path: Path) -> Path:
+    repo = _repo(tmp_path)
+    for name in [*LITERAL_ROUTES, "src/app/page.tsx"]:
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(f"// {name}\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "workspace routes")
+    return repo
+
+
+def _scope_check(route: str, owned: list[str], tmp_path: Path, change) -> tuple:
+    """Run the real check of ``route`` on ``change`` for a card that owns ``owned``."""
+    repo = _route_repo(tmp_path)
+    conn = _board(tmp_path)
+    try:
+        task_id = kb.create_task(
+            conn,
+            title="workspace route",
+            assignee="worker",
+            workspace_kind="worktree",
+            workspace_path=str(repo),
+            branch_name="feature/workspace-route",
+            owned_paths=owned,
+        )
+        workspace = _materialize(conn, task_id)
+        base = kb.get_task(conn, task_id).base_commit
+        try:
+            if route == "completion":
+                change(workspace)
+                _git(workspace, "add", "-A")
+                _git(workspace, "commit", "-m", "change")
+                kb._verify_scoped_worktree_completion(conn, task_id)
+            else:
+                source = tmp_path / "patch-source"
+                _git(tmp_path, "clone", "--quiet", str(repo), str(source))
+                change(source)
+                _git(source, "add", "-A")
+                patch = subprocess.run(
+                    [
+                        "git", "-C", str(source), "diff", "--cached", "--binary",
+                        "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+                    ],
+                    check=True,
+                    capture_output=True,
+                ).stdout
+                attachment_id = kb.store_attachment_bytes(
+                    conn,
+                    task_id,
+                    "sandbox-result.patch",
+                    patch,
+                    content_type="text/x-diff",
+                    uploaded_by="agent",
+                )
+                kb._materialize_remote_worktree_handoff(
+                    conn,
+                    task_id,
+                    patch_attachment_id=attachment_id,
+                    merge_parent_heads=False,
+                    expected_run_id=kb.get_task(conn, task_id).current_run_id,
+                )
+        except kb.WorktreeScopeError as refused:
+            return "refused", str(refused)
+        return "admitted", _git(
+            workspace, "diff", "--name-only", "--no-renames", f"{base}..HEAD"
+        ).splitlines()
+    finally:
+        conn.close()
+
+
+def _write(root: Path, path: str) -> None:
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text("// changed\n", encoding="utf-8")
+
+
+def _outside_message(route: str, path: str) -> str:
+    verb = "patch" if route == "handoff" else "commit"
+    return f"{verb} changes paths outside declared ownership: {path}"
+
+
+ROUTES = ["handoff", "completion"]
+NEAR_BY = {
+    "other-route-file": lambda scoped: ROUTE if scoped == ROUTE_TEST else ROUTE_TEST,
+    "adjacent-in-slug": lambda scoped: scoped.replace("/retry/", "/other/"),
+    "adjacent-of-slug": lambda scoped: scoped.replace("/[slug]/", "/other/"),
+    "glob-reading": lambda scoped: scoped.replace("/[slug]/", "/s/"),
+    "literal-star": lambda scoped: scoped.replace("/[slug]/", "/*/"),
+}
+
+
+@pytest.fixture
+def attachments(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_ATTACHMENTS_ROOT", str(tmp_path / "attachments"))
+    (tmp_path / "attachments").mkdir()
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("scoped", LITERAL_ROUTES, ids=["route-test", "route"])
+def test_a_change_of_the_literal_route_file_itself_is_admitted(route, scoped, tmp_path, attachments):
+    assert _scope_check(route, [scoped], tmp_path, lambda root: _write(root, scoped)) == (
+        "admitted",
+        [scoped],
+    )
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("scoped", LITERAL_ROUTES, ids=["route-test", "route"])
+@pytest.mark.parametrize("case", list(NEAR_BY))
+def test_a_file_near_the_literal_route_file_is_refused_with_its_path(
+    route, scoped, case, tmp_path, attachments
+):
+    near = NEAR_BY[case](scoped)
+    assert near != scoped
+
+    outcome = _scope_check(route, [scoped], tmp_path, lambda root: _write(root, near))
+
+    assert outcome == ("refused", _outside_message(route, near))
+
+
+@pytest.mark.parametrize("route", ROUTES)
+@pytest.mark.parametrize("scoped", LITERAL_ROUTES, ids=["route-test", "route"])
+def test_a_folder_in_place_of_the_literal_route_file_is_refused_with_its_path(
+    route, scoped, tmp_path, attachments
+):
+    def descend(root: Path) -> None:
+        (root / scoped).unlink()
+        _write(root, f"{scoped}/child.ts")
+
+    outcome = _scope_check(route, [scoped], tmp_path, descend)
+
+    assert outcome == ("refused", _outside_message(route, f"{scoped}/child.ts"))
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_plain_owned_folder_still_admits_each_file_below_it(route, tmp_path, attachments):
+    def below(root: Path) -> None:
+        _write(root, ROUTE)
+        _write(root, "src/app/new/page.tsx")
+
+    assert _scope_check(route, ["src/app"], tmp_path, below) == (
+        "admitted",
+        [ROUTE, "src/app/new/page.tsx"],
+    )
+
+
+def test_the_literal_route_files_keep_the_claim_time_overlap_rule(tmp_path):
+    conn = _board(tmp_path)
+    try:
+        route_test = _project_task(conn, title="route test", owned_paths=[ROUTE_TEST])
+        route = _project_task(conn, title="route", owned_paths=[ROUTE])
+        folder = _project_task(conn, title="app folder", owned_paths=["src/app"])
+
+        assert kb.claim_task(conn, route_test, claimer="route-test") is not None
+        assert kb.file_scope_conflicts(conn, route) == []
+        assert kb.claim_task(conn, route, claimer="route") is not None
+        assert kb.claim_task(conn, folder, claimer="folder") is None
+        assert set(kb.file_scope_conflicts(conn, folder)) == {route_test, route}
     finally:
         conn.close()
