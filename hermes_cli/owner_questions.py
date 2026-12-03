@@ -566,6 +566,48 @@ def decision_questions(
     return served
 
 
+class _NothingAdded(Exception):
+    """The path could not be added: the transaction of the answer rolls back and the answer is "not_waiting"."""
+
+
+def _recorded_scope(conn: sqlite3.Connection, task_id: str, stop_event_id: int) -> list[str] | None:
+    """The owned paths the kernel recorded for the card before the stop *stop_event_id*, or None when it recorded none.
+
+    The newest ``created`` or ``review_requested`` event older than the stop that names the scope decides. A
+    record that cannot be read as a list of paths raises ``_NothingAdded``, and None (no record, or a newest record
+    that says "no scope") ends in the same way: the answer is "not_waiting".
+    """
+    from hermes_cli import kanban_db
+
+    rows = conn.execute(
+        "SELECT kind, CAST(payload AS BLOB) FROM task_events"
+        " WHERE task_id = ? AND kind IN ('created', 'review_requested') AND id < ? ORDER BY id DESC",
+        (task_id, stop_event_id),
+    ).fetchall()
+    for kind, raw in rows:
+        if raw is None:
+            continue
+        try:
+            payload = json.loads(str(raw, "utf-8"))
+        except (ValueError, RecursionError):
+            raise _NothingAdded from None
+        if not isinstance(payload, dict):
+            raise _NothingAdded
+        key = "owned_paths" if kind == "created" else kanban_db._REVIEW_SCOPE_PATHS_KEY
+        if key not in payload:
+            continue
+        paths = payload[key]
+        if paths is None:
+            return None
+        if not isinstance(paths, list):
+            raise _NothingAdded
+        try:
+            return kanban_db.normalize_owned_paths(paths)
+        except ValueError:
+            raise _NothingAdded from None
+    return None
+
+
 def accept_answer(
     conn: sqlite3.Connection, task_id: str, stop_ref: str, choice: int | None, words: str | None,
     *, owner: Any,
@@ -590,44 +632,99 @@ def accept_answer(
 
     Returns "resumed", or "recorded" when the card is parked for re-approval
     instead; or "not_waiting" or "not_allowed", and then nothing was
-    written. A stop takes one answer only. Until card F3, a card whose current
-    declaration is the stop ``test_file`` (card F2) takes no answer: after the
-    two checks that say "not_waiting" it gets "not_allowed", whatever the
-    answer holds.
+    written. A stop takes one answer only. The answer to a card whose current
+    declaration is the stop ``test_file`` (card F2) first needs the card's owned
+    paths to be the scope the kernel recorded before the stop (see
+    :func:`_recorded_scope`), else the call returns "not_waiting" and nothing
+    was written; so it does for a card the kernel recorded no scope for (its
+    history may be pruned), since nothing then shows that the list is still
+    the one the stop was declared for. It then goes through the same checks,
+    and card F3 checks the file again in this transaction, with
+    the blob and the base the declaration named (git does not run here). When
+    the check passes, ``add_owned_path`` adds the one path to the card's owned
+    paths and records one ``owned_path_added`` event, the comment gets the last
+    line "Owner added one owned path: ..." and the card is resumed; when no
+    path can be added the call returns "not_waiting" and nothing was written.
+    When the check refuses, the answer is recorded and the comment ends with
+    the sentence of the refusal: no path is added, the card is not resumed, the
+    call returns "recorded", the stop counts as answered and the card waits on
+    its ordinary item again.
     """
-    from hermes_cli import kanban_db
+    from hermes_cli import kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
     from hermes_cli.owner_named_inputs import decision_missing_inputs
     from hermes_cli.owner_workspace import _owner_timestamp
 
     now = int(time.time())
-    with kanban_db.write_txn(conn):
-        if decision_missing_inputs(conn, [task_id]).get(task_id) or decision_design_options(conn, [task_id]):
-            return "not_waiting"
-        question = decision_questions(conn, [task_id], owner).get(task_id)
-        if question is None or question["stop_ref"] != stop_ref:
-            return "not_waiting"
-        declared = current_questions(conn, [task_id]).get(task_id)
-        if declared is not None and declared[1].get("stop") == "test_file":
-            return "not_allowed"  # until card F3 acts on the answer, nothing may record it
-        chosen = next((served for served in question["choices"] if served["n"] == choice), None)
-        if choice is not None and chosen is None:
-            return "not_waiting"
-        # The form of the answer: the owner's words when the question requires them, else a choice.
-        if (words if question["words"] == "required" else choice) is None:
-            return "not_allowed"
-        kanban_db._append_event(conn, task_id, ANSWERED_EVENT, {
-            "stop_ref": stop_ref, "choice": choice,
-            "words_length": len(words) if words is not None else 0,
-            "actor": owner.actor, "answered_at": _owner_timestamp(now),
-        })
-        lines = [f"The owner answered: {question['text']}"]
-        if chosen is not None:
-            lines.append(f"Choice {choice}: {chosen['sentence']}")
-        if words is not None:
-            lines.append(words)
-        kanban_db.add_comment(
-            conn, task_id, ANSWER_AUTHOR, "\n".join(lines), operation_key=f"owner_answer:{stop_ref}",
-        )
-        resumed = kanban_db._unblock_task_within_txn(conn, task_id, now)
+    try:
+        with kanban_db.write_txn(conn):
+            if decision_missing_inputs(conn, [task_id]).get(task_id) or decision_design_options(conn, [task_id]):
+                return "not_waiting"
+            question = decision_questions(conn, [task_id], owner).get(task_id)
+            if question is None or question["stop_ref"] != stop_ref:
+                return "not_waiting"
+            declared = current_questions(conn, [task_id]).get(task_id)
+            file_stop = declared is not None and declared[1].get("stop") == "test_file"
+            if file_stop:
+                recorded = _recorded_scope(conn, task_id, declared[0])
+                # With no record of the scope, nothing shows that the list is still the one the stop was declared for.
+                if recorded is None:
+                    return "not_waiting"
+                stored, storage = conn.execute(
+                    "SELECT CAST(owned_paths AS BLOB), typeof(owned_paths) FROM tasks WHERE id = ?", (task_id,),
+                ).fetchone()
+                # The bytes of a BLOB are no list to the kernel, whatever they hold.
+                try:
+                    live = None if storage == "blob" else kanban_db._decode_owned_paths(
+                        None if stored is None else str(stored, "utf-8"),
+                    )
+                except (ValueError, RecursionError):
+                    live = None
+                if live != recorded:
+                    return "not_waiting"
+            chosen = next((served for served in question["choices"] if served["n"] == choice), None)
+            if choice is not None and chosen is None:
+                return "not_waiting"
+            # The form of the answer: the owner's words when the question requires them, else a choice.
+            if (words if question["words"] == "required" else choice) is None:
+                return "not_allowed"
+            last, refused = None, False
+            if file_stop:
+                path, blob, base = declared[1]["path"], declared[1]["blob"], declared[1]["base"]
+                # Git does not run inside this transaction: the declaration is the one reader of the base.
+                checked = kanban_added_test_file.check_added_test_file(
+                    conn, task_id, path,
+                    read_base_entry=lambda _worktree, base_commit, candidate: (
+                        ("100644", blob) if base_commit == base and candidate == path else None
+                    ),
+                )
+                if not checked.ok:
+                    last, refused = kanban_added_test_file.SENTENCES[checked.code], True
+                elif kanban_owned_path_addition.add_owned_path(
+                    conn, task_id, path, blob=checked.blob, stop_ref=stop_ref,
+                    actor=owner.actor, added_at=_owner_timestamp(now),
+                ):
+                    last = kanban_owned_path_addition.added_line(path, checked.blob)
+                else:
+                    raise _NothingAdded
+            kanban_db._append_event(conn, task_id, ANSWERED_EVENT, {
+                "stop_ref": stop_ref, "choice": choice,
+                "words_length": len(words) if words is not None else 0,
+                "actor": owner.actor, "answered_at": _owner_timestamp(now),
+            })
+            lines = [f"The owner answered: {question['text']}"]
+            if chosen is not None:
+                lines.append(f"Choice {choice}: {chosen['sentence']}")
+            if words is not None:
+                lines.append(words)
+            if last is not None:
+                lines.append(last)
+            kanban_db.add_comment(
+                conn, task_id, ANSWER_AUTHOR, "\n".join(lines), operation_key=f"owner_answer:{stop_ref}",
+            )
+            if refused:
+                return "recorded"
+            resumed = kanban_db._unblock_task_within_txn(conn, task_id, now)
+    except _NothingAdded:
+        return "not_waiting"
     return "resumed" if resumed else "recorded"
