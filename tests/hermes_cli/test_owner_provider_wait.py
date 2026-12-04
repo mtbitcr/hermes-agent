@@ -755,6 +755,75 @@ def test_the_kernel_never_mints_the_routine_builder_alternate_lock_from_a_stored
     assert refusals["raphael-claude-worker"] is None
 
 
+def test_a_routine_worker_card_the_owner_retried_waits_for_approval_when_the_route_is_withdrawn(
+    root, owner, clock, monkeypatch,
+):
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    role, tier, provider = "raphael-claude-worker", "routine", "openai-codex"
+    scene = _alternate_scene(root, owner, clock, monkeypatch, "Route Withdrawn", (role, tier))
+    [task_id] = scene.task_ids
+    switched = _switch(owner, scene.project, task_id, scene.env, monkeypatch, "switch-before-the-undo")
+    assert switched["ok"] is True, switched
+    # What the owner's retry stores: the route's own model and effort, and the lock that only that retry mints.
+    pin = {"assignee": role, **_route_columns(role, tier, provider)}
+
+    def stored_pin(conn) -> dict:
+        task = kb.get_task(conn, task_id)
+        return {column: getattr(task, column) for column in pin}
+
+    runs = "SELECT id, status FROM task_runs WHERE task_id = ? ORDER BY id"
+    with _board(scene.board) as conn:
+        assert kb.get_task(conn, task_id).status == "ready"
+        assert stored_pin(conn) == pin
+        # Admitted until the undo, so the wait below comes from the withdrawn route and from nothing else.
+        assert kb.route_authority_error(conn, task_id) is None
+        runs_before = [tuple(row) for row in conn.execute(runs, (task_id,))]
+        events_before = len(kb.list_events(conn, task_id))
+
+        # The revert of the merged change removes exactly these two entries (fact 2); every other route stays.
+        key = (role, provider, tier)
+        monkeypatch.setattr(
+            model_policy, "_TASK_ONLY_ROUTES",
+            {route: lane for route, lane in model_policy._TASK_ONLY_ROUTES.items() if route != key},
+        )
+        monkeypatch.setattr(model_policy, "_RETRY_ONLY_ROUTES", model_policy._RETRY_ONLY_ROUTES - {key})
+        with pytest.raises(ValueError):
+            model_policy.task_assignment_for(*key)
+        stale = model_policy.policy_lock_error(
+            pin["model_policy_lock"], role, provider, pin["model_override"], pin["reasoning_effort"], tier,
+        )
+        assert stale is not None and "no admitted authority" in stale
+
+        refusal = kb.route_authority_error(conn, task_id)
+        assert refusal is not None and "no admitted authority" in refusal
+        result, spawned = _tick(conn, scene.board, {task_id: 4851})
+        # Nothing starts on the withdrawn route; the card is reported and parked for the owner's approval.
+        assert spawned == []
+        assert result.skipped_route_unproven == [(task_id, refusal)]
+        task = kb.get_task(conn, task_id)
+        assert (task.status, task.block_kind) == ("blocked", "needs_input")
+        assert (task.current_run_id, task.claim_lock, task.worker_pid) == (None, None, None)
+        assert [tuple(row) for row in conn.execute(runs, (task_id,))] == runs_before
+        assert "running" not in [status for _run_id, status in runs_before]
+        # The park is the only thing written, and it asks for the owner's approval again.
+        parked = kb.list_events(conn, task_id)[events_before:]
+        assert [event.kind for event in parked] == ["blocked", "model_route_unapproved"]
+        blocked, unapproved = (event.payload for event in parked)
+        assert (blocked["kind"], blocked["reapproval_required"]) == ("needs_input", True)
+        assert unapproved == {**blocked, "detail": refusal}
+        # The pin is kept: nothing moved the card back to the Claude route or minted another lock.
+        assert stored_pin(conn) == pin
+
+        result, spawned = _tick(conn, scene.board, {task_id: 4852})
+        assert spawned == []
+        task = kb.get_task(conn, task_id)
+        assert (task.status, task.block_kind) == ("blocked", "needs_input")
+        assert [tuple(row) for row in conn.execute(runs, (task_id,))] == runs_before
+        assert kb.list_events(conn, task_id)[events_before:] == parked
+        assert stored_pin(conn) == pin
+
+
 def _git_in(repo: Path, *args: str) -> str:
     return subprocess.run(
         [
