@@ -3,7 +3,7 @@
 The stand-in docker is the only docker on PATH, so no test can reach a real image build, container or server. It
 records every call it gets, what it read on its standard input, where its output went, and the file-creation mask
 and the process group it ran with; it can start a second process that shares its output, as docker's build client
-does. The stand-in reader answers G8's reads and Docker's free space from numbers each test sets, and records every
+does, and leave in its process group a process that has ended and that nobody reaps. The stand-in reader answers G8's reads and Docker's free space from numbers each test sets, and records every
 read in the same timeline as the docker calls, so each test asserts the exact steps of the build, in order, and the
 result or refusal they end in.
 """
@@ -68,18 +68,24 @@ FAILED_OUTPUT = [
 # The last line of docker's build client, a second process that shares the log and cancels its build when docker
 # has gone away, as the Buildx client of Docker 29.1.3 does.
 LAST_LINE = b"#9 ERROR: canceled: the build client has lost docker\n"
+WATCHDOG_SECONDS = 20  # a wait of the module's that lasts this long would not end: the test fails instead of hanging
+THREAD_EXIT = {"x86_64": 60, "aarch64": 93}  # the raw system call that ends the calling thread alone
 DOCKERFILE = b"FROM scratch\nARG SOURCE_REVISION\nLABEL org.opencontainers.image.revision=$SOURCE_REVISION\n"
 
 STAND_IN_DOCKER = r'''
+import ctypes
 import json
 import os
 import resource
 import signal
 import stat
 import sys
+import threading
 import time
 
 FOLDER = os.environ["STAND_IN_DOCKER_FOLDER"]
+LIBC = ctypes.CDLL(None, use_errno=True)
+PR_SET_NAME = 15
 # The file-creation mask docker inherited, recorded; the stand-in's own files stay readable to their owner.
 UMASK = os.umask(0o022)
 
@@ -103,19 +109,67 @@ if args[:1] == ["build"]:
             "stdout_mode": stat.S_IMODE(os.fstat(1).st_mode), "pid": os.getpid(),
             "group": os.getpgrp(), "session": os.getsid(0), "umask": UMASK,
             "input": sys.stdin.buffer.read().hex()}
+    if state.get("keeper"):
+        # A zombie of docker's group that nobody reaps: a keeper, in a process group of its own in docker's session and
+        # holding none of the log, forks a child that joins docker's group and exits at once. The keeper reaps it only
+        # when the given time is over, and then ends.
+        told, tell = os.pipe()
+        keeper = os.fork()
+        if not keeper:
+            os.close(told)
+            os.setpgid(0, 0)
+            null = os.open(os.devnull, os.O_RDWR)
+            os.dup2(null, 1)
+            os.dup2(null, 2)
+            os.close(null)
+            zombie = os.fork()
+            if not zombie:
+                os.setpgid(0, seen["pid"])
+                os._exit(0)
+            os.waitid(os.P_PID, zombie, os.WEXITED | os.WNOWAIT)  # it has ended, and is left unreaped
+            os.write(tell, str(zombie).encode())
+            os.close(tell)
+            time.sleep(state["keeper"])
+            os.waitpid(zombie, 0)
+            os._exit(0)
+        os.close(tell)
+        seen["keeper"], seen["zombie"] = keeper, int(os.read(told, 32))
+        os.close(told)
     if state.get("client"):
         # A second process that shares the log, as docker's build client does: when docker has gone away, which the
         # end of a pipe that only docker holds open tells it, it takes the given delay to cancel, then writes a line.
+        # It can give itself a command name (<group> stands for its process group), and it can cancel in a second
+        # thread after its first thread has ended, as a thread of Go's runtime can.
+        wanted = state["client"]
+        name = bytes.fromhex(wanted.get("name", "")).replace(b"<group>", str(os.getpgrp()).encode())
         watch, held = os.pipe()
         client = os.fork()
         if not client:
             os.close(held)
-            os.read(watch, 1)
-            time.sleep(state["client"]["delay"])
-            os.write(2, bytes.fromhex(state["client"]["line"]))
-            os._exit(0)
+            if name:
+                LIBC.prctl(PR_SET_NAME, name, 0, 0, 0)
+
+            def cancel():
+                os.read(watch, 1)
+                time.sleep(wanted["delay"])
+                os.write(2, bytes.fromhex(wanted["line"]))
+                os._exit(0)
+
+            if wanted.get("thread_exit"):
+                threading.Thread(target=cancel).start()
+                LIBC.syscall(wanted["thread_exit"], 0)  # the raw thread exit: the first thread alone ends
+            cancel()
         os.close(watch)
         seen["client"] = client
+        # Docker goes on once /proc shows the client as the test wants it: named, or with its first thread ended.
+        for _ in range(1000):
+            with open(f"/proc/{client}/stat", "rb") as file:
+                status = file.read()
+            named, _, rest = status.partition(b" (")[2].rpartition(b") ")
+            if named == (name[:15] or named) and rest.split()[0] == (b"Z" if wanted.get("thread_exit") else rest[:1]):
+                break
+            time.sleep(0.01)
+        seen["client_stat"] = status.hex()
     with open(path("seen.json"), "w", encoding="utf-8") as file:
         json.dump(seen, file)
     if state.get("log_limit") is not None:  # the log takes no more bytes than this, as on a full disk
@@ -319,17 +373,27 @@ def entries(folder: Path) -> dict:
     return found
 
 
+def stat_fields(path: Path) -> list[bytes]:
+    """The fields of a /proc stat file after the command name, which can hold spaces and parentheses; none once the
+    process or thread has ended and gone."""
+    try:
+        return path.read_bytes().rpartition(b")")[2].split()
+    except OSError:
+        return []
+
+
 def running_in(group: int) -> list[int]:
-    """The processes of `group` that have not ended, as /proc shows them: one that has ended has closed its files."""
+    """The processes of `group` that can still write, as /proc shows them: one whose every thread has ended has closed
+    its files, though /proc shows it until it is reaped, and one whose first thread alone has ended has not."""
     found = []
     for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
+        if not entry.name.isdigit() or stat_fields(entry / "stat")[2:3] != [str(group).encode()]:
             continue
         try:
-            state, _parent, its_group = (entry / "stat").read_bytes().rpartition(b")")[2].split()[:3]
-        except OSError:  # it ended while /proc was read
+            threads = list((entry / "task").iterdir())
+        except OSError:  # it ended and was reaped while /proc was read
             continue
-        if int(its_group) == group and state not in (b"Z", b"X"):
+        if any(stat_fields(thread / "stat")[:1] not in ([b"Z"], [b"X"], []) for thread in threads):
             found.append(int(entry.name))
     return found
 
@@ -346,6 +410,60 @@ def descriptors_on(path: Path) -> list[int]:
         if (status.st_dev, status.st_ino) == (target.st_dev, target.st_ino):
             found.append(int(name))
     return found
+
+
+class ModuleClock:
+    """The module's clock. Its sleeps are real, but fail the test once WATCHDOG_SECONDS have passed since it was set,
+    as a wait that does not end would hang it. A clock that runs ahead reads an hour later at every reading, so a time
+    limit of the module's own would be over at once; one that does not reads the real clock."""
+
+    def __init__(self, ahead: bool) -> None:
+        self.ahead = ahead
+        self.started = self.now = time.monotonic()
+        self.slept: list[float] = []
+
+    def watch(self) -> None:
+        assert time.monotonic() - self.started < WATCHDOG_SECONDS, "the wait for docker's group does not end"
+
+    def monotonic(self) -> float:
+        if not self.ahead:
+            return time.monotonic()
+        self.now += 3600
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.watch()
+        self.slept.append(seconds)
+        time.sleep(seconds)
+
+    def __getattr__(self, name: str):  # any other reading is the real clock's
+        return getattr(time, name)
+
+
+def module_clock(monkeypatch, ahead: bool) -> ModuleClock:
+    clock = ModuleClock(ahead)
+    monkeypatch.setattr(release_owner_app_build, "time", clock)
+    return clock
+
+
+def kill_docker_alone(monkeypatch, clock: ModuleClock) -> list[float]:
+    """The module's kill of docker's group reaches docker alone, as when the build client is in the middle of a write
+    the kill cannot stop: the client goes on until it ends on its own. As os.killpg does, the kill raises
+    ProcessLookupError only when no process of the group is left. Returns the times the kill was sent at."""
+    killpg, killed = os.killpg, []
+
+    def docker_alone(group, sig):
+        if sig != signal.SIGKILL:
+            clock.watch()
+            return killpg(group, sig)
+        killed.append(time.time())
+        try:
+            os.kill(group, sig)  # the group's id is docker's process id
+        except ProcessLookupError:  # docker has ended and been reaped: the kill reaches no process
+            killpg(group, 0)
+
+    monkeypatch.setattr(os, "killpg", docker_alone)
+    return killed
 
 
 # --- the build: one docker call, the archive on its input, the new log as its output (points 10 and 21 a) ---
@@ -758,23 +876,162 @@ def test_a_last_line_the_build_client_writes_after_docker_is_killed_is_counted(s
     assert log.read_bytes() == b"".join(data for _fd, data in OUTPUT) + LAST_LINE
 
 
-def test_the_wait_for_the_group_ends_after_group_end_seconds_when_a_process_of_it_never_ends(
+# A write a process of the group is in the middle of when the kill comes lands after the kill. The tests below stand
+# for it with a build client the kill does not reach: it writes its last line once docker has gone and a delay is over.
+
+
+@pytest.mark.parametrize(
+    "state, message",
+    [({"sleep": 600}, "timed_out: limit 2 s, log lines 3"), ({"exit": 1}, "build_failed: exit code 1, log lines 3")],
+    ids=["timed out", "exit code 1"],
+)
+def test_a_line_a_process_of_the_group_writes_however_long_after_the_kill_is_counted(
+    stand_in, archive, log, monkeypatch, state, message
+):
+    # The module's clock reads an hour later at every reading: a time limit of the wait's own would be over at once.
+    monkeypatch.setattr(release_owner_app_build, "BUILD_SECONDS", 2)
+    clock = module_clock(monkeypatch, ahead=True)
+    kill_docker_alone(monkeypatch, clock)
+    stand_in.set(**state, client={"delay": 0.5, "line": LAST_LINE.hex()})
+    refused = refusal(stand_in, archive, log)
+    assert str(refused) == message
+    assert log.read_bytes() == b"".join(data for _fd, data in OUTPUT) + LAST_LINE
+    assert running_in(stand_in.seen()["pid"]) == []
+    assert clock.slept and all(0.02 <= seconds <= 0.05 for seconds in clock.slept)  # it looks again, not busily
+
+
+def test_a_line_a_process_of_the_group_writes_more_than_5_s_after_the_kill_is_counted(
     stand_in, archive, log, monkeypatch
 ):
-    monkeypatch.setattr(release_owner_app_build, "GROUP_END_SECONDS", 0.5)
-    signals, started = [], time.monotonic()
-
-    def never_ends(group, sig):  # a group with a process in it that no kill ends
-        assert time.monotonic() - started < 10, "the wait for the group does not end"
-        signals.append(sig)
-
-    monkeypatch.setattr(os, "killpg", never_ends)
-    stand_in.set(exit=1)
+    # On the real clock, past the 5 s an earlier version of the module waited for the group at most.
+    killed = kill_docker_alone(monkeypatch, module_clock(monkeypatch, ahead=False))
+    stand_in.set(exit=1, client={"delay": 6, "line": LAST_LINE.hex()})
     refused = refusal(stand_in, archive, log)
-    waited = time.monotonic() - started
+    assert str(refused) == "build_failed: exit code 1, log lines 3"
+    assert log.read_bytes() == b"".join(data for _fd, data in OUTPUT) + LAST_LINE
+    assert log.stat().st_mtime - killed[0] > 5
+    assert running_in(stand_in.seen()["pid"]) == []
+
+
+def test_docker_is_reaped_once_the_wait_for_its_group_is_over(stand_in, archive, log, monkeypatch):
+    # The test holds docker's process, so nothing but the module can have reaped it.
+    monkeypatch.setattr(release_owner_app_build, "BUILD_SECONDS", 2)
+    module_clock(monkeypatch, ahead=True)
+    wait, waited = subprocess.Popen.wait, []
+
+    def recorded(process, timeout=None):
+        waited.append(process)
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", recorded)
+    stand_in.set(sleep=600)
+    refused = refusal(stand_in, archive, log)
+    [docker] = {process for process in waited if process.args == BUILD_CALL}
+    assert (refused.reason, docker.returncode) == ("timed_out", -signal.SIGKILL)
+
+
+@pytest.mark.live_system_guard_bypass  # the keeper, which docker's end leaves to PID 1, is no child of the test's
+def test_a_process_of_the_group_that_has_ended_and_that_nobody_reaps_does_not_hold_the_count(
+    stand_in, archive, log, monkeypatch
+):
+    # The keeper, which would reap it 600 s on, is killed once the build has returned.
+    module_clock(monkeypatch, ahead=False)
+    stand_in.set(exit=1, keeper=600)
+    try:
+        refused = refusal(stand_in, archive, log)
+        seen = stand_in.seen()
+        zombie = stat_fields(Path(f"/proc/{seen['zombie']}/stat"))
+    finally:
+        os.kill(stand_in.seen()["keeper"], signal.SIGKILL)
     assert str(refused) == "build_failed: exit code 1, log lines 2"
-    assert signals[0] == signal.SIGKILL and set(signals[1:]) == {0} and len(signals) > 2
-    assert 0.5 <= waited < 5
+    assert (zombie[0], zombie[2]) == (b"Z", str(seen["pid"]).encode())  # still in the group, as it was at the count
+
+
+@pytest.mark.skipif(os.uname().machine not in THREAD_EXIT, reason="the raw thread exit is known on x86_64 and aarch64")
+def test_a_process_of_the_group_whose_first_thread_has_ended_can_still_write_from_another(
+    stand_in, archive, log, monkeypatch
+):
+    # Its own stat file shows such a process as ended (Z); its second thread writes the last line.
+    kill_docker_alone(monkeypatch, module_clock(monkeypatch, ahead=True))
+    client = {"delay": 0.5, "line": LAST_LINE.hex(), "thread_exit": THREAD_EXIT[os.uname().machine]}
+    stand_in.set(exit=1, client=client)
+    refused = refusal(stand_in, archive, log)
+    seen = stand_in.seen()
+    assert bytes.fromhex(seen["client_stat"]).rpartition(b")")[2].split()[0] == b"Z"
+    assert running_in(seen["pid"]) == []
+    assert str(refused) == "build_failed: exit code 1, log lines 3"
+    assert log.read_bytes() == b"".join(data for _fd, data in OUTPUT) + LAST_LINE
+
+
+@pytest.mark.parametrize(
+    "name",
+    [") Z 1 <group> (", "ビルド-сборка"],
+    ids=["spaces and parentheses, its group after an ended state", "multibyte, cut by the kernel inside a character"],
+)
+def test_the_command_name_of_a_process_of_the_group_does_not_change_whether_it_can_still_write(
+    stand_in, archive, log, monkeypatch, name
+):
+    # Read up to its first ')', the first name shows an ended process of the group; the kernel keeps 15 bytes of a name.
+    kill_docker_alone(monkeypatch, module_clock(monkeypatch, ahead=True))
+    stand_in.set(exit=1, client={"delay": 0.5, "line": LAST_LINE.hex(), "name": name.encode().hex()})
+    refused = refusal(stand_in, archive, log)
+    seen = stand_in.seen()
+    named = name.encode().replace(b"<group>", str(seen["pid"]).encode())[:15]
+    assert b" (" + named + b") " in bytes.fromhex(seen["client_stat"])
+    assert running_in(seen["pid"]) == []
+    assert str(refused) == "build_failed: exit code 1, log lines 3"
+
+
+@pytest.mark.live_system_guard_bypass  # the keeper, which docker's end leaves to PID 1, is no child of the test's
+def test_an_entry_of_proc_that_ends_while_it_is_read_is_passed_over_alone(stand_in, archive, log, monkeypatch):
+    # First in each listing of /proc and of a process's threads: a process that has ended and been reaped by the time
+    # it is read. The group holds a zombie too, so passing over the build client along with it would count too early.
+    kill_docker_alone(monkeypatch, module_clock(monkeypatch, ahead=True))
+    ended = subprocess.Popen([sys.executable, "-c", ""])
+    ended.wait()
+    listdir, listed = os.listdir, []
+
+    def an_ended_entry_first(path="."):
+        names = listdir(path)
+        if isinstance(path, str) and (path == "/proc" or path.startswith("/proc/") and path.endswith("/task")):
+            listed.append(path)
+            return [str(ended.pid), *names]
+        return names
+
+    monkeypatch.setattr(os, "listdir", an_ended_entry_first)
+    stand_in.set(exit=1, keeper=600, client={"delay": 0.5, "line": LAST_LINE.hex()})
+    try:
+        refused = refusal(stand_in, archive, log)
+    finally:
+        os.kill(stand_in.seen()["keeper"], signal.SIGKILL)
+    assert running_in(stand_in.seen()["pid"]) == []
+    assert str(refused) == "build_failed: exit code 1, log lines 3"
+    assert "/proc" in listed and any(path.endswith("/task") for path in listed)
+
+
+@pytest.mark.parametrize("listing", ["without the group", "unreadable"])
+def test_a_group_the_probe_finds_and_proc_does_not_show_is_waited_for_until_no_process_of_it_is_left(
+    stand_in, archive, log, monkeypatch, listing
+):
+    # The group holds a zombie its keeper reaps 1 s on; /proc does not show it, or cannot be listed, as off Linux.
+    module_clock(monkeypatch, ahead=True)
+    listdir, listed = os.listdir, []
+
+    def hidden(path="."):
+        if path != "/proc":
+            return listdir(path)
+        listed.append(path)
+        if listing == "unreadable":
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        return [name for name in listdir(path) if name != str(stand_in.seen()["zombie"])]
+
+    monkeypatch.setattr(os, "listdir", hidden)
+    stand_in.set(exit=1, keeper=1)
+    refused = refusal(stand_in, archive, log)
+    with pytest.raises(ProcessLookupError):  # it was counted once no process of the group was left
+        os.killpg(stand_in.seen()["pid"], 0)
+    assert str(refused) == "build_failed: exit code 1, log lines 2"
+    assert listed
 
 
 def test_a_build_that_succeeds_ends_no_process_of_its_group(stand_in, archive, log, monkeypatch):
@@ -810,6 +1067,25 @@ def test_a_stop_in_the_middle_of_the_build_kills_docker_alone_and_reaches_the_ca
     finally:
         docker.kill()  # no stand-in is left building when the assertion fails
     assert groups == []
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt, SystemExit])
+def test_a_stop_while_the_group_is_waited_for_reaches_the_caller(stand_in, archive, log, monkeypatch, stop):
+    # The stop is the caller's to handle (point 16): it comes while the build client still runs, and is no refusal.
+    clock = module_clock(monkeypatch, ahead=True)
+    kill_docker_alone(monkeypatch, clock)
+    running = []
+
+    def stopped(seconds):
+        running.extend(running_in(stand_in.seen()["pid"]))
+        raise stop()
+
+    monkeypatch.setattr(clock, "sleep", stopped)
+    stand_in.set(exit=1, client={"delay": 1, "line": LAST_LINE.hex()})
+    with pytest.raises(stop):
+        build(archive, log, StandInReader(stand_in))
+    assert running == [stand_in.seen()["client"]]
+    assert descriptors_on(log) == []
 
 
 # --- the image: its revision label is the commit (points 10 e, 13 g, 13 h and 21 d) ---
@@ -871,9 +1147,13 @@ def test_the_readings_before_and_after_the_build_are_returned_as_read(stand_in, 
     [
         ({}, None), ({"exit": 1}, "build_failed"),
         ({"exit": 1, "client": {"delay": 30, "line": LAST_LINE.hex()}}, "build_failed"),
+        ({"exit": 1, "keeper": 1}, "build_failed"),
         ({"makes_image": False}, "no_image"), ({"labels": {}}, "label_differs"),
     ],
-    ids=["built", "build_failed", "build_failed with a build client", "no_image", "label_differs"],
+    ids=[
+        "built", "build_failed", "build_failed with a build client", "build_failed with a zombie in the group",
+        "no_image", "label_differs",
+    ],
 )
 def test_the_build_imports_nothing_after_the_module_loaded(stand_in, archive, log, monkeypatch, state, reason):
     stand_in.set(**state)

@@ -10,9 +10,12 @@ log. It never holds a line of the log, a value of the environment or the text of
 build saw. The caller removes the build folder and the log. A refused image stays on the host until card 8 removes
 old images.
 
-When docker times out or fails, its whole process group, with the build client that shares the log, is ended before
-the log's lines are counted. The log's mode is set on its descriptor, as the caller's file-creation mask filters the
-mode a new file is made with.
+When docker times out or fails, its whole process group, with the build client that shares the log, is killed, and
+the log's lines are counted once no process of the group can still write to it: a killed process can finish a write it
+was in the middle of. That wait has no time limit of its own. Linux's /proc tells a process that has ended, which stays
+in its group until its parent reaps it, from one that can still write; where /proc does not tell, the wait lasts until
+no process of the group is left. The log's mode is set on its descriptor, as the caller's file-creation mask filters
+the mode a new file is made with.
 
 Nothing calls this module yet: the release run starts it at the owner app's build (card 9). Every import is made at
 load.
@@ -33,13 +36,10 @@ from hermes_cli.release_owner_app_guards import IMAGE, OwnerAppReader
 
 BUILD_RESERVE_BYTES = 6 * 1024**3  # one build keeps 6 GiB free above G8's own need: the owner's answer to plan Q2
 BUILD_SECONDS = 1800
-# A killed process can still finish a write to the log after the kill, so the log is counted once no process of the
-# build's group is left. The wait for that ends after this at most, long beside the moment a kill takes: a process
-# that has ended stays in the group until its parent reaps it, and one in an uninterruptible wait ends when it does.
-GROUP_END_SECONDS = 5
 REVISION_LABEL = "org.opencontainers.image.revision"
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
+_POLL_SECONDS = 0.05  # how often the wait after the kill looks at docker's group again
 
 
 class BuildRefused(RuntimeError):
@@ -64,7 +64,7 @@ def _build(archive: str | os.PathLike[str], commit: str, image: str, log: int) -
 
     Docker leads a process group of its own, which the processes it starts, its build client among them, are in.
     Returns no reason when docker exits with zero, else the reason and its exit code, error number or limit, after a
-    docker that timed out or failed is ended with its group.
+    docker that timed out or failed is killed with its group and no process of the group can still write.
     """
     argv = ["docker", "build", "--build-arg", f"SOURCE_REVISION={commit}", "--tag", image, "-"]
     try:
@@ -88,16 +88,57 @@ def _build(archive: str | os.PathLike[str], commit: str, image: str, log: int) -
 
 
 def _end(docker: subprocess.Popen) -> None:
-    """Kill docker's process group, then wait until no process of it is left, GROUP_END_SECONDS at most."""
-    end = time.monotonic() + GROUP_END_SECONDS
+    """Kill docker's process group, then wait, with no time limit of its own, until no process of it can still write
+    to the log, and reap docker."""
     try:
         os.killpg(docker.pid, signal.SIGKILL)
-        while time.monotonic() < end:
+        while True:
             docker.poll()  # reaps docker once it has ended: until then, it is in its group
             os.killpg(docker.pid, 0)  # raises ProcessLookupError when no process of the group is left
-            time.sleep(0.01)
+            if _none_can_write(docker.pid):
+                break
+            time.sleep(_POLL_SECONDS)
     except ProcessLookupError:
         pass
+    docker.wait()
+
+
+def _none_can_write(group: int) -> bool:
+    """Whether /proc shows processes of `group` and none of them can still write: every thread of each has ended, as
+    in a process that has ended and is not reaped yet. A process whose first thread alone has ended shows as ended in
+    its own stat file, but its other threads can still write. An entry of /proc that ends while it is read is passed
+    over alone. Where /proc shows no process of the group, or cannot be listed, as off Linux, this is False."""
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return False
+    shown = False
+    for pid in pids:
+        if not pid.isdigit() or _stat_field(f"/proc/{pid}/stat", 2) != str(group).encode():
+            continue
+        try:
+            threads = os.listdir(f"/proc/{pid}/task")
+        except OSError:  # the process ended, and was reaped, while /proc was read
+            continue
+        for thread in threads:
+            state = _stat_field(f"/proc/{pid}/task/{thread}/stat", 0)
+            if state is None:  # the thread ended while /proc was read
+                continue
+            if state not in (b"Z", b"X"):
+                return False
+            shown = True
+    return shown
+
+
+def _stat_field(path: str, index: int) -> bytes | None:
+    """A field of a /proc stat file, counted from the first one after the command name, which can hold spaces and
+    parentheses and ends at the file's last ')'; None when the file cannot be read or has no such field."""
+    try:
+        with open(path, "rb") as file:
+            fields = file.read().rpartition(b")")[2].split()
+    except OSError:
+        return None
+    return fields[index] if index < len(fields) else None
 
 
 def _lines(log: int) -> int:
