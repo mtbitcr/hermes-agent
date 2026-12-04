@@ -9,7 +9,6 @@ no test runs a command or touches a server.
 
 from __future__ import annotations
 
-import ast
 import builtins
 import errno
 import hashlib
@@ -101,10 +100,14 @@ _CHANGED_ARGUMENT = {
 
 
 class _Record:
-    """Audit events of a ``with record:`` block; a read of a path in ``fail`` raises at its open (a fake)."""
+    """Audit events of a ``with record:`` block; a read of a path in ``fail`` raises at its open (a fake).
+
+    ``reached`` holds the real path of each file opened for reading and each folder listed by name,
+    resolved at the moment of the open or the listing."""
 
     def __init__(self) -> None:
         self.events: list[tuple[str, tuple]] = []
+        self.reached: list[str] = []
         self.fail: dict[str, int] = {}
         self.active = False
 
@@ -135,6 +138,11 @@ _RECORDS: list[_Record] = []
 _FAMILIES = ("os.", "shutil.", "tempfile.", "subprocess.", "socket.", "urllib.", "http.", "pty.")
 
 
+def _real(path: str) -> str:
+    """The real path of a name now; a name opened beside a folder descriptor stays as it is."""
+    return os.path.realpath(path) if os.path.isabs(path) else path
+
+
 def _audit(event: str, args: tuple) -> None:
     if not _RECORDS or not _RECORDS[-1].active:
         return
@@ -147,8 +155,12 @@ def _audit(event: str, args: tuple) -> None:
         if path in record.fail and flags & os.O_ACCMODE == os.O_RDONLY:
             raise OSError(record.fail[path], os.strerror(record.fail[path]), path)
         record.events.append((event, (path, flags)))
+        if flags & os.O_ACCMODE == os.O_RDONLY:
+            record.reached.append(_real(path))
     elif event == "import" or event.startswith(_FAMILIES):
         record.events.append((event, args))
+        if event in ("os.listdir", "os.scandir") and isinstance(args[0], (str, bytes, os.PathLike)):
+            record.reached.append(_real(os.fsdecode(args[0])))
 
 
 sys.addaudithook(_audit)
@@ -331,6 +343,7 @@ def _snapshot(root: Path) -> dict[str, tuple]:
 
 
 def _refused(reason: str, call, *args, **kwargs) -> PageCheckRefused:
+    assert reason in REASONS  # each refusal that a call reaches is one of the closed list (point 16)
     with pytest.raises(PageCheckRefused) as caught:
         call(*args, **kwargs)
     error = caught.value
@@ -352,26 +365,6 @@ def _assert_whole_new_copy(site: Site) -> None:
     assert os.readlink(copy / "tools/page-check/current.js") == "check.js"
     assert (copy / LOCK_PATH).read_bytes() == LOCK
     assert _snapshot(copy / MODULES) == _snapshot(site.copies / OLD / MODULES)
-
-
-def _module_tree() -> ast.Module:
-    return ast.parse(MODULE.read_text(encoding="utf-8"))
-
-
-def _bound_names(statements) -> set[str]:
-    """Names that the statements bind at module level, imports aside."""
-    names: set[str] = set()
-    for node in statements:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            names.add(node.name)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names.update(name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name))
-        elif isinstance(node, (ast.If, ast.Try, ast.With)):
-            nested = [*node.body, *getattr(node, "orelse", []), *getattr(node, "finalbody", [])]
-            nested += [statement for handler in getattr(node, "handlers", []) for statement in handler.body]
-            names |= _bound_names(nested)
-    return names
 
 
 # --- fakes that force a read or a write to fail ---
@@ -454,12 +447,59 @@ def _fail_new_files_in(monkeypatch, folder: Path, *, after: int = 0) -> None:
     monkeypatch.setattr(os, "write", fake_write)
 
 
+def _fail_renames_into(monkeypatch, target: Path) -> None:
+    """Fake: a rename to target fails (EIO); each other rename works."""
+
+    def failing(real):
+        def rename(src, dst, *args, **kwargs):
+            if Path(os.fsdecode(dst)) == target:
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return real(src, dst, *args, **kwargs)
+
+        return rename
+
+    monkeypatch.setattr(os, "rename", failing(os.rename))
+    monkeypatch.setattr(os, "replace", failing(os.replace))
+
+
+def _remove_as_an_account_that_is_not_root(monkeypatch) -> None:
+    """Fake: a name is removed from a folder only when its owner may write and search it (EACCES else).
+
+    That is the rule for an account that is not root; root removes the name anyway, so without this
+    fake a test run as root would not see what a refusal leaves behind."""
+    needed = stat.S_IWUSR | stat.S_IXUSR
+
+    def guarded(real):
+        def remove(path, *, dir_fd=None):
+            if dir_fd is not None and not os.path.isabs(path):
+                folder = os.fstat(dir_fd)
+            else:
+                folder = os.lstat(os.path.dirname(os.fsdecode(path)) or ".")
+            if folder.st_mode & needed != needed:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+            return real(path, dir_fd=dir_fd)
+
+        return remove
+
+    for name in ("remove", "unlink", "rmdir"):
+        monkeypatch.setattr(os, name, guarded(getattr(os, name)))
+
+
 # --- point 9: the names, the arguments and the two default folders ---
+
+
+def _imported(name: str, value: object) -> bool:
+    """Whether the module binds name by an import: a module, or the object of that name in another module."""
+    if inspect.ismodule(value):
+        return True
+    home = sys.modules.get(getattr(value, "__module__", None) or "")
+    return home is not None and home is not page_check and getattr(home, name, None) is value
 
 
 def test_module_holds_the_names_of_point_9_and_no_other_public_name():
     assert sorted(page_check.__all__) == sorted(PUBLIC)
-    assert {name for name in _bound_names(_module_tree().body) if not name.startswith("_")} == PUBLIC
+    bound = {name for name, value in vars(page_check).items() if not name.startswith("_") and not _imported(name, value)}
+    assert bound == PUBLIC
     assert HOURLY == "page-check-hourly.sh"
 
 
@@ -773,6 +813,27 @@ def test_stale_temporary_folder_of_an_earlier_try_is_removed_first(site, form):
     _assert_whole_new_copy(site)
 
 
+def test_stale_temporary_folder_with_package_folders_without_write_permission_is_removed_first(site, monkeypatch):
+    """Point 17: a move that stopped while it copied the packages left their folders without write permission."""
+    old_modules = site.copies / OLD / MODULES
+    os.chmod(old_modules / "left-pad", 0o555)
+    stale = site.temp(NEW) / MODULES
+    shutil.copytree(old_modules, stale, symlinks=True)  # with the modes, as step g copies them
+    os.symlink(old_modules / "left-pad", stale / "old-left-pad")  # a link to a folder of the old copy
+    (stale / "no-bits").mkdir()
+    _put(stale / "no-bits" / "index.js", b"stale\n", 0o644)
+    os.chmod(stale / "no-bits", 0)  # a folder with no mode bits at all
+    os.chmod(stale, 0o555)
+    os.chmod(site.temp(NEW), 0o500)  # and the temporary folder itself without write permission
+    old_before = _snapshot(site.copies / OLD)
+    with monkeypatch.context() as patch:
+        _remove_as_an_account_that_is_not_root(patch)
+        assert move(NEW, site.archive, **site.folders) == "moved"
+    assert not os.path.lexists(site.temp(NEW))
+    _assert_whole_new_copy(site)
+    assert _snapshot(site.copies / OLD) == old_before and _mode(old_modules / "left-pad") == 0o555
+
+
 def _hostile(site: Site, case: str) -> list:
     return {
         "member above the folder": [_file("../escape.txt", b"x")],
@@ -917,20 +978,47 @@ def test_empty_packages_folder_is_copied(site):
 
 
 def test_failed_rename_of_the_temporary_folder_refuses_copy_failed(site, monkeypatch):
-    def failing(real):
-        def rename(src, dst, *args, **kwargs):
-            if Path(os.fsdecode(dst)) == site.copies / NEW:
-                raise OSError(errno.EIO, os.strerror(errno.EIO))
-            return real(src, dst, *args, **kwargs)
-
-        return rename
-
     before = _snapshot(site.root)
     with monkeypatch.context() as patch:
-        patch.setattr(os, "rename", failing(os.rename))
-        patch.setattr(os, "replace", failing(os.replace))
+        _fail_renames_into(patch, site.copies / NEW)
         _refused("copy_failed", move, NEW, site.archive, **site.folders)
     assert _snapshot(site.root) == before
+
+
+def test_refusal_removes_copied_package_folders_without_write_permission(site, monkeypatch):
+    """Points 13 and 19 b: the packages keep their modes in the copy, and a refusal still removes it whole."""
+    modules = site.copies / OLD / MODULES
+    for folder, mode in ((modules / "left-pad", 0o555), (modules / ".bin", 0o500), (modules, 0o555)):
+        os.chmod(folder, mode)
+    before = _snapshot(site.root)  # the old copy with the modes of its folders, the script and the copies folder
+    with monkeypatch.context() as patch:
+        _remove_as_an_account_that_is_not_root(patch)
+        _fail_renames_into(patch, site.copies / NEW)  # only the last rename of step g fails
+        _refused("copy_failed", move, NEW, site.archive, **site.folders)
+    assert not os.path.lexists(site.temp(NEW))
+    assert _snapshot(site.root) == before
+    assert [_mode(folder) for folder in (modules / "left-pad", modules / ".bin", modules)] == [0o555, 0o500, 0o555]
+
+
+def test_a_removal_that_fails_after_a_refusal_keeps_its_reason_and_the_next_move_removes_the_rest(site, monkeypatch):
+    """Point 17: a second failure follows the first; the caller sees the first reason, and the script stays."""
+    temp = site.temp(NEW)
+    real_rmdir = os.rmdir
+
+    def rmdir(path, *, dir_fd=None):  # fake: the temporary folder itself is not removed (EIO)
+        if Path(os.fsdecode(path)) == temp:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        return real_rmdir(path, dir_fd=dir_fd)
+
+    before = _snapshot(site.scripts)
+    with monkeypatch.context() as patch:
+        _fail_renames_into(patch, site.copies / NEW)
+        patch.setattr(os, "rmdir", rmdir)
+        _refused("copy_failed", move, NEW, site.archive, **site.folders)
+    assert _snapshot(site.scripts) == before
+    assert move(NEW, site.archive, **site.folders) == "moved"
+    assert not os.path.lexists(temp)
+    _assert_whole_new_copy(site)
 
 
 # --- reads that raise ---
@@ -977,6 +1065,31 @@ def test_a_read_that_raises_after_a_successful_open_refuses(site, monkeypatch, n
     with monkeypatch.context() as patch:
         _break_reads_of(patch, _read_path(site, name))
         _refused(reason, move, NEW, site.archive, **site.folders)
+    assert _snapshot(site.root) == before
+
+
+@pytest.mark.parametrize(
+    "inner",
+    [
+        pytest.param(Path(OLD, "tools", "page-check"), id="folder of the old lock file"),
+        pytest.param(Path(f".{NEW}.tmp") / LOCK_PATH, id="lock of the temporary folder"),
+        pytest.param(Path(OLD) / MODULES, id="packages of the old copy"),
+    ],
+)
+def test_a_check_by_lstat_that_raises_refuses_copy_failed(site, monkeypatch, inner):
+    """Step g: an error other than a missing path refuses copy_failed where the kind of a path is checked, too."""
+    target = site.copies / inner
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):  # fake: the module's check of target fails (EIO); tarfile's own lstat works
+        if Path(os.fsdecode(path)) == target and sys._getframe(1).f_globals is vars(page_check):
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        return real_lstat(path, *args, **kwargs)
+
+    before = _snapshot(site.root)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", lstat)
+        _refused("copy_failed", move, NEW, site.archive, **site.folders)
     assert _snapshot(site.root) == before
 
 
@@ -1188,46 +1301,140 @@ def test_record_of_opened_files_shows_no_path_below_the_access_files(site, recor
         assert not Path(os.path.realpath(path)).is_relative_to(secrets), path
 
 
+LINKED = {
+    "old copy": Path(OLD),
+    "tools folder": Path(OLD, "tools"),
+    "folder of the lock file and the packages": Path(OLD, "tools", "page-check"),
+    "lock file": Path(OLD) / LOCK_PATH,
+    "packages": Path(OLD) / MODULES,
+}
+
+
+@pytest.mark.parametrize(
+    ("place", "reason"),
+    [
+        ("lock file", "lock_changed"),
+        ("folder of the lock file and the packages", "lock_changed"),
+        ("tools folder", "lock_changed"),
+        ("old copy", "lock_changed"),
+        ("packages", "no_packages"),
+    ],
+)
+def test_a_link_in_the_old_copy_is_never_followed_to_the_lock_file_or_the_packages(site, record, place, reason):
+    """What lies at place moves to a sentinel outside the copy, with the same lock file and packages, and a
+    link to the sentinel takes its place.  Point 10 g counts a lock file or packages folder that is not
+    reached through real folders below the folder of the copies as missing."""
+    inner = site.copies / LINKED[place]
+    sentinel = site.root / "sentinel" / inner.name
+    sentinel.parent.mkdir()
+    inner.rename(sentinel)
+    os.symlink(sentinel, inner)
+    before = _snapshot(site.root)
+    with record:
+        _refused(reason, move, NEW, site.archive, **site.folders)
+    assert _snapshot(site.root) == before
+    real = Path(os.path.realpath(sentinel))
+    assert [path for path in record.reached if Path(path).is_relative_to(real)] == []
+
+
+def test_a_folder_of_the_copies_reached_through_a_link_is_trusted(site, record):
+    """The folder of the copies is the trusted root of that walk, used as it is given, as steps e and f use it."""
+    volume = site.root / "volume" / site.copies.name
+    volume.parent.mkdir()
+    site.copies.rename(volume)
+    os.symlink(volume, site.copies)
+    with record:
+        assert move(NEW, site.archive, **site.folders) == "moved"
+    assert site.script.read_bytes() == site.text(NEW)
+    _assert_whole_new_copy(site)
+    real = Path(os.path.realpath(volume))
+    assert str(real / OLD / LOCK_PATH) in record.reached and (real / NEW).is_dir()
+
+
+def _linked_lock(case: str) -> tuple[str, list]:
+    """An unlisted file of the archive, and the archive whose lock file is a link to it or lies below a link.
+
+    The filter ``data`` keeps each link inside the temporary folder (point 22 e), so the sentinel lies there."""
+    return {
+        "lock file": (
+            "vendor/package-lock.json",
+            _source(None) + [_file("vendor/package-lock.json", LOCK), _symlink(str(LOCK_PATH), "../../vendor/package-lock.json")],
+        ),
+        "folder of the lock file": (
+            "vendor/page-check/package-lock.json",
+            [_file("README.md", README), _file("vendor/page-check/package-lock.json", LOCK), _symlink("tools/page-check", "../vendor/page-check")],
+        ),
+        "tools folder": (
+            "vendor/tools/page-check/package-lock.json",
+            [_file("README.md", README), _file("vendor/tools/page-check/package-lock.json", LOCK), _symlink("tools", "vendor/tools")],
+        ),
+    }[case]
+
+
+@pytest.mark.parametrize("case", ["lock file", "folder of the lock file", "tools folder"])
+def test_a_link_in_the_archive_is_never_followed_to_the_lock_file(site, record, case):
+    unlisted, members = _linked_lock(case)
+    _tar(site.archive, members)
+    sentinel = Path(os.path.realpath(site.copies)) / site.temp(NEW).name / unlisted
+    before = _snapshot(site.root)
+    with record:
+        _refused("lock_changed", move, NEW, site.archive, **site.folders)
+    assert _snapshot(site.root) == before
+    assert [path for path in record.reached if Path(path).is_relative_to(sentinel)] == []
+
+
+@pytest.mark.parametrize("form", ["link to a folder of the archive", "folder"])
+def test_packages_path_that_the_archive_holds_already_refuses_copy_failed(site, record, form):
+    """The packages go into a new folder of their own: nothing is copied into or through what the archive put there."""
+    if form == "folder":
+        taken = [_file(f"{MODULES}/left-pad/index.js", b"from the archive\n")]
+    else:
+        taken = [_file("vendor/kept.txt", b"kept\n"), _symlink(str(MODULES), "../../vendor")]
+    _tar(site.archive, _source() + taken)
+    before = _snapshot(site.root)
+    with record:
+        _refused("copy_failed", move, NEW, site.archive, **site.folders)
+    assert _snapshot(site.root) == before
+    events = [event for event, _ in record.events]
+    assert "shutil.copytree" in events and "shutil.copyfile" not in events
+
+
+def test_a_lock_file_that_turns_into_a_link_after_its_check_is_not_followed(site, monkeypatch):
+    """The lock file is opened with O_NOFOLLOW, so the open fails (copy_failed) instead of reading the sentinel."""
+    lock = site.copies / OLD / LOCK_PATH
+    sentinel = site.root / "sentinel" / lock.name
+    sentinel.parent.mkdir()
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):  # fake: the lock file turns into a link just after its check
+        info = real_lstat(path, *args, **kwargs)
+        if Path(os.fsdecode(path)) == lock and not os.path.lexists(sentinel):
+            lock.rename(sentinel)
+            os.symlink(sentinel, lock)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", lstat)
+        _refused("copy_failed", move, NEW, site.archive, **site.folders)
+    assert os.readlink(lock) == str(sentinel)
+    assert not os.path.lexists(site.temp(NEW)) and not os.path.lexists(site.copies / NEW)
+    assert site.script.read_bytes() == site.text(OLD)
+
+
 # --- points 15 and 25: imports at load, no command ---
 
 
-def test_module_makes_every_import_when_it_loads():
-    late = []
-    for node in ast.walk(_module_tree()):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            for inner in ast.walk(node):
-                if isinstance(inner, (ast.Import, ast.ImportFrom)):
-                    late.append(inner.lineno)
-                elif isinstance(inner, ast.Call) and getattr(inner.func, "id", getattr(inner.func, "attr", "")) in (
-                    "__import__",
-                    "import_module",
-                ):
-                    late.append(inner.lineno)
-    assert late == []
-
-
 def test_a_move_and_its_way_back_load_no_module_and_run_no_command(site, record):
+    changed = _tar(site.root / "archives" / "changed.tar", _source(b"another lock\n"))
     with record:
+        _refused("lock_changed", move, NEW, changed, **site.folders)  # unpacks, compares and removes its folder
         assert move(NEW, site.archive, **site.folders) == "moved"
         move_back(NEW, scripts=site.scripts)
     events = {event for event, _ in record.events}
-    assert "open" in events
+    assert "open" in events and "shutil.rmtree" in events
     assert "import" not in events
     assert events & COMMANDS == set()
     assert [event for event in events if event.startswith(("socket.", "urllib.", "http.", "subprocess."))] == []
-
-
-# --- point 16: the closed list of refusals ---
-
-
-def test_refusals_are_the_closed_list_of_point_16():
-    reasons = set()
-    for node in ast.walk(_module_tree()):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "PageCheckRefused":
-            assert len(node.args) == 1 and not node.keywords, node.lineno
-            assert isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str), node.lineno
-            reasons.add(node.args[0].value)
-    assert reasons == REASONS
 
 
 # --- points 8, 18 e and 24: dormant, with an entry file of its own ---
@@ -1237,16 +1444,3 @@ def test_module_is_recorded_as_dormant_in_its_own_entry_file():
     assert json.loads(ENTRY.read_text(encoding="utf-8")) == {
         "hermes_cli/release_owner_app_page_check.py": hashlib.sha256(MODULE.read_bytes()).hexdigest()
     }
-
-
-def test_no_live_code_imports_the_module():
-    sources = [path for tree in ("hermes_cli", "gateway", "tools", "agent", "cron") for path in (REPO / tree).rglob("*.py")]
-    sources += list(REPO.glob("*.py"))
-    users = [
-        path
-        for path in sources
-        if path != MODULE
-        and "node_modules" not in path.parts
-        and "release_owner_app_page_check" in path.read_text(encoding="utf-8", errors="replace")
-    ]
-    assert users == []

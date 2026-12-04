@@ -118,7 +118,10 @@ def _make_copy(archive: str | os.PathLike, old: Path, temp: Path, copy: Path) ->
         _unpack(archive, temp)
         _settle(old, temp, copy)
     except PageCheckRefused:
-        shutil.rmtree(temp, ignore_errors=True)
+        try:
+            _remove(temp)
+        except OSError:  # a second failure; the next move removes what is left (point 17)
+            pass
         raise
 
 
@@ -134,15 +137,29 @@ def _unpack(archive: str | os.PathLike, temp: Path) -> None:
 
 
 def _remove(path: Path) -> None:
-    """Remove a stale temporary folder, or a file or link in its place, never what a link names."""
+    """Remove a temporary folder, or a file or link in its place, never what a link names.
+
+    The copied packages keep the modes of the old copy, so a folder below may lack the owner's write
+    permission: the folder and each real folder below get the owner's bits before the removal."""
     try:
         info = os.lstat(path)
     except FileNotFoundError:
         return
-    if stat.S_ISDIR(info.st_mode):
-        shutil.rmtree(path)
-    else:
+    if not stat.S_ISDIR(info.st_mode):
         os.unlink(path)
+        return
+    _open_up(path, info)
+    for folder, names, _ in os.walk(path):  # top down, so each folder opens up before it is listed
+        for name in names:  # a link to a folder is listed here, and lstat keeps it shut
+            inner = os.path.join(folder, name)
+            _open_up(inner, os.lstat(inner))
+    shutil.rmtree(path)
+
+
+def _open_up(path: str | Path, info: os.stat_result) -> None:
+    """Give a real folder the owner's read, write and search bits, which the removal of its names needs."""
+    if stat.S_ISDIR(info.st_mode) and info.st_mode & stat.S_IRWXU != stat.S_IRWXU:
+        os.chmod(path, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
 
 
 def _settle(old: Path, temp: Path, copy: Path) -> None:
@@ -150,31 +167,50 @@ def _settle(old: Path, temp: Path, copy: Path) -> None:
     old_lock = _lock(old)
     if old_lock is None or old_lock != _lock(temp):
         raise PageCheckRefused("lock_changed")
-    packages = old / _PACKAGES
-    try:
-        packages_mode = os.lstat(packages).st_mode
-    except FileNotFoundError:
-        packages_mode = 0
-    except OSError:
-        raise PageCheckRefused("copy_failed") from None
-    if not stat.S_ISDIR(packages_mode):  # nothing is read through a link
+    # the folders on the way to both lock files were real folders, and the packages lie in the same folders
+    if _kind(old, _PACKAGES) != stat.S_IFDIR:  # nothing is read through a link
         raise PageCheckRefused("no_packages")
     try:
-        shutil.copytree(packages, temp / _PACKAGES, symlinks=True)
+        shutil.copytree(old / _PACKAGES, temp / _PACKAGES, symlinks=True)
         os.rename(temp, copy)
     except OSError:
         raise PageCheckRefused("copy_failed") from None
 
 
-def _lock(folder: Path) -> bytes | None:
-    """The lock file of a copy, or None when it is missing."""
+def _lock(copy: Path) -> bytes | None:
+    """The lock file of a copy, or None when it is missing; a link counts as missing and is never followed."""
+    if _kind(copy, _LOCK) != stat.S_IFREG:
+        return None
     try:
-        with open(folder / _LOCK, "rb") as handle:
+        with open(copy / _LOCK, "rb", opener=_no_link) as handle:
             return handle.read()
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return None
     except OSError:
         raise PageCheckRefused("copy_failed") from None
+
+
+def _kind(copy: Path, inner: Path) -> int | None:
+    """The kind (``stat.S_IFMT``) of a path in a copy, or None when it is missing.
+
+    The copy and each folder on the way must be real folders, by ``os.lstat``; a link there counts as
+    missing.  The folder of the copies is the trusted root, used as it is given."""
+    path = copy
+    try:
+        for name in inner.parts:
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                return None
+            path = path / name
+        return stat.S_IFMT(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        raise PageCheckRefused("copy_failed") from None
+
+
+def _no_link(path: str, flags: int) -> int:
+    """Open a file, never through a link in its last part."""
+    return os.open(path, flags | os.O_NOFOLLOW)
 
 
 def _write(target: Path, data: bytes, mode: int) -> None:
