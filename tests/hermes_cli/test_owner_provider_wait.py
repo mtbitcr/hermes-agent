@@ -294,10 +294,10 @@ def test_a_retry_makes_a_held_ready_card_spawnable_on_the_next_tick(root, owner,
         ("raphael-verifier", "routine", True, "anthropic"),
         ("raphael-verifier", "deep", True, "anthropic"),
         ("raphael-claude-worker", "deep", True, "anthropic"),
+        ("raphael-claude-worker", "routine", True, "anthropic"),  # item 216 (a)
         ("raphael-builder", "routine", True, "anthropic"),
         ("raphael-designer", "routine", False, "anthropic"),
         ("raphael-designer", "deep", False, "anthropic"),
-        ("raphael-claude-worker", "routine", False, "anthropic"),
         ("raphael-builder", "deep", False, "anthropic"),
         ("default", "routine", True, "openai-codex"),
         ("default", "deep", True, "openai-codex"),
@@ -308,6 +308,7 @@ def test_a_retry_makes_a_held_ready_card_spawnable_on_the_next_tick(root, owner,
         ("raphael-verifier", "routine", True, "openai-codex"),
         ("raphael-verifier", "deep", True, "openai-codex"),
         ("raphael-claude-worker", "deep", False, "openai-codex"),
+        ("raphael-claude-worker", "routine", False, "openai-codex"),
         ("raphael-builder", "routine", False, "openai-codex"),
     ],
 )
@@ -569,7 +570,7 @@ def test_alternate_retry_is_offered_to_no_card_while_the_setting_names_none(
 ):
     scene = _alternate_scene(
         root, owner, clock, monkeypatch, "Setting Names None",
-        ("raphael-claude-worker", "deep"), ("raphael-builder", "routine"),
+        ("raphael-claude-worker", "deep"), ("raphael-builder", "routine"), ("raphael-claude-worker", "routine"),
     )
     page = scene.read(setting)
     assert [
@@ -586,7 +587,6 @@ def test_alternate_retry_is_offered_to_no_card_while_the_setting_names_none(
 @pytest.mark.parametrize(
     ("role", "tier"),
     [
-        ("raphael-claude-worker", "routine"),
         ("raphael-builder", "deep"),
     ],
 )
@@ -604,7 +604,7 @@ def test_alternate_retry_is_not_offered_for_a_named_card_outside_the_two_lanes(
 
 @pytest.mark.parametrize(
     ("role", "tier"),
-    [("raphael-claude-worker", "deep"), ("raphael-builder", "routine")],
+    [("raphael-claude-worker", "deep"), ("raphael-builder", "routine"), ("raphael-claude-worker", "routine")],
 )
 @pytest.mark.parametrize("setting", [None, "", "placeholder-other-card"], ids=["unset", "empty", "other_card"])
 def test_alternate_retry_cannot_repin_a_card_the_setting_does_not_name(
