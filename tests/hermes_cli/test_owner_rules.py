@@ -7,8 +7,11 @@ read and the next write of that number replaces it. A fault is injected only whe
 a failing read: ``os.write`` for the staged file, ``kanban_db._write_exclusive_stage_blob`` and
 ``kanban_db._append_event`` for a call that raises, a trigger for the row and the event insert,
 ``kanban_db.read_attachment_bytes`` for a read that raises, ``Path.unlink`` for a leftover that cannot be removed, the
-attachment cap, and the time zone. The template pin (``test_rule_text_is_exact_for_each_kind``) types its expected texts
-literally from the facts file; every other assertion states a relationship.
+attachment cap, and the time zone. A full database and an interruption are real SQLite errors (a page cap, a full page, a
+trigger that fills a scratch table, ``Connection.interrupt()``): a second save on a second connection runs before the
+cleanup of the failed call touches the disk, and a read of the staged file that raises is injected at the open. The
+template pin (``test_rule_text_is_exact_for_each_kind``) types its expected texts literally from the facts file; every
+other assertion states a relationship.
 """
 
 from __future__ import annotations
@@ -871,21 +874,40 @@ def test_the_row_that_a_failed_call_removes_is_the_one_it_inserted_and_no_ordina
 
 
 def test_a_call_that_fails_after_sqlite_rolled_the_transaction_back_runs_no_statement_after_the_failure(
-    kanban_home, conn,
+    kanban_home, conn, monkeypatch,
 ):
+    # SQLite has freed the write lock: the call runs no statement and touches nothing on disk, because a writer that
+    # commits at once may already own the name. Its file stays as a leftover that no event names, and the next save
+    # replaces it.
     card = _card(conn)
+    root = str(kb.attachments_root().resolve())
     conn.execute(_ROLLBACK_RULE_EVENT_TRIGGER)
-    statements = []
+    statements, removals, calling = [], [], []
+
+    def recording(label, original):
+        def record(*args, **kwargs):
+            if calling:
+                removals.append(label)
+            return original(*args, **kwargs)
+
+        return record
+
     try:
-        with pytest.raises(sqlite3.IntegrityError, match="rolls the transaction back"):
-            with kb.write_txn(conn):
-                conn.set_trace_callback(statements.append)
-                try:
-                    owner_rules.record_owner_rule(conn, card, **_arguments())
-                except sqlite3.IntegrityError:
-                    conn.set_trace_callback(None)
-                    assert not conn.in_transaction, "the premise: SQLite rolled the caller's transaction back"
-                    raise
+        with _watch_opens(monkeypatch) as opened, monkeypatch.context() as patch:
+            for label, owner, attribute in _REMOVALS:
+                patch.setattr(owner, attribute, recording(label, getattr(owner, attribute)))
+            with pytest.raises(sqlite3.IntegrityError, match="rolls the transaction back"):
+                with kb.write_txn(conn):
+                    conn.set_trace_callback(statements.append)
+                    calling.append(card)
+                    try:
+                        owner_rules.record_owner_rule(conn, card, **_arguments())
+                    except sqlite3.IntegrityError:
+                        conn.set_trace_callback(None)
+                        assert not conn.in_transaction, "the premise: SQLite rolled the caller's transaction back"
+                        raise
+                    finally:
+                        calling.clear()
     finally:
         conn.set_trace_callback(None)
         conn.execute("DROP TRIGGER hermes_test_rollback_rule_event")
@@ -893,7 +915,506 @@ def test_a_call_that_fails_after_sqlite_rolled_the_transaction_back_runs_no_stat
     assert inserts, "the premise: the trace saw the event insert that failed"
     after = [s for s in statements[inserts[-1] + 1:] if not s.lstrip().startswith("--")]
     assert after == [], "no statement of the call runs once SQLite has rolled back: it would run outside any transaction"
+    assert removals == [], f"the call removed something after SQLite had freed the write lock: {removals}"
+    assert [p for p, writing in opened if not writing and p.startswith(root)] == [], "the call read a file it would not remove"
+    _assert_nothing_committed(conn, card)
+    path = _rule_path(card, 1)
+    assert _stored_names(card) == ["owner-rule-1.md"], "the file of the call stays: no event names it"
+    assert path.read_bytes() == _compose(number=1).encode("utf-8")
+    assert owner_rules.owner_rules_section(conn, card) == "", "a leftover is never served"
+    assert _record(conn, card, finding=_finding(2))["number"] == 1, "the next save takes the number of the failed one"
+    assert path.read_bytes() == _compose(number=1, finding=_finding(2)).encode("utf-8"), "and replaces the leftover"
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1, finding=_finding(2)))
+
+
+# A full database and an interruption are faults of SQLite itself. When the failing insert has no statement journal,
+# SQLite rolls the whole transaction back by itself and frees the write lock before the code that raised can do anything,
+# so a second writer may commit at once. The faults here are real: a page cap, a full page, a trigger that fills a
+# scratch table, and ``Connection.interrupt()``.
+_DATABASE_FULL = "database or disk is full"
+_INTERRUPTED = "interrupted"
+
+_FILL_SCRATCH_TRIGGER = """
+CREATE TRIGGER hermes_test_fill_the_scratch_table
+AFTER INSERT ON task_attachments
+BEGIN
+    INSERT INTO hermes_test_scratch VALUES (zeroblob({size}));
+END
+"""
+
+_REMOVALS = (
+    ("kb._unlink_staged_blob", kb, "_unlink_staged_blob"), ("Path.unlink", Path, "unlink"), ("Path.rmdir", Path, "rmdir"),
+    ("os.unlink", os, "unlink"), ("os.remove", os, "remove"), ("os.rmdir", os, "rmdir"),
+)
+
+
+def _overflow_bytes(connection) -> int:
+    """More bytes than the free pages of the database hold: to store them it needs a page that it does not have."""
+    free_pages = connection.execute("PRAGMA freelist_count").fetchone()[0]
+    return (free_pages + 2) * connection.execute("PRAGMA page_size").fetchone()[0]
+
+
+def _stop_growth(connection) -> None:
+    """Through this connection the database cannot grow: an insert that needs a new page fails with SQLite's own error."""
+    connection.execute(f"PRAGMA max_page_count = {connection.execute('PRAGMA page_count').fetchone()[0]}")
+
+
+def _counts(connection) -> dict:
+    """The rows of every table but the scratch table of a fault."""
+    return {name: rows for name, rows in _table_counts(connection).items() if name != "hermes_test_scratch"}
+
+
+@contextlib.contextmanager
+def _full_at_the_event_insert(connection):
+    """Only the event outgrows the database: its stop reference needs more pages than are left. Yields the arguments."""
+    size = _overflow_bytes(connection)
+    _stop_growth(connection)
+    yield {"stop_ref": "s" * size}
+
+
+@contextlib.contextmanager
+def _full_at_the_attachment_row_insert(connection):
+    """Rows of another card fill the page that takes the next attachment row: the row itself needs a page that is not there."""
+    filler = _card(connection, "filler")
+    _stop_growth(connection)
+    for _ in range(10_000):
+        try:
+            connection.execute(
+                "INSERT INTO task_attachments (task_id, filename, stored_path, content_type, size, uploaded_by, created_at)"
+                " VALUES (?, 'f', 'p', 't', 0, 'u', 0)", (filler,),
+            )
+        except sqlite3.OperationalError:
+            break
+    else:
+        raise AssertionError("the database did not fill up")
+    yield {}
+
+
+@contextlib.contextmanager
+def _full_in_a_trigger_of_the_attachment_row_insert(connection):
+    """A trigger of the attachment row fills a scratch table with more than the database can hold.
+
+    Here SQLite keeps the transaction open: a statement with a trigger has a statement journal, and a full database then
+    rolls back only that statement. The failing call still holds the write guard when its cleanup runs.
+    """
+    connection.execute("CREATE TABLE hermes_test_scratch (filler BLOB)")
+    connection.execute(_FILL_SCRATCH_TRIGGER.format(size=_overflow_bytes(connection)))
+    _stop_growth(connection)
+    yield {}
+
+
+def _interrupted_at(table):
+    """SQLite's own interruption of the first INSERT INTO *table*: ``Connection.interrupt()`` as that statement starts."""
+
+    @contextlib.contextmanager
+    def arm(connection):
+        pending = [f"INSERT INTO {table}".upper()]
+
+        def trace(statement):
+            if pending and statement.lstrip().upper().startswith(pending[0]):
+                pending.clear()
+                connection.interrupt()
+
+        connection.set_trace_callback(trace)
+        try:
+            yield {}
+        finally:
+            connection.set_trace_callback(None)
+
+    return arm
+
+
+# name -> (how it is armed, the message of the database's error, whether SQLite has rolled the transaction back itself)
+_FAULT = {
+    "full-at-the-event-insert": (_full_at_the_event_insert, _DATABASE_FULL, True),
+    "full-at-the-attachment-row-insert": (_full_at_the_attachment_row_insert, _DATABASE_FULL, True),
+    "full-in-a-trigger-of-the-attachment-row-insert": (_full_in_a_trigger_of_the_attachment_row_insert, _DATABASE_FULL, False),
+    "interrupted-at-the-attachment-row-insert": (_interrupted_at("task_attachments"), _INTERRUPTED, True),
+    "interrupted-at-the-event-insert": (_interrupted_at("task_events"), _INTERRUPTED, True),
+}
+
+
+def _second_save_after_a_fault(conn, monkeypatch, name, *, same_inputs=False, before_a_read=False):
+    """The first call fails at an insert with SQLite's own error; a second save commits on a second connection before the
+    cleanup of the first call touches the disk; then every outcome is checked.
+
+    The second save runs from a one-shot hook on each removal primitive (with *before_a_read*, also on each read-only
+    open): armed only once the failing statement has raised while the first call still runs, and disarmed before the
+    second save runs. When the first call touches none of them, the second save runs after the first call raised.
+    """
+    arm, message, rolled_back = _FAULT[name]
+    card = _card(conn)
+    _record(conn, card, finding=_finding(1))  # rule 1 is committed, so the failed save tries number 2
+    outcome = {"second": None, "standing": None, "fired": None, "calling": False, "in_transaction": None}
+    with arm(conn) as fault_arguments:
+        first = _arguments(finding=_finding(2), **fault_arguments)
+        second = first if same_inputs else _arguments(
+            kind="repair", finding=_finding(3), choice="Make one more repair of this.", words="Do it.",
+            now=ADDED_AT + 86400,
+        )
+        before = _counts(conn)
+
+        def second_save():
+            outcome["standing"] = _stored_names(card)
+            other = kb.connect()
+            try:
+                with kb.write_txn(other):
+                    outcome["second"] = owner_rules.record_owner_rule(other, card, **second)
+            finally:
+                other.close()
+
+        def run_the_second_save_first(label):
+            if outcome["calling"] and outcome["fired"] is None and not conn.in_transaction:
+                outcome["fired"] = label
+                second_save()
+
+        def hooked(label, original):
+            def hook(*args, **kwargs):
+                run_the_second_save_first(label)
+                return original(*args, **kwargs)
+
+            return hook
+
+        real_os_open, real_io_open = os.open, io.open
+
+        def os_open(path, flags, *args, **kwargs):
+            if (flags & os.O_ACCMODE) == os.O_RDONLY:
+                run_the_second_save_first("os.open for reading")
+            return real_os_open(path, flags, *args, **kwargs)
+
+        def io_open(file, mode="r", *args, **kwargs):
+            if isinstance(file, (str, bytes, os.PathLike)) and not any(letter in mode for letter in "wxa+"):
+                run_the_second_save_first("open for reading")
+            return real_io_open(file, mode, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            for label, owner, attribute in _REMOVALS:
+                patch.setattr(owner, attribute, hooked(label, getattr(owner, attribute)))
+            if before_a_read:
+                patch.setattr(os, "open", os_open)
+                patch.setattr(io, "open", io_open)
+                patch.setattr(builtins, "open", io_open)
+            with pytest.raises(sqlite3.OperationalError) as raised:
+                with kb.write_txn(conn):
+                    outcome["calling"] = True
+                    try:
+                        owner_rules.record_owner_rule(conn, card, **first)
+                    except sqlite3.OperationalError:
+                        outcome["in_transaction"] = conn.in_transaction
+                        raise
+                    finally:
+                        outcome["calling"] = False
+    if outcome["second"] is None:
+        second_save()
+
+    assert outcome["in_transaction"] is not rolled_back, (
+        "the premise: SQLite " + ("rolled the transaction back by itself" if rolled_back else "kept the transaction open")
+    )
+    assert (type(raised.value), str(raised.value)) == (sqlite3.OperationalError, message), "the error of the database"
+    assert outcome["standing"] == (
+        ["owner-rule-1.md", "owner-rule-2.md"] if rolled_back else ["owner-rule-1.md"]
+    ), "the premise: the file of the failed save stood after SQLite's rollback, and was removed by the cleanup under the guard"
+    committed = outcome["second"]
+    assert committed["number"] == 2, "the number that the failed save had tried to take"
+    text = _compose(
+        number=2, kind=second["kind"], finding=second["finding"], choice=second["choice"], words=second["words"],
+        added_at=second["now"],
+    )
+    path = _rule_path(card, 2)
+    reader = kb.connect()
+    try:
+        events = _rule_events(reader, card)
+        assert [event["number"] for event in events] == [1, 2], "one committed event for each rule, none for the failed save"
+        assert events[1]["attachment_id"] == committed["attachment_id"]
+        assert (events[1]["kind"], events[1]["stop_ref"]) == (second["kind"], second["stop_ref"])
+        assert events[1]["fingerprint"] == committed["fingerprint"] == _sha256(text.encode("utf-8"))
+        rows = _state(reader, card)[0]
+        assert [row[1] for row in rows] == ["owner-rule-1.md", "owner-rule-2.md"]
+        assert rows[1] == (committed["attachment_id"], "owner-rule-2.md", str(path.resolve()), len(text.encode("utf-8")))
+        assert path.exists(), "the committed rule of the second save has lost its file"
+        assert path.read_bytes() == text.encode("utf-8")
+        assert _sha256(path.read_bytes()) == events[1]["fingerprint"]
+        assert _stored_names(card) == ["owner-rule-1.md", "owner-rule-2.md"]
+        assert owner_rules.owner_rules_section(reader, card) == _section(_compose(number=1, finding=_finding(1)), text)
+        after = _counts(reader)
+    finally:
+        reader.close()
+    assert after == {
+        **before, "task_events": before["task_events"] + 1, "task_attachments": before["task_attachments"] + 1,
+    }, "the failed save is in no table"
+    assert outcome["fired"] is None, (
+        f"the cleanup of the failed save went on to touch the disk ({outcome['fired']}) after SQLite had rolled the "
+        "transaction back and freed the write lock"
+    )
+
+
+def test_a_full_database_at_the_event_insert_keeps_the_file_of_the_rule_that_a_second_save_commits(
+    kanban_home, conn, monkeypatch,
+):
+    _second_save_after_a_fault(conn, monkeypatch, "full-at-the-event-insert")
+
+
+def test_a_full_database_at_the_attachment_row_insert_keeps_the_file_of_the_rule_that_a_second_save_commits(
+    kanban_home, conn, monkeypatch,
+):
+    _second_save_after_a_fault(conn, monkeypatch, "full-at-the-attachment-row-insert")
+
+
+def test_a_full_database_in_a_trigger_of_the_attachment_row_insert_is_cleaned_up_under_the_guard(
+    kanban_home, conn, monkeypatch,
+):
+    # SQLite keeps the transaction open here, so no second writer can come between the failure and the cleanup
+    _second_save_after_a_fault(conn, monkeypatch, "full-in-a-trigger-of-the-attachment-row-insert")
+
+
+def test_an_interruption_at_the_attachment_row_insert_keeps_the_file_of_the_rule_that_a_second_save_commits(
+    kanban_home, conn, monkeypatch,
+):
+    _second_save_after_a_fault(conn, monkeypatch, "interrupted-at-the-attachment-row-insert")
+
+
+def test_an_interruption_at_the_event_insert_keeps_the_file_of_the_rule_that_a_second_save_commits(
+    kanban_home, conn, monkeypatch,
+):
+    _second_save_after_a_fault(conn, monkeypatch, "interrupted-at-the-event-insert")
+
+
+@pytest.mark.parametrize("name", list(_FAULT))
+def test_a_second_save_with_the_same_inputs_keeps_its_file_whichever_insert_failed(kanban_home, conn, monkeypatch, name):
+    # the file of the failed save and the file of the second save hold the same bytes: the fingerprint cannot tell them
+    # apart, even when the second save comes before the first read of the cleanup
+    _second_save_after_a_fault(conn, monkeypatch, name, same_inputs=True, before_a_read=True)
+
+
+def _write_lock_is_held(other) -> bool:
+    """Whether *other* (busy timeout 0) is refused a write transaction right now: some connection holds the write guard."""
+    try:
+        other.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        assert "locked" in str(error), error
+        return True
+    other.execute("ROLLBACK")
+    return False
+
+
+def test_a_refusal_that_leaves_the_transaction_open_is_cleaned_up_while_the_write_guard_is_held(
+    kanban_home, conn, monkeypatch,
+):
+    # the control of the faults above: here SQLite has not rolled back, the call still holds the write guard, and its
+    # cleanup removes what the call made (its file, its row, its folders) and nothing of an earlier rule
+    fresh = _card(conn, "no rule yet")
+    earlier = _card(conn, "one rule stored")
+    _record(conn, earlier, finding=_finding(1))
+    root = kb.attachments_root()
+    other = kb.connect()
+    other.execute("PRAGMA busy_timeout = 0")
+    probes, calling = [], []
+
+    def probing(label, original):
+        def probe(*args, **kwargs):
+            if calling:
+                probes.append((label, _write_lock_is_held(other)))
+            return original(*args, **kwargs)
+
+        return probe
+
+    conn.execute(_ABORT_RULE_EVENT_TRIGGER)
+    try:
+        with monkeypatch.context() as patch:
+            for label, owner, attribute in _REMOVALS:
+                patch.setattr(owner, attribute, probing(label, getattr(owner, attribute)))
+            for card in (fresh, earlier):
+                before = (_state(conn, card), _tree(root))
+                with kb.write_txn(conn):
+                    calling.append(card)
+                    try:
+                        with pytest.raises(sqlite3.IntegrityError, match="owner rule event"):
+                            owner_rules.record_owner_rule(conn, card, **_arguments(finding=_finding(2)))
+                    finally:
+                        calling.clear()
+                    assert conn.in_transaction, "the refusal leaves the caller's transaction open"
+                    assert (_state(conn, card), _tree(root)) == before, "nothing of the call is left, pending or on disk"
+    finally:
+        conn.execute("DROP TRIGGER hermes_test_abort_rule_event")
+        other.close()
+    assert {"kb._unlink_staged_blob", "Path.rmdir"} <= {label for label, _ in probes}, probes
+    assert all(held for _, held in probes), [label for label, held in probes if not held]
+    # the next save takes the number the failed one tried to take; the earlier rule was never touched
+    assert _record(conn, fresh)["number"] == 1
+    assert _rule_path(fresh, 1).read_bytes() == _compose(number=1).encode("utf-8")
+    assert _record(conn, earlier, finding=_finding(2))["number"] == 2
+    assert _rule_path(earlier, 1).read_bytes() == _compose(number=1, finding=_finding(1)).encode("utf-8")
+    assert owner_rules.owner_rules_section(conn, earlier) == _section(
+        _compose(number=1, finding=_finding(1)), _compose(number=2, finding=_finding(2)),
+    )
+
+
+def test_the_cleanup_reads_the_file_it_staged_once_and_no_other_file(kanban_home, conn, monkeypatch):
+    # the one read of the cleanup is the fingerprint check of the staged file; no stored rule is read by it. After
+    # SQLite's own rollback it reads nothing at all (the test of the rolled back transaction above).
+    fresh = _card(conn, "no rule yet")
+    earlier = _card(conn, "one rule stored")
+    _record(conn, earlier, finding=_finding(1))
+    root = str(kb.attachments_root().resolve())
+    conn.execute(_ABORT_RULE_EVENT_TRIGGER)
+    try:
+        with _watch_opens(monkeypatch) as opened:
+            for card, number in ((fresh, 1), (earlier, 2)):
+                mark = len(opened)
+                with kb.write_txn(conn):
+                    with pytest.raises(sqlite3.IntegrityError, match="owner rule event"):
+                        owner_rules.record_owner_rule(conn, card, **_arguments(finding=_finding(2)))
+                    assert conn.in_transaction, "the refusal leaves the caller's transaction open"
+                reads = [path for path, writing in opened[mark:] if not writing and path.startswith(root)]
+                assert reads == [str(_rule_path(card, number).resolve())], "the staged file is read once and nothing else"
+    finally:
+        conn.execute("DROP TRIGGER hermes_test_abort_rule_event")
+
+
+@contextlib.contextmanager
+def _failing_reads_of(monkeypatch, path, error, armed):
+    """Every read-only open of *path* raises *error* while *armed* is not empty."""
+    target = os.path.realpath(path)
+    real_os_open, real_io_open = os.open, io.open
+
+    def os_open(file, flags, *args, **kwargs):
+        if armed and (flags & os.O_ACCMODE) == os.O_RDONLY and os.path.realpath(file) == target:
+            raise error
+        return real_os_open(file, flags, *args, **kwargs)
+
+    def io_open(file, mode="r", *args, **kwargs):
+        reading = not any(letter in mode for letter in "wxa+")
+        if armed and reading and isinstance(file, (str, bytes, os.PathLike)) and os.path.realpath(file) == target:
+            raise error
+        return real_io_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", os_open)
+        patch.setattr(io, "open", io_open)
+        patch.setattr(builtins, "open", io_open)
+        yield
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "other-bytes", "other-bytes-of-the-same-length", "empty", "missing", "unreadable-os-error",
+        "unreadable-value-error",
+    ],
+)
+def test_the_cleanup_removes_the_staged_file_only_when_it_still_holds_the_bytes_the_call_wrote(
+    kanban_home, conn, monkeypatch, change,
+):
+    card = _card(conn)
+    path = _rule_path(card, 1)
+    written = _compose(number=1).encode("utf-8")
+    other_bytes = {
+        "other-bytes": b"The text that another actor put at this name.",
+        "other-bytes-of-the-same-length": b"x" * len(written),
+        "empty": b"",
+    }
+    read_errors = {
+        "unreadable-os-error": OSError(errno.EIO, "simulated read error"),
+        "unreadable-value-error": ValueError("storage identity invalid"),
+    }
+    armed = []
+    real_append = kb._append_event
+
+    def change_the_file_then_fail(*args, **kwargs):
+        # the file and the row of the call exist; the insert of the event then fails by the trigger
+        assert path.read_bytes() == written, "the premise: the call staged its bytes"
+        if change in other_bytes:
+            path.write_bytes(other_bytes[change])
+        elif change == "missing":
+            path.unlink()
+        else:
+            armed.append(True)
+        return real_append(*args, **kwargs)
+
+    reads_fail = (
+        _failing_reads_of(monkeypatch, path, read_errors[change], armed) if change in read_errors
+        else contextlib.nullcontext()
+    )
+    before = _table_counts(conn)
+    conn.execute(_ABORT_RULE_EVENT_TRIGGER)
+    try:
+        with kb.write_txn(conn):
+            with reads_fail, monkeypatch.context() as patch:
+                patch.setattr(kb, "_append_event", change_the_file_then_fail)
+                with pytest.raises(sqlite3.IntegrityError, match="owner rule event"):
+                    owner_rules.record_owner_rule(conn, card, **_arguments())
+            assert conn.in_transaction
+            assert kb.list_attachments(conn, card) == [], "the row of the call is removed whatever became of its file"
+        # the caller went on and committed: what the cleanup did not remove would be committed too
+    finally:
+        conn.execute("DROP TRIGGER hermes_test_abort_rule_event")
+    assert _table_counts(conn) == before
+    if change == "missing":
+        assert not path.exists()
+    else:
+        assert path.exists(), f"the cleanup removed a staged file that it could not show to be its own ({change})"
+        assert path.read_bytes() == other_bytes.get(change, written)
+    assert path.parent.exists() == (change != "missing"), "the folder of the call goes only when it is empty"
+    assert owner_rules.owner_rules_section(conn, card) == ""
+    # a file that no committed event names never blocks the next save: it is replaced
+    assert _record(conn, card)["number"] == 1
+    assert path.read_bytes() == written
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+
+@pytest.mark.parametrize(
+    "words",
+    ["naïve café — 日本語 \U0001f4ac", "before\x00after", "\x00", "\U0001f680" * WORDS_LIMIT],
+    ids=["multibyte", "nul-inside", "only-nul", "longest-multibyte"],
+)
+def test_a_failed_save_of_multibyte_or_nul_text_removes_its_file_because_the_bytes_match(kanban_home, conn, words):
+    card = _card(conn)
+    listing = _home_files(kanban_home)
+    conn.execute(_ABORT_RULE_EVENT_TRIGGER)
+    try:
+        with kb.write_txn(conn):
+            with pytest.raises(sqlite3.IntegrityError, match="owner rule event"):
+                owner_rules.record_owner_rule(conn, card, **_arguments(words=words))
+            assert conn.in_transaction
+            assert kb.list_attachments(conn, card) == []
+            assert _stored_names(card) == [], "the bytes at the staged path are the bytes the call wrote"
+            assert _home_files(kanban_home) == listing
+    finally:
+        conn.execute("DROP TRIGGER hermes_test_abort_rule_event")
     _assert_nothing_stored(conn, card)
+    assert _record(conn, card, words=words)["number"] == 1
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1, words=words).encode("utf-8")
+
+
+def test_a_write_that_fails_after_a_successful_open_is_cleaned_up_without_reading_any_file(
+    kanban_home, conn, monkeypatch,
+):
+    # the kernel function removes its own reserved file when the write or the close fails: the call has nothing staged
+    # to check, so the cleanup reads no file
+    card = _card(conn)
+    path = _rule_path(card, 1)
+    listing = _home_files(kanban_home)
+    expected = _compose(number=1).encode("utf-8")
+    real_write = os.write
+
+    def failing_write(fd, data):
+        if bytes(data) == expected:
+            real_write(fd, data[:17])
+            raise OSError(errno.ENOSPC, "simulated full disk")
+        return real_write(fd, data)
+
+    with _watch_opens(monkeypatch) as opened:
+        with pytest.raises(OSError) as raised:
+            with kb.write_txn(conn):
+                with monkeypatch.context() as patch:
+                    patch.setattr(kb.os, "write", failing_write)
+                    owner_rules.record_owner_rule(conn, card, **_arguments())
+    assert raised.value.errno == errno.ENOSPC, "the error of the write is the error of the call"
+    target = str(path.resolve())
+    assert [writing for name, writing in opened if name == target] == [True], "opened once, to write, and never read"
+    _assert_nothing_stored(conn, card)
+    assert _home_files(kanban_home) == listing
+    assert owner_rules.owner_rules_section(conn, card) == ""
     assert _record(conn, card)["number"] == 1
 
 

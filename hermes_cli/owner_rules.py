@@ -19,7 +19,10 @@ attachment row and the event are gone, and the file of the rule may stay in the 
 leftover is not a defect and does no harm. No committed ``owner_rule_added`` event names it, so the reader never reads
 it and never serves it (a rule is read only through its event), and the number of the next rule does not depend on it,
 because a file name never stands for a number. The next writer that gets that number replaces the leftover (step 6
-below). A call that itself raises removes what it staged before it raises (see the end of the steps).
+below). A call that itself raises removes what it made only while it still holds the write guard; when SQLite has
+already rolled the transaction back, the file it staged stays as such a leftover, with the folders it made (see the end
+of the steps). A removal by another actor that takes no lock this card can hold (the command-line attachment removal,
+the cleanup of a failed dashboard upload) is outside this card.
 
 The write guard is the single writer lock of the store. A caller that uses ``kanban_db.write_txn`` holds it from the
 start of its immediate transaction. A caller that began a deferred transaction gets it from the first statement of the
@@ -45,13 +48,18 @@ The steps of one call, in this order:
    call removes that copy and raises FileExistsError.
 8. The attachment row and then the event are written.
 
-A call that raises after step 5 removes the file it staged, the attachment row it inserted (found by that row's id,
-card and stored path, so never by name and never an ordinary attachment) while the caller's transaction is still open,
-and the folders it made, deepest first, when they are empty, and then raises its own error. A leftover that it had
-replaced in step 6 is not restored: no committed event named it. A caller that swallows the error and still commits
-keeps nothing that the call wrote, and the next call gets the same number. When SQLite has already rolled the
-transaction back, the call runs no statement, and when the removal of the row fails with a database error, the error of
-the call is the one that is raised.
+A call that raises after step 5 cleans up only while the caller's transaction is still open, because only then does it
+still hold the write guard. It removes, in this order, the file it staged, but only when the bytes now at that path hash
+to the fingerprint of step 3 (a file with other bytes, a missing file and a file that cannot be read are left alone);
+the attachment row it inserted (found by that row's id, card and stored path, so never by name and never an ordinary
+attachment); and the folders it made, deepest first, when they are empty. Then it raises its own error: a read or a
+removal of the cleanup that fails does not replace it. A leftover that the call had replaced in step 6 is not restored:
+no committed event named it. While the transaction is open, a caller that swallows the error and still commits keeps
+nothing that the call wrote, and the next call gets the same number. When SQLite has already rolled the transaction
+back (it does so itself for some faults, a full database or an interruption at an insert among them), the lock is free
+and a second writer may already have committed a rule at that name: the call then runs no statement, removes nothing
+and raises its own error. The file it staged stays as a leftover that the next writer replaces; the folders it made
+stay too.
 
 The template has one line for each of the finding, the choice and the owner's words, so each of them must be one line
 (no line boundary that ``str.splitlines`` knows), and an accepted value is stored byte for byte. Only the choice has
@@ -73,7 +81,8 @@ worker must stop and ask. An error of the database itself is not hidden. The rul
 once: the 8 newest readable rules are inlined, and the older run (every rule before the oldest inlined one) is one line
 in number order when it holds a readable rule, each unreadable number followed by " (cannot be read)", with the notice
 that one owner rule cannot be read at the end of the section. An older run with no readable rule has no such line.
-From the oldest inlined rule on, a rule is inlined or is named on a line of its own.
+From the oldest inlined rule on, a rule is inlined or is named on a line of its own. A read on the writer's own open
+connection before the commit may see the pending rule; each reader of a rule uses its own connection.
 """
 
 from __future__ import annotations
@@ -247,6 +256,15 @@ def _clear_leftover(conn: sqlite3.Connection, path: Path, name: str) -> None:
     path.unlink(missing_ok=True)
 
 
+def _remove_own_file(path: Path, fingerprint: str) -> None:
+    """Remove *path* only when it holds the bytes this call wrote; any other state of it is left alone, silently."""
+    try:
+        if hashlib.sha256(path.read_bytes()).hexdigest() == fingerprint:
+            kb._unlink_staged_blob(path)
+    except Exception:
+        pass
+
+
 def record_owner_rule(
     conn: sqlite3.Connection, task_id: str, *, stop_ref: str, kind: str, finding: str, choice: str,
     words: str | None = None, board: str | None = None, now: int | None = None,
@@ -263,7 +281,8 @@ def record_owner_rule(
     FileExistsError when the name ``owner-rule-N.md`` is taken in the attachments of the card by a row or by anything
     but a leftover. The write guard makes a second writer wait, so numbers have no gap and no repeat; when the lock
     cannot be had, the database's own error is raised and nothing was changed. A call that fails after it made its
-    first folder or file removes what it made before it raises; see the module docstring.
+    first folder or file removes what it made before it raises while it still holds the write guard, and removes
+    nothing once SQLite has rolled the transaction back; see the module docstring.
     """
     if not conn.in_transaction:
         raise RuntimeError("an owner rule is written inside the caller's write transaction, and none is open")
@@ -322,11 +341,13 @@ def record_owner_rule(
             },
         )
     except BaseException:
-        if staged is not None:
-            kb._unlink_staged_blob(staged)
-        # The row of this call only, while the caller's transaction is open: a transaction that SQLite already rolled
-        # back has no row left, and the caller's own rollback or commit is not ours to issue.
-        if attachment_id is not None and conn.in_transaction:
+        # The call holds the write guard only while the caller's transaction is open. Once SQLite has rolled it back by
+        # itself the lock is free and a second writer may already own this name, so nothing is run or removed then: the
+        # staged file stays as a leftover that the next writer replaces. The caller's own rollback or commit is not ours
+        # to issue, and the row of this call is found by its id, never by name.
+        if conn.in_transaction and staged is not None:
+            _remove_own_file(staged, fingerprint)
+        if conn.in_transaction and attachment_id is not None:
             try:
                 conn.execute(
                     "DELETE FROM task_attachments WHERE id = ? AND task_id = ? AND stored_path = ?",
@@ -334,11 +355,13 @@ def record_owner_rule(
                 )
             except sqlite3.Error:
                 pass
-        for folder in reversed(made):
-            try:
-                folder.rmdir()
-            except OSError:
-                pass
+        # The row removal is a statement too: when it ends the transaction, the folders stay as well.
+        if conn.in_transaction:
+            for folder in reversed(made):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
         raise
     return {"number": number, "attachment_id": attachment_id, "fingerprint": fingerprint}
 
