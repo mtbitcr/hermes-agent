@@ -123,7 +123,10 @@ class LiveOwnerAppReader:
 
     def docker_free_bytes(self) -> int:
         printed = _docker("info", "--format", "{{.DockerRootDir}}", timeout=READBACK_TIMEOUT_SECONDS)
-        path = printed.decode("utf-8").removesuffix("\n")
+        try:
+            path = printed.decode("utf-8").removesuffix("\n")
+        except UnicodeDecodeError:
+            path = ""  # not a path: refused below, outside this block, so no decoder error is chained
         if not os.path.isabs(path) or "\n" in path:
             raise ValueError("docker did not print one absolute path for its data folder")
         return shutil.disk_usage(path).free

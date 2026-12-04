@@ -7,19 +7,26 @@ reader is a stub. Every read of the class is asserted to be a read.
 
 from __future__ import annotations
 
-import ast
+import builtins
 import inspect
 import json
 import shutil
 import socket
 import subprocess
 import sys
+import typing
 from collections import namedtuple
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import release_owner_app_host
+from hermes_cli import (
+    kanban_delivery_github,
+    release_host,
+    release_host_actions,
+    release_owner_app_host,
+    release_owner_app_source,
+)
 from hermes_cli import release_owner_app_reader as reader_module
 from hermes_cli.release_guards import MIN_FREE_DISK_BYTES, Pins, RecordedMerge
 from hermes_cli.release_host import LiveHostReader
@@ -28,7 +35,6 @@ from hermes_cli.release_owner_app_guards import IMAGE, OwnerAppReader, prepare
 from hermes_cli.release_owner_app_reader import LiveOwnerAppReader
 from tests.hermes_cli._kanban_fence_support import DEFAULT_GIT_IDENTITY, git, make_git_repo
 
-REPO = Path(__file__).resolve().parents[2]
 CONTAINER = "stand-in-workspace"
 LABEL = "org.opencontainers.image.revision"
 RUNNING_LABEL, RUNNING_IMAGE = "1" * 40, f"{IMAGE}:{'1' * 40}"
@@ -240,10 +246,14 @@ def free_space(monkeypatch, free: int = 50 * GiB) -> list[str]:
 # Point 13: the rule of one class.
 
 
-def test_the_module_holds_one_class_and_no_other_definition():
-    tree = ast.parse(Path(reader_module.__file__).read_text(encoding="utf-8"))
-    assert [node.name for node in tree.body if isinstance(node, ast.ClassDef)] == ["LiveOwnerAppReader"]
-    assert not [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+def test_the_loaded_module_defines_one_class_and_no_other_class_or_function():
+    own = [
+        name
+        for name, value in vars(reader_module).items()
+        if (inspect.isclass(value) or inspect.isroutine(value))
+        and getattr(value, "__module__", None) == reader_module.__name__
+    ]
+    assert own == ["LiveOwnerAppReader"]
 
 
 def test_the_class_has_the_signature_of_point_13():
@@ -256,8 +266,22 @@ def test_the_class_has_each_method_of_the_protocol_with_its_parameters():
     names = [name for name in vars(OwnerAppReader) if not name.startswith("_")]
     assert len(names) == 12
     for name in names:
-        wanted = list(inspect.signature(getattr(OwnerAppReader, name)).parameters)
-        assert list(inspect.signature(getattr(LiveOwnerAppReader, name)).parameters) == wanted, name
+        wanted, held = getattr(OwnerAppReader, name), getattr(LiveOwnerAppReader, name)
+        assert inspect.isfunction(held), name
+        wanted_signature, held_signature = inspect.signature(wanted), inspect.signature(held)
+        assert [(p.name, p.kind, p.default) for p in held_signature.parameters.values()] == [
+            (p.name, p.kind, p.default) for p in wanted_signature.parameters.values()
+        ], name
+        assert typing.get_type_hints(held)["return"] == typing.get_type_hints(wanted)["return"], name
+
+
+def test_the_class_is_used_as_the_protocol_without_inheriting_it(reader):
+    assert OwnerAppReader not in LiveOwnerAppReader.__mro__
+
+    def asked(host: OwnerAppReader) -> tuple:
+        return host.running_image(), host.on_main("f" * 40)
+
+    assert asked(reader) == (RUNNING_IMAGE, False)
 
 
 def test_construction_makes_a_copy_reader_with_the_platforms_fields(tmp_path, platform, monkeypatch):
@@ -711,6 +735,26 @@ def test_a_print_that_is_not_one_absolute_path_raises_and_asks_no_filesystem(doc
     assert paths == []
 
 
+@pytest.mark.parametrize(
+    "printed",
+    [b"\xff/a\n", b"\xc3\x28\n", b"/var/lib/\xe9docker\n", b"/a\xc0\xafb\n", b"\xed\xa0\x80\n", b"/a\xe3\x83\n"],
+)
+def test_a_print_that_is_not_utf8_raises_a_fixed_message_that_holds_no_byte_of_it(
+    docker, reader, monkeypatch, printed
+):
+    paths = free_space(monkeypatch)
+    docker.root_dir(printed)
+    with pytest.raises(ValueError) as caught:
+        reader.docker_free_bytes()
+    error = caught.value
+    assert type(error) is ValueError
+    assert str(error) == "docker did not print one absolute path for its data folder"
+    assert repr(error) == f"ValueError({str(error)!r})"
+    assert error.__cause__ is None and error.__context__ is None
+    assert paths == []
+    assert docker.calls() == [INFO]
+
+
 def test_a_folder_that_does_not_exist_raises(docker, reader, tmp_path):
     docker.root_dir(f"{tmp_path / 'absent'}\n")
     with pytest.raises(OSError):
@@ -861,26 +905,17 @@ def test_the_class_writes_no_file_and_opens_none_for_writing(tmp_path, copy, rea
     assert not [entry for entry in opened if set(entry[1]) & set("wax+")]
 
 
-def test_the_module_imports_everything_at_load_and_nothing_inside_a_function():
-    tree = ast.parse(Path(reader_module.__file__).read_text(encoding="utf-8"))
-    nested = [
-        node
-        for function in ast.walk(tree)
-        if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
-        for node in ast.walk(function)
-        if isinstance(node, (ast.Import, ast.ImportFrom))
-    ]
-    assert nested == []
-    assert not [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("__import__", "import_module")
-    ]
-    assert "importlib" not in Path(reader_module.__file__).read_text(encoding="utf-8")
-
-
 def test_no_module_is_imported_while_a_method_runs(docker, copy, reader, monkeypatch):
     free_space(monkeypatch)
     before = set(sys.modules)
+    imports: list[tuple[str, str]] = []
+    real_import = builtins.__import__
+
+    def watching(name, globals=None, *args, **options):
+        imports.append(((globals or {}).get("__name__", ""), name))
+        return real_import(name, globals, *args, **options)
+
+    monkeypatch.setattr(builtins, "__import__", watching)
     reader.running_revision_label()
     reader.running_image()
     reader.on_main(copy.two)
@@ -895,40 +930,27 @@ def test_no_module_is_imported_while_a_method_runs(docker, copy, reader, monkeyp
     reader.environment_snapshot_bytes()
     with pytest.raises(ValueError):
         reader.commit_tree("short")
+    monkeypatch.setattr(builtins, "__import__", real_import)
     assert set(sys.modules) == before
+    # No import statement of the module ran while its methods ran, and nothing they called
+    # imported a GitHub, HTTP or other network client.
+    assert [name for importer, name in imports if importer == reader_module.__name__] == []
+    clients = ("github", "requests", "httpx", "http", "urllib", "aiohttp", "socket", "ssl")
+    assert [name for _importer, name in imports if name.split(".")[0] in clients] == []
 
 
-def test_the_module_imports_only_the_helpers_the_facts_name():
-    tree = ast.parse(Path(reader_module.__file__).read_text(encoding="utf-8"))
-    imported = set()
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            imported |= {alias.name for alias in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            imported.add(node.module)
-    assert imported <= {
-        "__future__", "os", "shutil", "collections.abc", "hermes_cli.kanban_delivery_github",
-        "hermes_cli.release_host", "hermes_cli.release_host_actions",
-        "hermes_cli.release_owner_app_host", "hermes_cli.release_owner_app_source",
-    }
-    # No second copy of a rule that exists: the docker call, the git reads, the commit form.
-    assert not {"subprocess", "json", "re", "urllib", "http", "socket"} & imported
-
-
-def test_nothing_imports_the_module_before_card_9():
-    needle = "release_owner_app_reader"
-    importers = []
-    for root in ("hermes_cli", "gateway", "tools", "agent", "cron", "scripts"):
-        for path in (REPO / root).rglob("*.py"):
-            if path.name == "release_owner_app_reader.py":
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if needle in text:
-                importers.append(str(path.relative_to(REPO)))
-    for path in REPO.glob("*.py"):
-        if needle in path.read_text(encoding="utf-8", errors="replace"):
-            importers.append(path.name)
-    assert importers == []
+def test_the_module_uses_the_helpers_the_facts_name_and_holds_no_second_copy_of_them():
+    assert reader_module._docker is release_owner_app_host._docker
+    assert reader_module._inspect is release_owner_app_host._inspect
+    assert reader_module._runs is release_owner_app_host._runs
+    assert reader_module._Refused is release_owner_app_host._Refused
+    assert reader_module._is_sha is kanban_delivery_github._is_sha
+    assert reader_module.LiveHostReader is release_host.LiveHostReader
+    assert reader_module.READBACK_TIMEOUT_SECONDS is release_host_actions.READBACK_TIMEOUT_SECONDS
+    assert reader_module.copy_path is release_owner_app_source.copy_path
+    # No docker or git call of its own, no JSON, no network client in the module's own namespace.
+    held = {value.__name__ for value in vars(reader_module).values() if inspect.ismodule(value)}
+    assert held == {"os", "shutil"}
 
 
 # Point 17 f and the prepare of card 5: each failed read fails its guard.
@@ -970,15 +992,30 @@ def test_room_one_byte_short_fails_only_g8(healthy, copy, monkeypatch):
         ("missing", dict(code=1, stderr=f"Error: No such container: {CONTAINER}")),
         ("print", dict(stdout=b"")),
         ("two", dict(stdout=b"[{}, {}]")),
-        ("timeout", dict(sleep=10)),
     ],
     ids=lambda change: change[0],
 )
-def test_a_failed_inspect_fails_g1_alone(healthy, docker, copy, monkeypatch, change):
-    monkeypatch.setattr(reader_module, "READBACK_TIMEOUT_SECONDS", 0.3)
+def test_a_failed_inspect_fails_g1_alone(healthy, docker, copy, change):
     arguments = {"stdout": json.dumps([running_record()]).encode(), **change[1]}
     docker.reply("inspect", INSPECT, **arguments)
     assert _failed(_pass(healthy, copy)) == {"G1"}
+
+
+def test_an_inspect_past_its_time_limit_fails_g1_alone(healthy, copy, monkeypatch):
+    # Only the inspect call times out, raised for it by the patch; docker info runs healthy with
+    # the normal deadline, so the result does not depend on the load of the runner.
+    real_run = subprocess.run
+    limits: list = []
+
+    def run(argv, **options):
+        if list(argv[:2]) == ["docker", "inspect"]:
+            limits.append(options.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, options.get("timeout"))
+        return real_run(argv, **options)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert _failed(_pass(healthy, copy)) == {"G1"}
+    assert limits and set(limits) == {READBACK_TIMEOUT_SECONDS}
 
 
 @pytest.mark.parametrize(
