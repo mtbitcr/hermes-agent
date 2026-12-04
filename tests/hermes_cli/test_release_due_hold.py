@@ -23,11 +23,11 @@ def _edges(day):  # the reasons at 17:19:59, 17:20, 18:59:59 and 19:00 Vienna ti
     answers = [release_due_hold.state(moment) for moment in (end - 100 * MINUTE - 1, end - 100 * MINUTE, end - 1, end)]
     assert all(answer in (NO_HOLD, _held("due", end)) for answer in answers)
     return [answer["reason"] for answer in answers]
-def _asked(now):  # the rule's answer, which comes at once and leaves each file under the root as it was
+def _asked(now):  # the rule's answer, the same from a clock, at once, leaving each file under the root as it was
     root = get_default_hermes_root()
     files = lambda: {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
     before, started, answer = files(), time.monotonic(), release_due_hold.state(now)
-    assert time.monotonic() - started < 2 and files() == before
+    assert release_due_hold.state(lambda: now) == answer and time.monotonic() - started < 2 and files() == before
     return answer
 @pytest.fixture
 def clock(monkeypatch):
@@ -66,7 +66,7 @@ def test_accept_holds_for_twenty_minutes_from_the_decision(clock, batch, state, 
 def test_a_future_or_missing_decision_time_never_holds(clock, batch, decided_at):
     _write(_decide, batch, "accepted")
     _change(f"UPDATE release_batches SET decided_at = {decided_at}")
-    assert release_due_hold.state(clock.now + MINUTE) == NO_HOLD
+    assert _asked(clock.now + MINUTE) == NO_HOLD
 @pytest.mark.parametrize("day", [TO_SUMMER_TIME, TO_WINTER_TIME], ids=["to summer time", "to winter time"])
 def test_daylight_saving_days_use_vienna_time(batch, day):
     assert _edges(day) == DUE_EDGES
@@ -91,9 +91,11 @@ def test_an_unreadable_or_busy_record_gives_no_hold_without_waiting(clock, batch
     with closing(connect(path, isolation_level=None)) as writer:
         DAMAGES[damage](path, writer)
         monkeypatch.setattr(release_due_hold.sqlite3, "connect", _connect)
-        assert _asked(clock.now) == NO_HOLD and timeouts == [0]
+        assert _asked(clock.now) == NO_HOLD and timeouts == [0, 0]  # one connection for the number, one for the clock
 def test_the_rule_writes_nothing(clock, batch):
     assert _asked(clock.now) == _held("due", _utc(*WINTER[0], 18))
+    for now in (-1, 0, lambda: 1 / 0, lambda: None, lambda: "", lambda: "１７９６４０１８００", lambda: f"{clock.now}\0"):
+        assert _asked(now) == NO_HOLD  # a time before the record, or a clock that raises or gives no usable time
     release_ledger.ledger_path().unlink()
     _first_schema_store(release_ledger.ledger_path())  # the first build's record: batch 1 accepted at 1759500100
     assert _asked(1759500100 + MINUTE) == _held("accepted", 1759500100 + 20 * MINUTE)

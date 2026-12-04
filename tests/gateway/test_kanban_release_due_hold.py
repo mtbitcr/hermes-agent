@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import estop
+from gateway import kanban_watchers
 from hermes_cli import kanban_db as kb, kanban_decompose, release_due_hold, release_ledger
 from tests.gateway.test_kanban_journeys_hold import MINUTE, PROJECT, STOPPED_WORK, _card, _ran, _result, _run, _started
 from tests.gateway.test_kanban_journeys_hold import _task, journeys, served  # noqa: F401 (fixtures)
@@ -119,3 +120,14 @@ def test_a_hold_that_starts_mid_tick_starts_nothing_more(served, clock, batch, m
     _run(monkeypatch, served, ticks=1, auto_decompose=True, auto_decompose_per_tick=2)
     assert steps == ["t_one", "t_two", *cards][:MID_TICK.get(place)]
     assert _task(cards[0]).status == ("running" if cards[0] in steps else "ready")
+def test_an_accept_that_commits_during_the_admission_check_keeps_the_hold(clock, batch, monkeypatch):
+    decided, connect = [], release_due_hold.sqlite3.connect
+    def _connect(*args, **kwargs):  # as the rule first opens the record, the owner's Accept commits a second later
+        if not decided:
+            clock.now += 1
+            decided.append(_write(_decide, batch, "accepted")["decided_at"])
+        return connect(*args, **kwargs)
+    monkeypatch.setattr(release_due_hold, "sqlite3", SimpleNamespace(connect=_connect))
+    assert kanban_watchers._kanban_dispatch_allowed() is False
+    assert release_due_hold.state(clock.time) == {"active": True, "reason": "accepted",
+                                                  "latest_end": decided[0] + 20 * MINUTE}

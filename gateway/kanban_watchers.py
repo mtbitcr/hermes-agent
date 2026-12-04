@@ -79,7 +79,7 @@ def _kanban_dispatch_allowed() -> bool:
         pass
     try:  # So does a release that is due or was just accepted, asked on its own so an error in one rule keeps the other.
         from hermes_cli import release_due_hold
-        held = held or release_due_hold.state(time.time())["active"]
+        held = held or release_due_hold.state(time.time)["active"]
     except Exception:
         pass
     return not paused and not held
