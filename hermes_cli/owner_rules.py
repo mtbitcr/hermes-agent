@@ -20,15 +20,26 @@ transaction to the end::
 
 - The scope starts BEFORE the caller's write transaction and ends AFTER it. It refuses to start inside a transaction,
   and a write refuses to run outside an active scope or outside a transaction.
+- A scope on a store with a database file holds a guard from its start to the very end of its exit, also when the exit
+  raises: an exclusive lock on the file ``<database file name>.owner-rules.lock``, in the directory of the database
+  file, which is never removed. A second writer of the same store, in this process or in another, waits for it, so it
+  never meets the staged file of a rolled back call before the scope has removed that file. The wait is up to 10
+  seconds, then the scope raises TimeoutError, stays unused and has written nothing; a lock file that cannot be opened
+  raises its OSError and leaves the scope unused too. The scopes of one store are serialized, so two of them are never
+  open at once, not even in one thread. A scope refused at its start takes no guard, and a store with no database file
+  (in memory) has none.
 - When the scope ends, the database decides, never the exception: a file whose attachment row (same id, same stored
   path) was committed stays, and every other file that a call of the scope staged is removed. So a caller rollback
   leaves no row, no event and no file, whether the caller raised after a successful call or rolled back without an
   exception, and an exception raised after a successful commit keeps the rule. A savepoint that the caller rolls back
   inside a committed transaction keeps the committed rules only; its file stays until the scope ends, so a write of
   the same number inside that same scope is refused as a collision.
-- A call that raises removes the file it staged and leaves the caller's transaction to roll back. A caller that
-  swallows that error and still commits keeps what the call had already written: its attachment row, when the error
-  came after that row.
+- A call that raises leaves nothing of itself in the caller's transaction: it removes the file it staged and, while
+  that transaction is still open, the attachment row it inserted, found by that row's id, card and stored path, so
+  never by name and never an ordinary attachment. A caller that swallows the error and still commits keeps nothing
+  that the call wrote, and the next call gets the same number. When SQLite has already rolled the transaction back, the
+  call runs no statement, and when the removal of the row fails with a database error, the error of the call is the
+  one that is raised.
 - A scope that ends while the caller's transaction is still open raises RuntimeError and keeps every file: the
   outcome is not known yet.
 
@@ -38,10 +49,27 @@ An ordinary attachment of the card that already has the name ``owner-rule-N.md``
 holds, are a storage collision: FileExistsError, before the sequence advances or anything is written. Neither is
 removed, renamed or numbered around.
 
+The template has one line for each of the finding, the choice and the owner's words, so each of them must be one line
+(no line boundary that ``str.splitlines`` knows), and an accepted value is stored byte for byte. Only the choice has
+the limit of 160 characters and the letter-or-digit rule of a served choice; the words keep their own limit of 1 to
+1,000 characters. Multi-line words are refused, and storing them would need the owner's decision on the template.
+
+``board`` is the board that holds the attachments folder of the card, and it defaults to the board of the connection,
+never to the board that the process happens to work on: ``kanban_db.board_slug_for_db_path`` names it for the database
+file of the connection. An explicit board is normalised as the kernel does it; one that is no valid slug, or that
+differs from the board of the connection, is refused with ValueError before any storage is touched. When the board of
+the connection cannot be told (a database file outside every board, or in memory) the explicit board is used. With
+none, the writer raises ValueError that asks for the board, and so does the reader for a card that has at least one
+rule event: a card without rules still gives the empty section.
+
 The reader never writes. It reads and checks every rule on each read: a rule whose file cannot be read, whose row is
-missing or whose bytes do not match the fingerprint is never served. It is named by its number, and the worker must
-stop and ask. An error of the database itself is not hidden. ``board`` is the board that holds the attachments folder
-of the card, as in ``kanban_db.store_attachment_bytes``: the reader needs the board the rule was written with.
+missing or whose bytes do not match the fingerprint is never served. Two index events with one valid number are one
+rule that cannot be read, and no file of them is served. A rule that cannot be read is named by its number, and the
+worker must stop and ask. An error of the database itself is not hidden. The rules stand in number order, each number
+once: the 8 newest readable rules are inlined, and the older run (every rule before the oldest inlined one) is one line
+in number order when it holds a readable rule, each unreadable number followed by " (cannot be read)", with the notice
+that one owner rule cannot be read at the end of the section. An older run with no readable rule has no such line.
+From the oldest inlined rule on, a rule is inlined or is named on a line of its own.
 """
 
 from __future__ import annotations
@@ -54,6 +82,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_db_connect import _try_lock_nb, _unlock
 from hermes_cli.owner_questions import MAX_CHOICE_LENGTH, WORDS_LIMIT, _plain_text
 from hermes_cli.owner_text import check_owner_text
 
@@ -78,6 +107,9 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LAST_ROW_ID = 2**63 - 1
 _CANNOT_READ = "Owner rule {} of this work cannot be read. The worker must stop and ask the owner."
 _ONE_CANNOT_READ = "One owner rule of this work cannot be read. The worker must stop and ask the owner."
+# A scope waits up to _GUARD_WAIT seconds for the guard of its store and tries again every _GUARD_POLL seconds.
+_GUARD_WAIT = 10.0
+_GUARD_POLL = 0.05
 
 
 def _whole(value: object, least: int) -> bool:
@@ -112,9 +144,10 @@ def compose_owner_rule(
     """The text of owner rule *number*, added at the second *added_at* (whole seconds since the epoch).
 
     Pure. The lines are joined by one line feed with none at the end. The *choice* must be a served choice (one line of
-    1 to 160 characters). The owner's *words* (None: no words line) stand between two quotation marks exactly as sent.
-    Raises ValueError for any other form, and ``kanban_db.AttachmentTooLarge`` when the text is above the attachment
-    limit.
+    1 to 160 characters). The *finding* and the owner's *words* (None: no words line) must each be one line, with no
+    line boundary that ``str.splitlines`` knows; the words stand between two quotation marks exactly as sent, and
+    neither has the limit of the choice. Raises ValueError for any other form, and ``kanban_db.AttachmentTooLarge``
+    when the text is above the attachment limit.
     """
     if not _whole(number, 1):
         raise ValueError("number must be a whole number of at least 1")
@@ -126,6 +159,10 @@ def compose_owner_rule(
     _plain_text(choice, "the choice", limit=MAX_CHOICE_LENGTH, sentence=True)
     if words is not None and (not isinstance(words, str) or not 1 <= len(words) <= WORDS_LIMIT):
         raise ValueError(f"words must be absent or 1 to {WORDS_LIMIT} characters")
+    # The template has one line for each of them: a value that spans lines would store more lines than it has.
+    for what, value in (("finding", finding), ("words", words)):
+        if value is not None and value.splitlines() != [value]:
+            raise ValueError(f"{what} must be one line")
     # The date is the UTC date, never the local one.
     date = (_EPOCH + timedelta(seconds=added_at)).date().isoformat()
     lines = [
@@ -145,6 +182,29 @@ def compose_owner_rule(
     return text
 
 
+def _guard_path(conn: sqlite3.Connection) -> Path | None:
+    """The lock file that guards the scopes of the store of *conn*; None for a store with no database file."""
+    database = kb._conn_main_db_path(conn)
+    return None if database is None else database.with_name(database.name + ".owner-rules.lock")
+
+
+def _board_of(conn: sqlite3.Connection, board: object) -> str | None:
+    """The board of the attachments folder of the cards of *conn*; None when neither the connection nor *board* tells.
+
+    The board of the connection is the one that names its database file. An explicit *board* must be that board.
+    """
+    if board is not None and not isinstance(board, str):
+        raise ValueError("board must be the slug of a board")
+    named = kb._normalize_board_slug(board)
+    database = kb._conn_main_db_path(conn)
+    own = None if database is None else kb.board_slug_for_db_path(database)
+    if own is None:
+        return named
+    if named is not None and named != own:
+        raise ValueError(f"the board {named} is not the board of the connection, which is the board {own}")
+    return own
+
+
 class OwnerRuleScope:
     """The caller's scope for the files that ``record_owner_rule`` stages; see the module docstring.
 
@@ -155,31 +215,60 @@ class OwnerRuleScope:
         self._conn = conn
         self._phase = "new"
         self._staged: list[tuple[Path, int]] = []
+        self._guard = None
 
     def __enter__(self) -> OwnerRuleScope:
         if self._phase != "new":
             raise RuntimeError("an owner rule scope is used once")
         if self._conn.in_transaction:
             raise RuntimeError("an owner rule scope starts before the caller's write transaction, and one is open")
+        path = _guard_path(self._conn)
+        if path is not None:
+            handle = path.open("a+b")
+            try:
+                deadline = time.monotonic() + _GUARD_WAIT
+                while True:
+                    try:
+                        if _try_lock_nb(handle):
+                            break
+                    except OSError:
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            "Another owner rule scope of this store did not end in time, so this one did not start."
+                        )
+                    time.sleep(_GUARD_POLL)
+            except BaseException:
+                handle.close()
+                raise
+            self._guard = handle
         self._phase = "active"
         return self
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
         self._phase = "done"
-        staged, self._staged = self._staged, []
-        if not staged:
-            return
-        if self._conn.in_transaction:
-            raise RuntimeError(
-                "an owner rule scope must end after the caller's transaction ended; every staged file was kept"
-            )
-        # The database decides, not the exception: a file stays only when its attachment row was committed.
-        for path, attachment_id in staged:
-            held = self._conn.execute(
-                "SELECT 1 FROM task_attachments WHERE id = ? AND stored_path = ?", (attachment_id, str(path)),
-            ).fetchone()
-            if held is None:
-                kb._unlink_staged_blob(path)
+        try:
+            staged, self._staged = self._staged, []
+            if not staged:
+                return
+            if self._conn.in_transaction:
+                raise RuntimeError(
+                    "an owner rule scope must end after the caller's transaction ended; every staged file was kept"
+                )
+            # The database decides, not the exception: a file stays only when its attachment row was committed.
+            for path, attachment_id in staged:
+                held = self._conn.execute(
+                    "SELECT 1 FROM task_attachments WHERE id = ? AND stored_path = ?", (attachment_id, str(path)),
+                ).fetchone()
+                if held is None:
+                    kb._unlink_staged_blob(path)
+        finally:
+            guard, self._guard = self._guard, None
+            if guard is not None:
+                try:
+                    _unlock(guard)
+                finally:
+                    guard.close()
 
 
 def _highest_number(conn: sqlite3.Connection, task_id: str) -> int:
@@ -204,18 +293,25 @@ def record_owner_rule(
 
     The record holds ``number``, ``attachment_id`` and ``fingerprint`` (the SHA-256 of the stored bytes). *scope* is the
     ``OwnerRuleScope`` that the caller entered before its transaction. *stop_ref* names the stop that the rule
-    answers. *now* (None: the current second) dates the rule text and its attachment row.
+    answers. *board* (None: the board of the connection) must be the board of the connection, and is needed only when
+    that board cannot be told. *now* (None: the current second) dates the rule text and its attachment row.
 
     Every form is checked before anything is staged or written: RuntimeError when *scope* is not active or the
-    connection holds no transaction, ValueError for a bad form or an unknown card, FileExistsError when the name
-    ``owner-rule-N.md`` is already taken in the attachments of the card. The caller's write transaction makes a second
-    writer wait, so numbers have no gap and no repeat.
+    connection holds no transaction, ValueError for a bad board (checked first), a bad form or an unknown card,
+    FileExistsError when the name ``owner-rule-N.md`` is already taken in the attachments of the card. The caller's
+    write transaction makes a second writer wait, so numbers have no gap and no repeat. A call that fails after its
+    attachment row was inserted removes that row (and its file) before it raises; see the module docstring.
     """
     if not isinstance(scope, OwnerRuleScope) or scope._phase != "active":
         raise RuntimeError("an owner rule is written inside an active OwnerRuleScope, entered before the transaction")
     conn = scope._conn
     if not conn.in_transaction:
         raise RuntimeError("an owner rule is written inside the caller's write transaction, and none is open")
+    board = _board_of(conn, board)
+    if board is None:
+        raise ValueError(
+            "the board of this connection cannot be told; name the board that holds the attachments of the card"
+        )
     if not isinstance(stop_ref, str) or not stop_ref:
         raise ValueError("stop_ref must be the non-empty reference of the stop that the rule answers")
     # It goes into the event: an unencodable one would fail only after the attachment row was written.
@@ -238,6 +334,7 @@ def record_owner_rule(
     dest_dir = kb.task_attachments_dir(task_id, board=board)
     dest_dir.mkdir(parents=True, exist_ok=True)
     staged = kb._write_exclusive_stage_blob(dest_dir, safe_name, data)
+    attachment_id = None
     try:
         if staged.name != safe_name:
             # A file of this name is there and no row of the card holds it: it is not ours to remove.
@@ -257,6 +354,16 @@ def record_owner_rule(
         )
     except BaseException:
         kb._unlink_staged_blob(staged)
+        # The row of this call only, while the caller's transaction is open: a transaction that SQLite already rolled
+        # back has no row left, and the caller's own rollback or commit is not ours to issue.
+        if attachment_id is not None and conn.in_transaction:
+            try:
+                conn.execute(
+                    "DELETE FROM task_attachments WHERE id = ? AND task_id = ? AND stored_path = ?",
+                    (attachment_id, task_id, str(stored)),
+                )
+            except sqlite3.Error:
+                pass
         raise
     scope._staged.append((stored, attachment_id))
     return {"number": number, "attachment_id": attachment_id, "fingerprint": fingerprint}
@@ -283,46 +390,60 @@ def _read_rule(conn: sqlite3.Connection, task_id: str, record: dict, board: str 
         return None
 
 
+def _layout(texts: dict[int, str | None], unplaced: bool) -> str:
+    """The section for the rules whose stored text is *texts* (None: cannot be read); see ``owner_rules_section``.
+
+    *unplaced* is True when an index entry holds no valid number.
+    """
+    numbers = sorted(texts)
+    inlined = [number for number in numbers if texts[number] is not None][-_BOUND:]
+    older = [number for number in numbers if inlined and number < inlined[0]]
+    lines = [_TITLE]
+    one_line = any(texts[number] is not None for number in older)
+    if one_line:
+        marked = [str(number) if texts[number] is not None else f"{number} (cannot be read)" for number in older]
+        lines += ["", "Older owner rules of this work stay attached only: " + ", ".join(marked) + "."]
+        numbers = numbers[len(older):]
+    for number in numbers:
+        lines += ["", _CANNOT_READ.format(number) if texts[number] is None else texts[number]]
+    # An entry without a valid number cannot be placed, and the older line has no room for the warning of a rule.
+    if unplaced or (one_line and any(texts[number] is None for number in older)):
+        lines += ["", _ONE_CANNOT_READ]
+    return "\n".join(lines)
+
+
 def owner_rules_section(conn: sqlite3.Connection, task_id: str, *, board: str | None = None) -> str:
     """The section ``Owner rules of this work`` of the card *task_id*; the empty string when it has no rules.
 
-    Every rule is read and checked against the fingerprint of its event on each read. The rules stand in number order:
-    the 8 newest readable rules are inlined, and one line names the numbers of the other readable rules, which stay
-    attached only. A rule that cannot be read, old or new, is named by its number on a line of its own and is never
-    inlined nor listed as attached. Writes nothing.
+    Every rule is read and checked against the fingerprint of its event on each read, on the board of the connection
+    (*board* is only needed when that board cannot be told, and must be the board of the connection otherwise). The
+    rules stand in number order, each number once. The 8 newest readable rules are inlined. The older run, every rule
+    before the oldest inlined one, is given in ONE line in number order when it holds a readable rule: each number once,
+    an unreadable one followed by " (cannot be read)", and the section then ends with the notice that one owner rule
+    cannot be read, as it does for an index entry with no valid number. An older run with no readable rule has no such
+    line. From the oldest inlined rule on, a readable rule is inlined and one that cannot be read is named by its number
+    on a line of its own, and is never inlined nor listed as attached. A number that two index events claim is one
+    rule that cannot be read. Writes nothing.
     """
-    placed: list[tuple[int, dict]] = []
+    board = _board_of(conn, board)
+    numbered: dict[int, list[dict]] = {}
     unplaced = False
     for (raw,) in conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id", (task_id, _EVENT_KIND),
     ):
         record = _payload(raw)
         if _whole(record.get("number"), 1):
-            placed.append((record["number"], record))
+            numbered.setdefault(record["number"], []).append(record)
         else:
             unplaced = True
-    if not placed and not unplaced:
+    if not numbered and not unplaced:
         return ""
-    placed.sort(key=lambda entry: entry[0])
-
-    texts = [_read_rule(conn, task_id, record, board) for _, record in placed]
-    inlined: set[int] = set()
-    for index in range(len(placed) - 1, -1, -1):
-        if len(inlined) == _BOUND:
-            break
-        if texts[index] is not None:
-            inlined.add(index)
-    older = sorted({placed[index][0] for index, text in enumerate(texts) if text is not None and index not in inlined})
-
-    lines = [_TITLE]
-    if older:
-        lines += ["", "Older owner rules of this work stay attached only: " + ", ".join(map(str, older)) + "."]
-    for index, (number, _) in enumerate(placed):
-        if texts[index] is None:
-            lines += ["", _CANNOT_READ.format(number)]
-        elif index in inlined:
-            lines += ["", texts[index]]
-    # An entry without a valid number cannot be placed: one line, however many there are.
-    if unplaced:
-        lines += ["", _ONE_CANNOT_READ]
-    return "\n".join(lines)
+    if board is None:
+        raise ValueError(
+            "the board of this connection cannot be told; name the board that holds the attachments of the card"
+        )
+    texts = {
+        number: _read_rule(conn, task_id, records[0], board) if len(records) == 1 else None
+        for number, records in numbered.items()
+    }
+    return _layout(texts, unplaced)

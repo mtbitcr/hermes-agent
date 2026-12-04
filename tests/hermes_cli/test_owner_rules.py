@@ -19,6 +19,8 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -150,7 +152,8 @@ SERVED_CHOICES = (
 WORDS_CASES = (
     'He said "no" and then "never".',
     "It's the owner's call, isn't it?",
-    "line one\nline two\r\nline three\rline four",
+    "one line with a\ttab inside and a trailing tab\t",
+    "no-break\u00a0space, em\u2003space, ideographic\u3000space and zero-width\u200bspace\u00a0",
     "naïve café — 日本語 \U0001f4ac",
     "before\x00after",
     "  padded with spaces  ",
@@ -161,6 +164,11 @@ WORDS_CASES = (
     "Owner's words: \"nested\"",
     "back\\slash and \\n and \\u00e9 stay as typed",
 )
+
+# Every character at which str.splitlines() ends a line: LF, CR, CRLF, VT, FF, FS, GS, RS, NEL, LS and PS.
+LINE_BOUNDARIES = ("\n", "\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+
+OLDER_PREFIX = "Older owner rules of this work stay attached only: "
 
 
 class _CallerFailed(Exception):
@@ -265,8 +273,22 @@ def _cannot_read(number: int) -> str:
     return f"Owner rule {number} of this work cannot be read. The worker must stop and ask the owner."
 
 
-def _older(numbers) -> str:
-    return "Older owner rules of this work stay attached only: " + ", ".join(str(n) for n in numbers) + "."
+def _older(numbers, unreadable=()) -> str:
+    """The one line of the older rules: each number once, in order, an unreadable one marked."""
+    return OLDER_PREFIX + ", ".join(f"{n} (cannot be read)" if n in unreadable else str(n) for n in numbers) + "."
+
+
+def _displayed_numbers(section: str) -> list[int]:
+    """Every rule number the section shows, in the order it shows them: no set, no sort, no deduplication."""
+    shown = []
+    for line in section.split("\n"):
+        if line.startswith(OLDER_PREFIX):
+            shown.extend(int(n) for n in re.findall(r"\d+", line[len(OLDER_PREFIX):]))
+        else:
+            head = re.match(r"Owner rule (\d+) of this work", line)
+            if head:
+                shown.append(int(head.group(1)))
+    return shown
 
 
 def _rule_event_id(conn, card, number) -> int:
@@ -323,6 +345,42 @@ BEGIN
     SELECT RAISE(ABORT, 'simulated storage fault on the owner rule event');
 END
 """
+
+# SQLite rolls the whole transaction back by itself, as it does for some disk faults: the caller's transaction is gone.
+_ROLLBACK_RULE_EVENT_TRIGGER = """
+CREATE TRIGGER hermes_test_rollback_rule_event
+BEFORE INSERT ON task_events
+WHEN NEW.kind = 'owner_rule_added'
+BEGIN
+    SELECT RAISE(ROLLBACK, 'simulated storage fault that rolls the transaction back');
+END
+"""
+
+_ABORT_ROW_DELETE_TRIGGER = """
+CREATE TRIGGER hermes_test_abort_attachment_row_delete
+BEFORE DELETE ON task_attachments
+BEGIN
+    SELECT RAISE(ABORT, 'simulated storage fault on the removal of the attachment row');
+END
+"""
+
+
+def _lock_path() -> Path:
+    """The guard file of the default board's store: next to the database file, named after it."""
+    db = kb.kanban_db_path()
+    return db.with_name(db.name + ".owner-rules.lock")
+
+
+def _lock_handles(path: Path) -> int:
+    """How many file descriptors of this process hold *path* open: a guard that is not closed shows here."""
+    held = 0
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            if os.readlink(f"/proc/self/fd/{name}") == str(path):
+                held += 1
+        except OSError:
+            continue
+    return held
 
 
 @pytest.fixture
@@ -655,28 +713,156 @@ def test_a_read_of_the_writer_that_raises_leaves_nothing_behind(kanban_home, con
     assert _stored_names(card) == ["owner-rule-1.md"]
 
 
-def test_a_caller_that_swallows_a_failed_call_and_commits_keeps_what_the_call_had_already_written(
-    kanban_home, conn, monkeypatch,
+@pytest.mark.parametrize("step", ["stage", "row", "event"])
+def test_a_caller_that_swallows_a_failed_call_and_commits_keeps_nothing_the_call_had_written(
+    kanban_home, conn, monkeypatch, step,
+):
+    # the caller handles the error of the failed call and goes on: its transaction is COMMITTED. The "event" step is the
+    # one the second review found: the owner_rule_added insert fails after the call inserted its attachment row.
+    card = _card(conn)
+    triggers = {
+        "row": (_ABORT_ROW_TRIGGER, "hermes_test_abort_attachment_row"),
+        "event": (_ABORT_RULE_EVENT_TRIGGER, "hermes_test_abort_rule_event"),
+    }
+
+    def failing_stage(dest_dir, safe_name, payload):
+        raise OSError(errno.ENOSPC, "simulated full disk")
+
+    with monkeypatch.context() as patch:
+        if step == "stage":
+            patch.setattr(kb, "_write_exclusive_stage_blob", failing_stage)
+        else:
+            conn.execute(triggers[step][0])
+        try:
+            with owner_rules.OwnerRuleScope(conn) as scope:
+                with kb.write_txn(conn):
+                    with pytest.raises(OSError if step == "stage" else sqlite3.IntegrityError):
+                        owner_rules.record_owner_rule(scope, card, **_arguments())
+                    assert conn.in_transaction, "the failed call left the caller's transaction to the caller"
+                    assert kb.list_attachments(conn, card) == [], "no row of the failed call is left pending"
+                    assert _stored_names(card) == [], "no staged file is left"
+        finally:
+            if step != "stage":
+                conn.execute(f"DROP TRIGGER {triggers[step][1]}")
+    assert not conn.in_transaction
+    rows, events, names = _state(conn, card)
+    assert rows == [], "no attachment row is committed"
+    assert [event for event in events if event[1] == "owner_rule_added"] == []
+    assert [event for event in events if event[1] == "attached"] == []
+    assert names == []
+    assert owner_rules.owner_rules_section(conn, card) == ""
+    # the next write is number 1 and takes the name of the first rule
+    assert _record(conn, card)["number"] == 1
+    assert [row[1] for row in _state(conn, card)[0]] == ["owner-rule-1.md"]
+    assert _stored_names(card) == ["owner-rule-1.md"]
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+
+def test_the_row_that_a_failed_call_removes_is_the_one_it_inserted_and_no_ordinary_attachment(kanban_home, conn):
+    card = _card(conn)
+    other = _card(conn, "another card")
+    for target in (card, other):
+        for name in ("notes.md", "owner-rule-9.md"):
+            kb.store_attachment_bytes(
+                conn, target, name, b"ordinary " + name.encode(), content_type="text/markdown", uploaded_by="worker",
+            )
+    last_id = conn.execute("SELECT MAX(id) FROM task_attachments").fetchone()[0]
+    before = (_state(conn, card), _state(conn, other), _tree(kb.attachments_root()))
+    conn.execute(_ABORT_RULE_EVENT_TRIGGER)
+    statements = []
+    try:
+        with owner_rules.OwnerRuleScope(conn) as scope:
+            with kb.write_txn(conn):
+                conn.set_trace_callback(statements.append)
+                try:
+                    with pytest.raises(sqlite3.IntegrityError):
+                        owner_rules.record_owner_rule(scope, card, **_arguments())
+                finally:
+                    conn.set_trace_callback(None)
+    finally:
+        conn.execute("DROP TRIGGER hermes_test_abort_rule_event")
+    assert (_state(conn, card), _state(conn, other), _tree(kb.attachments_root())) == before
+    assert owner_rules.owner_rules_section(conn, card) == ""
+    # the one statement of removal names the id of the row this call inserted, its card and its stored path
+    deletes = [statement.strip() for statement in statements if statement.lstrip().upper().startswith("DELETE")]
+    assert len(deletes) == 1, statements
+    named = re.fullmatch(
+        r"DELETE FROM task_attachments WHERE id = (\d+) AND task_id = '([^']+)' AND stored_path = '([^']+)'", deletes[0],
+    )
+    assert named, deletes
+    assert (int(named.group(1)), named.group(2), named.group(3)) == (
+        last_id + 1, card, str(_rule_path(card, 1).resolve()),
+    )
+
+
+def test_a_call_that_fails_after_sqlite_rolled_the_transaction_back_runs_no_statement_after_the_failure(
+    kanban_home, conn,
 ):
     card = _card(conn)
-    real_append_event = kb._append_event
+    conn.execute(_ROLLBACK_RULE_EVENT_TRIGGER)
+    statements = []
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="rolls the transaction back"):
+            with owner_rules.OwnerRuleScope(conn) as scope:
+                with kb.write_txn(conn):
+                    conn.set_trace_callback(statements.append)
+                    try:
+                        owner_rules.record_owner_rule(scope, card, **_arguments())
+                    except sqlite3.IntegrityError:
+                        conn.set_trace_callback(None)
+                        assert not conn.in_transaction, "the premise: SQLite rolled the caller's transaction back"
+                        raise
+    finally:
+        conn.set_trace_callback(None)
+        conn.execute("DROP TRIGGER hermes_test_rollback_rule_event")
+    inserts = [i for i, s in enumerate(statements) if s.lstrip().upper().startswith("INSERT INTO TASK_EVENTS")]
+    assert inserts, "the premise: the trace saw the event insert that failed"
+    after = [s for s in statements[inserts[-1] + 1:] if not s.lstrip().startswith("--")]
+    assert after == [], "no statement of the call runs once SQLite has rolled back: it would run outside any transaction"
+    _assert_nothing_stored(conn, card)
+    assert _record(conn, card)["number"] == 1
 
-    def failing_append_event(connection, task_id, kind, payload=None, **kwargs):
-        if kind == "owner_rule_added":
-            raise sqlite3.OperationalError("simulated storage fault on the owner rule event")
-        return real_append_event(connection, task_id, kind, payload, **kwargs)
+
+def test_a_failed_removal_of_the_row_does_not_hide_the_error_of_the_call(kanban_home, conn):
+    card = _card(conn)
+    conn.execute(_ABORT_RULE_EVENT_TRIGGER)
+    conn.execute(_ABORT_ROW_DELETE_TRIGGER)
+    try:
+        with pytest.raises(sqlite3.IntegrityError) as raised:
+            with _caller(conn) as scope:
+                try:
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
+                except sqlite3.IntegrityError:
+                    assert conn.in_transaction
+                    assert _stored_names(card) == [], "the file is removed even when the row cannot be"
+                    raise
+    finally:
+        conn.execute("DROP TRIGGER hermes_test_abort_rule_event")
+        conn.execute("DROP TRIGGER hermes_test_abort_attachment_row_delete")
+    assert "owner rule event" in str(raised.value), "the error of the call propagates, not the error of the removal"
+    # the caller's rollback takes the row the call could not remove
+    _assert_nothing_stored(conn, card)
+    assert _record(conn, card)["number"] == 1
+
+
+def test_an_interrupt_in_the_call_removes_the_row_and_the_file_before_it_goes_on(kanban_home, conn, monkeypatch):
+    card = _card(conn)
+
+    def interrupted(connection, task_id, kind, payload=None, **kwargs):
+        raise KeyboardInterrupt()
 
     with owner_rules.OwnerRuleScope(conn) as scope:
-        with kb.write_txn(conn):
-            with monkeypatch.context() as patch:
-                patch.setattr(kb, "_append_event", failing_append_event)
-                with pytest.raises(sqlite3.OperationalError):
-                    owner_rules.record_owner_rule(scope, card, **_arguments())
-    rows, events, names = _state(conn, card)
-    assert [row[1] for row in rows] == ["owner-rule-1.md"], "the row the failed call had written is committed"
-    assert [event for event in events if event[1] == "owner_rule_added"] == []
-    assert names == [], "the failed call removed the file it had staged"
-    assert owner_rules.owner_rules_section(conn, card) == ""
+        conn.execute("BEGIN IMMEDIATE")
+        with monkeypatch.context() as patch:
+            patch.setattr(kb, "_append_event", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                owner_rules.record_owner_rule(scope, card, **_arguments())
+        assert conn.in_transaction
+        assert kb.list_attachments(conn, card) == []
+        assert _stored_names(card) == []
+        conn.execute("COMMIT")
+    _assert_nothing_stored(conn, card)
+    assert _record(conn, card)["number"] == 1
 
 
 def test_a_write_outside_an_active_scope_or_a_transaction_is_refused_before_anything_is_checked(
@@ -810,6 +996,423 @@ def test_a_scope_that_cannot_read_the_outcome_raises_and_keeps_the_file(kanban_h
     assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
 
 
+def _hold_the_guard_in_another_process(path: Path):
+    """A second process that holds an exclusive lock on *path* until its input is closed."""
+    code = (
+        "import fcntl, sys\n"
+        "handle = open(sys.argv[1], 'a+b')\n"
+        "fcntl.flock(handle, fcntl.LOCK_EX)\n"
+        "print('locked', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", code, str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    assert process.stdout.readline().strip() == "locked"
+    return process
+
+
+def _let_go(process) -> None:
+    process.stdin.close()
+    process.stdout.close()
+    assert process.wait(timeout=60) == 0
+
+
+def test_a_second_writer_between_the_callers_rollback_and_the_cleanup_of_the_scope_waits_for_it(
+    kanban_home, conn, monkeypatch,
+):
+    # the interleaving of the second review: the caller's rollback has freed the SQL write lock, the staged file of the
+    # first writer is still on disk, and a second correctly scoped writer starts on another connection
+    card = _card(conn)
+    second = "The rule of the second writer."
+    outcome = []
+    real_unlink = kb._unlink_staged_blob
+
+    def slow_unlink(path):
+        # the removal takes longer than the poll of the guard: a guard let go of before the removal lets the writer in
+        time.sleep(0.5)
+        return real_unlink(path)
+
+    monkeypatch.setattr(kb, "_unlink_staged_blob", slow_unlink)
+
+    def second_writer():
+        connection = kb.connect()
+        try:
+            outcome.append(_record(connection, card, finding=second))
+        except BaseException as exc:
+            outcome.append(exc)
+        finally:
+            connection.close()
+
+    thread = threading.Thread(target=second_writer)
+    with owner_rules.OwnerRuleScope(conn) as scope:
+        with pytest.raises(_CallerFailed):
+            with kb.write_txn(conn):
+                owner_rules.record_owner_rule(scope, card, **_arguments(finding="The rule of the first writer."))
+                raise _CallerFailed()
+        assert not conn.in_transaction
+        assert kb.list_attachments(conn, card) == [] and _rule_events(conn, card) == []
+        assert _stored_names(card) == ["owner-rule-1.md"], "the premise: the file waits for the cleanup of the scope"
+        thread.start()
+        thread.join(timeout=0.5)
+        assert thread.is_alive() and outcome == [], "the second writer waits: it has not got as far as a write"
+    thread.join(timeout=60)
+    assert not thread.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], dict), outcome
+    assert outcome[0]["number"] == 1, "no rule number is skipped"
+    assert _stored_names(card) == ["owner-rule-1.md"]
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1, finding=second).encode("utf-8")
+    assert [p["number"] for p in _rule_events(conn, card)] == [1]
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1, finding=second))
+
+
+def test_a_scope_that_cannot_take_the_guard_in_time_raises_timeout_error_and_stays_unused(
+    kanban_home, conn, monkeypatch,
+):
+    card = _card(conn)
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0.3)
+    monkeypatch.setattr(owner_rules, "_GUARD_POLL", 0.02)
+    other = kb.connect()
+    try:
+        with owner_rules.OwnerRuleScope(conn):
+            before = (_state(conn, card), _table_counts(conn), _tree(kb.attachments_root()))
+            waiting = owner_rules.OwnerRuleScope(other)
+            started = time.monotonic()
+            with pytest.raises(TimeoutError) as raised:
+                waiting.__enter__()
+            assert 0.25 <= time.monotonic() - started < 10, "it polled for the whole wait and for no longer"
+            message = str(raised.value)
+            _plain_text(message, "the message", limit=300, sentence=True)
+            assert message.endswith(".") and message.count(". ") == 0, "one plain sentence"
+            assert (_state(conn, card), _table_counts(conn), _tree(kb.attachments_root())) == before
+            assert not other.in_transaction
+            # the scope is unused: it is no active scope, so it writes nothing
+            with kb.write_txn(other):
+                with pytest.raises(RuntimeError):
+                    owner_rules.record_owner_rule(waiting, card, **_arguments())
+            assert (_state(conn, card), _table_counts(conn), _tree(kb.attachments_root())) == before
+        # the holder has left: the same scope object is entered and used now
+        with waiting:
+            with kb.write_txn(other):
+                result = owner_rules.record_owner_rule(waiting, card, **_arguments())
+        assert result["number"] == 1
+    finally:
+        other.close()
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+    # no wait at all, whether it is zero or negative: one attempt, then the refusal
+    other = kb.connect()
+    try:
+        for wait in (0, -1):
+            monkeypatch.setattr(owner_rules, "_GUARD_WAIT", wait)
+            with owner_rules.OwnerRuleScope(conn):
+                with pytest.raises(TimeoutError):
+                    owner_rules.OwnerRuleScope(other).__enter__()
+            with owner_rules.OwnerRuleScope(other):
+                pass
+    finally:
+        other.close()
+
+
+def test_the_guard_is_released_when_the_end_of_the_scope_raises(kanban_home, conn, monkeypatch):
+    card = _card(conn)
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 1.0)
+    monkeypatch.setattr(owner_rules, "_GUARD_POLL", 0.02)
+    other = kb.connect()
+
+    def guard_is_free():
+        started = time.monotonic()
+        with owner_rules.OwnerRuleScope(other):
+            pass
+        assert time.monotonic() - started < 0.9, "a scope of another connection takes the guard at once"
+
+    try:
+        # (1) the caller's transaction is still open when the scope ends
+        with pytest.raises(RuntimeError):
+            with owner_rules.OwnerRuleScope(conn) as scope:
+                conn.execute("BEGIN IMMEDIATE")
+                owner_rules.record_owner_rule(scope, card, **_arguments())
+        guard_is_free()
+        conn.execute("COMMIT")
+        # (2) the connection is closed before the scope ends: the outcome cannot be read
+        doomed = kb.connect()
+        try:
+            with pytest.raises(sqlite3.ProgrammingError):
+                with owner_rules.OwnerRuleScope(doomed) as scope:
+                    with kb.write_txn(doomed):
+                        owner_rules.record_owner_rule(scope, card, **_arguments(finding=_finding(2)))
+                    doomed.close()
+        finally:
+            doomed.close()
+        guard_is_free()
+        # (3) the query of the outcome itself fails
+        try:
+            with pytest.raises(sqlite3.DatabaseError):
+                with owner_rules.OwnerRuleScope(conn) as scope:
+                    with kb.write_txn(conn):
+                        owner_rules.record_owner_rule(scope, card, **_arguments(finding=_finding(3)))
+                    conn.set_authorizer(_deny_reads_of("task_attachments"))
+        finally:
+            conn.set_authorizer(None)
+        guard_is_free()
+        # (4) the caller's own error is on its way out of the scope
+        with pytest.raises(_CallerFailed):
+            with owner_rules.OwnerRuleScope(conn):
+                raise _CallerFailed()
+        guard_is_free()
+    finally:
+        other.close()
+    assert [p["number"] for p in _rule_events(conn, card)] == [1, 2, 3]
+
+
+def test_a_scope_refused_at_entry_takes_no_guard_and_does_not_wait_for_one(kanban_home, conn, monkeypatch):
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 5.0)
+    lock = _lock_path()
+    assert not lock.exists()
+    # making a scope does no I/O at all: no statement and no file
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        refused = owner_rules.OwnerRuleScope(conn)
+    finally:
+        conn.set_trace_callback(None)
+    assert statements == [] and not lock.exists()
+    # a transaction is already open: refused, and no guard is made
+    with kb.write_txn(conn):
+        with pytest.raises(RuntimeError):
+            refused.__enter__()
+    assert not lock.exists()
+    used = owner_rules.OwnerRuleScope(conn)
+    with used:
+        pass
+    assert lock.exists()
+    # while another scope holds the guard each refusal is still immediate: it never waits for the guard
+    other = kb.connect()
+    try:
+        with owner_rules.OwnerRuleScope(conn) as holder:
+            started = time.monotonic()
+            with pytest.raises(RuntimeError):
+                used.__enter__()
+            with pytest.raises(RuntimeError):
+                holder.__enter__()
+            with kb.write_txn(other):
+                with pytest.raises(RuntimeError):
+                    owner_rules.OwnerRuleScope(other).__enter__()
+            assert time.monotonic() - started < 2.0
+            # the refusals did not let the holder lose its guard
+            with pytest.raises(TimeoutError):
+                monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0.2)
+                owner_rules.OwnerRuleScope(other).__enter__()
+    finally:
+        other.close()
+
+
+def test_a_connection_with_no_database_file_takes_no_guard(kanban_home, conn, monkeypatch):
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0.2)
+    card = _card(conn)
+    memory = sqlite3.connect(":memory:", isolation_level=None)
+    memory.row_factory = sqlite3.Row
+    conn.backup(memory)
+    lock = _lock_path()
+    try:
+        with owner_rules.OwnerRuleScope(memory):
+            pass
+        assert not lock.exists(), "no database file: no guard file anywhere"
+        # the guard of the real store does not hold up a scope on the copy in memory either
+        with owner_rules.OwnerRuleScope(conn):
+            assert lock.exists()
+            with owner_rules.OwnerRuleScope(memory) as scope:
+                with kb.write_txn(memory):
+                    result = owner_rules.record_owner_rule(scope, card, **_arguments(board="default"))
+        assert result["number"] == 1
+        assert owner_rules.owner_rules_section(memory, card, board="default") == _section(_compose(number=1))
+    finally:
+        memory.close()
+
+
+def test_a_scope_takes_the_guard_file_next_to_the_database_and_never_removes_it(kanban_home, conn):
+    db = kb.kanban_db_path()
+    lock = _lock_path()
+    assert lock.parent == db.parent and lock.name == "kanban.db.owner-rules.lock"
+    before = sorted(os.listdir(db.parent))
+    assert not lock.exists()
+    with owner_rules.OwnerRuleScope(conn):
+        assert lock.is_file()
+        assert sorted(os.listdir(db.parent)) == sorted([*before, lock.name]), "the guard file and nothing else is new"
+    assert lock.is_file() and lock.stat().st_size == 0, "the file is kept and nothing is written into it"
+    inode = lock.stat().st_ino
+    with owner_rules.OwnerRuleScope(conn):
+        pass
+    assert lock.stat().st_ino == inode, "the same file is used again"
+    # a card of another store has its own guard file next to its own database
+    kb.create_board("zeta", name="zeta")
+    zeta_db = kb.kanban_db_path("zeta")
+    zeta = kb.connect(db_path=zeta_db)
+    try:
+        with owner_rules.OwnerRuleScope(zeta):
+            with owner_rules.OwnerRuleScope(conn):
+                pass
+    finally:
+        zeta.close()
+    assert zeta_db.with_name("kanban.db.owner-rules.lock").is_file()
+
+
+def test_the_guard_file_stands_next_to_a_database_whose_name_is_multibyte_and_guards_it(
+    kanban_home, conn, tmp_path, monkeypatch,
+):
+    # a NUL cannot be in a file name, so the multibyte name is the text case of the lock file's name
+    loose = tmp_path / "d\u00e9p\u00f4t \u65e5\u672c" / "base-\u00e9\U0001f680.db"
+    loose.parent.mkdir()
+    kb.init_db(db_path=loose)
+    connection = kb.connect(db_path=loose)
+    other = kb.connect(db_path=loose)
+    lock = loose.with_name(loose.name + ".owner-rules.lock")
+    try:
+        card = _card(connection)
+        assert not lock.exists()
+        monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0)
+        with owner_rules.OwnerRuleScope(connection) as scope:
+            assert lock.is_file() and lock.stat().st_size == 0
+            with pytest.raises(TimeoutError):
+                owner_rules.OwnerRuleScope(other).__enter__()
+            with kb.write_txn(connection):
+                assert owner_rules.record_owner_rule(scope, card, **_arguments(board="zeta"))["number"] == 1
+        with owner_rules.OwnerRuleScope(other):
+            pass
+        assert lock.is_file(), "the guard file is never removed"
+        assert owner_rules.owner_rules_section(connection, card, board="zeta") == _section(_compose(number=1))
+    finally:
+        other.close()
+        connection.close()
+
+
+def test_a_guard_file_that_cannot_be_opened_raises_its_error_and_leaves_the_scope_unused(kanban_home, conn):
+    card = _card(conn)
+    lock = _lock_path()
+    lock.mkdir()  # a folder where the file belongs: opening it fails for every user, root too
+    scope = owner_rules.OwnerRuleScope(conn)
+    before = (_state(conn, card), _table_counts(conn), _tree(kb.attachments_root()))
+    with pytest.raises(OSError):
+        scope.__enter__()
+    assert not conn.in_transaction
+    with kb.write_txn(conn):
+        with pytest.raises(RuntimeError):
+            owner_rules.record_owner_rule(scope, card, **_arguments())
+    assert (_state(conn, card), _table_counts(conn), _tree(kb.attachments_root())) == before
+    lock.rmdir()
+    with scope:
+        with kb.write_txn(conn):
+            assert owner_rules.record_owner_rule(scope, card, **_arguments())["number"] == 1
+
+
+def test_a_lock_that_fails_after_the_guard_file_was_opened_is_a_missed_guard_and_the_file_is_closed(
+    kanban_home, conn, monkeypatch,
+):
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0.2)
+    monkeypatch.setattr(owner_rules, "_GUARD_POLL", 0.02)
+    handles = []
+
+    def failing_lock(handle):
+        handles.append(handle)
+        raise OSError(errno.ENOLCK, "simulated: no locks available")
+
+    def no_unlock(handle):
+        pytest.fail("a guard that was never taken is not released")
+
+    monkeypatch.setattr(owner_rules, "_try_lock_nb", failing_lock)
+    monkeypatch.setattr(owner_rules, "_unlock", no_unlock)
+    scope = owner_rules.OwnerRuleScope(conn)
+    with pytest.raises(TimeoutError):
+        scope.__enter__()
+    assert len(handles) >= 2 and all(handle is handles[0] for handle in handles), "one opened file, tried again"
+    assert handles[0].closed
+    assert not conn.in_transaction
+
+
+@pytest.mark.linux_only
+def test_the_guard_file_is_closed_at_the_end_of_every_scope_and_after_every_failed_entry(
+    kanban_home, conn, monkeypatch,
+):
+    card = _card(conn)
+    lock = _lock_path()
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0.1)
+    monkeypatch.setattr(owner_rules, "_GUARD_POLL", 0.02)
+    assert _lock_handles(lock) == 0
+    with owner_rules.OwnerRuleScope(conn):
+        assert _lock_handles(lock) == 1
+    assert _lock_handles(lock) == 0
+    with pytest.raises(RuntimeError):
+        with owner_rules.OwnerRuleScope(conn) as scope:
+            conn.execute("BEGIN IMMEDIATE")
+            owner_rules.record_owner_rule(scope, card, **_arguments())
+    conn.execute("COMMIT")
+    assert _lock_handles(lock) == 0, "an end that raises lets go of the file"
+    other = kb.connect()
+    try:
+        with owner_rules.OwnerRuleScope(conn):
+            with pytest.raises(TimeoutError):
+                owner_rules.OwnerRuleScope(other).__enter__()
+            assert _lock_handles(lock) == 1, "the missed guard left no open file behind: only the holder has one"
+        assert _lock_handles(lock) == 0
+    finally:
+        other.close()
+
+
+@pytest.mark.linux_only
+def test_the_guard_is_held_across_processes(kanban_home, conn, monkeypatch):
+    import fcntl
+
+    lock = _lock_path()
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0.3)
+    monkeypatch.setattr(owner_rules, "_GUARD_POLL", 0.02)
+    # another process holds the guard file: this scope is refused after the wait
+    process = _hold_the_guard_in_another_process(lock)
+    try:
+        with pytest.raises(TimeoutError):
+            owner_rules.OwnerRuleScope(conn).__enter__()
+    finally:
+        _let_go(process)
+    # the guard is free once that process is gone
+    with owner_rules.OwnerRuleScope(conn):
+        # and while a scope holds it, no other process can take it
+        probe = open(lock, "a+b")
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            probe.close()
+        code = (
+            "import fcntl, sys\n"
+            "handle = open(sys.argv[1], 'a+b')\n"
+            "try:\n"
+            "    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "except BlockingIOError:\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        assert subprocess.run([sys.executable, "-c", code, str(lock)], timeout=60).returncode == 0
+    probe = open(lock, "a+b")
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        probe.close()
+
+
+def test_the_scopes_of_two_stores_do_not_wait_for_each_other(kanban_home, conn, monkeypatch):
+    monkeypatch.setattr(owner_rules, "_GUARD_WAIT", 0.3)
+    kb.create_board("zeta", name="zeta")
+    zeta = kb.connect(db_path=kb.kanban_db_path("zeta"))
+    try:
+        with owner_rules.OwnerRuleScope(conn):
+            with owner_rules.OwnerRuleScope(zeta):
+                pass
+        with owner_rules.OwnerRuleScope(zeta):
+            with owner_rules.OwnerRuleScope(conn):
+                pass
+    finally:
+        zeta.close()
+
+
 def test_rules_are_numbered_in_order_per_card(kanban_home, conn):
     first = _card(conn, "first card")
     second = _card(conn, "second card")
@@ -875,6 +1478,7 @@ def test_a_rule_whose_bytes_do_not_match_its_fingerprint_is_not_served(kanban_ho
     section = owner_rules.owner_rules_section(conn, card)
     assert section == expected
     assert "REAL problem" not in section and rule[2] not in section
+    assert _displayed_numbers(section) == [1, 2, 3]
 
     # (b) the stored file grows by one byte
     path.write_bytes(original + b"!")
@@ -900,15 +1504,6 @@ def test_a_rule_whose_bytes_do_not_match_its_fingerprint_is_not_served(kanban_ho
     assert owner_rules.owner_rules_section(conn, card) == _section(rule[1], rule[2], rule[3])
 
 
-def _visible_numbers(section: str) -> list[int]:
-    """Every rule number the section shows: in a rule text, in an unreadable line or in the line of the older rules."""
-    shown = {int(n) for n in re.findall(r"^Owner rule (\d+) of this work", section, re.MULTILINE)}
-    for line in section.split("\n"):
-        if line.startswith("Older owner rules of this work stay attached only: "):
-            shown |= {int(n) for n in re.findall(r"\d+", line)}
-    return sorted(shown)
-
-
 def test_the_rules_section_is_bounded_and_keeps_every_rule_number(kanban_home, conn, monkeypatch):
     card = _card(conn, "many rules")
     text = {}
@@ -920,9 +1515,13 @@ def test_the_rules_section_is_bounded_and_keeps_every_rule_number(kanban_home, c
     for number in range(1, 9):
         add(number)
     # exactly 8 rules: every one is inlined and no line names older rules
-    assert owner_rules.owner_rules_section(conn, card) == _section(*(text[n] for n in range(1, 9)))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(*(text[n] for n in range(1, 9)))
+    assert _displayed_numbers(section) == list(range(1, 9))
     add(9)
-    assert owner_rules.owner_rules_section(conn, card) == _section(_older([1]), *(text[n] for n in range(2, 10)))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([1]), *(text[n] for n in range(2, 10)))
+    assert _displayed_numbers(section) == list(range(1, 10))
     for number in range(10, 13):
         add(number)
 
@@ -939,7 +1538,7 @@ def test_the_rules_section_is_bounded_and_keeps_every_rule_number(kanban_home, c
     assert section == _section(_older([1, 2, 3, 4]), *(text[n] for n in range(5, 13)))
     assert [n for n in text if text[n] in section] == list(range(5, 13)), "the 8 newest, and no more"
     assert sorted(reads) == sorted(f"owner-rule-{n}.md" for n in range(1, 13)), "every rule is read and checked, once"
-    assert _visible_numbers(section) == list(range(1, 13))
+    assert _displayed_numbers(section) == list(range(1, 13))
 
     # unreadable rules among the newest do not count as inlined: the 8 newest READABLE ones are inlined
     _rule_path(card, 12).unlink()
@@ -949,20 +1548,24 @@ def test_the_rules_section_is_bounded_and_keeps_every_rule_number(kanban_home, c
         _older([1, 2]), *(text[n] for n in range(3, 11)), _cannot_read(11), _cannot_read(12),
     )
     assert [n for n in text if text[n] in section] == list(range(3, 11))
-    assert _visible_numbers(section) == list(range(1, 13))
+    assert _displayed_numbers(section) == list(range(1, 13))
 
-    # an older rule is read and checked too: damage to it is named, and the rule leaves the line of the older rules
+    # an older rule is read and checked too: the one line of the older rules names it, in its place by number, and the
+    # notice that a rule cannot be read ends the section
     _rule_path(card, 1).write_bytes(b"damaged")
-    assert owner_rules.owner_rules_section(conn, card) == _section(
-        _older([2]), _cannot_read(1), *(text[n] for n in range(3, 11)), _cannot_read(11), _cannot_read(12),
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(
+        _older([1, 2], unreadable=[1]), *(text[n] for n in range(3, 11)), _cannot_read(11), _cannot_read(12),
+        ONE_CANNOT_READ,
     )
+    assert _displayed_numbers(section) == list(range(1, 13))
 
 
 def _older_numbers(section: str) -> list[int]:
-    """The numbers of the one line that names the older rules, which stay attached only; [] when there is no line."""
-    lines = [line for line in section.split("\n") if line.startswith("Older owner rules of this work stay attached only: ")]
+    """The numbers of the one line that names the older rules, in the order it gives them; [] when there is no line."""
+    lines = [line for line in section.split("\n") if line.startswith(OLDER_PREFIX)]
     assert len(lines) <= 1
-    return [int(n) for n in re.findall(r"\d+", lines[0])] if lines else []
+    return [int(n) for n in re.findall(r"\d+", lines[0][len(OLDER_PREFIX):])] if lines else []
 
 
 def test_every_rule_is_read_and_checked_on_each_read_so_older_damage_is_named(kanban_home, conn):
@@ -973,8 +1576,8 @@ def test_every_rule_is_read_and_checked_on_each_read_so_older_damage_is_named(ka
         text[number] = _compose(number=number, finding=_finding(number))
     assert owner_rules.owner_rules_section(conn, card) == _section(_older([1, 2]), *(text[n] for n in range(3, 11)))
 
-    # an older rule whose file is missing and another whose bytes were modified: each is named by its number while the
-    # 8 newer readable rules are inlined, and neither stands in the line of the older rules (no such line is written)
+    # an older rule whose file is missing and another whose bytes were modified, with no readable rule older than the 8
+    # inlined ones: each is named by its number on a line of its own, and no line of older rules is written
     _rule_path(card, 1).unlink()
     changed = text[2].encode("utf-8").replace(b"real problem", b"REAL problem", 1)
     assert changed != text[2].encode("utf-8")
@@ -983,17 +1586,20 @@ def test_every_rule_is_read_and_checked_on_each_read_so_older_damage_is_named(ka
     assert section == _section(_cannot_read(1), _cannot_read(2), *(text[n] for n in range(3, 11)))
     assert _older_numbers(section) == []
     assert "REAL problem" not in section
-    assert _visible_numbers(section) == list(range(1, 11))
+    assert _displayed_numbers(section) == list(range(1, 11))
 
-    # two newer rules: two readable rules are now older than the 8 inlined ones, and only they are listed as attached
+    # two newer rules: two readable rules are now older than the 8 inlined ones, so the one line of the older rules
+    # gives the whole older run in number order, the two damaged rules marked, and the notice ends the section
     for number in (11, 12):
         _record(conn, card, finding=_finding(number))
         text[number] = _compose(number=number, finding=_finding(number))
     section = owner_rules.owner_rules_section(conn, card)
-    assert section == _section(_older([3, 4]), _cannot_read(1), _cannot_read(2), *(text[n] for n in range(5, 13)))
-    assert _older_numbers(section) == [3, 4]
+    assert section == _section(
+        _older([1, 2, 3, 4], unreadable=[1, 2]), *(text[n] for n in range(5, 13)), ONE_CANNOT_READ,
+    )
+    assert _older_numbers(section) == [1, 2, 3, 4]
     assert [n for n in text if text[n] in section] == list(range(5, 13))
-    assert _visible_numbers(section) == list(range(1, 13))
+    assert _displayed_numbers(section) == list(range(1, 13))
 
     # an unreadable rule at the newest end is not inlined, and the 8 newest readable rules still are
     card = _card(conn, "the newest is damaged")
@@ -1005,7 +1611,176 @@ def test_every_rule_is_read_and_checked_on_each_read_so_older_damage_is_named(ka
     section = owner_rules.owner_rules_section(conn, card)
     assert section == _section(_older([1]), *(text[n] for n in range(2, 10)), _cannot_read(10))
     assert text[10] not in section
-    assert _visible_numbers(section) == list(range(1, 11))
+    assert _displayed_numbers(section) == list(range(1, 11))
+
+
+def _twelve_rules(conn, title="twelve rules"):
+    """A card with 12 rules: its id, the text of each rule and the fingerprint of each."""
+    card = _card(conn, title)
+    text, fingerprint = {}, {}
+    for number in range(1, 13):
+        fingerprint[number] = _record(conn, card, finding=_finding(number))["fingerprint"]
+        text[number] = _compose(number=number, finding=_finding(number))
+    return card, text, fingerprint
+
+
+def test_older_rules_that_cannot_be_read_stand_in_the_one_line_of_the_older_rules_in_number_order(kanban_home, conn):
+    card = _card(conn, "eleven rules")
+    text = {}
+    for number in range(1, 12):
+        _record(conn, card, finding=_finding(number))
+        text[number] = _compose(number=number, finding=_finding(number))
+    # rule 1: its file is missing. Rule 3: its bytes changed and the size stayed.
+    _rule_path(card, 1).unlink()
+    original = text[3].encode("utf-8")
+    altered = original.replace(b"real problem", b"REAL problem", 1)
+    assert altered != original and len(altered) == len(original)
+    _rule_path(card, 3).write_bytes(altered)
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == "\n\n".join((
+        "Owner rules of this work",
+        "Older owner rules of this work stay attached only: 1 (cannot be read), 2, 3 (cannot be read).",
+        *(text[n] for n in range(4, 12)),
+        "One owner rule of this work cannot be read. The worker must stop and ask the owner.",
+    ))
+    assert "REAL problem" not in section and text[3] not in section and text[2] not in section
+    assert _displayed_numbers(section) == list(range(1, 12)), "as displayed: no sort and no set"
+
+    # the older run is read the same way when only its newest number cannot be read
+    card, text, fingerprint = _twelve_rules(conn)
+    _edit_rule_event(conn, card, 4, fingerprint=_sha256(b"not the bytes of rule 4"))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(
+        _older([1, 2, 3, 4], unreadable=[4]), *(text[n] for n in range(5, 13)), ONE_CANNOT_READ,
+    )
+    assert _displayed_numbers(section) == list(range(1, 13))
+    assert section.endswith(ONE_CANNOT_READ) and text[4] not in section
+
+    # an unreadable rule among the inlined ones keeps its place by number: its own line, and no notice
+    card, text, fingerprint = _twelve_rules(conn)
+    _rule_path(card, 7).unlink()
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(
+        _older([1, 2, 3]), *(text[n] for n in (4, 5, 6)), _cannot_read(7), *(text[n] for n in range(8, 13)),
+    )
+    assert ONE_CANNOT_READ not in section
+    assert _displayed_numbers(section) == list(range(1, 13))
+
+    # no readable rule is older than the 8 inlined ones: no line of older rules, one line of its own for each
+    card, text, fingerprint = _twelve_rules(conn)
+    for number in (1, 2, 3, 4):
+        _rule_path(card, number).unlink()
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(*(_cannot_read(n) for n in (1, 2, 3, 4)), *(text[n] for n in range(5, 13)))
+    assert OLDER_PREFIX not in section and ONE_CANNOT_READ not in section
+    assert _displayed_numbers(section) == list(range(1, 13))
+
+    # every rule cannot be read: a line for each, in order, and no older line
+    card, text, fingerprint = _twelve_rules(conn)
+    for number in range(1, 13):
+        _rule_path(card, number).unlink()
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(*(_cannot_read(n) for n in range(1, 13)))
+    assert _displayed_numbers(section) == list(range(1, 13))
+
+
+def test_the_numbers_rise_and_each_stands_once_whichever_one_or_two_rules_are_damaged(kanban_home, conn):
+    card, text, fingerprint = _twelve_rules(conn)
+    everything = list(range(1, 13))
+    sets = (
+        [(a,) for a in everything] + [(a, b) for a in everything for b in everything if a < b]
+        + [(1, 2, 3, 4), (1, 2, 3, 4, 5), (9, 10, 11, 12), (1, 3, 5, 7, 9, 11), (2, 4, 6, 8, 10, 12), tuple(everything)]
+    )
+    for damaged in sets:
+        for number in damaged:
+            _edit_rule_event(conn, card, number, fingerprint=_sha256(b"not the bytes of rule %d" % number))
+        try:
+            section = owner_rules.owner_rules_section(conn, card)
+        finally:
+            for number in damaged:
+                _edit_rule_event(conn, card, number, fingerprint=fingerprint[number])
+        readable = [n for n in everything if n not in damaged]
+        inlined = readable[-8:]
+        assert _displayed_numbers(section) == everything, damaged
+        assert [n for n in everything if text[n] in section] == inlined, damaged
+        older = _older_numbers(section)
+        assert older == ([n for n in everything if n < inlined[0]] if len(readable) > 8 else []), damaged
+        marked = [int(n) for n in re.findall(r"(\d+) \(cannot be read\)", section)]
+        assert marked == [n for n in damaged if n in older], damaged
+        alone = [int(n) for n in re.findall(r"^Owner rule (\d+) of this work cannot be read\.", section, re.MULTILINE)]
+        assert alone == [n for n in damaged if n not in older], damaged
+        assert section.count(ONE_CANNOT_READ) == (1 if marked else 0), damaged
+        assert section.endswith(ONE_CANNOT_READ) == bool(marked), damaged
+
+
+def test_two_index_events_with_one_valid_number_are_one_rule_that_cannot_be_read(kanban_home, conn):
+    card = _card(conn, "duplicates")
+    rule = {}
+    for number in (1, 2, 3):
+        _record(conn, card, finding=_finding(number))
+        rule[number] = _compose(number=number, finding=_finding(number))
+    events = _rule_events(conn, card)
+    served = _section(rule[1], rule[2], rule[3])
+    assert owner_rules.owner_rules_section(conn, card) == served
+    named = _section(rule[1], _cannot_read(2), rule[3])
+
+    # a second event with the same number and the same payload
+    _plant_rule_event(conn, card, json.dumps(events[1]))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == named
+    assert rule[2] not in section and _displayed_numbers(section) == [1, 2, 3]
+    assert section.count(_cannot_read(2)) == 1
+
+    # a third one that holds another row and another fingerprint, a fourth that holds nothing else than the number
+    _plant_rule_event(conn, card, json.dumps({**events[1], "attachment_id": events[0]["attachment_id"]}))
+    _plant_rule_event(conn, card, json.dumps({"number": 2}))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == named
+    assert section.count(_cannot_read(2)) == 1 and _displayed_numbers(section) == [1, 2, 3]
+
+    # the same number in the older run and in the newest place of 12 rules
+    card, text, fingerprint = _twelve_rules(conn)
+    payloads = _rule_events(conn, card)
+    _plant_rule_event(conn, card, json.dumps(payloads[0]))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([1, 2, 3, 4], unreadable=[1]), *(text[n] for n in range(5, 13)), ONE_CANNOT_READ)
+    assert text[1] not in section and _displayed_numbers(section) == list(range(1, 13))
+    _plant_rule_event(conn, card, json.dumps(payloads[11]))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(
+        _older([1, 2, 3], unreadable=[1]), *(text[n] for n in range(4, 12)), _cannot_read(12), ONE_CANNOT_READ,
+    )
+    assert text[12] not in section and _displayed_numbers(section) == list(range(1, 13))
+    assert section.count(ONE_CANNOT_READ) == 1
+
+
+def test_the_notice_that_one_rule_cannot_be_read_stands_once_at_the_end_of_the_section(kanban_home, conn):
+    card, text, fingerprint = _twelve_rules(conn)
+    # (a) no older rule is damaged and no entry lacks a number: no notice
+    assert ONE_CANNOT_READ not in owner_rules.owner_rules_section(conn, card)
+    # (b) the line of the older rules names an unreadable rule: the notice follows the last rule, once
+    _rule_path(card, 1).unlink()
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([1, 2, 3, 4], unreadable=[1]), *(text[n] for n in range(5, 13)), ONE_CANNOT_READ)
+    # (c) entries with no valid number as well: still one notice, the same line
+    _plant_rule_event(conn, card, "not json")
+    _plant_rule_event(conn, card, '{"number": 0}')
+    assert owner_rules.owner_rules_section(conn, card) == section
+    assert section.count(ONE_CANNOT_READ) == 1 and section.endswith(ONE_CANNOT_READ)
+    # (d) only entries with no valid number: the same single notice, and the older line holds no mark
+    card, text, fingerprint = _twelve_rules(conn)
+    _plant_rule_event(conn, card, None)
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([1, 2, 3, 4]), *(text[n] for n in range(5, 13)), ONE_CANNOT_READ)
+    # (e) a damaged rule among the inlined ones and an entry with no number: its own line, then the notice
+    card, text, fingerprint = _twelve_rules(conn)
+    _rule_path(card, 9).unlink()
+    _plant_rule_event(conn, card, "[9]")
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(
+        _older([1, 2, 3]), *(text[n] for n in range(4, 9)), _cannot_read(9), *(text[n] for n in range(10, 13)),
+        ONE_CANNOT_READ,
+    )
 
 
 def test_a_card_without_rules_gives_an_empty_section(kanban_home, conn):
@@ -1093,8 +1868,14 @@ def _bad_forms():
     )
     for i, words in enumerate(words_forms):
         add(f"words-{i}", words=words)
+    for i, boundary in enumerate(LINE_BOUNDARIES):
+        add(f"finding-two-lines-{i}", finding=f"The loop drops the last item.{boundary}The batch is lost.")
+        add(f"words-two-lines-{i}", words=f"It is rare.{boundary}I accept it.")
     for i, stop_ref in enumerate(("", None, 5, b"stop", "stop_\ud800")):
         add(f"stop_ref-{i}", stop_ref=stop_ref)
+    # a board that is no slug, is not text, or is not the board of the connection
+    for i, board in enumerate((5, True, ["default"], b"default", "bad slug!", "../zeta", "zeta")):
+        add(f"board-{i}", board=board)
     for i, now in enumerate((-1, True, False, 1.5, "5", [5], 253402300800)):
         add(f"now-{i}", now=now)
     add("card-unknown", task_id="t_00000000")
@@ -1309,6 +2090,7 @@ def test_a_missing_file_a_missing_row_and_a_foreign_row_are_named_not_served(kan
     assert foreign["fingerprint"] == _rule_events(conn, card)[3]["fingerprint"]
     _edit_rule_event(conn, card, 4, attachment_id=foreign["attachment_id"])
     assert owner_rules.owner_rules_section(conn, card) == expected({1, 2, 3, 4})
+    assert _displayed_numbers(owner_rules.owner_rules_section(conn, card)) == [1, 2, 3, 4]
     # the other card is not touched by any of this
     assert owner_rules.owner_rules_section(conn, other) == _section(*(rule[n] for n in (1, 2, 3, 4)))
 
@@ -1332,7 +2114,9 @@ def test_a_read_that_raises_is_named_not_served(kanban_home, conn, monkeypatch, 
         return real_read(attachment, board=board)
 
     monkeypatch.setattr(kb, "read_attachment_bytes", failing_read)
-    assert owner_rules.owner_rules_section(conn, card) == _section(rule[1], _cannot_read(2), rule[3])
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(rule[1], _cannot_read(2), rule[3])
+    assert _displayed_numbers(section) == [1, 2, 3]
 
 
 def test_a_database_error_is_not_hidden_by_the_reader(kanban_home, conn):
@@ -1358,7 +2142,7 @@ def test_multibyte_and_nul_words_round_trip_and_the_size_is_the_byte_length(kanb
         "before\x00after",
         "\x00",
         "\U0001f680" * WORDS_LIMIT,
-        'a "quoted"\r\nword',
+        'a "quoted" word\twith a tab, a\u00a0no-break space and a\u2003wide space',
     )
     for words in cases:
         card = _card(conn)
@@ -1410,6 +2194,7 @@ def test_an_index_event_with_extra_keys_is_read_and_a_damaged_one_is_named_unrea
     ):
         put(damaged(**changes))
         assert owner_rules.owner_rules_section(conn, card) == named, changes
+        assert _displayed_numbers(owner_rules.owner_rules_section(conn, card)) == [1, 2, 3, 4, 5], changes
     for key in ("fingerprint", "attachment_id"):
         put(json.dumps({k: v for k, v in good.items() if k != key}))
         assert owner_rules.owner_rules_section(conn, card) == named, key
@@ -1627,19 +2412,78 @@ def test_a_choice_is_one_served_line_and_is_written_exactly_as_received(kanban_h
 
 
 def test_the_one_line_check_of_a_choice_does_not_reach_the_finding_or_the_words(kanban_home, conn):
-    # the finding keeps its plain-words check, however long or wrapped it is; the owner's words stay quoted as sent
-    wrapped = "The loop drops the last item.\nThe batch is lost."
+    # the finding and the words must be one line, but the 160 characters and the letter-or-digit rule of a choice are
+    # not theirs: a one-line finding of more than 160 characters and one-line words of 1000 characters are accepted,
+    # and stored byte for byte
     long_finding = ("The loop drops the last item of the batch. " * 6).strip()
-    assert len(long_finding) > MAX_CHOICE_LENGTH
+    assert len(long_finding) > MAX_CHOICE_LENGTH and long_finding.splitlines() == [long_finding]
     with pytest.raises(ValueError):
-        _plain_text(wrapped, "the finding", limit=MAX_CHOICE_LENGTH, sentence=True)
-    for finding in (wrapped, long_finding):
-        assert "Finding: " + finding + "\n" in _compose(finding=finding)
-    words = "It is rare.\nI accept it. " + "x" * 200
-    assert 'Owner\'s words: "' + words + '"\n' in _compose(words=words)
+        _plain_text(long_finding, "the finding", limit=MAX_CHOICE_LENGTH, sentence=True)
+    long_words = ("It is rare; I accept it. " * 40)[:WORDS_LIMIT]
+    assert len(long_words) == WORDS_LIMIT and long_words.splitlines() == [long_words]
+    with pytest.raises(ValueError):
+        _plain_text(long_words, "the words", limit=MAX_CHOICE_LENGTH, sentence=True)
+    assert "Finding: " + long_finding + "\n" in _compose(finding=long_finding)
+    assert 'Owner\'s words: "' + long_words + '"\n' in _compose(words=long_words)
+    # words that hold no letter and no digit are words all the same, though a choice of that kind is refused
+    for words in ("?", "- - -", "\u2026", '"'):
+        with pytest.raises(ValueError):
+            _plain_text(words, "the words", limit=MAX_CHOICE_LENGTH, sentence=True)
+        assert 'Owner\'s words: "' + words + '"\n' in _compose(words=words)
     card = _card(conn)
-    _record(conn, card, finding=wrapped, words=words)
-    assert _rule_path(card, 1).read_bytes() == _compose(number=1, finding=wrapped, words=words).encode("utf-8")
+    _record(conn, card, finding=long_finding, words=long_words)
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1, finding=long_finding, words=long_words).encode("utf-8")
+    assert owner_rules.owner_rules_section(conn, card) == _section(
+        _compose(number=1, finding=long_finding, words=long_words),
+    )
+
+
+@pytest.mark.parametrize("boundary", LINE_BOUNDARIES, ids=[repr(boundary) for boundary in LINE_BOUNDARIES])
+def test_a_finding_or_words_that_is_not_one_line_is_refused_before_anything_is_staged(
+    kanban_home, conn, monkeypatch, boundary,
+):
+    card = _card(conn)
+    root = kb.attachments_root()
+    staged = []
+    real_stage = kb._write_exclusive_stage_blob
+
+    def spy(*args, **kwargs):
+        staged.append(args)
+        return real_stage(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "_write_exclusive_stage_blob", spy)
+    placements = {
+        "two lines": lambda text: text[:12] + boundary + text[12:],
+        "a boundary at the start": lambda text: boundary + text,
+        "a boundary at the end": lambda text: text + boundary,
+        "a boundary alone": lambda text: boundary,
+    }
+    plain = {"finding": "The loop drops the last item.", "words": "It is rare; I accept it."}
+    for field, one_line in plain.items():
+        _compose(**{field: one_line})
+        for where, place in placements.items():
+            value = place(one_line)
+            assert value.splitlines() != [value], "the premise: it is not one line"
+            if field == "finding" and where != "a boundary alone":
+                # the platform's plain-words check takes it: only the one-line rule refuses it
+                assert check_owner_text(value, "planner_prose") == value
+            with pytest.raises(ValueError):
+                _compose(**{field: value})
+            before = (_state(conn, card), _table_counts(conn), _tree(root))
+            with _caller(conn) as scope:
+                with pytest.raises(ValueError):
+                    owner_rules.record_owner_rule(scope, card, **_arguments(**{field: value}))
+                assert (_state(conn, card), _table_counts(conn), _tree(root)) == before, (field, where)
+                assert conn.in_transaction
+            assert (_state(conn, card), _table_counts(conn), _tree(root)) == before, (field, where)
+            assert staged == [], (field, where)
+    both = {"finding": "The loop drops" + boundary + "the last item.", "words": "It is rare;" + boundary + "I accept it."}
+    with pytest.raises(ValueError):
+        _compose(**both)
+    # the same texts on one line are accepted: the refusal is the line, not the words
+    one_line_both = {key: value.replace(boundary, " ") for key, value in both.items()}
+    assert _record(conn, card, **one_line_both)["number"] == 1
+    assert _rule_path(card, 1).read_bytes() == _compose(number=1, **one_line_both).encode("utf-8")
 
 
 def test_a_rule_is_stored_under_an_absolute_path_when_the_attachments_root_is_relative(
@@ -1675,60 +2519,335 @@ def test_the_section_follows_the_rule_numbers_not_the_order_of_the_events(kanban
     )
     assert [p["number"] for p in _rule_events(conn, card)] == [2, 3, 4, 5, 6, 7, 8, 9, 10, 1], "the premise"
     # the newest rules are the highest numbers, whatever the order of the events
-    assert owner_rules.owner_rules_section(conn, card) == _section(_older([1, 2]), *(text[n] for n in range(3, 11)))
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([1, 2]), *(text[n] for n in range(3, 11)))
+    assert _displayed_numbers(section) == list(range(1, 11))
+    # the same with an older rule that cannot be read: the older line gives the run in number order, not event order
+    _rule_path(card, 1).unlink()
+    section = owner_rules.owner_rules_section(conn, card)
+    assert section == _section(_older([1, 2], unreadable=[1]), *(text[n] for n in range(3, 11)), ONE_CANNOT_READ)
+    assert _displayed_numbers(section) == list(range(1, 11))
+
+
+def _store_of(slug):
+    """A connection to the store of the board *slug*, opened by its path as the owner-answer flow opens it."""
+    kb.create_board(slug, name=slug)
+    return kb.connect(db_path=kb.kanban_db_path(slug))
+
+
+def _board_state(connection, *slugs):
+    """What a call could change: every table of the store of *connection* and the attachments tree of each board."""
+    return _table_counts(connection), {slug: _tree(kb.attachments_root(slug)) for slug in slugs}
+
+
+def test_a_store_opened_by_its_path_keeps_its_rules_on_its_own_board_when_the_board_is_omitted(kanban_home, conn):
+    assert kb.get_current_board() == "default", "the premise: the process works on the default board"
+    zeta = _store_of("zeta")
+    try:
+        card = _card(zeta, "a card of zeta")
+        default_before = _tree(kb.attachments_root("default"))
+        result = _record(zeta, card)
+        folder = kb.task_attachments_dir(card, board="zeta")
+        assert os.listdir(folder) == ["owner-rule-1.md"]
+        stored = folder / "owner-rule-1.md"
+        assert stored.read_bytes() == _compose(number=1).encode("utf-8")
+        assert Path(kb.get_attachment(zeta, result["attachment_id"]).stored_path) == stored.resolve()
+        assert _tree(kb.attachments_root("default")) == default_before, "nothing under the board of the process"
+        assert kb.task_attachments_dir(card, board="default") != folder
+
+        # read with the board omitted and named: the board of the connection is the board of the card
+        section = _section(_compose(number=1))
+        assert owner_rules.owner_rules_section(zeta, card) == section
+        assert owner_rules.owner_rules_section(zeta, card, board="zeta") == section
+        # an explicit board is normalised as the kernel does it; a blank one names no board
+        assert owner_rules.owner_rules_section(zeta, card, board=" ZETA ") == section
+        assert owner_rules.owner_rules_section(zeta, card, board="") == section
+        assert _record(zeta, card, board="Zeta", finding=_finding(2))["number"] == 2
+        assert _record(zeta, card, board="  ", finding=_finding(3))["number"] == 3
+        assert _record(zeta, card, board="zeta", finding=_finding(4))["number"] == 4
+        assert sorted(os.listdir(folder)) == [f"owner-rule-{n}.md" for n in (1, 2, 3, 4)]
+        assert _tree(kb.attachments_root("default")) == default_before
+        assert owner_rules.owner_rules_section(zeta, card) == _section(
+            _compose(number=1), *(_compose(number=n, finding=_finding(n)) for n in (2, 3, 4)),
+        )
+    finally:
+        zeta.close()
+
+    # the default board's own store is unchanged: its rules stay on the default board with the board omitted
+    own = _card(conn)
+    _record(conn, own)
+    assert _stored_names(own, board="default") == ["owner-rule-1.md"]
+    assert owner_rules.owner_rules_section(conn, own) == owner_rules.owner_rules_section(conn, own, board="default")
+
+
+@pytest.mark.parametrize(
+    "holder, named", [("default", "zeta"), ("zeta", "default"), ("zeta", "other")],
+    ids=["default-names-zeta", "zeta-names-default", "zeta-names-other"],
+)
+def test_an_explicit_board_that_is_not_the_board_of_the_connection_is_refused_before_any_storage_is_touched(
+    kanban_home, conn, monkeypatch, holder, named,
+):
+    zeta = _store_of("zeta")
+    try:
+        connection = {"default": conn, "zeta": zeta}[holder]
+        slugs = ("default", "zeta", "other")
+        staged = []
+        real_stage = kb._write_exclusive_stage_blob
+
+        def spy(*args, **kwargs):
+            staged.append(args)
+            return real_stage(*args, **kwargs)
+
+        monkeypatch.setattr(kb, "_write_exclusive_stage_blob", spy)
+        card = _card(connection)
+        without_rules = _card(connection, "no rules")
+        _record(connection, card)
+        before = _board_state(connection, *slugs)
+        staged.clear()
+
+        # the writer: the board is checked first, before the card, the number, the text and the file
+        with _caller(connection) as scope:
+            with pytest.raises(ValueError, match="board"):
+                owner_rules.record_owner_rule(scope, card, **_arguments(board=named))
+            assert _board_state(connection, *slugs) == before
+            with pytest.raises(ValueError, match="board"):
+                owner_rules.record_owner_rule(
+                    scope, "t_00000000", stop_ref="", kind="nothing", finding="", choice="", words="", board=named,
+                )
+            assert _board_state(connection, *slugs) == before
+            assert connection.in_transaction
+        assert _board_state(connection, *slugs) == before
+        assert staged == []
+
+        # the reader: for a card with rules, for a card without, and for a card that does not exist
+        for reading in (card, without_rules, "t_00000000"):
+            with pytest.raises(ValueError, match="board"):
+                owner_rules.owner_rules_section(connection, reading, board=named)
+        assert _board_state(connection, *slugs) == before
+
+        # what the connection holds is served as before, with its own board named or none
+        section = _section(_compose(number=1))
+        assert owner_rules.owner_rules_section(connection, card) == section
+        assert owner_rules.owner_rules_section(connection, card, board=holder) == section
+        assert owner_rules.owner_rules_section(connection, without_rules) == ""
+    finally:
+        zeta.close()
+
+
+def test_a_bad_board_is_refused_by_the_writer_and_the_reader_whatever_the_connection(kanban_home, conn):
+    card = _card(conn)
+    _record(conn, card)
+    before = _board_state(conn, "default")
+    for board in (
+        5, True, 0, -1, 1.5, ["default"], ("default",), b"default", "bad slug!", "../default", "a/b", "x" * 200,
+        "default\x00", "d\u00e9faut", "\u65e5\u672c\u8a9e", "\U0001f680",
+    ):
+        with _caller(conn) as scope:
+            with pytest.raises(ValueError):
+                owner_rules.record_owner_rule(scope, card, **_arguments(board=board))
+        with pytest.raises(ValueError):
+            owner_rules.owner_rules_section(conn, card, board=board)
+        assert _board_state(conn, "default") == before, board
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
+
+
+def test_a_board_that_is_not_a_slug_is_refused_also_when_the_connection_names_no_board(kanban_home, conn, tmp_path):
+    # a number or a flag reads as a slug once the kernel turns it into text (5 is "5", True is "true"): where the
+    # connection names its board that is a mismatch anyway, and where it does not the module must refuse it itself
+    loose = tmp_path / "loose" / "kanban.db"
+    loose.parent.mkdir()
+    kb.init_db(db_path=loose)
+    assert kb.board_slug_for_db_path(loose) is None, "the premise: no board owns this file"
+    memory = sqlite3.connect(":memory:", isolation_level=None)
+    memory.row_factory = sqlite3.Row
+    conn.backup(memory)
+    assert kb._conn_main_db_path(memory) is None, "the premise: no file backs it"
+    outside = kb.connect(db_path=loose)
+    slugs = ("default", "zeta", "5", "true")
+    try:
+        for label, connection in (("a file outside every board", outside), ("a database in memory", memory)):
+            bare = _card(connection, f"{label}, no rule")
+            ruled = _card(connection, f"{label}, one rule")
+            _record(connection, ruled, board="zeta")
+            before = _board_state(connection, *slugs)
+            for board in (
+                5, True, 0, -1, 1.5, ["zeta"], ("zeta",), b"zeta", "bad slug!", "../zeta", "a/b", "x" * 200,
+                "zeta\x00", "zet\u00e4", "\u65e5\u672c\u8a9e", "\U0001f680",
+            ):
+                for card in (bare, ruled):
+                    with _caller(connection) as scope:
+                        with pytest.raises(ValueError):
+                            owner_rules.record_owner_rule(scope, card, **_arguments(board=board))
+                    with pytest.raises(ValueError):
+                        owner_rules.owner_rules_section(connection, card, board=board)
+                assert _board_state(connection, *slugs) == before, (label, board)
+            assert owner_rules.owner_rules_section(connection, bare, board="zeta") == "", label
+            assert owner_rules.owner_rules_section(connection, ruled, board="zeta") == _section(_compose(number=1)), label
+    finally:
+        outside.close()
+        memory.close()
+
+
+def test_a_connection_whose_board_cannot_be_resolved_needs_the_board_named(kanban_home, conn, tmp_path):
+    loose = tmp_path / "loose" / "kanban.db"
+    loose.parent.mkdir()
+    kb.init_db(db_path=loose)
+    assert kb.board_slug_for_db_path(loose) is None, "the premise: no board owns this file"
+    memory = sqlite3.connect(":memory:", isolation_level=None)
+    memory.row_factory = sqlite3.Row
+    conn.backup(memory)
+    assert kb._conn_main_db_path(memory) is None, "the premise: no file backs it"
+    outside = kb.connect(db_path=loose)
+    slugs = ("default", "zeta")
+    try:
+        for label, connection in (("a file outside every board", outside), ("a database in memory", memory)):
+            card = _card(connection, label)
+            before = _board_state(connection, *slugs)
+
+            # the writer with no board named asks for it and touches nothing: no folder, file, row or event
+            with _caller(connection) as scope:
+                with pytest.raises(ValueError, match="board"):
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
+                assert _board_state(connection, *slugs) == before, label
+            assert _board_state(connection, *slugs) == before, label
+
+            # a card without rules still gives the empty section, with a board named or not
+            assert owner_rules.owner_rules_section(connection, card) == "", label
+            assert owner_rules.owner_rules_section(connection, card, board="zeta") == "", label
+            assert _board_state(connection, *slugs) == before, label
+
+            # the board named: the rule is stored under that board and read back from it
+            result = _record(connection, card, board="zeta")
+            folder = kb.task_attachments_dir(card, board="zeta")
+            assert os.listdir(folder) == ["owner-rule-1.md"], label
+            stored = folder / "owner-rule-1.md"
+            assert Path(kb.get_attachment(connection, result["attachment_id"]).stored_path) == stored.resolve()
+            section = _section(_compose(number=1))
+            assert owner_rules.owner_rules_section(connection, card, board="zeta") == section, label
+            assert _tree(kb.attachments_root("default")) == before[1]["default"], label
+
+            # a card that holds a rule: the reader asks for the board as well, and a bad slug is refused
+            with pytest.raises(ValueError, match="board"):
+                owner_rules.owner_rules_section(connection, card)
+            with pytest.raises(ValueError):
+                owner_rules.owner_rules_section(connection, card, board="bad slug!")
+            # the board named is the caller's word: another board than the one that holds the file names the rule
+            assert owner_rules.owner_rules_section(connection, card, board="default") == _section(_cannot_read(1)), label
+
+            # a card whose only index entry holds no valid number is a card with a rule event: the reader asks as well
+            damaged = _card(connection, "a damaged index entry")
+            _plant_rule_event(connection, damaged, "not json")
+            with pytest.raises(ValueError, match="board"):
+                owner_rules.owner_rules_section(connection, damaged)
+            assert owner_rules.owner_rules_section(connection, damaged, board="zeta") == _section(ONE_CANNOT_READ), label
+    finally:
+        outside.close()
+        memory.close()
+
+
+def test_a_database_list_that_cannot_be_read_counts_as_no_file_and_needs_the_board_named(kanban_home, conn):
+    # the kernel's lookup of the database file turns a failing read into "no file": the board must then be named, and a
+    # scope has no file to put its guard beside
+    card = _card(conn)
+    ruled = _card(conn, "one rule")
+    bare = _card(conn, "no rule")
+    _record(conn, ruled)
+    lock = _lock_path()
+    lock.unlink()
+    before = (_board_state(conn, "default"), _state(conn, card))
+
+    def deny_the_list(action, arg1, arg2, dbname, source):
+        if action == sqlite3.SQLITE_PRAGMA and arg1 == "database_list":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    conn.set_authorizer(deny_the_list)
+    try:
+        assert kb._conn_main_db_path(conn) is None, "the premise: the read raises and the kernel reports no file"
+        with owner_rules.OwnerRuleScope(conn) as scope:
+            assert not lock.exists(), "no file to put a guard beside"
+            with kb.write_txn(conn):
+                with pytest.raises(ValueError, match="board"):
+                    owner_rules.record_owner_rule(scope, card, **_arguments())
+        assert (_board_state(conn, "default"), _state(conn, card)) == before
+        assert not lock.exists()
+
+        # a card with a rule asks for the board, a card without one does not, and the board named is used
+        with pytest.raises(ValueError, match="board"):
+            owner_rules.owner_rules_section(conn, ruled)
+        assert owner_rules.owner_rules_section(conn, bare) == ""
+        assert owner_rules.owner_rules_section(conn, ruled, board="default") == _section(_compose(number=1))
+        with owner_rules.OwnerRuleScope(conn) as scope:
+            with kb.write_txn(conn):
+                assert owner_rules.record_owner_rule(scope, card, **_arguments(board="default"))["number"] == 1
+        assert owner_rules.owner_rules_section(conn, card, board="default") == _section(_compose(number=1))
+    finally:
+        conn.set_authorizer(None)
+    assert owner_rules.owner_rules_section(conn, card) == _section(_compose(number=1))
 
 
 _TRANSACTION_VERBS = {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}
 
 
-def _traced(conn, call):
-    """The verb of every statement *call* sends over *conn*, in order."""
+def _statements(conn, call):
+    """Every statement *call* sends over *conn*, in order."""
     statements = []
     conn.set_trace_callback(statements.append)
     try:
         call()
     finally:
         conn.set_trace_callback(None)
-    return [statement.lstrip().split(None, 1)[0].upper() for statement in statements if statement.strip()]
+    return [statement.strip() for statement in statements if statement.strip()]
+
+
+def _traced(conn, call):
+    """The verb of every statement *call* sends over *conn*, in order."""
+    return [statement.split(None, 1)[0].upper() for statement in _statements(conn, call)]
 
 
 def test_the_module_issues_no_transaction_statement_and_a_read_writes_nothing(kanban_home, conn):
     card = _card(conn)
     scope = owner_rules.OwnerRuleScope(conn)
-    entered = _traced(conn, scope.__enter__)
-    assert not _TRANSACTION_VERBS & set(entered)
-    assert set(entered) <= {"SELECT"}
+    entered = _statements(conn, scope.__enter__)
+    assert not _TRANSACTION_VERBS & {statement.split(None, 1)[0].upper() for statement in entered}
+    # the board of the connection and the file of the guard come from the one PRAGMA of the kernel's own lookup
+    assert set(entered) <= {"PRAGMA database_list"}
     with kb.write_txn(conn):
-        written = _traced(conn, lambda: owner_rules.record_owner_rule(scope, card, **_arguments()))
+        written_statements = _statements(conn, lambda: owner_rules.record_owner_rule(scope, card, **_arguments()))
         assert conn.in_transaction
+    written = [statement.split(None, 1)[0].upper() for statement in written_statements]
     assert "INSERT" in written, "the premise: the trace sees the writes of the call"
     assert not _TRANSACTION_VERBS & set(written)
-    assert set(written) <= {"SELECT", "INSERT"}
+    assert set(written) <= {"SELECT", "INSERT", "PRAGMA"}
+    assert {statement for statement in written_statements if statement.startswith("PRAGMA")} == {"PRAGMA database_list"}
     # the end of the scope, after the caller's commit, only looks at the outcome
     left = _traced(conn, lambda: scope.__exit__(None, None, None))
     assert left, "the premise: the trace sees the reads of the scope"
     assert set(left) <= {"SELECT"}
     assert not conn.in_transaction
 
-    read = _traced(conn, lambda: owner_rules.owner_rules_section(conn, card))
+    read_statements = _statements(conn, lambda: owner_rules.owner_rules_section(conn, card))
+    read = [statement.split(None, 1)[0].upper() for statement in read_statements]
     assert read, "the premise: the trace sees the reads of the call"
-    assert set(read) <= {"SELECT", "WITH"}
+    assert set(read) <= {"SELECT", "WITH", "PRAGMA"}
+    assert {statement for statement in read_statements if statement.startswith("PRAGMA")} == {"PRAGMA database_list"}
     # nothing of a reader's own: a read on a connection that holds no transaction leaves it without one
     assert not conn.in_transaction
 
 
 def test_a_rule_is_written_and_read_on_the_board_of_its_card_under_a_worker_environment(kanban_home, monkeypatch):
     root = kanban_home
-    boards = {"worker": "worker-board", "other": "other-board"}
-    for slug in boards.values():
-        kb.create_board(slug, name=slug)
-    db = {"default": kb.kanban_db_path(), **{label: kb.kanban_db_path(slug) for label, slug in boards.items()}}
+    boards = {"worker": "worker-board", "other": "other-board", "default": "default"}
+    for label, slug in boards.items():
+        if label != "default":
+            kb.create_board(slug, name=slug)
+    db = {label: kb.kanban_db_path(None if label == "default" else slug) for label, slug in boards.items()}
     assert len({str(path) for path in db.values()}) == 3
     cards = {}
     for label, slug in boards.items():
-        setup = kb.connect(board=slug)
+        setup = kb.connect(db_path=db[label])
         try:
-            cards[label] = [kb.create_task(setup, title=f"{label} card {i}", assignee="worker") for i in (1, 2)]
+            cards[label] = [kb.create_task(setup, title=f"{label} card {i}", assignee="worker") for i in (1, 2, 3)]
         finally:
             setup.close()
 
@@ -1742,12 +2861,14 @@ def test_a_rule_is_written_and_read_on_the_board_of_its_card_under_a_worker_envi
     monkeypatch.setenv("HERMES_KANBAN_TASK", cards["worker"][0])
     assert kb.kanban_home() == root and kb.get_current_board() == boards["worker"], "the premise: the worker's world"
 
-    # (database file, card, the board argument): the worker's own card with and without the board named, and a card
-    # of another board, whose database the pinned environment does not reach by itself
+    # (database file, card, the board argument): the worker's own card with and without the board named, and cards of
+    # the other boards, whose databases the pinned environment does not reach by itself, with the board omitted too
     calls = [
         ("worker", cards["worker"][0], None),
         ("worker", cards["worker"][1], boards["worker"]),
         ("other", cards["other"][0], boards["other"]),
+        ("other", cards["other"][2], None),
+        ("default", cards["default"][0], None),
     ]
     # the proof does not use the module: one plain connection per database file, and the disk
     def count(label, sql, *args):
@@ -1771,16 +2892,23 @@ def test_a_rule_is_written_and_read_on_the_board_of_its_card_under_a_worker_envi
         try:
             result = _record(connection, card, board=board, words=WORDS)
             assert result["number"] == 1
-            assert owner_rules.owner_rules_section(connection, card, board=board) == _section(
-                _compose(number=1, words=WORDS)
-            )
+            section = _section(_compose(number=1, words=WORDS))
+            # written with the board named or omitted, it reads the same with the board omitted or named
+            assert owner_rules.owner_rules_section(connection, card, board=board) == section
+            assert owner_rules.owner_rules_section(connection, card) == section
+            assert owner_rules.owner_rules_section(connection, card, board=boards[label]) == section
+            # a board that is not the board of this database is refused, whatever board the environment pins
+            for foreign in set(boards.values()) - {boards[label]}:
+                with pytest.raises(ValueError):
+                    owner_rules.owner_rules_section(connection, card, board=foreign)
         finally:
             connection.close()
         # one write: one attachment row and one event, not two
         assert (events(label) - events_before, rows(label) - rows_before) == (1, 1)
 
-    # a write the caller rolls back, with the scope outside its transaction, leaves no row, no event and no file
-    label, card, board = "other", cards["other"][1], boards["other"]
+    # a write the caller rolls back, with the scope outside its transaction, leaves no row, no event and no file; the
+    # board is omitted for a card of a board that the environment does not pin
+    label, card, board = "other", cards["other"][1], None
     before = (events(label), rows(label))
     connection = kb.connect(db_path=db[label])
     try:
@@ -1788,25 +2916,34 @@ def test_a_rule_is_written_and_read_on_the_board_of_its_card_under_a_worker_envi
             with _caller(connection) as scope:
                 owner_rules.record_owner_rule(scope, card, **_arguments(board=board))
                 raise _CallerFailed()
-        assert _stored_names(card, board=board) == []
+        assert _stored_names(card, board=boards[label]) == []
+        # a write that names the board of the environment on a connection of another board is refused
+        with _caller(connection) as scope:
+            with pytest.raises(ValueError):
+                owner_rules.record_owner_rule(scope, card, **_arguments(board=boards["worker"]))
+        assert _stored_names(card, board=boards[label]) == [] and _stored_names(card, board=boards["worker"]) == []
     finally:
         connection.close()
     assert (events(label), rows(label)) == before
 
-    assert [events(label, "owner_rule_added") for label in ("worker", "other", "default")] == [2, 1, 0]
+    assert [events(label, "owner_rule_added") for label in ("worker", "other", "default")] == [2, 2, 1]
     assert [events(label, "attached") for label in ("worker", "other", "default")] == [0, 0, 0]
-    assert [rows(label) for label in ("worker", "other", "default")] == [2, 1, 0]
+    assert [rows(label) for label in ("worker", "other", "default")] == [2, 2, 1]
+    kanban = root / "kanban"
     expected = {
-        ("worker-board", cards["worker"][0]), ("worker-board", cards["worker"][1]), ("other-board", cards["other"][0]),
+        kanban / "boards" / "worker-board" / "attachments" / cards["worker"][0],
+        kanban / "boards" / "worker-board" / "attachments" / cards["worker"][1],
+        kanban / "boards" / "other-board" / "attachments" / cards["other"][0],
+        kanban / "boards" / "other-board" / "attachments" / cards["other"][2],
+        kanban / "attachments" / cards["default"][0],
     }
-    for slug, card in expected:
-        folder = root / "kanban" / "boards" / slug / "attachments" / card
+    for folder in expected:
         assert os.listdir(folder) == ["owner-rule-1.md"]
         assert (folder / "owner-rule-1.md").read_bytes() == _compose(number=1, words=WORDS).encode("utf-8")
     on_disk = {
-        Path(directory).relative_to(root) / name
+        Path(directory) / name
         for directory, _, names in os.walk(root) for name in names if name.startswith("owner-rule-")
     }
-    assert on_disk == {
-        Path("kanban/boards") / slug / "attachments" / card / "owner-rule-1.md" for slug, card in expected
-    }, "no copy under the profile home, the default board or the other board"
+    assert on_disk == {folder / "owner-rule-1.md" for folder in expected}, (
+        "no copy under the profile home, and each rule on the board of its own database"
+    )
