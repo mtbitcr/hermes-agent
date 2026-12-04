@@ -5,11 +5,14 @@ the row becomes base_moved once and the update step brings the same pull request
 one waiting record says why and the row waits. It reads main and the pull request only, sends nothing to GitHub,
 and reports every refusal as a PublishRefused, which the arm step logs. In every other case it runs today's return
 path itself (``_return_review``). A continuation a release spent (:func:`spent`) is no longer H's continuation, so
-a refused update hands the work to its builder on a new card."""
+a refused update hands the work to its builder on a new card, on a branch of its own at H
+(:func:`continuation_branch`). A pull request GitHub shows closed is recorded by the same write transaction that
+rechecks the evidence."""
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -19,11 +22,13 @@ from hermes_cli import kanban_delivery as kd
 CODE = "review_return_archived"
 _ROW_STATE = "review_cards_created"
 _OPEN = frozenset({"todo", "ready", "running", "blocked", "review"})
+_BRANCH_ID = re.compile(r"[A-Za-z0-9_]+")
 
 
 def release_return(db_path: Path, row: dict, evidence: tuple, github, returned: list) -> Optional[str]:
     """Release the row whose review return's continuation is archived: the state stored (base_moved), the waiting
-    code, or the closure outside the delivery step. Today's return path runs instead when no continuation is
+    code, or the closure outside the delivery step, which the one write transaction that rechecks the evidence
+    stores as well. Today's return path runs instead when no continuation is
     recorded (or only a spent one), H was not returned yet, the setting is not exactly true, the continuation is open
     or done, or another card's pull request replaces this one (the replace-close owns the row). A row not waiting on
     its review, a continuation status this step does not list, an unreadable main, a base or head git cannot read, or
@@ -64,11 +69,11 @@ def release_return(db_path: Path, row: dict, evidence: tuple, github, returned: 
     closed = (pull.get("number"), pull.get("state")) == (number, "closed") and type(pull.get("merged")) is bool
     if not closed and not kd._open_at_head(github, repository, row, pull):
         raise kd.PublishRefused("return_pull_request", "the pull request is no longer open at H")
-    refusal = None
+    refusal = stored = None
     with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
         refusal = _stale(conn, row, evidence, item)
         if refusal is None and closed:
-            pass  # closed outside the delivery step: recorded below, in its own transaction, once the evidence holds
+            stored = _close_outside(conn, row, pull["merged"])  # with whether GitHub shows it merged
         elif refusal is None and moved:
             conn.execute("UPDATE kanban_deliveries SET pull_request_state = ? WHERE id = ?",
                          (kd._BASE_MOVED, row["id"]))
@@ -80,7 +85,7 @@ def release_return(db_path: Path, row: dict, evidence: tuple, github, returned: 
     if refusal is not None:
         raise kd.PublishRefused(*refusal)
     if closed:
-        return kd._closed_outside(db_path, row, pull["merged"])  # with whether GitHub shows it merged
+        return stored
     return kd._BASE_MOVED if moved else CODE
 
 
@@ -94,6 +99,26 @@ def spent(conn, source: str, head: str, item: str) -> bool:
         if isinstance(released, dict) and released.get("head") == head and released.get("released_return") == item:
             return True
     return False
+
+
+def continuation_branch(conn, source: str, head: str) -> str:
+    """The branch H's continuation is made on. Today's name, from the source card and the first 12 characters of H,
+    while no release of H spent a continuation; after one did, that name, ``-`` and the id of the newest continuation
+    of H that a release spent. The archived card keeps the usual name, with whatever its builder did on it, and git
+    holds a branch in one checkout only, so the new card's branch is another name at the same H, the same on every
+    pass. Read from the board's records alone: an id no branch can be named after is refused as ``branch_not_at_head``,
+    and a read that fails raises, never the usual name as a guess."""
+    usual = f"delivery-return/{source}-{head[:12]}"
+    identity = kb._review_followup_identity_key(reviewed_task_id=source, candidate=f"{head} continuation")
+    for (payload,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? "
+                                   "AND kind = 'review_followup_recorded' ORDER BY id DESC", (source,)):
+        recorded = json.loads(payload)
+        item = recorded.get("identity") == identity and recorded.get("followup_task_id")
+        if item and spent(conn, source, head, item):
+            if not (isinstance(item, str) and _BRANCH_ID.fullmatch(item)):
+                raise kd.PublishRefused("branch_not_at_head", f"no branch can be named after the continuation {item!r}")
+            return f"{usual}-{item}"
+    return usual
 
 
 def _stale(conn, row: dict, evidence: tuple, item: str) -> Optional[tuple]:
@@ -112,3 +137,18 @@ def _stale(conn, row: dict, evidence: tuple, item: str) -> Optional[tuple]:
     if kd._replaced(conn, row["id"]):
         return "return_changed", "another card's pull request replaces this one"
     return None
+
+
+def _close_outside(conn, row: dict, merged: bool) -> Optional[str]:
+    """What ``kd._closed_outside`` stores, inside the caller's write transaction, the one that just rechecked the
+    evidence: the row's state while it is still the state, head and pull request number it was read with, and one
+    delivery_closed_outside event on the source card naming them and whether GitHub shows the pull request merged.
+    Returns the state stored, None for a row changed meanwhile."""
+    if not conn.execute(
+            "UPDATE kanban_deliveries SET pull_request_state = ? WHERE id = ? AND pull_request_state = ? "
+            "AND pull_request_head = ? AND pull_request_number = ?",
+            (kd._CLOSED_OUTSIDE, row["id"], row["pull_request_state"], row["pull_request_head"],
+             row["pull_request_number"])).rowcount:
+        return None
+    kb._append_event(conn, row["source_task_id"], f"delivery_{kd._CLOSED_OUTSIDE}", kd._outcome(row, merged=merged))
+    return kd._CLOSED_OUTSIDE

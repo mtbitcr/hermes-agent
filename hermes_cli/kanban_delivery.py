@@ -1430,20 +1430,20 @@ def _reworking(conn: sqlite3.Connection, source: str, head: str) -> bool:
 
 
 def _return_branch(db_path: Path, row: dict) -> Optional[tuple]:
-    """Owner rule 2: H's continuation branch, named from the source card and H only, made at H before the write
-    transaction or reused when it points at H already, in the continuation's repository. By the owner's rule of
-    round 2 that is the primary folder the project registry records for the source card's project, whose origin
-    names the repository the delivery recorded and which holds H. When the folder cannot be read, either fact
-    is false or the name points at another commit, the pass is refused and records nothing. No branch is ever
-    deleted: a pass stopped before its commit leaves only this branch at H, which the next pass reuses. None
-    when H's continuation is recorded already, as that card has its branch."""
-    from hermes_cli import projects_db
+    """Owner rule 2: H's continuation branch, named from the source card and H (``release.continuation_branch``, which
+    adds the card a release spent once one did), made at H before the write transaction or reused when it points at
+    H already, in the continuation's repository. By the owner's rule of round 2 that is the primary folder the project
+    registry records for the source card's project, whose origin names the repository the delivery recorded and which
+    holds H. When the folder cannot be read, either fact is false or the name points at another commit, the pass is
+    refused and records nothing. No branch is ever deleted: a pass stopped before its commit leaves only this branch
+    at H, which the next pass reuses. None when H's continuation is recorded already, as that card has its branch."""
+    from hermes_cli import kanban_delivery_return_release as release, projects_db
 
-    source, head = row["source_task_id"], row["pull_request_head"]
-    branch, folder = f"delivery-return/{source}-{head[:12]}", None
+    source, head, folder = row["source_task_id"], row["pull_request_head"], None
     with kb.connect_closing(db_path=db_path) as conn:
         if _continued(conn, source, head)[1] is not None:
             return None
+        branch = release.continuation_branch(conn, source, head)
         project = kb.get_task(conn, source).project_id
         (repository,) = conn.execute(f"SELECT {_RECEIPT.format('d')} FROM kanban_deliveries AS d WHERE d.id = ?",
                                      (row["id"],)).fetchone()

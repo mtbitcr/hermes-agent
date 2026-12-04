@@ -14,6 +14,9 @@ import json
 import logging
 import re
 import sqlite3
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -45,6 +48,7 @@ REFUSED_UPDATES = [
     ("src/impl/feature.py/inner.py", "inner = 1\n"),
 ]
 REFUSED_UPDATE_IDS = ["another_set_of_paths", "file_directory_conflict"]
+RELEASE = "hermes_cli.kanban_delivery_return_release"
 
 
 def _arm(kb) -> None:
@@ -138,6 +142,184 @@ def _published_continuation(scene, rework, head, number=42) -> str:
     _raw(db, "INSERT INTO kanban_deliveries (source_task_id, source_head, created_at) VALUES (?, ?, 0)", rework, work)
     _published_as(db, gh, rework, work, number)
     return work
+
+
+def _dispatch_pass(kb, root) -> None:
+    """One whole dispatcher pass on the default board with the builder's profile in place: a ready card is claimed and
+    its git worktree really made, then the delivery steps run. Only the final launch of the worker is replaced, by one
+    that starts nothing and records no process."""
+    (root / "profiles" / IMPLEMENTER).mkdir(parents=True, exist_ok=True)
+    conn = kb.connect()
+    try:
+        kb.dispatch_once(conn, spawn_fn=lambda *args, **kwargs: None)
+    finally:
+        conn.close()
+
+
+def _archived_by_owner(kb, task) -> None:
+    """The board's own archive operation, which also keeps the checkout of a card whose builder left work in it."""
+    conn = kb.connect()
+    try:
+        assert kb.archive_task(conn, task) is True
+    finally:
+        conn.close()
+
+
+def _branches(repo) -> dict:
+    """The continuation branches of the repository and the commit each one points at."""
+    listed = _git(repo, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/delivery-return")
+    return dict(line.split() for line in listed.splitlines())
+
+
+def _checkout(path: Path):
+    """What a card's checkout holds now: its head, its branch, its status and the file its builder works on; None
+    where it has none."""
+    if not path.is_dir():
+        return None
+    return (_git(path, "rev-parse", "HEAD"), _git(path, "rev-parse", "--abbrev-ref", "HEAD"),
+            _git(path, "status", "--porcelain"), (path / "src" / "impl" / "feature.py").read_text(encoding="utf-8"))
+
+
+def _new_cards(db, tid, rework) -> list:
+    """H's continuation cards other than ``rework``."""
+    return [task for task in _raw(db, CONTINUED, tid) if task["id"] != rework]
+
+
+def _after_the_builder_worked(scene, work, path, text):
+    """H sent back by its review to its builder's continuation card; the dispatcher starts that card in its own
+    checkout (unless ``work`` is "none", the control: its card never started) and its builder leaves a commit on the
+    card's branch ("committed") or an edit nothing commits ("uncommitted"); the repository has fetched the pull
+    request's branch at H, so a commit beyond it is unpushed work. The owner archives the card with the board's own
+    operation, which keeps the card's branch and keeps its checkout wherever its builder left work in it; main moves on
+    with ``path`` and the setting is exactly true, so the update is refused. Returns the facts the checks need, with
+    the old branch and old checkout as archive left them."""
+    kb, root, repo, gh = scene
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card = _returned_by_review(scene)
+    old = f"delivery-return/{tid}-{head[:12]}"
+    assert _raw(db, "SELECT branch_name FROM tasks WHERE id = ?", rework)[0]["branch_name"] == old
+    _git(repo, "update-ref", f"refs/remotes/origin/delivery/{tid}", head)
+    if work != "none":
+        _dispatch_pass(kb, root)
+        [task] = _raw(db, "SELECT status, workspace_path FROM tasks WHERE id = ?", rework)
+        assert (task["status"], Path(task["workspace_path"])) == ("running", repo / ".worktrees" / rework)
+        (repo / ".worktrees" / rework / "src" / "impl" / "feature.py").write_text(
+            "ok = True\nmore = 1\n", encoding="utf-8")
+        if work == "committed":
+            _git(repo / ".worktrees" / rework, "add", "src/impl/feature.py")
+            _git(repo / ".worktrees" / rework, "commit", "-m", "the builder's own work")
+    _archived_by_owner(kb, rework)
+    main = _main_moves(scene, path, text)
+    _setting(root, "true")
+    checkout = repo / ".worktrees" / rework
+    return SimpleNamespace(tid=tid, head=head, base=base, rework=rework, old=old, main=main, checkout=checkout,
+                           kept=(_git(repo, "rev-parse", f"refs/heads/{old}"), _checkout(checkout)))
+
+
+def _started(kb, repo, new, head) -> None:
+    """The dispatcher claimed the card ``new`` and made its worktree at H on the card's own branch, and recorded no
+    failure of the start."""
+    db = kb.kanban_db_path()
+    [card] = _raw(db, "SELECT * FROM tasks WHERE id = ?", new)
+    checkout = Path(card["workspace_path"])
+    assert (card["status"], card["consecutive_failures"], card["last_failure_error"]) == ("running", 0, None)
+    assert checkout == repo / ".worktrees" / new and checkout.is_dir()
+    assert (_git(checkout, "rev-parse", "HEAD"), _git(checkout, "rev-parse", "--abbrev-ref", "HEAD")) == (
+        head, card["branch_name"])
+    outcomes = [run["outcome"] for run in _raw(db, "SELECT outcome FROM task_runs WHERE task_id = ?", new)]
+    assert "spawn_failed" not in outcomes
+
+
+def _note(kb, tid) -> None:
+    """A normal comment on the source card, committed on a board connection of its own."""
+    conn = kb.connect()
+    try:
+        kb.add_comment(conn, tid, "reviewer", "a note on the source card")
+    finally:
+        conn.close()
+
+
+def _notes(kb, tid) -> int:
+    return _raw(kb.kanban_db_path(), "SELECT COUNT(*) AS n FROM task_events WHERE task_id = ? AND kind = 'commented'",
+                tid)[0]["n"]
+
+
+def _closure(kb, tid, head) -> tuple:
+    """What a board connection finds now: the row's state and the ``merged`` of each closed_outside event."""
+    return _state(kb, head), [payload["merged"] for kind, payload in _events(kb, tid)
+                              if kind == "delivery_closed_outside"]
+
+
+def _release_write_window(kb, monkeypatch, before=None, after=None) -> SimpleNamespace:
+    """``before`` runs just before the write transaction of ``release_return`` begins and ``after`` just after it ends,
+    however it ends; every other write transaction opens as it did. Returns how often each ran."""
+    real = kb.write_txn
+    ran = SimpleNamespace(before=0, after=0)
+
+    class Window:
+        def __init__(self, *args, **kwargs):
+            self.transaction = real(*args, **kwargs)
+
+        def __enter__(self):
+            ran.before += 1
+            if before:
+                before()
+            return self.transaction.__enter__()
+
+        def __exit__(self, *error):
+            try:
+                return self.transaction.__exit__(*error)
+            finally:
+                ran.after += 1
+                if after:
+                    after()
+
+    def write_txn(*args, **kwargs):
+        caller = sys._getframe(1)
+        if caller.f_code.co_name == "release_return" and caller.f_globals["__name__"] == RELEASE:
+            return Window(*args, **kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "write_txn", write_txn)
+    return ran
+
+
+def _closed_while_main_is_read(scene, merged) -> tuple:
+    """H sent back by its review, its continuation archived, main moved on and the setting exactly true; GitHub shows
+    the pull request open when the arm pass first reads it and closed (``merged`` or not) when it reads it again after
+    reading main. Returns the source card and H."""
+    kb, root, repo, gh = scene
+    tid, head, base, rework, card = _returned_by_review(scene)
+    _main_moves(scene)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["hooks"]["MAIN"] = lambda: gh["ended"].__setitem__(41, merged)
+    return tid, head
+
+
+def _records(*events) -> sqlite3.Connection:
+    """A board's event table holding only ``events``, ``(task id, kind, payload)`` in the order they were recorded: all
+    that :func:`continuation_branch` and :func:`spent` read."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE task_events "
+                 "(id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT, kind TEXT, payload TEXT)")
+    conn.executemany("INSERT INTO task_events (task_id, kind, payload) VALUES (?, ?, ?)",
+                     [(tid, kind, payload if isinstance(payload, str) else json.dumps(payload))
+                      for tid, kind, payload in events])
+    return conn
+
+
+def _recorded_continuation(source, head, card) -> tuple:
+    """The source card's record that ``card`` is H's continuation, as the kernel stores it."""
+    from hermes_cli import kanban_db as kb
+
+    identity = kb._review_followup_identity_key(reviewed_task_id=source, candidate=f"{head} continuation")
+    return source, "review_followup_recorded", {"identity": identity, "followup_task_id": card}
+
+
+def _released(source, head, card) -> tuple:
+    """The source card's delivery_base_moved of H; ``card`` is the continuation its release spent, none when None."""
+    return source, "delivery_base_moved", {"head": head, **({} if card is None else {"released_return": card})}
 
 
 @pytest.mark.parametrize("status", OPEN)
@@ -817,34 +999,318 @@ def test_an_update_the_builder_must_make_gives_the_builder_one_new_card_after_a_
     _only_reads(gh, snapshot)
 
 
-def test_a_branch_its_builder_moved_off_h_leaves_the_released_row_with_the_update_refusal_on_every_pass(exact, caplog):
-    """The limit this change leaves: both continuations share the branch named from the source card and H, and the
-    archived one's builder committed on it, so the branch is not at H. _return_branch refuses with branch_not_at_head:
-    the released row stays base_moved, no card is made, nothing else is written, GitHub is only read, and the update
-    step reports the refusal as one warning on each pass."""
+@pytest.mark.parametrize("path, text", REFUSED_UPDATES, ids=REFUSED_UPDATE_IDS)
+@pytest.mark.parametrize("work", ["committed", "uncommitted", "none"])
+def test_an_update_the_builder_must_make_after_the_owner_archived_a_worked_on_card_gives_one_usable_new_card(
+        exact, caplog, work, path, text):
+    """Failure 10 after the real archive operation and the real dispatcher start: the builder of H's continuation
+    committed on its branch, left an edit uncommitted, or never started (the control); the owner archived the card,
+    main moved on and the update is refused. Over three passes the row goes back to its builder on exactly one new card
+    that sits on a branch of its own at H, which is not the archived card's; the dispatcher starts it with no failure,
+    and the archived card's branch and checkout stay as archive left them. GitHub was only read."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    made = _after_the_builder_worked(exact, work, path, text)
+    tid, head, rework, old = made.tid, made.head, made.rework, made.old
+    assert (made.kept[0] == head) == (work != "committed")
+    assert (made.kept[1] is None) == (work == "none")
+    if work != "none":
+        assert made.kept[1] == (made.kept[0], old, "M src/impl/feature.py" if work == "uncommitted" else "",
+                                "ok = True\nmore = 1\n")
+    caplog.set_level(logging.WARNING, logger=UPDATE_LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _dispatch_pass(kb, root)
+
+    assert (_state(kb, head), _raw(db, UPDATES, tid), _updated(kb, tid)) == ("returned_for_changes", [], [])
+    [moved] = _base_moved(kb, tid)
+    assert (moved["released_return"], moved["observed_main"]) == (rework, made.main)
+    [new] = _new_cards(db, tid, rework)
+    assert (new["branch_name"], new["base_commit"], new["assignee"]) == (f"{old}-{rework}", head, IMPLEMENTER)
+    assert _branches(repo) == {old: made.kept[0], new["branch_name"]: head}
+    assert _refused_updates(caplog) == []
+
+    _dispatch_pass(kb, root)
+    _started(kb, repo, new["id"], head)
+    _dispatch_pass(kb, root)
+
+    assert [task["id"] for task in _new_cards(db, tid, rework)] == [new["id"]]
+    assert (_state(kb, head), len(_base_moved(kb, tid)), _refused_updates(caplog)) == ("returned_for_changes", 1, [])
+    assert [json.loads(event["payload"])["followup_task_id"] for event in _raw(
+        db, "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'review_followup_recorded' ORDER BY id",
+        tid)] == [rework, new["id"]]
+    assert _branches(repo) == {old: made.kept[0], new["branch_name"]: head}
+    assert (_git(repo, "rev-parse", f"refs/heads/{old}"), _checkout(made.checkout)) == made.kept
+    assert [task["status"] for task in _raw(db, "SELECT status FROM tasks WHERE id = ?", rework)] == ["archived"]
+    assert (_closes(gh), _arms(gh)) == ([], [])
+    _only_reads(gh, snapshot)
+
+
+@pytest.mark.parametrize("path, text", REFUSED_UPDATES, ids=REFUSED_UPDATE_IDS)
+def test_a_pass_stopped_before_the_card_was_stored_leaves_only_the_new_branch_which_the_next_pass_reuses(
+        exact, monkeypatch, caplog, path, text):
+    """The pass that makes the builder's new branch stops before its card is stored, as when the write fails: nothing
+    but that branch is left, at H beside the archived card's, which its builder moved off H, and the row stays
+    base_moved. The next pass reuses that branch: one card on it, no other branch made."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    made = _after_the_builder_worked(exact, "committed", path, text)
+    tid, head, rework, old = made.tid, made.head, made.rework, made.old
+    new = f"{old}-{rework}"
+    real = kd._continuation
+
+    def stopped(*args, **kwargs):
+        raise RuntimeError("the pass stops with its branch made and no card stored")
+
+    monkeypatch.setattr(kd, "_continuation", stopped)
+    caplog.set_level(logging.WARNING, logger=UPDATE_LOG)
+
+    _dispatch_pass(kb, root)
+
+    assert [record.levelname for record in caplog.records if record.name == UPDATE_LOG] == ["ERROR"]
+    assert (_state(kb, head), _new_cards(db, tid, rework), _raw(db, UPDATES, tid)) == ("base_moved", [], [])
+    assert _branches(repo) == {old: made.kept[0], new: head}
+    assert [moved["released_return"] for moved in _base_moved(kb, tid)] == [rework]
+
+    monkeypatch.setattr(kd, "_continuation", real)
+    _dispatch_pass(kb, root)
+
+    [card] = _new_cards(db, tid, rework)
+    assert (_state(kb, head), card["branch_name"], card["base_commit"]) == ("returned_for_changes", new, head)
+    assert _branches(repo) == {old: made.kept[0], new: head}
+    assert (_git(repo, "rev-parse", f"refs/heads/{old}"), _checkout(made.checkout)) == made.kept
+
+
+SOURCE, HEAD_SHA, OTHER_HEAD, OTHER_SOURCE = "t_5ea1ed01", "a1b2c3d4e5f6" + "0" * 28, "f" * 40, "t_0ther001"
+USUAL = f"delivery-return/{SOURCE}-{HEAD_SHA[:12]}"
+FIRST, SECOND = "t_aaaa0001", "t_bbbb0002"
+UNSPENT = {
+    "no_record_at_all": lambda: [],
+    "a_continuation_no_release_spent": lambda: [_recorded_continuation(SOURCE, HEAD_SHA, FIRST)],
+    "a_release_the_previous_version_stored_with_no_card": lambda: [
+        _recorded_continuation(SOURCE, HEAD_SHA, FIRST), _released(SOURCE, HEAD_SHA, None)],
+    "a_release_naming_an_empty_card": lambda: [
+        _recorded_continuation(SOURCE, HEAD_SHA, FIRST), _released(SOURCE, HEAD_SHA, "")],
+    "a_release_naming_no_string": lambda: [
+        _recorded_continuation(SOURCE, HEAD_SHA, FIRST), (SOURCE, "delivery_base_moved", {
+            "head": HEAD_SHA, "released_return": None}), (SOURCE, "delivery_base_moved", [HEAD_SHA, FIRST])],
+    "a_release_of_another_head": lambda: [
+        _recorded_continuation(SOURCE, HEAD_SHA, FIRST), _released(SOURCE, OTHER_HEAD, FIRST)],
+    "a_release_of_another_card": lambda: [
+        _recorded_continuation(SOURCE, HEAD_SHA, FIRST), _released(SOURCE, HEAD_SHA, SECOND)],
+    "a_release_recorded_on_another_source_card": lambda: [
+        _recorded_continuation(SOURCE, HEAD_SHA, FIRST), _released(OTHER_SOURCE, HEAD_SHA, FIRST)],
+    "a_continuation_of_another_head": lambda: [
+        _recorded_continuation(SOURCE, OTHER_HEAD, FIRST), _released(SOURCE, OTHER_HEAD, FIRST)],
+    "a_continuation_of_another_source_card": lambda: [
+        _recorded_continuation(OTHER_SOURCE, HEAD_SHA, FIRST), _released(OTHER_SOURCE, HEAD_SHA, FIRST)],
+    "a_follow_up_of_another_identity": lambda: [
+        (SOURCE, "review_followup_recorded", {"identity": "other", "followup_task_id": FIRST}),
+        _released(SOURCE, HEAD_SHA, FIRST)],
+    "a_continuation_with_an_empty_card_id": lambda: [
+        _recorded_continuation(SOURCE, HEAD_SHA, ""), _released(SOURCE, HEAD_SHA, "")],
+    "a_continuation_with_no_card_id": lambda: [
+        (SOURCE, "review_followup_recorded", {"identity": _recorded_continuation(SOURCE, HEAD_SHA, "")[2]["identity"]}),
+        _released(SOURCE, HEAD_SHA, None)],
+}
+
+
+@pytest.mark.parametrize("events", UNSPENT.values(), ids=UNSPENT.keys())
+def test_where_no_release_spent_a_continuation_of_h_the_branch_keeps_its_usual_name(events):
+    """Today's name, from the source card and the first 12 characters of H, whenever the records show no continuation of
+    H that a release of H spent: none at all, one nobody spent, a release a previous version stored with no card (or an
+    empty or a non-string one), and records of another head, card, source card or identity."""
+    from hermes_cli import kanban_delivery_return_release as release
+
+    conn = _records(*events())
+
+    assert release.continuation_branch(conn, SOURCE, HEAD_SHA) == USUAL
+    assert release.continuation_branch(conn, SOURCE, HEAD_SHA) == USUAL
+
+
+def test_the_card_a_release_spent_names_the_branch_after_the_usual_name_on_every_call():
+    """The one continuation of H that a release of H spent adds its id after the usual name; the same records give
+    the same name on every call, and the naming writes nothing."""
+    from hermes_cli import kanban_delivery_return_release as release
+
+    conn = _records(_recorded_continuation(SOURCE, HEAD_SHA, FIRST), _released(SOURCE, HEAD_SHA, FIRST))
+    changes = conn.total_changes
+
+    assert [release.continuation_branch(conn, SOURCE, HEAD_SHA) for _ in range(3)] == [f"{USUAL}-{FIRST}"] * 3
+    assert conn.total_changes == changes
+    assert release.continuation_branch(conn, SOURCE, OTHER_HEAD) == f"delivery-return/{SOURCE}-{OTHER_HEAD[:12]}"
+    assert release.continuation_branch(conn, OTHER_SOURCE, HEAD_SHA) == (
+        f"delivery-return/{OTHER_SOURCE}-{HEAD_SHA[:12]}")
+
+
+def test_the_newest_continuation_of_h_that_a_release_spent_names_the_branch():
+    """With two continuations of H recorded the newest one a release spent decides, however the releases were
+    recorded: a later continuation nobody spent leaves the earlier spent one the newest spent."""
+    from hermes_cli import kanban_delivery_return_release as release
+
+    first, second = _recorded_continuation(SOURCE, HEAD_SHA, FIRST), _recorded_continuation(SOURCE, HEAD_SHA, SECOND)
+    spent_first, spent_second = _released(SOURCE, HEAD_SHA, FIRST), _released(SOURCE, HEAD_SHA, SECOND)
+
+    names = [release.continuation_branch(_records(*events), SOURCE, HEAD_SHA) for events in (
+        (first, spent_first, second), (first, second, spent_first), (first, spent_first, second, spent_second),
+        (first, second, spent_second, spent_first), (first, second, spent_second))]
+
+    assert names == [f"{USUAL}-{FIRST}", f"{USUAL}-{FIRST}", f"{USUAL}-{SECOND}", f"{USUAL}-{SECOND}",
+                     f"{USUAL}-{SECOND}"]
+
+
+@pytest.mark.parametrize("card", ["t_é", "t_日本語", "t_a\x00b", "t_a b", "t_a/b", "..", "t_a\nb", "t_a-b", "-t_ab",
+                                  "t_a.lock", 5, True, ["t_a"]], ids=repr)
+def test_a_spent_card_whose_id_no_branch_can_be_named_from_is_refused_and_named_in_the_refusal(card):
+    """Multibyte or NUL text, a space, a slash, dots, a new line, a dash or a non-string in the id of the card a release
+    spent: the naming refuses with branch_not_at_head, which the steps report, and names the id."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_return_release as release
+
+    conn = _records(_recorded_continuation(SOURCE, HEAD_SHA, card), _released(SOURCE, HEAD_SHA, card))
+
+    with pytest.raises(kd.PublishRefused) as refused:
+        release.continuation_branch(conn, SOURCE, HEAD_SHA)
+
+    assert (refused.value.code, repr(card) in refused.value.detail) == ("branch_not_at_head", True)
+
+
+def test_a_read_that_raises_names_no_branch_and_does_not_fall_back_to_the_usual_name():
+    """A board that cannot be read, or a record that cannot be read, stops the naming with the error: the usual name,
+    which is the archived card's, is never given as a guess."""
+    from hermes_cli import kanban_delivery_return_release as release
+
+    class Locked:
+        def execute(self, *args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError):
+        release.continuation_branch(Locked(), SOURCE, HEAD_SHA)
+    for events in ([(SOURCE, "review_followup_recorded", "{not json")],
+                   [_recorded_continuation(SOURCE, HEAD_SHA, FIRST), (SOURCE, "delivery_base_moved", "{not json")]):
+        with pytest.raises(ValueError):
+            release.continuation_branch(_records(*events), SOURCE, HEAD_SHA)
+
+
+@pytest.mark.parametrize("path, text", REFUSED_UPDATES, ids=REFUSED_UPDATE_IDS)
+def test_a_row_an_earlier_pass_released_gets_its_card_on_the_branch_named_after_the_released_card(exact, path, text):
+    """The release of one pass and the update step of a later pass, as when a pass stopped between them (the record
+    stored by the previous version): the records on the board alone name the new card's branch. After the release the
+    row waits as base_moved, with no new card and no new branch; the next pass makes both."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    made = _after_the_builder_worked(exact, "none", path, text)
+    tid, head, rework, old = made.tid, made.head, made.rework, made.old
+
+    _arm(kb)
+
+    assert (_state(kb, head), [moved["released_return"] for moved in _base_moved(kb, tid)]) == ("base_moved", [rework])
+    assert (_new_cards(db, tid, rework), _branches(repo)) == ([], {old: head})
+
+    _dispatch_pass(kb, root)
+
+    [new] = _new_cards(db, tid, rework)
+    assert (_state(kb, head), new["branch_name"], new["base_commit"]) == (
+        "returned_for_changes", f"{old}-{rework}", head)
+    assert _branches(repo) == {old: head, new["branch_name"]: head}
+
+
+def test_a_release_with_no_card_in_its_record_names_no_new_branch_and_makes_no_new_card(exact, caplog):
+    """The record of a release stored with no released card spends nothing, so the archived card is still H's
+    continuation: the refused update ends where it ended before this change, with no new card and no new branch."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    made = _after_the_builder_worked(exact, "none", *REFUSED_UPDATES[0])
+    tid, head, rework, old = made.tid, made.head, made.rework, made.old
+    _arm(kb)
+    [event] = _raw(db, "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'delivery_base_moved'", tid)
+    payload = json.loads(event["payload"])
+    del payload["released_return"]
+    _raw(db, "UPDATE task_events SET payload = ? WHERE id = ?", json.dumps(payload), event["id"])
+    caplog.set_level(logging.WARNING, logger=UPDATE_LOG)
+
+    _dispatch_pass(kb, root)
+    _dispatch_pass(kb, root)
+
+    assert (_state(kb, head), _new_cards(db, tid, rework), _branches(repo)) == ("returned_for_changes", [], {old: head})
+    assert _refused_updates(caplog) == []
+
+
+@pytest.mark.parametrize("when", ["before_the_branch_is_proven", "in_the_write_transaction"])
+def test_the_new_branch_found_off_h_refuses_every_pass_and_makes_no_card_until_it_is_at_h_again(
+        exact, monkeypatch, caplog, when):
+    """The branch the new card would sit on exists at another commit, from the start or because it moved off H after the
+    pass proved it and before the card was stored: every pass is refused with branch_not_at_head, the row stays
+    base_moved, no card is made and the archived card's branch stays where it is; once the branch is at H again the
+    next pass makes the card on it."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    made = _after_the_builder_worked(exact, "committed", *REFUSED_UPDATES[0])
+    tid, head, rework, old = made.tid, made.head, made.rework, made.old
+    new, real = f"{old}-{rework}", kd._return_branch
+    if when == "before_the_branch_is_proven":
+        _git(repo, "branch", new, made.base)
+    else:
+        def moved_off_h(db_path, row):
+            found = real(db_path, row)
+            _git(repo, "branch", "-f", new, made.base)
+            return found
+
+        monkeypatch.setattr(kd, "_return_branch", moved_off_h)
+    caplog.set_level(logging.WARNING, logger=UPDATE_LOG)
+
+    _dispatch_pass(kb, root)
+    monkeypatch.setattr(kd, "_return_branch", real)
+    _dispatch_pass(kb, root)
+
+    assert _refused_updates(caplog) == ["branch_not_at_head"] * 2
+    assert [("write transaction" in record.getMessage()) for record in caplog.records if record.name == UPDATE_LOG] == [
+        when == "in_the_write_transaction", False]
+    assert (_state(kb, head), _new_cards(db, tid, rework), len(_base_moved(kb, tid))) == ("base_moved", [], 1)
+    assert _branches(repo) == {old: made.kept[0], new: made.base}
+
+    _git(repo, "branch", "-f", new, head)
+    _dispatch_pass(kb, root)
+
+    [card] = _new_cards(db, tid, rework)
+    assert (_state(kb, head), card["branch_name"], card["base_commit"]) == ("returned_for_changes", new, head)
+    assert _branches(repo) == {old: made.kept[0], new: head}
+
+
+@pytest.mark.parametrize("odd", ["t_é", "t_a\x00b"], ids=["multibyte", "nul"])
+def test_a_spent_card_with_an_odd_id_makes_no_branch_in_the_continuation_repository(exact, odd):
+    """Where the card the release spent has an id no branch can be named from (as a board that was edited by hand),
+    the step refuses before any branch is made: the repository holds the archived card's branch only."""
+    from hermes_cli import kanban_delivery as kd
+
     kb, root, repo, gh = exact
     db = kb.kanban_db_path()
     tid, head, base, rework, card = _returned_by_review(exact)
-    branch = f"delivery-return/{tid}-{head[:12]}"
-    committed = _git(repo, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "the builder's own commit")
-    _git(repo, "update-ref", f"refs/heads/{branch}", committed, head)
-    _main_moves(exact, "src/impl/feature.py", "ok = True\n")
+    old = f"delivery-return/{tid}-{head[:12]}"
+    _main_moves(exact, *REFUSED_UPDATES[0])
     _setting(root, "true")
     _archive(kb, rework)
-    caplog.set_level(logging.WARNING, logger=UPDATE_LOG)
+    _arm(kb)
+    assert _state(kb, head) == "base_moved"
+    _raw(db, "UPDATE tasks SET id = ? WHERE id = ?", odd, rework)
+    _renamed(db, tid, odd)
+    for event in _raw(db, "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'delivery_base_moved'",
+                      tid):
+        payload = json.loads(event["payload"])
+        payload["released_return"] = odd
+        _raw(db, "UPDATE task_events SET payload = ? WHERE id = ?", json.dumps(payload), event["id"])
+    [row] = _raw(db, "SELECT * FROM kanban_deliveries WHERE source_head = ?", head)
+    before = _branches(repo)
 
-    _tick(kb)
+    with pytest.raises(kd.PublishRefused) as refused:
+        kd._return_branch(db, row)
 
-    assert (_state(kb, head), _refused_updates(caplog)) == ("base_moved", ["branch_not_at_head"])
-    snapshot = _snapshot(exact, tid)
-
-    _tick(kb)
-    _tick(kb)
-
-    _unchanged(exact, tid, head, snapshot, state="base_moved")
-    assert (_refused_updates(caplog), [task["id"] for task in _raw(db, CONTINUED, tid)], _raw(db, UPDATES, tid)) == (
-        ["branch_not_at_head"] * 3, [rework], [])
-    assert _git(repo, "rev-parse", f"refs/heads/{branch}") == committed
+    assert (refused.value.code, repr(odd) in refused.value.detail) == ("branch_not_at_head", True)
+    assert (_branches(repo), before) == ({old: head}, {old: head})
 
 
 def test_only_an_archived_continuation_can_be_spent_by_its_release(exact):
@@ -1048,6 +1514,160 @@ def test_evidence_that_changed_before_the_pull_request_was_read_again_leaves_its
 
     assert _state(kb, head) == "closed_outside"
     assert [payload["merged"] for kind, payload in _events(kb, tid) if kind == "delivery_closed_outside"] == [False]
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["closed", "merged"])
+def test_a_note_committed_just_before_the_release_writes_leaves_the_closure_to_the_next_pass(
+        exact, monkeypatch, caplog, merged):
+    """Through the dispatcher: GitHub showed the pull request closed (or merged) on the second read, and a normal
+    comment on the source card commits on another board connection just before the release's write transaction
+    begins. The transaction finds the evidence changed and writes nothing, not even the closure, and one refusal is
+    reported; the next pass records closed_outside once, from its own first read."""
+    kb, root, repo, gh = exact
+    tid, head = _closed_while_main_is_read(exact, merged)
+    ran = _release_write_window(kb, monkeypatch, before=lambda: _note(kb, tid))
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _dispatch_pass(kb, root)
+
+    assert (ran.before, ran.after) == (1, 1)
+    assert (_notes(kb, tid), _events(kb, tid)[len(snapshot[0]):]) == (1, [])
+    assert (_state(kb, head), _base_moved(kb, tid), _waited(kb, tid, CODE)) == ("review_cards_created", [], [])
+    assert (len(_main_reads(gh, snapshot)), _refused(caplog)) == (1, ["return_changed"])
+    _only_reads(gh, snapshot)
+
+    _dispatch_pass(kb, root)
+
+    assert (ran.before, ran.after) == (1, 1)
+    assert _closure(kb, tid, head) == ("closed_outside", [merged])
+    assert _refused(caplog) == ["return_changed"]
+    _only_reads(gh, snapshot)
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["closed", "merged"])
+def test_the_closure_is_stored_by_the_transaction_that_rechecked_the_evidence(exact, monkeypatch, caplog, merged):
+    """Through the dispatcher: GitHub showed the pull request closed (or merged) on the second read and the evidence
+    held. The one transaction that rechecked it stores the closure and its event, so a board connection finds both the
+    moment that transaction ends, before a comment committed right after it can change anything; no refusal is
+    reported, the event is the one the first read's closure stores, and the next pass records nothing more."""
+    kb, root, repo, gh = exact
+    tid, head = _closed_while_main_is_read(exact, merged)
+    found = []
+
+    def after():
+        found.append(_closure(kb, tid, head))
+        _note(kb, tid)
+
+    ran = _release_write_window(kb, monkeypatch, after=after)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _dispatch_pass(kb, root)
+
+    assert (ran.before, ran.after, found) == (1, 1, [("closed_outside", [merged])])
+    assert (_notes(kb, tid), _base_moved(kb, tid), _waited(kb, tid, CODE), _refused(caplog)) == (1, [], [], [])
+    assert _events(kb, tid)[len(snapshot[0]):] == [("delivery_closed_outside", {
+        "delivery_id": _delivery(kb, head), "head": head, "pull_request_number": 41, "merged": merged})]
+    assert len(_main_reads(gh, snapshot)) == 1
+    _only_reads(gh, snapshot)
+
+    _dispatch_pass(kb, root)
+
+    assert _closure(kb, tid, head) == ("closed_outside", [merged])
+    assert (_events(kb, tid)[len(snapshot[0]):], _refused(caplog)) == ([("delivery_closed_outside", {
+        "delivery_id": _delivery(kb, head), "head": head, "pull_request_number": 41, "merged": merged})], [])
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["closed", "merged"])
+def test_a_pull_request_closed_before_the_pass_stores_the_same_closure_event(exact, merged):
+    """The first read's closure, which this change leaves as it was, stores the event the release's closure stores: the
+    same kind, and the same delivery, head, pull request number and merged."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["ended"][41] = merged
+    snapshot = _snapshot(exact, tid)
+
+    _dispatch_pass(kb, root)
+
+    assert _events(kb, tid)[len(snapshot[0]):] == [("delivery_closed_outside", {
+        "delivery_id": _delivery(kb, head), "head": head, "pull_request_number": 41, "merged": merged})]
+    assert _state(kb, head) == "closed_outside"
+
+
+@pytest.mark.parametrize("changed, value", [
+    ("pull_request_state", "base_moved"), ("pull_request_head", "f" * 40), ("pull_request_number", 99),
+    ("id", 10 ** 6)], ids=["another_state", "another_head", "another_number", "no_such_row"])
+def test_the_closure_of_the_release_changes_only_the_row_that_still_is_as_it_was_read(exact, changed, value):
+    """The release's closure is ``kd._closed_outside``'s conditional update: zero rows match a row read with another
+    state, head or pull request number than the stored one, or one that is gone, and then nothing is stored (no
+    state, no event); the row as it is stored is closed with its one event, naming whether GitHub shows it merged."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_return_release as release
+
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card = _returned_by_review(exact)
+    [row] = _raw(db, "SELECT * FROM kanban_deliveries WHERE source_head = ?", head)
+    events = _events(kb, tid)
+
+    with kb.connect_closing(db_path=db) as conn, kb.write_txn(conn):
+        assert release._close_outside(conn, {**row, changed: value}, True) is None
+
+    assert (_state(kb, head), _events(kb, tid)) == ("review_cards_created", events)
+
+    with kb.connect_closing(db_path=db) as conn, kb.write_txn(conn):
+        assert release._close_outside(conn, row, False) == "closed_outside"
+
+    assert (_state(kb, head), _events(kb, tid)[len(events):]) == (
+        "closed_outside", [("delivery_closed_outside", kd._outcome(row, merged=False))])
+
+
+@pytest.mark.parametrize("failing", ["the_state_update", "the_event"])
+def test_a_closure_that_fails_after_the_transaction_began_rolls_back_as_one_unit_and_is_tried_again(
+        exact, monkeypatch, caplog, failing):
+    """The release's closure fails inside its own write transaction, on the state update or on the event, after the
+    transaction began: nothing stays written (the row keeps its state, no event is recorded), the failure is reported,
+    and the next pass records the closure once the failure is gone."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head = _closed_while_main_is_read(exact, False)
+    real = kb._append_event
+
+    def failing_event(conn, task, kind, *args, **kwargs):
+        if kind == "delivery_closed_outside":
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(conn, task, kind, *args, **kwargs)
+
+    if failing == "the_state_update":
+        _raw(db, "CREATE TRIGGER no_closure BEFORE UPDATE OF pull_request_state ON kanban_deliveries "
+                 "WHEN NEW.pull_request_state = 'closed_outside' BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")
+    else:
+        monkeypatch.setattr(kb, "_append_event", failing_event)
+    ran = _release_write_window(kb, monkeypatch)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _dispatch_pass(kb, root)
+
+    assert (ran.before, ran.after) == (1, 1)
+    _unchanged(exact, tid, head, snapshot)
+    assert [(record.levelname, record.exc_info is not None) for record in caplog.records if record.name == LOG] == [
+        ("ERROR", True)]
+    assert (_closure(kb, tid, head), _base_moved(kb, tid), _waited(kb, tid, CODE)) == (
+        ("review_cards_created", []), [], [])
+
+    if failing == "the_state_update":
+        _raw(db, "DROP TRIGGER no_closure")
+    else:
+        monkeypatch.setattr(kb, "_append_event", real)
+    _dispatch_pass(kb, root)
+
+    assert _closure(kb, tid, head) == ("closed_outside", [False])
+    assert len([1 for kind, payload in _events(kb, tid) if kind == "delivery_closed_outside"]) == 1
 
 
 def test_a_pull_request_that_left_h_while_main_was_read_records_nothing(exact, caplog):
