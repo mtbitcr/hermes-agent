@@ -2,8 +2,10 @@
 
 The kernel reads each owned path as a prefix. The one or two files the owner added to a card in one
 addition (its ``owned_path_added`` events) admit only themselves, every other owned path keeps its
-prefix meaning, and a record that is not one such addition refuses. ``add_owned_paths`` is the one
-writer of that record, so the tests also run the writer and the reader against each other.
+prefix meaning, and a record that is not one such addition refuses: a pair with one of its two events
+gone (it carries ``addition_size``), and approval events that are repeated or in another count than
+the writer leaves. ``add_owned_paths`` is the writer of the new record and ``add_owned_path`` the
+writer of the one-file record, so the tests also run the writers and the reader against each other.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ import json
 import sqlite3
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -105,15 +108,30 @@ def _record(path, **changes) -> str:
     }
     for key, value in changes.items():
         if value is MISSING:
-            del payload[key]
+            payload.pop(key, None)
         else:
             payload[key] = value
     return json.dumps(payload, ensure_ascii=False)
 
 
-def _only_path(path) -> str:
-    """The shortest record: what a version before the stop reference left, or a hand-made event."""
-    return json.dumps({"path": path}, ensure_ascii=False)
+def _only_path(path, **keys) -> str:
+    """The shortest record: what a version before the stop reference left, or a hand-made event; *keys* adds keys."""
+    return json.dumps({"path": path, **keys}, ensure_ascii=False)
+
+
+def _sized(path, size=2, **changes) -> str:
+    """One event of a two-file addition as the writer leaves it: the five keys and ``addition_size``."""
+    return _record(path, addition_size=size, **changes)
+
+
+def _pair(**changes) -> list[str]:
+    """The two events of one addition of FIRST and SECOND."""
+    return [_sized(FIRST, **changes), _sized(SECOND, **changes)]
+
+
+def _written(paths) -> list[str]:
+    """The events the writers leave for one or two paths: a size on each event of a pair, none on a single file."""
+    return [_sized(path) if len(paths) == 2 else _record(path) for path in paths]
 
 
 def _event(conn, task_id, payload, kind=OWNED_PATH_ADDED_EVENT_KIND, *, as_text=False, created_at=1):
@@ -161,12 +179,23 @@ def _owned(conn, task_id):
     return json.loads(conn.execute("SELECT owned_paths FROM tasks WHERE id = ?", (task_id,)).fetchone()[0])
 
 
-def _events_of(conn, task_id):
+def _event_texts(conn, task_id):
+    """The stored text of each owned_path_added event of the card, in the order of their ids."""
     rows = conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
         (task_id, OWNED_PATH_ADDED_EVENT_KIND),
     )
-    return [json.loads(row[0]) for row in rows]
+    return [row[0] for row in rows]
+
+
+def _events_of(conn, task_id):
+    return [json.loads(text) for text in _event_texts(conn, task_id)]
+
+
+def _expected_events(paths, blobs, **given):
+    """What a writer leaves: five keys per event, and ``addition_size`` 2 on each event of a pair only."""
+    size = {"addition_size": 2} if len(paths) == 2 else {}
+    return [{"path": path, "blob": blob, **{**GIVEN, **given}, **size} for path, blob in zip(paths, blobs)]
 
 
 def _rows(conn):
@@ -402,7 +431,7 @@ TWO_FILE_CHANGES = {
 @pytest.mark.parametrize("name", list(TWO_FILE_CHANGES))
 def test_two_granted_files_admit_only_themselves_at_both_checks(route, name, make_card):
     change, paths = TWO_FILE_CHANGES[name]
-    card = make_card(OWNED, _record(FIRST), _record(SECOND))
+    card = make_card(OWNED, *_pair())
     head = card.head()
     outside = _expected_outside(paths, [FOLDER], {FIRST, SECOND})
 
@@ -428,7 +457,8 @@ ONE_FILE_CHANGES = {
 ONE_FILE_RECORDS = {
     "the-record-of-today": [_record(FIRST)],
     "a-record-of-only-the-path": [_only_path(FIRST)],
-    "the-record-twice": [_record(FIRST), _record(FIRST)],
+    "the-record-of-only-the-path-twice": [_only_path(FIRST)] * 2,
+    "the-record-of-only-the-path-three-times": [_only_path(FIRST)] * 3,
 }
 
 
@@ -451,17 +481,94 @@ def test_one_granted_file_behaves_as_before(route, records, name, make_card):
         assert outcome == ("admitted", paths)
 
 
+# What the size of one event of a pair must not be: only the whole number 2 is a pair of two files.
+WRONG_SIZES = {
+    "a-float": 2.0,
+    "true": True,
+    "the-text-two": "2",
+    "one": 1,
+    "three": 3,
+    "zero": 0,
+    "minus-one": -1,
+    "null": None,
+    "empty-text": "",
+    "a-list": [2],
+    "an-empty-list": [],
+    "an-object": {"size": 2},
+    "an-empty-object": {},
+    "a-fullwidth-digit": "２",
+    "an-arabic-indic-digit": "٢",
+    "a-multibyte-letter": "é2",
+    "a-nul-after-the-digit": "2\x00",
+    "a-nul-before-the-digit": "\x002",
+    "a-nul-alone": "\x00",
+    "a-number-beyond-any-count": 10**30,
+}
+
 REFUSED_ON_A_CARD = {
-    "three-files": (
+    # The record is not one addition of one or two files.
+    "three-files-with-sizes": (
+        [FOLDER, FIRST, SECOND, THIRD],
+        [_sized(FIRST), _sized(SECOND), _sized(THIRD)],
+    ),
+    "three-files-without-sizes": (
         [FOLDER, FIRST, SECOND, THIRD],
         [_record(FIRST), _record(SECOND), _record(THIRD)],
     ),
-    "a-repeat-of-one-of-two-files": (OWNED, [_record(FIRST), _record(SECOND), _record(FIRST)]),
-    "events-in-the-other-order": (OWNED, [_record(SECOND), _record(FIRST)]),
-    "mixed-stop-refs": (OWNED, [_record(FIRST), _record(SECOND, stop_ref=OTHER_STOP)]),
+    "a-repeat-of-one-of-two-files": (OWNED, [_sized(FIRST), _sized(SECOND), _sized(FIRST)]),
+    "events-in-the-other-order": (OWNED, [_sized(SECOND), _sized(FIRST)]),
+    "mixed-stop-refs": (OWNED, [_sized(FIRST), _sized(SECOND, stop_ref=OTHER_STOP)]),
     "two-files-without-stop-refs": (OWNED, [_only_path(FIRST), _only_path(SECOND)]),
-    "a-damaged-second-event": (OWNED, [_record(FIRST), "not json"]),
-    "a-file-that-is-not-in-the-list": (OWNED, [_record(FIRST), _record(THIRD)]),
+    "a-damaged-second-event": (OWNED, [_sized(FIRST), "not json"]),
+    "a-file-that-is-not-in-the-list": (OWNED, [_sized(FIRST), _sized(THIRD)]),
+    # Finding 1: a pair is both of its events. The half that is left is no single file, whichever half it is.
+    "the-first-event-of-the-pair-is-missing": (OWNED, [_sized(SECOND)]),
+    "the-second-event-of-the-pair-is-missing": (OWNED, [_sized(FIRST)]),
+    "the-first-event-of-a-pair-in-the-other-order-is-missing": ([FOLDER, SECOND, FIRST], [_sized(FIRST)]),
+    "the-second-event-of-a-pair-in-the-other-order-is-missing": ([FOLDER, SECOND, FIRST], [_sized(SECOND)]),
+    "a-size-on-the-only-event-of-a-list-of-one": ([FOLDER, FIRST], [_sized(FIRST)]),
+    "the-size-on-the-first-event-only": (OWNED, [_sized(FIRST), _record(SECOND)]),
+    "the-size-on-the-second-event-only": (OWNED, [_record(FIRST), _sized(SECOND)]),
+    "the-size-and-an-event-of-only-the-path": (OWNED, [_sized(FIRST), _only_path(SECOND)]),
+    "two-files-without-the-size": (OWNED, [_record(FIRST), _record(SECOND)]),
+    "a-pair-of-one-file-twice": ([FOLDER, SECOND], [_sized(SECOND), _sized(SECOND)]),
+    # A record that carries the size is read only when every event carries it, with or without a stop reference.
+    "a-file-recorded-twice-with-the-size-on-the-second-event-only": (
+        [FOLDER, SECOND],
+        [_only_path(SECOND), _only_path(SECOND, addition_size=2)],
+    ),
+    "a-file-recorded-twice-with-the-size-on-the-first-event-only": (
+        [FOLDER, SECOND],
+        [_only_path(SECOND, addition_size=2), _only_path(SECOND)],
+    ),
+    "the-size-on-the-only-event-of-only-the-path": ([FOLDER, SECOND], [_only_path(SECOND, addition_size=2)]),
+    **{
+        f"the-size-is-{name}-on-both-events": (OWNED, [_sized(FIRST, size), _sized(SECOND, size)])
+        for name, size in WRONG_SIZES.items()
+    },
+    # Finding 2: an approval that carries a stop reference is one event; a repeat or another count is damage.
+    "one-file-recorded-twice": (OWNED, [_record(SECOND), _record(SECOND)]),
+    "one-file-recorded-three-times": (OWNED, [_record(SECOND)] * 3),
+    "one-file-recorded-twice-with-two-stop-refs": (
+        OWNED,
+        [_record(SECOND), _record(SECOND, stop_ref=OTHER_STOP)],
+    ),
+    "one-file-recorded-twice-with-and-without-a-stop-ref": (
+        OWNED,
+        [_record(SECOND), _record(SECOND, stop_ref=MISSING)],
+    ),
+    "one-file-recorded-twice-with-a-null-and-a-text": (
+        OWNED,
+        [_record(SECOND, stop_ref=None), _record(SECOND)],
+    ),
+    "a-record-with-a-stop-ref-and-a-record-of-only-the-path": (
+        OWNED,
+        [_record(SECOND), _only_path(SECOND)],
+    ),
+    "a-record-of-only-the-path-and-a-record-with-a-stop-ref": (
+        OWNED,
+        [_only_path(SECOND), _record(SECOND)],
+    ),
 }
 
 
@@ -499,50 +606,40 @@ def test_the_signatures_of_the_two_functions_are_unchanged():
 
 
 ACCEPTED = {
-    "two-files": (OWNED, [_record(FIRST), _record(SECOND)], {FIRST, SECOND}),
-    "two-files-behind-more-entries": (
-        [FOLDER, "docs", FIRST, SECOND],
-        [_record(FIRST), _record(SECOND)],
+    "two-files": (OWNED, _pair(), {FIRST, SECOND}),
+    "two-files-behind-more-entries": ([FOLDER, "docs", FIRST, SECOND], _pair(), {FIRST, SECOND}),
+    "two-files-and-nothing-else": ([FIRST, SECOND], _pair(), {FIRST, SECOND}),
+    "two-files-in-the-other-order": (
+        [FOLDER, SECOND, FIRST],
+        [_sized(SECOND), _sized(FIRST)],
         {FIRST, SECOND},
     ),
-    "two-files-and-nothing-else": ([FIRST, SECOND], [_record(FIRST), _record(SECOND)], {FIRST, SECOND}),
-    "two-files-with-another-stop-ref": (
-        OWNED,
-        [_record(FIRST, stop_ref=OTHER_STOP), _record(SECOND, stop_ref=OTHER_STOP)],
-        {FIRST, SECOND},
-    ),
+    "two-files-with-another-stop-ref": (OWNED, _pair(stop_ref=OTHER_STOP), {FIRST, SECOND}),
     "two-files-with-extra-keys-and-spaces": (
         OWNED,
         [
-            json.dumps({"note": "x", "path": FIRST, "stop_ref": STOP}),
-            f"\n  {_record(SECOND, note=['kept', 1])}  \n",
+            json.dumps({"note": "x", "path": FIRST, "stop_ref": STOP, "addition_size": 2}),
+            f"\n  {_sized(SECOND, note=['kept', 1])}  \n",
+        ],
+        {FIRST, SECOND},
+    ),
+    "two-files-with-another-layout-of-the-text": (
+        OWNED,
+        [
+            json.dumps(json.loads(_sized(FIRST)), indent=4),
+            json.dumps(json.loads(_sized(SECOND)), separators=(",", ":")),
         ],
         {FIRST, SECOND},
     ),
     "one-file-at-the-end-of-the-list": (OWNED, [_record(SECOND)], {SECOND}),
     "one-file-in-a-list-of-one": ([FIRST], [_record(FIRST)], {FIRST}),
-    "one-file-recorded-twice": (OWNED, [_record(SECOND), _record(SECOND)], {SECOND}),
-    "one-file-recorded-three-times": (OWNED, [_record(SECOND)] * 3, {SECOND}),
+    "one-file-with-extra-keys": (OWNED, [_record(SECOND, note=["kept", 1])], {SECOND}),
     "one-file-and-a-record-of-only-the-path": (OWNED, [_only_path(SECOND)], {SECOND}),
+    "one-file-and-two-records-of-only-the-path": (OWNED, [_only_path(SECOND)] * 2, {SECOND}),
     "one-file-and-three-records-of-only-the-path": (OWNED, [_only_path(SECOND)] * 3, {SECOND}),
     "one-file-and-a-null-stop-ref": (OWNED, [_record(SECOND, stop_ref=None)], {SECOND}),
     "one-file-and-an-empty-stop-ref": (OWNED, [_record(SECOND, stop_ref="")], {SECOND}),
     "one-file-and-a-number-as-stop-ref": (OWNED, [_record(SECOND, stop_ref=5)], {SECOND}),
-    "one-file-recorded-twice-with-two-stop-refs": (
-        OWNED,
-        [_record(SECOND), _record(SECOND, stop_ref=OTHER_STOP)],
-        {SECOND},
-    ),
-    "one-file-recorded-twice-with-and-without-a-stop-ref": (
-        OWNED,
-        [_record(SECOND), _record(SECOND, stop_ref=MISSING)],
-        {SECOND},
-    ),
-    "one-file-recorded-twice-with-a-null-and-a-text": (
-        OWNED,
-        [_record(SECOND, stop_ref=None), _record(SECOND)],
-        {SECOND},
-    ),
 }
 
 
@@ -590,6 +687,14 @@ def test_records_of_only_the_path_do_not_make_two_files(conn, task_id):
     assert _refused_text(conn, task_id) == UNREADABLE
 
 
+@pytest.mark.parametrize("count", [1, 2, 3, 5])
+def test_repeated_records_of_only_the_path_are_still_one_grant(conn, task_id, count):
+    """The shape of the older tests: no stop reference and no size. Repeats of one path give that path once."""
+    _put_events(conn, task_id, [_only_path(SECOND)] * count)
+
+    assert grant.granted_files(conn, task_id) == frozenset({SECOND})
+
+
 THREE_EVENTS = {
     "three-files": ([FOLDER, FIRST, SECOND, THIRD], [FIRST, SECOND, THIRD]),
     "four-files": ([FOLDER, FIRST, SECOND, THIRD, FOURTH], [FIRST, SECOND, THIRD, FOURTH]),
@@ -600,10 +705,11 @@ THREE_EVENTS = {
 }
 
 
+@pytest.mark.parametrize("sized", [True, False], ids=["with-the-size", "without-the-size"])
 @pytest.mark.parametrize("owned, paths", list(THREE_EVENTS.values()), ids=list(THREE_EVENTS))
-def test_three_events_are_refused(conn, owned, paths):
+def test_three_events_are_refused(conn, owned, paths, sized):
     card = _plain_card(conn, owned)
-    _put_events(conn, card, [_record(path) for path in paths])
+    _put_events(conn, card, [_sized(path) if sized else _record(path) for path in paths])
 
     assert _refused_text(conn, card) == UNREADABLE
 
@@ -635,21 +741,43 @@ NOT_THE_LAST_ENTRIES = {
 )
 def test_events_not_equal_to_the_last_entries_are_refused(conn, task_id, owned, paths):
     _set_owned(conn, task_id, json.dumps(owned))
-    _put_events(conn, task_id, [_record(path) for path in paths])
+    _put_events(conn, task_id, _written(paths))
+
+    assert _refused_text(conn, task_id) == UNREADABLE
+
+
+PATH_ONLY_NOT_THE_LAST_ENTRY = {
+    "the-file-before-the-last-entry": (OWNED, [_only_path(FIRST)]),
+    "the-file-before-the-last-entry-three-times": (OWNED, [_only_path(FIRST)] * 3),
+    "an-original-entry": (OWNED, [_only_path(FOLDER)]),
+    "a-file-that-is-not-in-the-list": (OWNED, [_only_path(THIRD)]),
+    "the-whole-repository": (["."], [_only_path(".")]),
+}
+
+
+@pytest.mark.parametrize(
+    "owned, payloads", list(PATH_ONLY_NOT_THE_LAST_ENTRY.values()), ids=list(PATH_ONLY_NOT_THE_LAST_ENTRY)
+)
+def test_records_of_only_the_path_that_are_not_the_last_entry_are_refused(conn, task_id, owned, payloads):
+    _set_owned(conn, task_id, json.dumps(owned))
+    _put_events(conn, task_id, payloads)
 
     assert _refused_text(conn, task_id) == UNREADABLE
 
 
 MIXED_STOP_REFS = {
-    "two-files-with-two-stop-refs": [_record(FIRST), _record(SECOND, stop_ref=OTHER_STOP)],
-    "the-second-file-without-a-stop-ref": [_record(FIRST), _record(SECOND, stop_ref=MISSING)],
-    "the-first-file-without-a-stop-ref": [_record(FIRST, stop_ref=MISSING), _record(SECOND)],
-    "two-files-without-stop-refs": [_only_path(FIRST), _only_path(SECOND)],
-    "two-files-with-empty-stop-refs": [_record(FIRST, stop_ref=""), _record(SECOND, stop_ref="")],
-    "two-files-with-null-stop-refs": [_record(FIRST, stop_ref=None), _record(SECOND, stop_ref=None)],
-    "two-files-with-the-same-number": [_record(FIRST, stop_ref=5), _record(SECOND, stop_ref=5)],
-    "two-files-with-the-same-list": [_record(FIRST, stop_ref=[STOP]), _record(SECOND, stop_ref=[STOP])],
-    "a-text-and-the-same-text-in-a-list": [_record(FIRST), _record(SECOND, stop_ref=[STOP])],
+    "two-files-with-two-stop-refs": [_sized(FIRST), _sized(SECOND, stop_ref=OTHER_STOP)],
+    "the-second-file-without-a-stop-ref": [_sized(FIRST), _sized(SECOND, stop_ref=MISSING)],
+    "the-first-file-without-a-stop-ref": [_sized(FIRST, stop_ref=MISSING), _sized(SECOND)],
+    "two-files-without-stop-refs": [_sized(FIRST, stop_ref=MISSING), _sized(SECOND, stop_ref=MISSING)],
+    "two-files-with-empty-stop-refs": [_sized(FIRST, stop_ref=""), _sized(SECOND, stop_ref="")],
+    "two-files-with-null-stop-refs": [_sized(FIRST, stop_ref=None), _sized(SECOND, stop_ref=None)],
+    "two-files-with-the-same-number": [_sized(FIRST, stop_ref=5), _sized(SECOND, stop_ref=5)],
+    "two-files-with-the-same-list": [_sized(FIRST, stop_ref=[STOP]), _sized(SECOND, stop_ref=[STOP])],
+    "a-text-and-the-same-text-in-a-list": [_sized(FIRST), _sized(SECOND, stop_ref=[STOP])],
+    "a-text-and-the-same-text-as-an-object": [_sized(FIRST), _sized(SECOND, stop_ref={"ref": STOP})],
+    "two-stop-refs-that-differ-by-a-nul": [_sized(FIRST), _sized(SECOND, stop_ref=STOP + "\u0000")],
+    "two-files-of-only-the-path": [_only_path(FIRST), _only_path(SECOND)],
 }
 
 
@@ -723,24 +851,39 @@ DAMAGED_FORMS = {
     "utf-32": lambda path: _only_path(path).encode("utf-32"),
 }
 
+# Where a damaged event sits among good ones: (the card list, the good events, the place of the bad event, its path).
+# The good events alone are a record the reader accepts, so a reader that skipped the damaged event would accept
+# the card; each arrangement therefore refuses for the damaged event and for nothing else it could tell apart.
 POSITIONS = {
-    "alone": ([FOLDER, FIRST], lambda bad: [bad(FIRST)]),
-    "first-of-two": (OWNED, lambda bad: [bad(FIRST), _record(SECOND)]),
-    "second-of-two": (OWNED, lambda bad: [_record(FIRST), bad(SECOND)]),
-    "after-the-two": (OWNED, lambda bad: [_record(FIRST), _record(SECOND), bad(SECOND)]),
-    "among-repeats-of-one-file": (
-        [FOLDER, FIRST],
-        lambda bad: [_record(FIRST), bad(FIRST), _record(FIRST)],
-    ),
+    "alone": ([FOLDER, FIRST], [], 0, FIRST),
+    "before-a-one-file-record": ([FOLDER, FIRST], [_record(FIRST)], 0, FIRST),
+    "after-a-one-file-record": ([FOLDER, FIRST], [_record(FIRST)], 1, FIRST),
+    "before-the-pair": (OWNED, _pair(), 0, FIRST),
+    "between-the-pair": (OWNED, _pair(), 1, SECOND),
+    "after-the-pair": (OWNED, _pair(), 2, SECOND),
+    "among-records-of-only-the-path": ([FOLDER, FIRST], [_only_path(FIRST)] * 2, 1, FIRST),
 }
+
+
+def _around(rest, at, bad):
+    return [*rest[:at], bad, *rest[at:]]
+
+
+@pytest.mark.parametrize("where", list(POSITIONS))
+def test_the_events_around_a_damaged_one_are_a_good_record_without_it(conn, where):
+    owned, rest, _, _ = POSITIONS[where]
+    card = _plain_card(conn, owned)
+    _put_events(conn, card, rest)
+
+    assert grant.granted_files(conn, card) == frozenset(json.loads(text)["path"] for text in rest)
 
 
 @pytest.mark.parametrize("where", list(POSITIONS))
 @pytest.mark.parametrize("form", list(DAMAGED_FORMS))
 def test_damaged_event_payload_is_refused(conn, form, where):
-    owned, payloads = POSITIONS[where]
+    owned, rest, at, path = POSITIONS[where]
     card = _plain_card(conn, owned)
-    _put_events(conn, card, payloads(DAMAGED_FORMS[form]))
+    _put_events(conn, card, _around(rest, at, DAMAGED_FORMS[form](path)))
 
     assert _refused_text(conn, card) == UNREADABLE
 
@@ -749,13 +892,13 @@ def _not_utf8(path) -> bytes:
     return b'{"path": "' + path.encode() + b'", "stop_ref": "' + STOP.encode() + b'", "note": "\xff"}'
 
 
-@pytest.mark.parametrize("where", ["first-of-two", "second-of-two", "alone"])
+@pytest.mark.parametrize("where", list(POSITIONS))
 def test_a_text_payload_that_is_not_utf8_refuses_instead_of_raising_a_driver_error(
     conn, where
 ):
-    owned, payloads = POSITIONS[where]
+    owned, rest, at, path = POSITIONS[where]
     card = _plain_card(conn, owned)
-    for payload in payloads(_not_utf8):
+    for payload in _around(rest, at, _not_utf8(path)):
         _event(conn, card, payload, as_text=True)
     stored = conn.execute(
         "SELECT typeof(payload) FROM task_events WHERE kind = ?", (OWNED_PATH_ADDED_EVENT_KIND,)
@@ -787,14 +930,14 @@ DAMAGED_LISTS = {
 
 @pytest.mark.parametrize("raw", list(DAMAGED_LISTS.values()), ids=list(DAMAGED_LISTS))
 def test_a_card_list_that_is_missing_or_damaged_refuses_two_granted_files(conn, task_id, raw):
-    _put_events(conn, task_id, [_record(FIRST), _record(SECOND)])
+    _put_events(conn, task_id, _pair())
     _set_owned(conn, task_id, raw)
 
     assert _refused_text(conn, task_id) == UNREADABLE
 
 
 def test_a_text_card_list_that_is_not_utf8_refuses_instead_of_raising_a_driver_error(conn, task_id):
-    _put_events(conn, task_id, [_record(FIRST), _record(SECOND)])
+    _put_events(conn, task_id, _pair())
     _set_owned(conn, task_id, b'["src/owned\xff", "tests/test_first.py", "tests/test_second.py"]')
     stored = conn.execute("SELECT typeof(owned_paths) FROM tasks WHERE id = ?", (task_id,))
 
@@ -803,34 +946,34 @@ def test_a_text_card_list_that_is_not_utf8_refuses_instead_of_raising_a_driver_e
 
 
 def test_events_of_a_card_that_has_no_row_refuse(conn):
-    _put_events(conn, "ghost-card", [_record(FIRST), _record(SECOND)])
+    _put_events(conn, "ghost-card", _pair())
 
     assert _refused_text(conn, "ghost-card") == UNREADABLE
 
 
 def test_events_of_other_cards_and_other_kinds_are_not_read(conn, task_id):
     other = _plain_card(conn, [FOLDER, THIRD])
-    _put_events(conn, task_id, [_record(FIRST), _record(SECOND)])
+    _put_events(conn, task_id, _pair())
     _event(conn, task_id, "not json", kind="comment")
-    _event(conn, task_id, _record(THIRD), kind="owned_path_removed")
-    _event(conn, task_id, _record(THIRD), kind=f"{OWNED_PATH_ADDED_EVENT_KIND}_x")
+    _event(conn, task_id, _sized(THIRD), kind="owned_path_removed")
+    _event(conn, task_id, _sized(THIRD), kind=f"{OWNED_PATH_ADDED_EVENT_KIND}_x")
     _event(conn, other, "not json")
-    _event(conn, other, _record(FOURTH, stop_ref=OTHER_STOP))
+    _event(conn, other, _sized(FOURTH, stop_ref=OTHER_STOP))
 
     assert grant.granted_files(conn, task_id) == frozenset({FIRST, SECOND})
 
 
 def test_events_are_read_in_the_order_of_their_ids_not_of_their_creation_time(conn, task_id):
     """The index of the event table follows creation time, which can run against the order the events were written."""
-    _event(conn, task_id, _record(FIRST), created_at=200)
-    _event(conn, task_id, _record(SECOND), created_at=100)
+    _event(conn, task_id, _sized(FIRST), created_at=200)
+    _event(conn, task_id, _sized(SECOND), created_at=100)
 
     assert grant.granted_files(conn, task_id) == frozenset({FIRST, SECOND})
 
 
 def test_events_written_in_the_reverse_order_are_refused_whatever_their_creation_time(conn, task_id):
-    _event(conn, task_id, _record(SECOND), created_at=200)
-    _event(conn, task_id, _record(FIRST), created_at=100)
+    _event(conn, task_id, _sized(SECOND), created_at=200)
+    _event(conn, task_id, _sized(FIRST), created_at=100)
 
     assert _refused_text(conn, task_id) == UNREADABLE
 
@@ -840,27 +983,25 @@ def test_multibyte_paths_and_stop_ref_come_back_unchanged(conn, how):
     card = _plain_card(conn, [FOLDER, *MULTIBYTE])
     stop_ref = "stop_é测🙂"
     for path in MULTIBYTE:
+        payload = {"path": path, "stop_ref": stop_ref, "addition_size": 2}
         if how == "kernel-writer":
             with kb.write_txn(conn):
-                kb._append_event(
-                    conn, card, OWNED_PATH_ADDED_EVENT_KIND, {"path": path, "stop_ref": stop_ref}
-                )
+                kb._append_event(conn, card, OWNED_PATH_ADDED_EVENT_KIND, payload)
         else:
-            payload = {"path": path, "stop_ref": stop_ref}
             _event(conn, card, json.dumps(payload, ensure_ascii=how == "escaped-text"))
 
     assert grant.granted_files(conn, card) == frozenset(MULTIBYTE)
 
 
 def test_a_nul_in_the_stop_ref_is_only_text(conn, task_id):
-    _put_events(conn, task_id, [_record(FIRST, stop_ref="stop\x00"), _record(SECOND, stop_ref="stop\x00")])
+    _put_events(conn, task_id, _pair(stop_ref="stop\x00"))
 
     assert grant.granted_files(conn, task_id) == frozenset({FIRST, SECOND})
 
 
 def test_a_path_with_a_nul_refuses_because_no_owned_list_can_hold_it(conn, task_id):
     nul_path = "tests/a\x00b.py"
-    _put_events(conn, task_id, [_record(FIRST), _record(nul_path)])
+    _put_events(conn, task_id, [_sized(FIRST), _sized(nul_path)])
     _set_owned(conn, task_id, json.dumps([FOLDER, FIRST, nul_path]))
 
     assert _refused_text(conn, task_id) == UNREADABLE
@@ -877,7 +1018,7 @@ READ_ONLY_ACTIONS = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_
 def test_a_store_error_at_either_read_goes_through_and_is_never_a_refusal(
     conn, task_id, table, column
 ):
-    _put_events(conn, task_id, [_record(FIRST), _record(SECOND)])
+    _put_events(conn, task_id, _pair())
     _deny_read(conn, table, column)
 
     with pytest.raises(sqlite3.DatabaseError, match=f"{table}.{column}"):
@@ -903,7 +1044,7 @@ def test_a_card_without_such_an_event_gives_nothing_and_reads_only_the_event_tab
 
 
 def test_two_granted_files_are_read_with_no_statement_but_selects(conn, task_id):
-    _put_events(conn, task_id, [_record(FIRST), _record(SECOND)])
+    _put_events(conn, task_id, _pair())
     seen = _watch(conn)
 
     assert grant.granted_files(conn, task_id) == frozenset({FIRST, SECOND})
@@ -915,7 +1056,7 @@ def test_two_granted_files_are_read_with_no_statement_but_selects(conn, task_id)
 
 @pytest.mark.parametrize("row_factory", [None, sqlite3.Row], ids=["tuple-rows", "row-objects"])
 def test_rows_are_read_by_position(conn, task_id, row_factory):
-    _put_events(conn, task_id, [_record(FIRST), _record(SECOND)])
+    _put_events(conn, task_id, _pair())
     conn.row_factory = row_factory
 
     assert grant.granted_files(conn, task_id) == frozenset({FIRST, SECOND})
@@ -978,9 +1119,7 @@ def test_one_event_per_path_in_path_order_each_with_its_own_blob(conn, paths):
 
     assert _add(conn, card, paths, blobs) is True
 
-    assert _events_of(conn, card) == [
-        {"path": path, "blob": blob, **GIVEN} for path, blob in zip(paths, blobs)
-    ]
+    assert _events_of(conn, card) == _expected_events(paths, blobs)
 
 
 @pytest.mark.parametrize("paths_form", [list, tuple])
@@ -1045,6 +1184,7 @@ UNLISTED_ON_A_CARD = {
     "a-protected-path-and-a-file": ([".git/hooks/pre-commit", SECOND], [FOLDER]),
     "a-card-with-an-empty-list": ([FIRST], []),
     "a-card-with-an-empty-list-and-two-files": ([FIRST, SECOND], []),
+    "one-file-after-63-entries": ([FIRST], _crowded(63)),
     "one-file-after-64-entries": ([FIRST], _crowded(64)),
     "two-files-after-63-entries": ([FIRST, SECOND], _crowded(63)),
     "two-files-after-64-entries": ([FIRST, SECOND], _crowded(64)),
@@ -1239,16 +1379,17 @@ def test_a_path_that_is_no_exact_file_in_its_canonical_spelling_adds_nothing(con
 
 
 LIMITS = {
-    "one-path-fits-after-63-entries": (63, [FIRST], True),
-    "two-paths-fit-after-62-entries": (62, [FIRST, SECOND], True),
-    "one-path-does-not-fit-after-64-entries": (64, [FIRST], False),
-    "two-paths-do-not-fit-after-63-entries": (63, [FIRST, SECOND], False),
-    "two-paths-do-not-fit-after-64-entries": (64, [FIRST, SECOND], False),
+    "one-path-after-62-entries": (62, [FIRST], True),
+    "two-paths-after-62-entries": (62, [FIRST, SECOND], True),
+    "one-path-after-63-entries": (63, [FIRST], False),
+    "two-paths-after-63-entries": (63, [FIRST, SECOND], False),
+    "one-path-after-64-entries": (64, [FIRST], False),
+    "two-paths-after-64-entries": (64, [FIRST, SECOND], False),
 }
 
 
 @pytest.mark.parametrize("held, paths, added", list(LIMITS.values()), ids=list(LIMITS))
-def test_the_size_limit_of_the_list_counts_both_paths(conn, held, paths, added):
+def test_the_new_route_takes_a_list_of_up_to_62_entries(conn, held, paths, added):
     card = _blocked_card(conn, _crowded(held))
     before = _state(conn)
 
@@ -1256,6 +1397,54 @@ def test_the_size_limit_of_the_list_counts_both_paths(conn, held, paths, added):
 
     if added:
         assert _owned(conn, card) == [*_crowded(held), *paths]
+        assert _events_of(conn, card) == _expected_events(paths, [BLOBS[path] for path in paths])
+    else:
+        assert _state(conn) == before
+        assert _owned(conn, card) == _crowded(held)
+        assert _events_of(conn, card) == []
+
+
+def _add_one(conn, task_id, path, blob=None, **given):
+    """Run the one-file entry point the way the owner-answer code does, inside its transaction."""
+    blob = BLOBS.get(path, SPARE_BLOB) if blob is None else blob
+    with kb.write_txn(conn):
+        return addition.add_owned_path(conn, task_id, path, blob=blob, **{**GIVEN, **given})
+
+
+ONE_PATH_LIMITS = {
+    "after-1-entry": (1, True),
+    "after-62-entries": (62, True),
+    "after-63-entries": (63, True),
+    "after-64-entries": (64, False),
+}
+
+
+@pytest.mark.parametrize("held, added", list(ONE_PATH_LIMITS.values()), ids=list(ONE_PATH_LIMITS))
+def test_the_old_route_keeps_its_limit_and_uses_the_last_place_of_the_list(conn, held, added):
+    card = _blocked_card(conn, _crowded(held))
+    before = _state(conn)
+
+    assert _add_one(conn, card, FIRST) is added
+
+    if added:
+        assert _owned(conn, card) == [*_crowded(held), FIRST]
+        assert _events_of(conn, card) == _expected_events([FIRST], [BLOBS[FIRST]])
+        assert grant.granted_files(conn, card) == frozenset({FIRST})
+    else:
+        assert _state(conn) == before
+        assert _events_of(conn, card) == []
+
+
+@pytest.mark.parametrize("held, added", [(62, True), (63, False)], ids=["62-entries", "63-entries"])
+def test_the_limit_counts_entries_and_not_characters_or_bytes(conn, held, added):
+    crowd = [f"dossiê/测试_{number}" for number in range(held)]
+    card = _blocked_card(conn, crowd)
+    before = _state(conn)
+
+    assert _add(conn, card, [FIRST]) is added
+
+    if added:
+        assert _owned(conn, card) == [*crowd, FIRST]
     else:
         assert _state(conn) == before
 
@@ -1439,9 +1628,10 @@ def test_each_event_is_written_by_the_store_helper_after_the_update_and_in_path_
     assert _add(conn, card, [SECOND, FIRST]) is True
 
     widened = [FOLDER, SECOND, FIRST]
+    expected = _expected_events([SECOND, FIRST], [BLOBS[SECOND], BLOBS[FIRST]])
     assert calls == [
-        (card, OWNED_PATH_ADDED_EVENT_KIND, {"path": SECOND, "blob": BLOBS[SECOND], **GIVEN}, widened, 0),
-        (card, OWNED_PATH_ADDED_EVENT_KIND, {"path": FIRST, "blob": BLOBS[FIRST], **GIVEN}, widened, 1),
+        (card, OWNED_PATH_ADDED_EVENT_KIND, expected[0], widened, 0),
+        (card, OWNED_PATH_ADDED_EVENT_KIND, expected[1], widened, 1),
     ]
     runs = conn.execute(
         "SELECT run_id FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
@@ -1537,6 +1727,14 @@ def _arrange_held_path(conn):
     return _blocked_card(conn), [FOLDER, FIRST]
 
 
+def _arrange_crowded_list(conn):
+    return _blocked_card(conn, _crowded(63)), [FIRST]
+
+
+def _arrange_crowded_list_and_two_paths(conn):
+    return _blocked_card(conn, _crowded(63)), [FIRST, SECOND]
+
+
 def _arrange_earlier_addition(conn):
     card = _blocked_card(conn)
     _event(conn, card, _record(THIRD))
@@ -1552,6 +1750,8 @@ GUARD_READS = {
     "not-blocked": (_arrange_not_blocked, {"tasks"}),
     "empty-list": (_arrange_empty_list, {"tasks"}),
     "a-held-path": (_arrange_held_path, {"tasks"}),
+    "a-list-of-63-entries": (_arrange_crowded_list, {"tasks"}),
+    "a-list-of-63-entries-and-two-paths": (_arrange_crowded_list_and_two_paths, {"tasks"}),
     "an-earlier-addition": (_arrange_earlier_addition, {"tasks", "task_events"}),
     "a-path-the-store-refuses": (_arrange_refused_by_the_store, {"tasks", "task_events"}),
 }
@@ -1636,14 +1836,168 @@ def test_the_given_texts_are_stored_unchanged_and_read_back(conn, given):
 
     assert _add(conn, card, [FIRST, SECOND], **given) is True
 
-    assert _events_of(conn, card) == [
-        {"path": path, "blob": BLOBS[path], **given} for path in (FIRST, SECOND)
-    ]
+    assert _events_of(conn, card) == _expected_events(
+        [FIRST, SECOND], [BLOBS[FIRST], BLOBS[SECOND]], **given
+    )
     assert grant.granted_files(conn, card) == frozenset({FIRST, SECOND})
 
 
 # ---------------------------------------------------------------------------
-# add_owned_path: the one-path writer is the many-path writer given one path
+# The size of a pair: what the writers leave, and what the reader makes of a half
+# ---------------------------------------------------------------------------
+
+EVENT_KEYS = {"path", "blob", "stop_ref", "actor", "added_at"}
+
+
+@pytest.mark.parametrize(
+    "paths", [[FIRST, SECOND], [SECOND, FIRST], MULTIBYTE], ids=["in-order", "reversed", "multibyte"]
+)
+def test_a_pair_is_written_with_the_whole_number_two_on_each_of_its_two_events(conn, paths):
+    card = _blocked_card(conn)
+
+    assert _add(conn, card, paths) is True
+
+    events = _events_of(conn, card)
+    assert [event["path"] for event in events] == paths
+    assert [event["addition_size"] for event in events] == [2, 2]
+    assert [type(event["addition_size"]) for event in events] == [int, int]
+    assert [set(event) for event in events] == [EVENT_KEYS | {"addition_size"}] * 2
+
+
+def test_a_one_file_addition_writes_the_event_of_today_by_either_route(conn):
+    by_old_route, by_new_route = _blocked_card(conn), _blocked_card(conn)
+
+    assert _add_one(conn, by_old_route, FIRST) is True
+    assert _add(conn, by_new_route, [FIRST]) is True
+
+    assert _event_texts(conn, by_old_route) == [_record(FIRST)]
+    assert _event_texts(conn, by_new_route) == [_record(FIRST)]
+    assert set(_events_of(conn, by_old_route)[0]) == EVENT_KEYS
+    assert set(_events_of(conn, by_new_route)[0]) == EVENT_KEYS
+
+
+WRONG_SIZE_PLACES = {
+    "on-both-events": lambda size: [_sized(FIRST, size), _sized(SECOND, size)],
+    "on-the-first-event-only": lambda size: [_sized(FIRST, size), _sized(SECOND)],
+    "on-the-second-event-only": lambda size: [_sized(FIRST), _sized(SECOND, size)],
+}
+
+
+@pytest.mark.parametrize("place", list(WRONG_SIZE_PLACES))
+@pytest.mark.parametrize("size", list(WRONG_SIZES.values()), ids=list(WRONG_SIZES))
+def test_a_size_that_is_not_the_whole_number_two_refuses_wherever_it_stands(conn, size, place):
+    card = _plain_card(conn, OWNED)
+    _put_events(conn, card, WRONG_SIZE_PLACES[place](size))
+
+    assert _refused_text(conn, card) == UNREADABLE
+
+
+def _spelled(path, spelling) -> str:
+    """The record of *path* with ``addition_size`` written in the given raw JSON spelling."""
+    return _record(path)[:-1] + f', "addition_size": {spelling}}}'
+
+
+RAW_SIZES = {
+    "two": ("2", True),
+    "two-point-zero": ("2.0", False),
+    "two-point-two-zeros": ("2.00", False),
+    "two-by-an-exponent": ("2e0", False),
+    "two-by-a-capital-exponent": ("2E0", False),
+    "twenty-by-a-negative-exponent": ("20e-1", False),
+    "a-fifth-by-an-exponent": ("0.2e1", False),
+    "an-exponent-beyond-any-number": ("1e400", False),
+    "minus-zero": ("-0", False),
+    "a-plus-sign": ("+2", False),
+    "a-leading-zero": ("02", False),
+    "hexadecimal": ("0x2", False),
+    "a-trailing-point": ("2.", False),
+    "not-a-number": ("NaN", False),
+    "infinity": ("Infinity", False),
+    "the-text-two": ('"2"', False),
+}
+
+
+@pytest.mark.parametrize("spelling, read", list(RAW_SIZES.values()), ids=list(RAW_SIZES))
+def test_only_the_integer_two_is_the_size_whatever_its_spelling(conn, spelling, read):
+    card = _plain_card(conn, OWNED)
+    _put_events(conn, card, [_spelled(FIRST, spelling), _spelled(SECOND, spelling)])
+
+    if read:
+        assert grant.granted_files(conn, card) == frozenset({FIRST, SECOND})
+    else:
+        assert _refused_text(conn, card) == UNREADABLE
+
+
+def _written_pair(card):
+    """Write a real two-file addition on a worktree card: the writer wants it blocked. Returns the ids of its events."""
+    _set_status(card.conn, card.task_id, "blocked")
+    assert _add(card.conn, card.task_id, [FIRST, SECOND]) is True
+    rows = card.conn.execute(
+        "SELECT id FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+        (card.task_id, OWNED_PATH_ADDED_EVENT_KIND),
+    )
+    return [row[0] for row in rows]
+
+
+def _retained(card, aged_ids) -> int:
+    """Finish the card, make the events ``aged_ids`` older than the retention limit, run the real
+    ``gc_events``, and let the card run again. Returns how many rows the pass deleted."""
+    conn = card.conn
+    limit = inspect.signature(kb.gc_events).parameters["older_than_seconds"].default
+    _set_status(conn, card.task_id, "done")
+    with kb.write_txn(conn):
+        for event_id in aged_ids:
+            conn.execute(
+                "UPDATE task_events SET created_at = ? WHERE id = ?",
+                (int(time.time()) - limit - 3600, event_id),
+            )
+    deleted = kb.gc_events(conn)
+    _set_status(conn, card.task_id, "running")
+    return deleted
+
+
+@pytest.mark.parametrize("aged", ["the-first-event", "the-second-event"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_pair_that_the_retention_pass_cut_in_two_is_refused_at_both_checks(route, aged, make_card):
+    card = make_card([FOLDER])
+    ids = _written_pair(card)
+    lost, kept = (FIRST, SECOND) if aged == "the-first-event" else (SECOND, FIRST)
+
+    assert _retained(card, [ids[0] if aged == "the-first-event" else ids[1]]) == 1
+
+    assert [event["path"] for event in _events_of(card.conn, card.task_id)] == [kept]
+    head = card.head()
+    with pytest.raises(kb.WorktreeScopeError) as refused:
+        card.run(route, _folder_for(lost))
+    assert str(refused.value) == UNREADABLE
+    if route == "handoff":
+        card.assert_restored(head)
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_pair_that_the_retention_pass_kept_whole_still_grants_both_files(route, make_card):
+    card = make_card([FOLDER])
+    _written_pair(card)
+
+    assert _retained(card, []) == 0
+
+    assert card.outcome(route, _edit(FIRST, SECOND)) == ("admitted", [FIRST, SECOND])
+
+
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_card_whose_whole_history_the_retention_pass_removed_reads_as_before(route, make_card):
+    card = make_card([FOLDER])
+    ids = _written_pair(card)
+
+    assert _retained(card, ids) == 2
+
+    assert _events_of(card.conn, card.task_id) == []
+    assert grant.granted_files(card.conn, card.task_id) == frozenset()
+    assert card.outcome(route, _edit(FIRST)) == ("admitted", [FIRST])
+
+
+# ---------------------------------------------------------------------------
+# add_owned_path: the one-path writer keeps today's limit and shares its guards with the many-path writer
 # ---------------------------------------------------------------------------
 
 
@@ -1679,55 +2033,151 @@ def test_the_signatures_of_the_two_writers():
     ]
 
 
-@pytest.mark.parametrize("answer", [True, False])
-def test_add_owned_path_delegates_with_one_path(conn, monkeypatch, answer):
-    card = _blocked_card(conn)
-    calls = []
+@pytest.mark.parametrize("stand_in", ["raises", "refuses"])
+@pytest.mark.parametrize("held", [1, 63], ids=["a-short-list", "a-list-with-one-place-left"])
+def test_add_owned_path_does_not_go_through_the_new_entry_point(conn, monkeypatch, held, stand_in):
+    card = _blocked_card(conn, _crowded(held))
 
-    def stand_in(connection, task, paths, *, blobs, stop_ref, actor, added_at):
-        calls.append((connection, task, paths, blobs, stop_ref, actor, added_at))
-        return answer
+    def new_entry_point(*args, **kwargs):
+        if stand_in == "raises":
+            raise AssertionError("add_owned_path called add_owned_paths")
+        return False
 
-    monkeypatch.setattr(addition, "add_owned_paths", stand_in)
-    seen = _watch(conn)
+    monkeypatch.setattr(addition, "add_owned_paths", new_entry_point)
 
-    got = addition.add_owned_path(conn, card, FIRST, blob=BLOBS[FIRST], **GIVEN)
+    assert _add_one(conn, card, FIRST) is True
 
-    conn.set_authorizer(None)
-    assert got is answer
-    assert calls == [(conn, card, [FIRST], [BLOBS[FIRST]], STOP, GIVEN["actor"], GIVEN["added_at"])]
-    assert seen == []
+    assert _owned(conn, card) == [*_crowded(held), FIRST]
+    assert _events_of(conn, card) == _expected_events([FIRST], [BLOBS[FIRST]])
 
 
 PARITY = {
-    "a-file": ((FOLDER,), FIRST, True),
-    "a-file-after-63-entries": (tuple(_crowded(63)), FIRST, True),
-    "a-file-after-64-entries": (tuple(_crowded(64)), FIRST, False),
-    "a-held-entry": ((FOLDER,), FOLDER, False),
-    "a-folder": ((FOLDER,), "tests/", False),
-    "a-pattern": ((FOLDER,), "tests/*.py", False),
-    "a-path-in-the-git-folder": ((FOLDER,), ".git/config", False),
-    "a-path-leaving-the-repository": ((FOLDER,), "../x.py", False),
-    "a-non-canonical-spelling": ((FOLDER,), "./tests/a.py", False),
-    "empty": ((FOLDER,), "", False),
-    "not-a-string": ((FOLDER,), 5, False),
-    "none": ((FOLDER,), None, False),
+    "a-file": ((FOLDER,), FIRST, True, True),
+    "a-file-after-62-entries": (tuple(_crowded(62)), FIRST, True, True),
+    "a-file-after-63-entries": (tuple(_crowded(63)), FIRST, True, False),
+    "a-file-after-64-entries": (tuple(_crowded(64)), FIRST, False, False),
+    "a-held-entry": ((FOLDER,), FOLDER, False, False),
+    "a-folder": ((FOLDER,), "tests/", False, False),
+    "a-pattern": ((FOLDER,), "tests/*.py", False, False),
+    "a-path-in-the-git-folder": ((FOLDER,), ".git/config", False, False),
+    "a-path-leaving-the-repository": ((FOLDER,), "../x.py", False, False),
+    "a-non-canonical-spelling": ((FOLDER,), "./tests/a.py", False, False),
+    "empty": ((FOLDER,), "", False, False),
+    "not-a-string": ((FOLDER,), 5, False, False),
+    "none": ((FOLDER,), None, False, False),
 }
 
 
-@pytest.mark.parametrize("owned, path, added", list(PARITY.values()), ids=list(PARITY))
-def test_the_one_path_writer_acts_as_the_many_path_writer_on_one_path(conn, owned, path, added):
+@pytest.mark.parametrize("owned, path, by_single, by_many", list(PARITY.values()), ids=list(PARITY))
+def test_the_two_writers_agree_on_one_path_except_for_the_last_place_of_the_list(
+    conn, owned, path, by_single, by_many
+):
     single, many = _blocked_card(conn, owned), _blocked_card(conn, owned)
 
     with kb.write_txn(conn):
-        by_single = addition.add_owned_path(conn, single, path, blob=SPARE_BLOB, **GIVEN)
+        got_single = addition.add_owned_path(conn, single, path, blob=SPARE_BLOB, **GIVEN)
     with kb.write_txn(conn):
-        by_many = addition.add_owned_paths(conn, many, [path], blobs=[SPARE_BLOB], **GIVEN)
+        got_many = addition.add_owned_paths(conn, many, [path], blobs=[SPARE_BLOB], **GIVEN)
 
-    assert by_single is added
-    assert by_many is added
-    assert _owned(conn, single) == _owned(conn, many)
-    assert _events_of(conn, single) == _events_of(conn, many)
+    assert got_single is by_single
+    assert got_many is by_many
+    if by_single == by_many:
+        assert _owned(conn, single) == _owned(conn, many)
+        assert _events_of(conn, single) == _events_of(conn, many)
+
+
+def test_the_old_route_adds_no_event_when_its_update_changes_no_row(conn):
+    card = _blocked_card(conn)
+    conn.execute(
+        "CREATE TRIGGER ignore_the_widening BEFORE UPDATE OF owned_paths ON tasks "
+        "BEGIN SELECT RAISE(IGNORE); END"
+    )
+    before = _state(conn)
+
+    assert _add_one(conn, card, FIRST) is False
+
+    assert _state(conn) == before
+
+
+@pytest.mark.parametrize("status", ["ready", "running", "todo", "done", "archived"])
+def test_the_old_route_adds_nothing_when_the_card_changes_status_during_the_addition(
+    conn, monkeypatch, status
+):
+    card = _blocked_card(conn)
+    fired = _fire_when_widened(
+        monkeypatch,
+        [FOLDER, FIRST],
+        lambda: conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card)),
+    )
+
+    assert _add_one(conn, card, FIRST) is False
+
+    assert fired == [True]
+    assert kb.get_task(conn, card).status == status
+    assert _owned(conn, card) == [FOLDER]
+    assert _events_of(conn, card) == []
+
+
+def test_the_old_route_adds_nothing_when_the_list_changes_during_the_addition(conn, monkeypatch):
+    card = _blocked_card(conn)
+    other_list = json.dumps([FOLDER, "docs"])
+    fired = _fire_when_widened(
+        monkeypatch,
+        [FOLDER, FIRST],
+        lambda: conn.execute("UPDATE tasks SET owned_paths = ? WHERE id = ?", (other_list, card)),
+    )
+
+    assert _add_one(conn, card, FIRST) is False
+
+    assert fired == [True]
+    assert _owned(conn, card) == [FOLDER, "docs"]
+    assert _events_of(conn, card) == []
+
+
+@pytest.mark.parametrize(
+    "fault", [UPDATE_FAULT, FIRST_EVENT_FAULT], ids=["the-update", "its-event"]
+)
+def test_the_old_route_leaves_no_partial_state_when_a_write_fails_after_the_card_was_read(conn, fault):
+    card = _blocked_card(conn)
+    before = (_rows(conn), _cards(conn))
+    conn.execute(f"CREATE TRIGGER disk_fault {fault} BEGIN SELECT RAISE(ABORT, 'disk fault'); END")
+
+    with pytest.raises(sqlite3.DatabaseError, match="disk fault"):
+        _add_one(conn, card, FIRST)
+
+    assert not conn.in_transaction
+    assert (_rows(conn), _cards(conn)) == before
+    conn.execute("DROP TRIGGER disk_fault")
+    assert _add_one(conn, card, FIRST) is True
+    assert grant.granted_files(conn, card) == frozenset({FIRST})
+
+
+@pytest.mark.parametrize("table, column", [("tasks", "owned_paths"), ("tasks", "status"), ("task_events", "kind")])
+def test_a_store_error_at_a_read_of_the_old_route_goes_through_and_writes_nothing(conn, table, column):
+    card = _blocked_card(conn)
+    before = (_rows(conn), _cards(conn))
+    _deny_read(conn, table, column)
+
+    with pytest.raises(sqlite3.DatabaseError, match=f"{table}.{column}"):
+        _add_one(conn, card, FIRST)
+
+    conn.set_authorizer(None)
+    assert (_rows(conn), _cards(conn)) == before
+    assert not conn.in_transaction
+
+
+@pytest.mark.parametrize("held", [62, 63], ids=["after-62-entries", "after-63-entries"])
+def test_the_old_route_refuses_a_second_addition_and_a_held_path_on_a_long_list(conn, held):
+    card = _blocked_card(conn, _crowded(held))
+    before = _state(conn)
+
+    assert _add_one(conn, card, _crowded(held)[0]) is False
+    assert _state(conn) == before
+
+    assert _add_one(conn, card, FIRST) is True
+    after_the_first = _state(conn)
+    assert _add_one(conn, card, SECOND) is False
+    assert _state(conn) == after_the_first
 
 
 @pytest.mark.parametrize("key", ["blob", "stop_ref"])

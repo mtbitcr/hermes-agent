@@ -1,9 +1,12 @@
 """Up to two owner-added files admit only themselves at the kernel's scope checks; writes nothing.
 
 One addition is one or two files. Each file is the path of its own ``owned_path_added`` event, and the files
-are the last entries of the card's list, in the order the events were written. The kernel's cleanup removes
-a finished card's history, these records included, 30 days after its end, so a card that is reopened later
-reads the added files as prefixes again (accepted by the owner).
+are the last entries of the card's list, in the order the events were written. The two events of a two-file
+addition both carry ``addition_size`` 2 and one stop reference, and are read only together: a pair that the
+kernel's cleanup cut in two is refused. A one-file addition is one event with a stop reference, and a repeat
+of it is refused. Events of only a path, as an earlier version stored them, give their one path once. The
+cleanup removes a finished card's history, these records included, 30 days after its end, so a card that is
+reopened later reads the added files as prefixes again (accepted by the owner).
 """
 
 from __future__ import annotations
@@ -11,12 +14,15 @@ from __future__ import annotations
 import json
 import sqlite3
 
+ADDITION_SIZE_KEY = "addition_size"
+
 _MISSING = object()
 
 
-def _read_event(raw: bytes | None, damaged: list) -> tuple[str | None, str | None, bool]:
+def _read_event(raw: bytes | None, damaged: list) -> tuple[str | None, str | None, bool, object]:
     """What one event says: its path (None when it names none), its stop reference as canonical text (None
-    when the key is missing), and whether that stop reference is a non-empty string."""
+    when the key is missing), whether that stop reference is a non-empty string, and its addition size
+    (``_MISSING`` when the key is missing)."""
     # The hooks only record what they saw: the one refusal is decided after every event.
     try:
         payload = json.loads(
@@ -27,9 +33,9 @@ def _read_event(raw: bytes | None, damaged: list) -> tuple[str | None, str | Non
             ),
         )
     except (TypeError, ValueError, RecursionError):
-        return None, None, False
+        return None, None, False, _MISSING
     if not isinstance(payload, dict):
-        return None, None, False
+        return None, None, False, _MISSING
     path = payload.get("path")
     stop = payload.get("stop_ref", _MISSING)
     # Canonical text keeps 1, 1.0 and true apart, and null apart from a missing key.
@@ -38,6 +44,7 @@ def _read_event(raw: bytes | None, damaged: list) -> tuple[str | None, str | Non
         path if isinstance(path, str) and path else None,
         stop_key,
         isinstance(stop, str) and stop != "",
+        payload.get(ADDITION_SIZE_KEY, _MISSING),
     )
 
 
@@ -58,12 +65,13 @@ def granted_files(conn: sqlite3.Connection, task_id: str) -> frozenset[str]:
         return frozenset()
 
     damaged: list = []
-    paths, stops, are_text = [], [], []
+    paths, stops, are_text, sizes = [], [], [], []
     for event in events:
-        path, stop, is_text = _read_event(event[0], damaged)
+        path, stop, is_text, size = _read_event(event[0], damaged)
         paths.append(path)
         stops.append(stop)
         are_text.append(is_text)
+        sizes.append(size)
 
     row = conn.execute(
         "SELECT CAST(owned_paths AS BLOB) FROM tasks WHERE id = ?", (task_id,)
@@ -74,16 +82,31 @@ def granted_files(conn: sqlite3.Connection, task_id: str) -> frozenset[str]:
         owned = None
 
     # The owner's files are appended to the list: any other path would admit more than was added.
-    # Repeated events of one file are one grant; two files take exactly two events, with one stop reference.
-    files = list(dict.fromkeys(paths))
+    if any(size is not _MISSING for size in sizes):
+        # A pair: two events, each with the whole number 2, two paths and one non-empty stop reference.
+        files = paths
+        whole = (
+            all(type(size) is int and size == 2 for size in sizes)
+            and len(paths) == 2
+            and paths[0] != paths[1]
+            and len(set(stops)) == 1
+            and all(are_text)
+        )
+    elif any(stop is not None for stop in stops):
+        # One event with a stop reference: a repeat or a second file is damage, not another grant.
+        files = paths
+        whole = len(paths) == 1
+    else:
+        # Events of only a path: repeats of one file are one grant.
+        files = list(dict.fromkeys(paths))
+        whole = len(files) == 1
     if (
         damaged
         or None in paths
         or not owned
         or "." in owned
-        or not 1 <= len(files) <= 2
+        or not whole
         or owned[-len(files):] != files
-        or (len(files) == 2 and (len(paths) != 2 or len(set(stops)) > 1 or not all(are_text)))
     ):
         raise kanban_db.WorktreeScopeError("an owner-added path of this card could not be read")
     return frozenset(files)
