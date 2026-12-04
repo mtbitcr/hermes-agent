@@ -985,20 +985,49 @@ def test_room_one_byte_short_fails_only_g8(healthy, copy, monkeypatch):
     assert _failed(_pass(healthy, copy)) == {"G8"}
 
 
+def _healthy_record(copy) -> dict:
+    return running_record(label=copy.prev, image=f"{IMAGE}:{copy.prev}")
+
+
+def _drop(mapping: dict, key: str) -> dict:
+    return {name: value for name, value in mapping.items() if name != key}
+
+
+def _spy_on_g1_reads(reader, monkeypatch) -> list:
+    """Record what each G1 read of the reader gave, or the type of what it raised."""
+    outcomes: list = []
+    for name in ("running_revision_label", "running_image"):
+
+        def spy(real=getattr(reader, name), name=name):
+            try:
+                value = real()
+            except Exception as error:
+                outcomes.append((name, type(error)))
+                raise
+            outcomes.append((name, value))
+            return value
+
+        monkeypatch.setattr(reader, name, spy)
+    return outcomes
+
+
 @pytest.mark.parametrize(
-    "change",
+    ("change", "outcome"),
     [
-        ("code", dict(code=1, stderr="Cannot connect")),
-        ("missing", dict(code=1, stderr=f"Error: No such container: {CONTAINER}")),
-        ("print", dict(stdout=b"")),
-        ("two", dict(stdout=b"[{}, {}]")),
+        (dict(code=1, stderr="Cannot connect"), reader_module._Refused),
+        (dict(code=1, stderr=f"Error: No such container: {CONTAINER}"), None),
+        (dict(stdout=b""), RuntimeError),
+        (dict(stdout=b"[{}, {}]"), RuntimeError),
     ],
-    ids=lambda change: change[0],
+    ids=["code", "missing", "print", "two"],
 )
-def test_a_failed_inspect_fails_g1_alone(healthy, docker, copy, change):
-    arguments = {"stdout": json.dumps([running_record()]).encode(), **change[1]}
+def test_a_failed_inspect_fails_g1_alone(healthy, docker, copy, monkeypatch, change, outcome):
+    # The container itself is the healthy one for copy.prev: only the inspect call fails.
+    arguments = {"stdout": json.dumps([_healthy_record(copy)]).encode(), **change}
     docker.reply("inspect", INSPECT, **arguments)
+    outcomes = _spy_on_g1_reads(healthy, monkeypatch)
     assert _failed(_pass(healthy, copy)) == {"G1"}
+    assert outcomes[0] == ("running_revision_label", outcome)
 
 
 def test_an_inspect_past_its_time_limit_fails_g1_alone(healthy, copy, monkeypatch):
@@ -1018,20 +1047,48 @@ def test_an_inspect_past_its_time_limit_fails_g1_alone(healthy, copy, monkeypatc
     assert limits and set(limits) == {READBACK_TIMEOUT_SECONDS}
 
 
+LABEL_READ, IMAGE_READ = "running_revision_label", "running_image"
+
+
+# Each row starts from the healthy record for copy.prev and changes one thing. `reads` is what
+# the G1 reads must give for it, so the row fails G1 for the reason it names and no other; the
+# image rows have the right revision label, so G1 goes on to the image read.
 @pytest.mark.parametrize(
-    "record",
+    ("edit", "reads"),
     [
-        {**running_record(), "State": {"Running": False, "Status": "exited"}},
-        {"Id": "x", "State": {"Running": True}, "Config": {}},
-        {"Id": "x", "State": {"Running": True}, "Config": {"Labels": None, "Image": "i"}},
-        {"Id": "x", "State": {"Running": True}, "Config": {"Labels": {LABEL: 5}, "Image": "i"}},
-        {"Id": "x", "State": {"Running": True}, "Config": {"Labels": {LABEL: "a"}, "Image": 5}},
+        (
+            lambda r, prev: {**r, "State": {"Running": False, "Status": "exited"}},
+            [(LABEL_READ, None)],
+        ),
+        (
+            lambda r, prev: {**r, "Config": {**r["Config"], "Labels": None}},
+            [(LABEL_READ, None)],
+        ),
+        (
+            lambda r, prev: {**r, "Config": {**r["Config"], "Labels": _drop(r["Config"]["Labels"], LABEL)}},
+            [(LABEL_READ, None)],
+        ),
+        (
+            lambda r, prev: {**r, "Config": {**r["Config"], "Labels": {**r["Config"]["Labels"], LABEL: 5}}},
+            [(LABEL_READ, ValueError)],
+        ),
+        (
+            lambda r, prev: {**r, "Config": _drop(r["Config"], "Image")},
+            [(LABEL_READ, "prev"), (IMAGE_READ, None)],
+        ),
+        (
+            lambda r, prev: {**r, "Config": {**r["Config"], "Image": 5}},
+            [(LABEL_READ, "prev"), (IMAGE_READ, ValueError)],
+        ),
     ],
-    ids=["not-running", "no-config-fields", "no-labels", "label-not-string", "image-not-string"],
+    ids=["not-running", "no-labels", "no-label", "label-not-string", "no-image", "image-not-string"],
 )
-def test_a_container_that_cannot_pass_g1_fails_g1_alone(healthy, docker, copy, record):
-    docker.container(record)
+def test_a_container_that_cannot_pass_g1_fails_g1_alone(healthy, docker, copy, monkeypatch, edit, reads):
+    docker.container(edit(_healthy_record(copy), copy.prev))
+    outcomes = _spy_on_g1_reads(healthy, monkeypatch)
     assert _failed(_pass(healthy, copy)) == {"G1"}
+    expected = [(name, copy.prev if value == "prev" else value) for name, value in reads]
+    assert outcomes[: len(expected)] == expected
 
 
 def test_a_label_or_image_of_another_commit_fails_g1_alone(healthy, docker, copy):
