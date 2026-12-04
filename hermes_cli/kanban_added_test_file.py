@@ -141,9 +141,11 @@ def _is_canonical(path: str) -> bool:
 
 
 def _held_by_open_card(conn: sqlite3.Connection, task_id: str, project_id: str, path: str) -> bool:
+    # A card in triage or with no assignee never builds, so it cannot hold a file.
     rows = conn.execute(
         "SELECT owned_paths FROM tasks"
-        " WHERE project_id = ? AND id != ? AND status NOT IN ('done', 'archived')",
+        " WHERE project_id = ? AND id != ? AND status NOT IN ('done', 'archived', 'triage')"
+        " AND assignee IS NOT NULL AND assignee != ''",
         (project_id, task_id),
     ).fetchall()
     return any(
