@@ -71,11 +71,18 @@ def _kanban_dispatch_allowed() -> bool:
     except ImportError:
         return True
     paused = check_paused("kanban", logger)
+    held = False
     try:  # After the pause check, the owner journeys of a release hold new work too; an error counts as no hold.
         from hermes_cli import journeys_hold
-        return not paused and not journeys_hold.state(time.time())["active"]
+        held = journeys_hold.state(time.time())["active"]
     except Exception:
-        return not paused
+        pass
+    try:  # So does a release that is due or was just accepted, asked on its own so an error in one rule keeps the other.
+        from hermes_cli import release_due_hold
+        held = held or release_due_hold.state(time.time())["active"]
+    except Exception:
+        pass
+    return not paused and not held
 
 
 def _acquire_singleton_lock(lock_path) -> "tuple[Optional[object], str]":
