@@ -53,13 +53,13 @@ def db_file(c) -> Path:
 
 
 def add_card(c, task_id="t1", owned=OWN, *, raw_owned=None, project="proj", status="running",
-             base=BASE, worktree=WORKTREE):
+             base=BASE, worktree=WORKTREE, assignee=None):
     stored = raw_owned if raw_owned is not None else (None if owned is None else json.dumps(list(owned)))
     with kb.write_txn(c):
         c.execute(
             "INSERT INTO tasks (id, title, status, created_at, project_id, owned_paths, base_commit,"
-            " workspace_path) VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
-            (task_id, "card " + task_id, status, project, stored, base, worktree),
+            " workspace_path, assignee) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?)",
+            (task_id, "card " + task_id, status, project, stored, base, worktree, assignee),
         )
     return task_id
 
@@ -92,8 +92,8 @@ def check(c, path=TEST_PATH, *, task_id="t1", reader=None):
     return mod.check_added_test_file(c, task_id, path, Reader() if reader is None else reader)
 
 
-def holder(c, owned=("tests",), status="ready", project="proj", task_id="t2"):
-    add_card(c, task_id, owned, project=project, status=status)
+def holder(c, owned=("tests",), status="ready", project="proj", task_id="t2", *, assignee="builder"):
+    add_card(c, task_id, owned, project=project, status=status, assignee=assignee)
 
 
 def _unknown(c):
@@ -715,7 +715,7 @@ def test_p9g_a_list_of_64_paths_is_a_second_addition(conn, count, code):
     assert check(conn, reader=reader).code == code
 
 
-@pytest.mark.parametrize("status", ["triage", "todo", "ready", "running", "blocked"])
+@pytest.mark.parametrize("status", ["review", "todo", "ready", "running", "blocked"])
 def test_p9h_held_by_an_open_card_of_the_same_project_that_owns_an_overlapping_path(conn, status):
     add_card(conn)
     holder(conn, ["tests/hermes_cli"], status=status)
@@ -728,6 +728,34 @@ def test_p9h_a_done_or_archived_card_does_not_hold_even_with_a_whole_repository_
     add_card(conn)
     holder(conn, None, status=status)
     assert check(conn).code == "ok"
+
+
+def test_p9h_a_card_in_triage_does_not_hold_even_with_an_assignee_and_a_whole_repository_scope(conn):
+    add_card(conn)
+    holder(conn, None, status="triage", assignee="builder")
+    assert check(conn).code == "ok"
+
+
+@pytest.mark.parametrize("assignee", [None, ""], ids=["null", "empty"])
+def test_p9h_a_card_with_no_assignee_does_not_hold_even_with_a_whole_repository_scope(conn, assignee):
+    add_card(conn)
+    holder(conn, None, status="ready", assignee=assignee)
+    assert check(conn).code == "ok"
+
+
+def test_p9h_a_card_in_ready_with_an_assignee_and_a_whole_repository_scope_holds(conn):
+    add_card(conn)
+    holder(conn, None, status="ready", assignee="builder")
+    got = check(conn, reader=never_read())
+    assert (got.ok, got.code, got.blob) == (False, "held_by_open_card", None)
+
+
+@pytest.mark.parametrize("scope", [TEST_PATH, "tests/hermes_cli"], ids=["the file", "a folder above it"])
+def test_p9h_a_card_in_ready_with_an_assignee_that_owns_the_file_or_a_folder_above_it_holds(conn, scope):
+    add_card(conn)
+    holder(conn, [scope], status="ready", assignee="builder")
+    got = check(conn, reader=never_read())
+    assert (got.ok, got.code, got.blob) == (False, "held_by_open_card", None)
 
 
 OVERLAPPING_SCOPES = {
@@ -748,7 +776,7 @@ OVERLAPPING_SCOPES = {
 @pytest.mark.parametrize("scope", list(OVERLAPPING_SCOPES.values()), ids=list(OVERLAPPING_SCOPES))
 def test_p9h_overlap_is_the_kernel_rule_and_unreadable_scopes_fail_closed(conn, scope):
     add_card(conn)
-    add_card(conn, "t2", status="ready", **scope)
+    add_card(conn, "t2", status="ready", assignee="builder", **scope)
     assert check(conn, reader=never_read()).code == "held_by_open_card"
 
 
@@ -1823,7 +1851,7 @@ def seed_board(db, repo, *, own):
     try:
         if own:
             add_card(c, "card-1", ["hermes_cli/widget.py"], base=repo.base, worktree=str(repo.work))
-            add_card(c, "holder-1", ["tests/hermes_cli"], status="ready")
+            add_card(c, "holder-1", ["tests/hermes_cli"], status="ready", assignee="builder")
         else:
             add_card(c, "card-1", [TEST_PATH])
     finally:
@@ -1911,7 +1939,7 @@ def test_e2e_cards_made_by_the_kernel_and_a_real_worktree(conn, repo):
     other_tree = repo.work.parent / "other tree"
     other_tree.mkdir()
     other = kb.create_task(
-        conn, title="other", owned_paths=["tests/hermes_cli"], workspace_kind="worktree",
+        conn, title="other", assignee="builder", owned_paths=["tests/hermes_cli"], workspace_kind="worktree",
         workspace_path=str(other_tree), initial_status="running",
     )
     with kb.write_txn(conn):
