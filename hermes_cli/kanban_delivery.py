@@ -1849,7 +1849,10 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
         raise _transport_refusal(error) from None
     returned = [card[0] for card in evidence[3] if whole and _requests_changes(reviews, head, card[0])]
     if returned:
-        return _return_review(db_path, row, evidence, github, returned)
+        from hermes_cli.kanban_delivery_return_release import release_return
+
+        released = release_return(db_path, row, evidence, github, returned)
+        return released or _return_review(db_path, row, evidence, github, returned)
     if not evidence[2] or whole and not _lenses_approve(reviews, head, evidence[2]):
         return None  # a card returned changes, or a lens or the bot's latest review does not approve H
     attempt, exact, moved, observed = secrets.token_hex(8), whole and exact_base_settings(), None, {}

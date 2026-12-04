@@ -1,0 +1,799 @@
+"""Archiving the continuation card of a review return restarts the review of its pull request. H's work went back to
+its builder because a review requested changes; once that continuation is archived and kanban.delivery.exact_base is
+exactly true, the next arm pass reads main: moved on, the row becomes base_moved once, so the update step brings the
+same pull request up to date and its new head gets new checks and review cards; not moved on, one waiting record says
+why and the row waits. A continuation still open or done, a setting that is not exactly true, a red check's
+continuation, a pull request that is closed and every read or write that fails change nothing but what they changed
+before, each refusal is reported with one warning, and nothing but reads is ever sent to GitHub.
+Real boards and git; GitHub is the real transport with only its exchange and App token replaced by a table, and its
+git origin is a local bare repository."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+
+import pytest
+
+from tests.hermes_cli.test_kanban_delivery import IMPLEMENTER, _git, board  # noqa: F401  (board is a fixture)
+from tests.hermes_cli.test_kanban_delivery_auto_merge import (  # noqa: F401  (armed is a fixture)
+    _arms, _done, _reviews, armed,
+)
+from tests.hermes_cli.test_kanban_delivery_exact_base_arm import MAIN, _setting, exact  # noqa: F401  (a fixture)
+from tests.hermes_cli.test_kanban_delivery_github import REPO
+from tests.hermes_cli.test_kanban_delivery_publish_step import _events, _tick
+from tests.hermes_cli.test_kanban_delivery_red_check import _waited, red  # noqa: F401  (red is a fixture)
+from tests.hermes_cli.test_kanban_delivery_return_hold import _returned_for_red
+from tests.hermes_cli.test_kanban_delivery_review_cards import (  # noqa: F401  (world is a fixture)
+    _cards, _raw, _state, world,
+)
+from tests.hermes_cli.test_kanban_delivery_review_return import CONTINUED, _ready
+from tests.hermes_cli.test_kanban_delivery_update import (
+    UPDATES, _approve_card, _closes, _hand_over, _head, _main_moves, _on_github, _parents, _publish, _update, _updated,
+)
+
+LOG = "hermes_cli.kanban_delivery"
+CODE = "review_return_archived"
+REFUSAL = re.compile(r"kanban delivery: delivery \d+: (\w+) \(")
+OPEN = ["todo", "ready", "running", "blocked", "review"]
+
+
+def _arm(kb) -> None:
+    """One arm pass alone: it leaves a base_moved row where it is, as the whole pass's update step would not."""
+    from hermes_cli.kanban_delivery import arm_step
+
+    arm_step(kb.kanban_db_path())
+
+
+def _returned_by_review(scene):
+    """H published, its one review card done and the reviewer bot's review of it requesting changes, so one pass sent
+    H back to its builder through its one continuation, with exact_base still off. Returns the source card, H, H's
+    reviewed base, the continuation and the review card that requested the changes."""
+    kb, root, repo, gh = scene
+    db = kb.kanban_db_path()
+    tid, head = _ready(scene)
+    base = _git(repo, "rev-parse", "main")
+    _tick(kb)
+    (card,) = _cards(kb)
+    _done(db)
+    _reviews(gh, ("CHANGES_REQUESTED", head, card["id"]))
+    _tick(kb)
+    (rework,) = _raw(db, CONTINUED, tid)
+    assert [payload["rework"] for payload in _waited(kb, tid, "review_returned")] == [rework["id"]]
+    return tid, head, base, rework["id"], card["id"]
+
+
+def _archive(kb, rework, status="archived") -> None:
+    _raw(kb.kanban_db_path(), "UPDATE tasks SET status = ? WHERE id = ?", status, rework)
+
+
+def _delivery(kb, head) -> int:
+    return _raw(kb.kanban_db_path(), "SELECT id FROM kanban_deliveries WHERE source_head = ?", head)[0]["id"]
+
+
+def _base_moved(kb, tid) -> list:
+    return [payload for kind, payload in _events(kb, tid) if kind == "delivery_base_moved"]
+
+
+def _snapshot(scene, tid) -> tuple:
+    """What the board and GitHub show now: the source card's delivery events, GitHub's writes, and the requests so far."""
+    kb, root, repo, gh = scene
+    return _events(kb, tid), list(gh["writes"]), len(gh["calls"])
+
+
+def _main_reads(gh, snapshot) -> list:
+    return [call for call in gh["calls"][snapshot[2]:] if call == ("GET", MAIN)]
+
+
+def _only_reads(gh, snapshot) -> None:
+    """Every request since ``snapshot`` was a read: GitHub saw no write, no arm and no close."""
+    assert gh["writes"] == snapshot[1] and _arms(gh) == []
+    assert {call[0] for call in gh["calls"][snapshot[2]:]} <= {"GET"}
+
+
+def _unchanged(scene, tid, head, snapshot, state="review_cards_created") -> None:
+    """The pass changed nothing: the same events, the row still in ``state``, and GitHub was only read."""
+    kb, root, repo, gh = scene
+    assert _events(kb, tid) == snapshot[0]
+    assert _state(kb, head) == state
+    _only_reads(gh, snapshot)
+
+
+def _refused(caplog) -> list:
+    """The codes of the refusals the arm step reported, in order."""
+    return [match.group(1) for record in caplog.records
+            if record.name == LOG and (match := REFUSAL.match(record.getMessage()))]
+
+
+def _renamed(db, tid, name) -> None:
+    """The source card's record of H's continuation names ``name``, a card no board holds."""
+    for event in _raw(db, "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'review_followup_recorded'",
+                      tid):
+        payload = json.loads(event["payload"])
+        payload["followup_task_id"] = name
+        _raw(db, "UPDATE task_events SET payload = ? WHERE id = ?", json.dumps(payload), event["id"])
+
+
+@pytest.mark.parametrize("status", OPEN)
+def test_open_return_card_changes_nothing(exact, status):
+    """H's continuation is in progress, whatever its open status: main has moved on and the setting is exactly true,
+    and two whole passes read nothing of main, record nothing and send nothing, as before."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _archive(kb, rework, status)
+    _main_moves(exact)
+    _setting(root, "true")
+    snapshot = _snapshot(exact, tid)
+
+    _tick(kb)
+    _tick(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert _main_reads(gh, snapshot) == []
+
+
+def test_done_return_card_is_left_to_the_replace_close(exact):
+    """A done continuation is the card whose published rework closes the old pull request, as before: this change
+    reads no main, records nothing and sends nothing for it."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _archive(kb, rework, "done")
+    _main_moves(exact)
+    _setting(root, "true")
+    snapshot = _snapshot(exact, tid)
+
+    _tick(kb)
+    _tick(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert _main_reads(gh, snapshot) == []
+
+
+@pytest.mark.parametrize("value", [None, "false", '"true"', '"yes"'], ids=["absent", "false", "quoted_true", "quoted_yes"])
+def test_exact_base_off_changes_nothing(exact, value):
+    """With exact_base absent, false or any text, an archived continuation starts nothing: no read of main, no record."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _archive(kb, rework)
+    _main_moves(exact)
+    _setting(root, value)
+    snapshot = _snapshot(exact, tid)
+
+    _tick(kb)
+    _tick(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert _main_reads(gh, snapshot) == []
+
+
+def test_archived_review_return_moves_the_row_to_base_moved_when_main_moved(exact):
+    """H's continuation is archived and main is neither H's reviewed base nor in H: one arm pass reads main, moves the
+    row to base_moved and records one delivery_base_moved naming the reviewed base, the observed main, the cards that
+    requested the changes and the archived continuation. Only reads go to GitHub, and no claim is left on the row."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    assert _base_moved(kb, tid) == [{
+        "delivery_id": _delivery(kb, head), "head": head, "pull_request_number": 41, "repository": REPO,
+        "reviewed_base": base, "observed_main": main, "cards": [card], "released_return": rework}]
+    assert _state(kb, head) == "base_moved"
+    assert _raw(kb.kanban_db_path(), "SELECT publish_lease FROM kanban_deliveries WHERE source_head = ?",
+                head) == [{"publish_lease": None}]
+    assert len(_main_reads(gh, snapshot)) == 1
+    _only_reads(gh, snapshot)
+
+
+def test_archived_return_with_main_unmoved_records_waiting_once_and_changes_nothing(exact):
+    """Main is still H's reviewed base: the row waits and keeps its state. One waiting record, with the code
+    review_return_archived, says so on the source card, however many passes follow; once main moves on, the next pass
+    records base_moved, and the waiting record stays the only one."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    gh["main"] = base
+    _setting(root, "true")
+    _archive(kb, rework)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+    _arm(kb)
+    _arm(kb)
+
+    [waited] = _waited(kb, tid, CODE)
+    assert {key: waited[key] for key in ("head", "rework", "reviewed_base", "observed_main")} == {
+        "head": head, "rework": rework, "reviewed_base": base, "observed_main": base}
+    assert [kind for kind, _ in _events(kb, tid)] == [kind for kind, _ in snapshot[0]] + ["delivery_review_waiting"]
+    assert (_state(kb, head), _base_moved(kb, tid), len(_main_reads(gh, snapshot))) == ("review_cards_created", [], 3)
+    _only_reads(gh, snapshot)
+
+    main = _main_moves(exact)
+    _arm(kb)
+
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [main]
+    assert (_state(kb, head), len(_waited(kb, tid, CODE))) == ("base_moved", 1)
+
+
+@pytest.mark.parametrize("answer, code", [
+    pytest.param("timeout", "transport_failed", id="no_answer"),
+    pytest.param((404, {"message": "Not Found"}), "return_main_not_shown", id="not_found"),
+    pytest.param((200, {"ref": "refs/heads/main", "object": {"sha": "main"}}), "branch_unreadable", id="malformed"),
+    pytest.param((200, {"ref": "refs/heads/other", "object": {"sha": "a" * 40}}), "branch_unreadable", id="other_ref"),
+])
+def test_main_unreadable_records_nothing(exact, caplog, answer, code):
+    """GitHub gives no answer, shows no main, answers what cannot be read or names another ref: nothing is recorded,
+    one warning gives the refusal, and the next pass reads again and records base_moved."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["main_answer"] = answer
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert (len(_main_reads(gh, snapshot)), _refused(caplog)) == (1, [code])
+
+    gh["main_answer"] = None
+    _arm(kb)
+
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [main]
+    assert _state(kb, head) == "base_moved"
+
+
+def test_red_check_continuation_archive_still_moves_the_row(red, exact):
+    """H's red check returned the work. Its continuation archived, main moved on and the setting exactly true, one pass
+    records one delivery_base_moved with no card and no released_return, and makes the one update card, exactly as
+    before this change; nothing is recorded as a review return."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework = _returned_for_red(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+
+    _tick(kb)
+
+    [moved] = _base_moved(kb, tid)
+    assert (moved["reviewed_base"], moved["observed_main"], moved["cards"], "released_return" in moved) == (
+        base, main, [], False)
+    card = _update(kb, tid)
+    assert (card["base_commit"], _state(kb, head), _waited(kb, tid, CODE)) == (main, "updated", [])
+    assert _parents(repo, _head(repo, card)) == [head, main]
+
+
+def test_archive_during_the_pass_is_seen_on_the_next_pass(exact, monkeypatch):
+    """The continuation is archived while a pass is running, after that pass read it: the pass changes nothing, and the
+    next pass, which sees it archived, records base_moved once."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    snapshot = _snapshot(exact, tid)
+    original, archived = kd._return_review, []
+
+    def archive_then_return(*args):
+        if not archived:
+            _archive(kb, rework)
+            archived.append(True)
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kd, "_return_review", archive_then_return)
+        _arm(kb)
+        assert archived
+        _unchanged(exact, tid, head, snapshot)
+        assert _main_reads(gh, snapshot) == []
+
+        _arm(kb)
+
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [main]
+    assert _state(kb, head) == "base_moved"
+
+
+def test_restore_between_read_and_write_records_nothing(exact, caplog):
+    """The continuation is archived when the pass reads it, and put back to work while GitHub is read: the write
+    finds it not archived, writes nothing and reports one refusal. Archived again, the next pass records base_moved."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["hooks"]["MAIN"] = lambda: _archive(kb, rework, "ready")
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert (len(_main_reads(gh, snapshot)), _refused(caplog)) == (1, ["return_changed"])
+
+    _archive(kb, rework)
+    _arm(kb)
+
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [main]
+
+
+def test_two_passes_record_base_moved_once(exact, caplog):
+    """A second pass runs whole while the first is reading main: it records base_moved, and the first, whose evidence
+    changed, writes nothing and reports one refusal. One delivery_base_moved, one released continuation."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["hooks"]["MAIN"] = lambda: _arm(kb)
+    caplog.set_level(logging.WARNING, logger=LOG)
+
+    _arm(kb)
+
+    [moved] = _base_moved(kb, tid)
+    assert (moved["released_return"], moved["observed_main"], _state(kb, head)) == (rework, main, "base_moved")
+    assert _refused(caplog) == ["return_changed"]
+    assert gh["writes"] == [] and _arms(gh) == []
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["closed", "merged"])
+def test_pull_request_closed_outside_is_marked_closed_outside(exact, caplog, merged):
+    """GitHub shows the pull request closed (or merged) when the pass reads it once more: the row is marked closed
+    outside with one event that says whether it was merged, no base_moved and no waiting record follow, and nothing
+    but reads is sent."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["hooks"]["MAIN"] = lambda: gh["ended"].__setitem__(41, merged)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    assert _state(kb, head) == "closed_outside"
+    assert [payload["merged"] for kind, payload in _events(kb, tid) if kind == "delivery_closed_outside"] == [merged]
+    assert (_base_moved(kb, tid), _waited(kb, tid, CODE)) == ([], [])
+    _only_reads(gh, snapshot)
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["closed", "merged"])
+def test_a_pull_request_already_closed_starts_nothing_and_says_why(exact, merged):
+    """GitHub already shows the pull request closed (or merged) when the pass begins: the row is marked closed
+    outside with the one event that says whether it was merged, main is never read and nothing is started."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["ended"][41] = merged
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    assert _state(kb, head) == "closed_outside"
+    assert [payload["merged"] for kind, payload in _events(kb, tid) if kind == "delivery_closed_outside"] == [merged]
+    assert (_base_moved(kb, tid), _waited(kb, tid, CODE), _main_reads(gh, snapshot)) == ([], [], [])
+    _only_reads(gh, snapshot)
+
+
+def test_update_uses_main_as_read_at_update_time(exact):
+    """Main moves on again after the row became base_moved: the update card is made on the main the update step
+    reads, the later one, while the record of the release keeps the main the arm read."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    first = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    _arm(kb)
+    assert _state(kb, head) == "base_moved"
+    later = _main_moves(exact, "src/impl/later.py", "later = 1\n")
+
+    _tick(kb)
+
+    update = _update(kb, tid)
+    assert (update["base_commit"], _state(kb, head)) == (later, "updated")
+    assert _parents(repo, _head(repo, update)) == [head, later]
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [first]
+
+
+UNLISTED = [
+    pytest.param("review_cards_created", status, id=f"status_{name}") for status, name in (
+        ("triage", "triage"), ("scheduled", "scheduled"), ("", "empty"), ("ärchived", "multibyte"),
+        ("archived\u0000", "nul_after_archived"), ("\u0000", "nul"))
+] + [
+    pytest.param(state, "archived", id=f"row_{state}") for state in (
+        "open", "base_moved", "updated", "returned_for_changes", "replaced", "merged", "closed_outside")
+]
+
+
+@pytest.mark.parametrize("state, status", UNLISTED)
+def test_unlisted_row_state_or_card_status_changes_nothing(exact, caplog, state, status):
+    """The step reads a row in state review_cards_created whose continuation is todo, ready, running, blocked, review,
+    done or archived, and nothing else. Any other card status, empty, multibyte or with a NUL, is refused with one
+    warning; a row in any other state is not read at all. Either way nothing is read of main, recorded or sent."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework, status)
+    _raw(kb.kanban_db_path(), "UPDATE kanban_deliveries SET pull_request_state = ? WHERE source_head = ?", state, head)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot, state)
+    assert (_refused(caplog), _main_reads(gh, snapshot)) == (
+        ["return_card_status"] if state == "review_cards_created" else [], [])
+
+
+@pytest.mark.parametrize("name, codes", [
+    pytest.param("t_missing", ["return_card_status"], id="missing_card"),
+    pytest.param("t_ünï✓", ["return_card_status"], id="multibyte_name"),
+    pytest.param("t_x\u0000y", ["return_card_status"], id="nul_name"),
+    pytest.param("", [], id="empty_name"),
+])
+def test_a_continuation_the_board_cannot_find_changes_nothing(exact, caplog, name, codes):
+    """The source card's record names a continuation no board row holds, or names none: nothing is read of main,
+    recorded or sent, and a named one that is missing is reported with one warning."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    _renamed(kb.kanban_db_path(), tid, name)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert (_refused(caplog), _main_reads(gh, snapshot)) == (codes, [])
+
+
+def test_a_return_with_no_record_of_its_review_is_left_to_the_return_step(exact):
+    """No review_returned record of H, as a store that never wrote one shows: this change starts nothing and records
+    no waiting reason of its own; the return step decides, as before."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    _raw(kb.kanban_db_path(), "DELETE FROM task_events WHERE task_id = ? AND kind = 'delivery_review_waiting'", tid)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    assert (_base_moved(kb, tid), _waited(kb, tid, CODE), _main_reads(gh, snapshot)) == ([], [], [])
+    assert _state(kb, head) == "review_cards_created"
+    _only_reads(gh, snapshot)
+
+
+def test_a_row_in_another_state_is_refused_before_any_read_or_write(exact):
+    """The row must be in state review_cards_created: handed another, the step refuses before it reads or writes."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_return_release as release
+
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    [row] = _raw(db, "SELECT d.*, ? AS repository FROM kanban_deliveries AS d WHERE d.source_head = ?", REPO, head)
+    snapshot = _snapshot(exact, tid)
+
+    for state in ("open", "base_moved", "merged", "", None):
+        with pytest.raises(kd.PublishRefused):
+            release.release_return(db, {**row, "pull_request_state": state}, None, None, [card])
+
+    _unchanged(exact, tid, head, snapshot)
+    assert _main_reads(gh, snapshot) == []
+
+
+@pytest.mark.parametrize("lost", ["reviewed_base", "head_in_checkout"])
+def test_a_reviewed_base_or_head_git_cannot_read_records_nothing(exact, caplog, lost):
+    """The publish bound no base to H, or the card's checkout holds neither H nor its base: nothing is recorded and one
+    warning reports it; no update could be made from such a record."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    if lost == "reviewed_base":
+        _raw(db, "DELETE FROM task_events WHERE task_id = ? AND kind = 'delivery_bound'", tid)
+    else:
+        empty = repo.parent / "empty-checkout"
+        _git(repo.parent, "init", "-q", str(empty))
+        _raw(db, "UPDATE tasks SET workspace_path = ? WHERE id = ?", str(empty), tid)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert (_refused(caplog), _base_moved(kb, tid)) == (["no_repository"], [])
+
+
+def test_evidence_that_changed_while_main_was_read_writes_nothing(exact, caplog):
+    """A review card of H is reopened while GitHub is read, so the evidence the pass began with is gone: nothing is
+    written and one refusal is reported; once the card is done again, the next pass records base_moved."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    gh["hooks"]["MAIN"] = lambda: _raw(db, "UPDATE tasks SET status = 'ready' WHERE id = ?", card)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert (len(_main_reads(gh, snapshot)), _refused(caplog)) == (1, ["return_changed"])
+
+    _done(db)
+    _arm(kb)
+
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [main]
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_a_pull_request_another_pass_holds_is_left_alone(exact, caplog, when):
+    """Another pass holds the pull request's claim, before this pass begins or while it reads main: nothing is
+    written; while it reads, the refusal is reported."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card = _returned_by_review(exact)
+    _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+
+    def claim():
+        _raw(db, "UPDATE kanban_deliveries SET publish_lease = 'another-pass' WHERE source_head = ?", head)
+
+    if when == "before":
+        claim()
+    else:
+        gh["hooks"]["MAIN"] = claim
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    if when == "before":
+        assert _main_reads(gh, snapshot) == []
+    else:
+        assert (len(_main_reads(gh, snapshot)), _refused(caplog)) == (1, ["return_changed"])
+
+
+@pytest.mark.parametrize("moved", [True, False], ids=["main_moved", "main_unmoved"])
+def test_a_write_that_fails_after_the_open_rolls_back_and_is_tried_again(exact, monkeypatch, moved):
+    """The write transaction fails after it began: the row keeps its state and no event is recorded; the next pass
+    does what the failed one would have."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    gh["main"] = _main_moves(exact) if moved else base
+    _setting(root, "true")
+    _archive(kb, rework)
+    snapshot = _snapshot(exact, tid)
+
+    def failing(*args, **kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kd.kb, "_append_event", failing)
+        _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+
+    _arm(kb)
+
+    assert (len(_base_moved(kb, tid)), len(_waited(kb, tid, CODE))) == ((1, 0) if moved else (0, 1))
+    assert _state(kb, head) == ("base_moved" if moved else "review_cards_created")
+
+
+def test_a_pull_request_read_that_fails_records_nothing_and_is_tried_again(exact, caplog):
+    """GitHub does not answer the pass's second read of the pull request: nothing is recorded, one warning reports
+    it, and the next pass records base_moved."""
+    from hermes_cli import kanban_delivery_github as transport
+
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+
+    def broken():
+        raise transport.GitHubTransportError("network_error")
+
+    gh["hooks"]["MAIN"] = lambda: gh["hooks"].__setitem__("PULL", broken)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert _refused(caplog) == ["transport_failed"]
+
+    _arm(kb)
+
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [main]
+
+
+def test_archiving_again_does_not_start_a_second_review(exact, caplog):
+    """After the release, the continuation is put back to work and archived again, in whole passes: still one
+    delivery_base_moved, one update and one card. A stale row put back to waiting, with a delivery_base_moved a
+    previous version stored (none names a release) beside it, is not released a second time for the same
+    continuation, and the refusal is reported."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    stored = {"delivery_id": _delivery(kb, head), "head": head, "pull_request_number": 41, "repository": REPO,
+              "reviewed_base": base, "observed_main": base, "cards": [card]}
+    _raw(db, "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'delivery_base_moved', ?, 0)",
+         tid, json.dumps(stored))
+    _archive(kb, rework)
+    _tick(kb)
+
+    [stored_by_previous, moved] = _base_moved(kb, tid)
+    assert (stored_by_previous, moved["released_return"], moved["observed_main"]) == (stored, rework, main)
+    cards = _raw(db, UPDATES, tid)
+    assert len(cards) == 1 and len(_updated(kb, tid)) == 1
+
+    _archive(kb, rework, "ready")
+    _archive(kb, rework)
+    _tick(kb)
+    _tick(kb)
+
+    assert _base_moved(kb, tid) == [stored, moved]
+    assert (_raw(db, UPDATES, tid), len(_updated(kb, tid))) == (cards, 1)
+
+    _raw(db, "UPDATE kanban_deliveries SET pull_request_state = 'review_cards_created' WHERE source_head = ?", head)
+    caplog.set_level(logging.WARNING, logger=LOG)
+    snapshot = _snapshot(exact, tid)
+
+    _arm(kb)
+
+    _unchanged(exact, tid, head, snapshot)
+    assert (_refused(caplog), _base_moved(kb, tid)) == (["return_released"], [stored, moved])
+
+
+def _released_and_updated(scene, monkeypatch):
+    """H's continuation archived, main moved on a file outside the owned paths and GitHub holding the delivery branch:
+    one whole pass releases the row and the update step fast-forwards the pull request to the updated head U."""
+    kb, root, repo, gh = scene
+    tid, head, base, rework, card = _returned_by_review(scene)
+    _on_github(scene, monkeypatch, tid, head)
+    main = _main_moves(scene, "docs/other.md", "other\n", where="local")
+    _setting(root, "true")
+    _archive(kb, rework)
+    _tick(kb)
+    [updated] = _updated(kb, tid)
+    return tid, head, base, rework, card, main, updated
+
+
+def test_release_then_update_publishes_a_new_head_with_new_review_cards(exact, monkeypatch):
+    """The whole of the owner's ask: the archived continuation of a review return, one pass records base_moved and the
+    update step moves the same pull request on to a new head U on main, with no second pull request and no close; the
+    next pass reads U's check and makes U's own review cards."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card, main, updated = _released_and_updated(exact, monkeypatch)
+
+    update = updated["update_head"]
+    assert (updated["clean"], updated["head"], updated["observed_main"]) == (True, head, main)
+    assert _parents(repo, update) == [head, main]
+    assert _git(gh["bare"], "rev-parse", f"refs/heads/delivery/{tid}") == update
+    [moved] = _base_moved(kb, tid)
+    assert (moved["released_return"], moved["reviewed_base"], moved["observed_main"]) == (rework, base, main)
+    assert [tuple(row.values()) for row in _raw(
+        db, "SELECT source_head, pull_request_number, pull_request_head, pull_request_state FROM kanban_deliveries "
+        "WHERE source_task_id = ? ORDER BY id", tid)] == [(head, 41, head, "updated"), (update, 41, update, "open")]
+    assert (_closes(gh), [call for call in gh["calls"] if call[0] == "POST"], _arms(gh)) == ([], [], [])
+
+    _tick(kb)
+
+    reviews = _raw(db, "SELECT idempotency_key FROM tasks WHERE idempotency_key LIKE ?", f"review:{tid}:{update}:%")
+    assert [review["idempotency_key"] for review in reviews] == [f"review:{tid}:{update}:R12"]
+    assert (_state(kb, update), _state(kb, head)) == ("review_cards_created", "updated")
+
+
+def test_the_new_head_sent_back_again_gets_its_own_continuation_and_no_loop(exact, monkeypatch):
+    """The review of the new head U requests changes again: U gets its own continuation, a new identity beside H's
+    archived one, recorded once; further passes make no second one for U and no second delivery_base_moved."""
+    kb, root, repo, gh = exact
+    db = kb.kanban_db_path()
+    tid, head, base, rework, card, main, updated = _released_and_updated(exact, monkeypatch)
+    update = updated["update_head"]
+    _tick(kb)
+    [review] = _raw(db, "SELECT id FROM tasks WHERE idempotency_key = ?", f"review:{tid}:{update}:R12")
+    _done(db)
+    _reviews(gh, ("CHANGES_REQUESTED", update, review["id"]))
+
+    _tick(kb)
+    _tick(kb)
+    _tick(kb)
+
+    again = [task["id"] for task in _raw(db, CONTINUED, tid) if task["id"] != rework]
+    assert len(again) == 1
+    assert [payload["rework"] for payload in _waited(kb, tid, "review_returned")] == [rework, again[0]]
+    assert [payload["head"] for payload in _waited(kb, tid, "review_returned")] == [head, update]
+    assert (len(_base_moved(kb, tid)), _state(kb, update)) == (1, "review_cards_created")
+
+
+def _sent_back_by_the_update(scene, tid, head, rework) -> None:
+    """Main moved on a file H changed too, the continuation archived: the update step cannot make the update, so the
+    row goes back to the builder (returned_for_changes) on the one continuation the head already has, with no update
+    card, no update result and nothing sent to GitHub."""
+    kb, root, repo, gh = scene
+    db = kb.kanban_db_path()
+    main = _main_moves(scene, "src/impl/feature.py", "ok = True\n")
+    _setting(root, "true")
+    _archive(kb, rework)
+
+    _tick(kb)
+
+    assert (_state(kb, head), _raw(db, UPDATES, tid), _updated(kb, tid)) == ("returned_for_changes", [], [])
+    assert [moved["observed_main"] for moved in _base_moved(kb, tid)] == [main]
+    assert [task["id"] for task in _raw(db, CONTINUED, tid)] == [rework]
+    assert (_closes(gh), _arms(gh)) == ([], [])
+
+
+def test_an_update_the_builder_must_make_goes_back_after_a_review_return(exact):
+    """Failure 10 for a review return: the update step refuses (the paths are H's own), and today's return path
+    runs: the row goes back to the builder and no second continuation card is made for the head."""
+    tid, head, base, rework, card = _returned_by_review(exact)
+
+    _sent_back_by_the_update(exact, tid, head, rework)
+
+
+def test_an_update_the_builder_must_make_goes_back_as_it_does_after_a_red_check(red, exact):
+    """The same refusal after a red check's continuation ends in the same state, as before this change."""
+    tid, head, base, rework = _returned_for_red(exact)
+
+    _sent_back_by_the_update(exact, tid, head, rework)
+
+
+def test_release_with_conflicting_update_makes_the_update_card_and_closes_the_old_pull_request_after_its_publish(exact):
+    """H's continuation archived and main moved on inside the owned paths: the update card is made for the builder.
+    Its own pull request published, the arm step closes the old pull request once, as for any update card."""
+    kb, root, repo, gh = exact
+    tid, head, base, rework, card = _returned_by_review(exact)
+    main = _main_moves(exact)
+    _setting(root, "true")
+    _archive(kb, rework)
+    _tick(kb)
+    update_card = _update(kb, tid)
+    update = _head(repo, update_card)
+    assert (update_card["base_commit"], update_card["assignee"], _state(kb, head)) == (main, IMPLEMENTER, "updated")
+    assert _parents(repo, update) == [head, main]
+    _tick(kb)
+    assert _closes(gh) == []
+
+    assert _hand_over(exact, update_card["id"]) is True
+    assert _approve_card(kb, update_card["id"]) is True
+    _publish(kb, gh, update_card["id"], update, 42)
+    _tick(kb)
+
+    assert _closes(gh) == [("PATCH", f"/repos/{REPO}/pulls/41", {"state": "closed"})]
+    assert _state(kb, head) == "replaced"
+    replaced = [payload for kind, payload in _events(kb, tid) if kind == "delivery_replaced"]
+    assert [(payload["replaced_by"], payload["closed"]) for payload in replaced] == [(update_card["id"], True)]
+    _tick(kb)
+    assert len(_closes(gh)) == 1
