@@ -5823,8 +5823,12 @@ def project_steward_snapshot(
             "Raphael is waiting for an approved milestone before starting work."
         )
     elif not active_rows and not decision_rows and not attention_rows:
-        execution_state = "complete"
-        execution_summary = "The approved work is complete."
+        if paused_by_owner:
+            execution_state = "paused"
+            execution_summary = "Raphael is paused and will not start new work."
+        else:
+            execution_state = "complete"
+            execution_summary = "The approved work is complete."
     elif not dispatch_allowed:
         if paused_by_owner and running_now:
             execution_state = "paused"

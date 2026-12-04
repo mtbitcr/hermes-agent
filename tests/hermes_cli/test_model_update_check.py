@@ -16,6 +16,8 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import errno
+import fcntl
 import hashlib
 import importlib
 import json
@@ -41,6 +43,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import projects_db
 from hermes_cli.owner_text import check_owner_text
+from hermes_cli.sqlite_util import InitLockUnavailable
 from plugins.dashboard_auth.raphael_workspace import model_policy
 
 OPUS, OPUS_NEW, OPUS_NEWER = "claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-7"
@@ -50,6 +53,8 @@ DEFAULT, PLANNER, BUSINESS = "default", "raphael-planner", "raphael-business"
 DESIGNER, WORKER = "raphael-designer", "raphael-claude-worker"
 MONTH = "2026-11"
 RECEIPT = "model_update_checked"
+# The one filing guard every real check on every Project shares: an empty lock file beside the boards.
+GUARD = "kanban/model-update-filing.init.lock"
 # Text a fake sign-in reader or probe puts in its error; it must never be written.
 LEAK = "fake-sign-in-value-never-written"
 # Every effort a fake capability row accepts when it supports reasoning.
@@ -137,7 +142,7 @@ class World:
     after: dict = field(default_factory=dict)
 
 
-def _dispatcher_env(task, workspace):
+def _dispatcher_env(task, workspace, board="planning"):
     """The env the dispatcher injects into this card's worker, from the real spawn."""
     captured = {}
 
@@ -150,7 +155,7 @@ def _dispatcher_env(task, workspace):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(subprocess, "Popen", _popen)
-        kbd._default_spawn(task, str(workspace), board="planning")
+        kbd._default_spawn(task, str(workspace), board=board)
     return captured["env"]
 
 
@@ -302,7 +307,10 @@ _PAST_EVIDENCE = dict(
 
 
 def _past_suggestion(world, board, subject, decision, *, project=None):
-    """A suggestion an earlier run filed, decided by the owner on the Decisions screen."""
+    """A suggestion an earlier run filed, decided by the owner on the Decisions screen.
+
+    ``"pending"`` leaves it waiting for the owner.
+    """
     with kb.connect_closing(board=board) as conn:
         task_id = kb.create_recommendation(
             conn,
@@ -316,16 +324,23 @@ def _past_suggestion(world, board, subject, decision, *, project=None):
             provenance_authority=f"hermes-profile:{PLANNER}",
             provenance_ref="kanban-task:t_earlier",
         )
+        if decision == "pending":
+            return task_id
         kb.decide_recommendation_on_owner_screen(
             conn,
             task_id,
             decision=decision,
             reason="Owner choice on the Decisions screen.",
             actor="raphael-owner",
-            owner_screen_ref="owner-workspace:decisions",
+            owner_screen_ref=f"owner-workspace:decisions:{_decision_ref(task_id)}",
             expected_lifecycle_version=0,
         )
     return task_id
+
+
+def _decision_ref(task_id):
+    """The owner decision key the Decisions screen gives a suggestion, in ``_owner_decision_ref``'s shape."""
+    return "decision_" + hashlib.sha256(f"raphael-owner\x00recommendation\x00{task_id}".encode()).hexdigest()[:32]
 
 
 def test_higher_version_passing_all_three_checks_files_one_suggestion_and_one_receipt(world):
@@ -2080,8 +2095,9 @@ def test_matching_sets_in_different_orders_agree_and_file_on_the_project_board(w
     first_probe = timeline.index(("probe", SOL_NEW))
     assert _asked(timeline[:first_probe]) == sorted([x, y]) and _asked(timeline) == sorted([x, y])
     assert decided == [[(ALL_LEVELS, ALL_LEVELS), (ALL_LEVELS,)]]
-    # No effort record or other file was written, backfilled or migrated.
-    assert _files(world.root) == files and model_policy.read_model_updates() == ()
+    # No effort record or other file was written, backfilled or migrated; the filing guard is one empty lock file.
+    assert _files(world.root) == {**files, GUARD: hashlib.sha256(b"").hexdigest()}
+    assert model_policy.read_model_updates() == ()
 
 
 def test_agreed_set_rejects_only_the_predecessor_whose_effort_is_missing(world, monkeypatch):
@@ -2535,3 +2551,1657 @@ def test_agreement_compares_only_nonempty_normalized_sets():
     assert muc._agreement([None, ((),)]) == ("efforts_unproven", None)
     # Two nonempty sets that differ refuse the destination even where a list is unreadable.
     assert muc._agreement([None, (("low",), ("high",))]) == ("efforts_disagree", None)
+
+
+# ---------------------------------------------------------------------------
+# A completed Undo: the Later rule the Founder confirmed on 2026-12-01
+# ---------------------------------------------------------------------------
+#
+# A suggestion whose Undo is proved counts like a Later answer: it holds its
+# pair through its own offer month, and the wait never restarts from the month
+# the Undo completed. The proof is the current record and the native receipt
+# on the suggestion's own row; anything less keeps the hold.
+
+ROLLED_BACK = "model_update_rolled_back"
+PAIR = ("anthropic", OPUS, OPUS_NEW)
+
+
+def _undo_record(*entries):
+    """The update record as Update and Undo store it: one ``(pair, state[, suggestion id])`` per entry, in order.
+
+    An entry naming a suggestion carries that suggestion's owner decision, as
+    Update writes it; any other entry carries a decision no suggestion names.
+    """
+    path = model_policy._model_updates_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    updates = [
+        {"provider": provider, "from_model": old, "to_model": new,
+         "decision_ref": _decision_ref(rest[0]) if rest else f"decision:{index}",
+         "approved_at": "2026-11-03T09:00:00+00:00", "state": state}
+        for index, ((provider, old, new), state, *rest) in enumerate(entries)
+    ]
+    path.write_text(json.dumps({"version": 1, "updates": updates}), encoding="utf-8")
+    assert [(entry["from_model"], entry["state"]) for entry in model_policy.read_model_updates()] == [
+        (old, state) for (_provider, old, _new), state, *_rest in entries
+    ]
+    return path.read_bytes()
+
+
+def _undo_state(ref, pair=PAIR, phase="committed"):
+    """The undo state an Undo of decision ``ref`` keeps until its whole outcome is read back."""
+    entry = {"provider": pair[0], "from_model": pair[1], "to_model": pair[2], "decision_ref": ref,
+             "approved_at": "2026-11-03T09:00:00+00:00", "state": "active"}
+    path = model_policy._model_update_undo_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"phase": phase, "undo_id": "0" * 32, "entry": entry, "roles": {PLANNER: "rev-1"}}),
+                    encoding="utf-8")
+
+
+def _undo_receipt(board, task_id, provider=PAIR[0], old=PAIR[1], new=PAIR[2]):
+    """The receipt a completed Undo appends on its suggestion's own row, by the Undo's own writer."""
+    from hermes_cli import owner_model_updates as omu
+
+    entry = {"provider": provider, "from_model": old, "to_model": new}
+    omu._append_receipt(board, task_id, ROLLED_BACK, omu._receipt(entry, {PLANNER: "rev-1"}, {PLANNER: "rev-2"}))
+
+
+def _raw_receipt(world, board, task_id, text, *, at=None):
+    """A receipt row with exactly ``text`` as its payload, which no writer of this build stores."""
+    conn = sqlite3.connect(_board_files(world.root)[board])
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, ?, ?, ?)",
+                (task_id, ROLLED_BACK, text, int((at or _at(2026, 11, 20)).timestamp())),
+            )
+    finally:
+        conn.close()
+
+
+def _undone(world, board="shop", month=MONTH, *, project=None):
+    """An accepted real suggestion of PAIR whose Undo completed: its own receipt; the record is written apart."""
+    task_id = _past_suggestion(world, board, _update(*PAIR, month), "accepted", project=project)
+    _undo_receipt(board, task_id)
+    return task_id
+
+
+def _undo_fake(**kwargs):
+    return Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}, **kwargs)
+
+
+def _held(receipt):
+    return [(checked["to_model"], checked["result"]) for checked in receipt["candidates"]]
+
+
+def _receipts_of(world, board, task_id):
+    return _rows(_board_files(world.root)[board],
+                 "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?", (task_id, ROLLED_BACK))
+
+
+def _another_card(world, project=None):
+    """A second planning card of the same Project, or of ``project``, claimed and spawned for real."""
+    with kb.connect_closing(board="planning") as conn:
+        card = kb.create_task(conn, title="Monthly model check", assignee=PLANNER, project_id=project or world.shop)
+        task = kb.claim_task(conn, card)
+    workspace = world.root / "kanban" / "boards" / "planning" / "workspaces" / card
+    workspace.mkdir(parents=True)
+    return replace(world, card=card, run_id=task.current_run_id, env=_dispatcher_env(task, workspace))
+
+
+def test_proved_undo_holds_the_pair_through_its_offer_month_and_files_it_fresh_the_next_month(world):
+    undone = _undone(world)
+    record = _undo_record((PAIR, "rolled_back", undone))
+    fake = _undo_fake()
+
+    receipt = _run(world, fake)
+
+    # The offer month: held under the Later month rule, with its existing result.
+    assert (receipt["result"], _held(receipt)) == ("nothing_filed", [(OPUS_NEW, "accepted_this_month")])
+    assert fake.probe_calls == []
+    before = _files(world.root)
+
+    fake.when = _at(2026, 12, 1)
+    receipt = _run(world, fake)
+
+    assert receipt["result"] == "filed"
+    old, new = _suggestions(world)
+    assert (old["id"], old["recommendation_decision"]) == (undone, "accepted")
+    assert new["recommendation_subject_id"] == _update(*PAIR, "2026-12")
+    assert (new["board"], new["project_id"], new["recommendation_decision"]) == ("shop", world.shop, "pending")
+    assert (new["status"], new["review_policy"]) == ("review", "owner")
+    assert new["provenance_ref"] == f"kanban-task:{world.card}"
+    assert json.loads(new["recommendation_evidence"])["requested_scope"]["production_effect"] is True
+    assert receipt["filed"] == {"board": "shop", "task_id": new["id"],
+                                "subject_id": _update(*PAIR, "2026-12"), "target_profile": PLANNER}
+    # All three checks ran and passed before the filing.
+    (checked,) = receipt["candidates"]
+    assert (checked["result"], checked["account"]) == ("passed", {"gateway": True})
+    assert (checked["compatibility"]["effort"], checked["compatibility"]["context"]) == (True, True)
+    assert [(probe["sign_in"], probe["passed"]) for probe in checked["probe"]] == [("gateway", True)]
+    assert [call[:3] for call in fake.probe_calls] == [("anthropic", OPUS_NEW, "gateway")]
+    # A fresh owner decision, never an update: no record, route, history or receipt is rewritten.
+    # The filing step's one new file is the empty lock file of the shared filing guard.
+    assert _files(world.root) == {**before, GUARD: hashlib.sha256(b"").hexdigest()}
+    assert model_policy._model_updates_path().read_bytes() == record
+    assert len(_receipts_of(world, "shop", undone)) == 1
+
+    # The card's one suggestion is spent: another run that month files nothing more.
+    receipt = _run(world, fake)
+    assert (receipt["result"], receipt["candidates"]) == ("nothing_filed", [])
+    assert receipt["reason"] == "This planning card already filed its one suggestion."
+    assert len(_suggestions(world)) == 2 and len(_receipts(world)) == 3
+
+
+def test_undo_completed_months_after_the_offer_makes_the_pair_eligible_at_once(world):
+    """The wait runs from the offer month, never from the month the Undo completed."""
+    accepted = _past_suggestion(world, "shop", _update(*PAIR, "2026-09"), "accepted")
+    _raw_receipt(world, "shop", accepted, json.dumps({"from_model": OPUS, "to_model": OPUS_NEW, "provider": "anthropic",
+                                                      "roles": [PLANNER], "revisions": {}, "prior_revisions": {}}),
+                 at=_at(2026, 11, 20))
+    _undo_record((PAIR, "rolled_back", accepted))
+    fake = _undo_fake()
+
+    receipt = _run(world, fake)  # November, the month the Undo completed
+
+    assert (receipt["result"], _held(receipt)) == ("filed", [(OPUS_NEW, "passed")])
+    assert receipt["filed"]["subject_id"] == _update(*PAIR, MONTH)
+
+
+_UNPROVED = (
+    "no-receipt", "receipt-of-another-pair", "receipt-of-another-provider", "two-receipts",
+    "no-rolled-back-entry", "entry-active-again", "active-entry-beside-the-rolled-back-one",
+    "entry-of-another-shape", "two-acceptances-one-rolled-back-entry", "undo-pending", "undo-presence-unreadable",
+    "payload-not-json", "payload-empty", "payload-null", "payload-not-an-object", "payload-nul",
+    "payload-multibyte", "payload-without-provider", "receipt-read-raises", "receipt-on-another-board",
+    "unrelated-receipt-on-another-board",
+)
+
+
+def _flaky_receipt_reads(monkeypatch, store):
+    """Every read of task events on ``store`` raises, as a locked or damaged board does."""
+    real = kb.connect_closing
+
+    class _Conn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args):
+            if "task_events" in sql and sql.lstrip().upper().startswith("SELECT"):
+                raise sqlite3.OperationalError("database is locked")
+            return self._conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    @contextlib.contextmanager
+    def connect_closing(*args, **kwargs):
+        with real(*args, **kwargs) as conn:
+            path = kwargs.get("db_path")
+            yield _Conn(conn) if path and Path(path).resolve() == store.resolve() else conn
+
+    monkeypatch.setattr(kb, "connect_closing", connect_closing)
+
+
+@pytest.mark.parametrize("case", _UNPROVED)
+def test_acceptance_whose_undo_is_not_proved_keeps_its_hold_in_a_later_month(world, monkeypatch, case):
+    accepted = _past_suggestion(world, "shop", _update(*PAIR), "accepted")
+    entries = {
+        "no-rolled-back-entry": [],
+        "entry-active-again": [(PAIR, "active", accepted)],
+        "active-entry-beside-the-rolled-back-one": [(PAIR, "rolled_back", accepted), (PAIR, "active")],
+        "unrelated-receipt-on-another-board": [(PAIR, "rolled_back", accepted),
+                                               (("anthropic", SONNET, SONNET_NEW), "rolled_back")],
+    }.get(case, [(PAIR, "rolled_back", accepted)])
+    _undo_record(*entries)
+    if case == "entry-of-another-shape":
+        # An entry outside this build's record boundary is left out of the record read.
+        path = model_policy._model_updates_path()
+        document = json.loads(path.read_text(encoding="utf-8"))
+        document["updates"][0]["undone_at"] = "2026-11-20T09:00:00+00:00"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        assert model_policy.read_model_updates() == ()
+    if case == "receipt-of-another-pair":
+        _undo_receipt("shop", accepted, new=OPUS_NEWER)
+    elif case == "receipt-of-another-provider":
+        _undo_receipt("shop", accepted, provider="openai-codex")
+    elif case == "payload-not-json":
+        _raw_receipt(world, "shop", accepted, '{"provider": "anthropic", "from_model": ')
+    elif case == "payload-empty":
+        _raw_receipt(world, "shop", accepted, "")
+    elif case == "payload-null":
+        _raw_receipt(world, "shop", accepted, None)
+    elif case == "payload-not-an-object":
+        _raw_receipt(world, "shop", accepted, json.dumps(list(PAIR)))
+    elif case == "payload-nul":
+        _undo_receipt("shop", accepted, new=OPUS_NEW + "\x00")
+    elif case == "payload-multibyte":
+        _undo_receipt("shop", accepted, new=OPUS_NEW.replace("o", "о"))  # a Cyrillic look-alike
+    elif case == "payload-without-provider":
+        _raw_receipt(world, "shop", accepted, json.dumps({"from_model": OPUS, "to_model": OPUS_NEW}))
+    elif case == "receipt-on-another-board":
+        # The same pair and the same id, on another Project's board: not this suggestion's row.
+        _undo_receipt("garden", accepted)
+    elif case == "unrelated-receipt-on-another-board":
+        _undo_receipt("garden", _past_suggestion(world, "garden", _update("anthropic", SONNET, SONNET_NEW),
+                                                 "accepted", project=world.garden), "anthropic", SONNET, SONNET_NEW)
+    elif case != "no-receipt":
+        _undo_receipt("shop", accepted)
+        if case == "two-receipts":
+            _undo_receipt("shop", accepted)
+        elif case == "two-acceptances-one-rolled-back-entry":
+            _undone(world, month="2026-10")
+        elif case == "undo-pending":
+            _undo_state(_decision_ref(accepted))  # the Undo of this very decision is not settled yet
+        elif case == "undo-presence-unreadable":
+            blocker = world.root / "raphael" / "not-a-directory"
+            blocker.write_text("", encoding="utf-8")
+            monkeypatch.setattr(model_policy, "_model_update_undo_path",
+                                lambda: blocker / "model_policy_updates.undo.json")
+        elif case == "receipt-read-raises":
+            _flaky_receipt_reads(monkeypatch, _board_files(world.root)["shop"])
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+    before = _suggestions(world)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], receipt["error"]) == ("nothing_filed", None)
+    assert _held(receipt) == [(OPUS_NEW, "accepted_before")]
+    assert _suggestions(world) == before
+    assert fake.probe_calls == []
+
+
+@pytest.mark.parametrize(
+    "decision, month, held",
+    [
+        ("rejected", "2026-10", "rejected_before"),
+        ("pending", "2026-10", "waiting_for_owner"),
+        ("accepted", "2026-10", "accepted_before"),
+        ("deferred", "2026-12", "deferred_this_month"),
+    ],
+)
+def test_proved_undo_leaves_every_other_hold_of_the_pair_standing(world, decision, month, held):
+    undone = _undone(world, month="2026-09")
+    _past_suggestion(world, "garden", _update(*PAIR, month), decision, project=world.garden)
+    _undo_record((PAIR, "rolled_back", undone))
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], _held(receipt)) == ("nothing_filed", [(OPUS_NEW, held)])
+    assert len(_suggestions(world)) == 2
+    assert fake.probe_calls == []
+
+
+@pytest.mark.parametrize("refusal", ["not_listed", "effort_unsupported", "probe_failed"])
+def test_eligible_reoffer_still_needs_all_three_checks(world, refusal):
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone))
+    routes = [(PLANNER, "anthropic", OPUS, "max", "routine")]
+    lists = {("anthropic", "gateway"): [OPUS, OPUS_NEW]}
+    kwargs = {}
+    if refusal == "not_listed":
+        routes.append((WORKER, "anthropic", OPUS, "max", "routine"))
+        lists[("anthropic", "build")] = [OPUS]
+        kwargs["sign_ins"] = {WORKER: (("build",), "")}
+    elif refusal == "effort_unsupported":
+        kwargs["capabilities"] = {OPUS_NEW: (False, 200_000)}
+    else:
+        kwargs["answers"] = {OPUS_NEW: "I would rather not say."}
+    fake = Fake(routes=routes, lists=lists, **kwargs)
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], _held(receipt)) == ("nothing_filed", [(OPUS_NEW, refusal)])
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [_update(*PAIR)]
+    assert len(fake.probe_calls) == (refusal == "probe_failed")
+
+
+def test_eligible_reoffer_stays_within_the_cards_one_suggestion(world):
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone))
+    fake = Fake(
+        routes=[(PLANNER, "anthropic", OPUS, "max", "routine"), (BUSINESS, "anthropic", SONNET, "high", "routine")],
+        lists={("anthropic", "gateway"): [OPUS, OPUS_NEW, SONNET, SONNET_NEW]},
+    )
+
+    first = _run(world, fake)  # the offer month: the card spends its one suggestion on another pair
+    fake.when = _at(2026, 12, 1)
+    second = _run(world, fake)
+
+    assert first["filed"]["subject_id"] == _update("anthropic", SONNET, SONNET_NEW)
+    assert (second["result"], second["candidates"]) == ("nothing_filed", [])
+    assert second["reason"] == "This planning card already filed its one suggestion."
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [
+        _update(*PAIR), _update("anthropic", SONNET, SONNET_NEW),
+    ]
+
+
+@pytest.mark.parametrize(
+    "decision, december, january",
+    [
+        ("rejected", "rejected_before", "rejected_before"),
+        ("deferred", "deferred_this_month", "passed"),
+        ("accepted", "accepted_before", "accepted_before"),
+    ],
+)
+def test_owner_decision_on_the_reoffer_is_honored_as_before(world, decision, december, january):
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone))
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+    reoffer = _run(world, fake)["filed"]["task_id"]
+    with kb.connect_closing(board="shop") as conn:
+        kb.decide_recommendation_on_owner_screen(
+            conn, reoffer, decision=decision, reason="Owner choice on the Decisions screen.",
+            actor="raphael-owner", owner_screen_ref="owner-workspace:decisions", expected_lifecycle_version=0,
+        )
+    if decision == "accepted":
+        _undo_record((PAIR, "rolled_back", undone), (PAIR, "active", reoffer))  # Update recorded it; no Undo followed
+    later = _another_card(world)
+
+    in_december = _run(later, fake)
+    fake.when = _at(2027, 1, 4)
+    in_january = _run(later, fake)
+
+    assert _held(in_december) == [(OPUS_NEW, december)]
+    assert _held(in_january) == [(OPUS_NEW, january)]
+    filed = [row["recommendation_subject_id"] for row in _suggestions(world)]
+    assert filed == [_update(*PAIR), _update(*PAIR, "2026-12")] + (
+        [_update(*PAIR, "2027-01")] if january == "passed" else []
+    )
+
+
+def test_practice_run_is_unchanged_by_undo_receipts_and_a_pending_undo(world):
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone))
+    practice = _past_suggestion(world, "shop", _update("anthropic", OPUS, OPUS), "accepted")
+    _undo_receipt("shop", practice, new=OPUS)
+    model_policy._model_update_undo_path().write_text('{"phase": "committed"}', encoding="utf-8")
+    fake = _undo_fake()
+
+    receipt = _run(world, fake, practice_role=PLANNER)
+    assert (receipt["result"], _held(receipt)) == ("nothing_filed", [(OPUS, "accepted_this_month")])
+
+    fake.when = _at(2026, 12, 1)
+    receipt = _run(world, fake, practice_role=PLANNER)
+    assert (receipt["result"], _held(receipt)) == ("filed", [(OPUS, "passed")])
+    assert receipt["filed"]["subject_id"] == _update("anthropic", OPUS, OPUS, "2026-12")
+    assert [call[1] for call in fake.probe_calls] == [OPUS]
+
+
+def test_proved_undo_on_another_projects_board_is_read_from_the_workers_pinned_env(world):
+    undone = _undone(world, "garden", project=world.garden)
+    _undo_record((PAIR, "rolled_back", undone))
+    fake = _undo_fake()
+    boards = _board_files(world.root)
+    assert set(boards) == {"default", "planning", "shop", "garden"}
+    before = _count(boards)
+
+    held = _run(world, fake)
+    fake.when = _at(2026, 12, 1)
+    _undo_record((PAIR, "rolled_back"))  # only a same-pair entry of another decision
+    unmatched = _run(world, fake)
+    _undo_record((PAIR, "rolled_back"), (PAIR, "rolled_back", undone))  # and its own entry beside it
+    filed = _run(world, fake)
+
+    after = _count(boards)
+    env = world.after["env"]
+    assert (env["HERMES_KANBAN_BOARD"], env["HERMES_KANBAN_TASK"]) == ("planning", world.card)
+    assert env["HERMES_KANBAN_DB"] == str(world.root / "kanban" / "boards" / "planning" / "kanban.db")
+    assert env["HERMES_HOME"] == str(world.root / "profiles" / PLANNER)
+    # The receipts are the production proof; the counts are read independently, straight off disk.
+    assert sorted(held["boards_read"]) == sorted(unmatched["boards_read"]) == sorted(filed["boards_read"]) == sorted(
+        boards
+    )
+    assert _held(held) == [(OPUS_NEW, "accepted_this_month")]
+    # The garden receipt and a same-pair rolled-back entry of another decision prove nothing.
+    assert (unmatched["result"], _held(unmatched)) == ("nothing_filed", [(OPUS_NEW, "accepted_before")])
+    assert {board: after[board][0] - before[board][0] for board in boards} == {
+        "default": 0, "planning": 0, "shop": 1, "garden": 0,
+    }
+    assert {board: after[board][1] - before[board][1] for board in boards} == {
+        "default": 0, "planning": 3, "shop": 0, "garden": 0,
+    }
+    assert (filed["filed"]["board"], filed["filed"]["subject_id"]) == ("shop", _update(*PAIR, "2026-12"))
+    assert len(_receipts_of(world, "garden", undone)) == 1
+
+
+def test_unreadable_record_proves_no_undo_and_files_nothing(world):
+    _undone(world)
+    path = model_policy._model_updates_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('{"version": 1, "updates": [', encoding="utf-8")
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], receipt["candidates"]) == ("nothing_filed", [])
+    assert receipt["reason"] == "The approved update record could not be read."
+    assert len(_suggestions(world)) == 1
+
+
+# ---------------------------------------------------------------------------
+# One Undo exactly: its owner decision, its receipt and its own record entry
+# ---------------------------------------------------------------------------
+#
+# The proof follows the owner decision Update recorded on the suggestion's own
+# row (``owner-workspace:decisions:<ref>``) to the one record entry with that
+# reference; an undo state holds only the decision it names. Anything missing,
+# unparsable or ambiguous keeps the hold; a same-pair entry is never substituted.
+
+NEWER_PAIR = ("anthropic", OPUS, OPUS_NEWER)
+
+
+def _decision_events(world, board, task_id, *texts):
+    """The suggestion's owner decision events become exactly ``texts``, stored as given."""
+    conn = sqlite3.connect(_board_files(world.root)[board])
+    try:
+        with conn:
+            conn.execute("DELETE FROM task_events WHERE task_id = ? AND kind = 'recommendation_decided'", (task_id,))
+            for text in texts:
+                conn.execute(
+                    "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                    "VALUES (?, NULL, 'recommendation_decided', ?, ?)",
+                    (task_id, text, int(_at(2026, 11, 3).timestamp())),
+                )
+    finally:
+        conn.close()
+
+
+def _decided(world, board, task_id):
+    """The suggestion's one owner decision event, as the Decisions screen stored it."""
+    [row] = _rows(_board_files(world.root)[board],
+                  "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'recommendation_decided'", (task_id,))
+    return json.loads(row["payload"])
+
+
+def _held_in_december(world, fake=None):
+    """A December run that must file nothing: the pair stays ``accepted_before``."""
+    fake = fake or _undo_fake()
+    fake.when = _at(2026, 12, 1)
+    before = _suggestions(world)
+    receipt = _run(world, fake)
+    assert (receipt["result"], receipt["error"]) == ("nothing_filed", None)
+    assert _held(receipt) == [(OPUS_NEW, "accepted_before")]
+    assert _suggestions(world) == before
+    assert fake.probe_calls == []
+
+
+@pytest.mark.parametrize("case", [
+    "entry-and-receipt-of-two-decisions", "receipt-beside-another-decisions-entry", "two-rows-name-one-decision",
+    "a-deferred-row-names-the-same-decision", "decisions-unread-on-another-board",
+    "an-unparsable-decision-on-another-row",
+])
+def test_a_receipt_and_a_rolled_back_entry_of_two_distinct_decisions_keep_the_hold(world, monkeypatch, case):
+    receipted = _undone(world, "garden", project=world.garden)  # its own Undo receipt, on its own row
+    if case == "entry-and-receipt-of-two-decisions":
+        # One decision has its own rolled-back entry but no receipt; the other a receipt but no entry of its own.
+        entry_only = _past_suggestion(world, "shop", _update(*PAIR, "2026-10"), "accepted")
+        _undo_record((PAIR, "rolled_back", entry_only))
+    elif case == "receipt-beside-another-decisions-entry":
+        # The other decision's suggestion is on no board: an older backup brought back only its entry.
+        _undo_record((PAIR, "rolled_back"))
+    elif case == "two-rows-name-one-decision":
+        twin = _undone(world, "shop", month="2026-10")
+        _decision_events(world, "shop", twin, json.dumps(_decided(world, "garden", receipted)))
+        _undo_record((PAIR, "rolled_back", receipted), (PAIR, "rolled_back", twin))
+    elif case == "a-deferred-row-names-the-same-decision":
+        twin = _past_suggestion(world, "shop", _update(*PAIR, "2026-09"), "deferred")
+        screen = _decided(world, "garden", receipted)["owner_screen_ref"]
+        _decision_events(world, "shop", twin, json.dumps({**_decided(world, "shop", twin), "owner_screen_ref": screen}))
+        _undo_record((PAIR, "rolled_back", receipted))
+    elif case == "an-unparsable-decision-on-another-row":
+        # Which decision that row names cannot be told, so neither can whether it names the same one.
+        twin = _past_suggestion(world, "shop", _update(*PAIR, "2026-09"), "deferred")
+        _decision_events(world, "shop", twin, '{"decision": "deferred", "owner_screen_ref": ')
+        _undo_record((PAIR, "rolled_back", receipted))
+    else:
+        # Another board's decisions cannot be read, so no reference can be shown to be named once.
+        _undo_record((PAIR, "rolled_back", receipted))
+        _flaky_receipt_reads(monkeypatch, _board_files(world.root)["shop"])
+
+    _held_in_december(world)
+
+
+_DECISIONS = (
+    "no-decision-event", "without-screen-ref", "operator-command", "another-prefix", "empty-ref", "blank-ref", "ref-not-a-string",
+    "ref-multibyte", "ref-nul", "payload-not-json", "payload-empty", "payload-null", "payload-not-an-object",
+    "decision-not-a-string", "two-accepted-decisions", "an-unparsable-second-decision",
+)
+
+
+@pytest.mark.parametrize("case", _DECISIONS)
+def test_an_accepted_decision_without_one_exact_reference_proves_no_undo(world, case):
+    accepted = _undone(world)
+    _undo_record((PAIR, "rolled_back", accepted))
+    native = _decided(world, "shop", accepted)
+    ref = _decision_ref(accepted)
+    assert native["owner_screen_ref"] == f"owner-workspace:decisions:{ref}"
+    screens = {
+        "another-prefix": f"owner-workspace:projects:{ref}",
+        "empty-ref": "owner-workspace:decisions:",
+        "blank-ref": "owner-workspace:decisions: ",
+        "ref-not-a-string": 7,
+        "ref-multibyte": "owner-workspace:decisions:" + ref.replace("o", "о"),  # a Cyrillic look-alike
+        "ref-nul": f"owner-workspace:decisions:{ref}\x00",
+    }
+    if case in screens:
+        texts = [json.dumps({**native, "owner_screen_ref": screens[case]}, ensure_ascii=False)]
+    elif case == "no-decision-event":
+        texts = []
+    elif case == "without-screen-ref":
+        texts = [json.dumps({key: value for key, value in native.items() if key != "owner_screen_ref"})]
+    elif case == "operator-command":
+        # The operator command's payload, as every decision stored before the Decisions screen also is.
+        texts = [json.dumps({"lifecycle_version": 1, "decision": "accepted", "effective_state": "none",
+                             "authority": "owner_approved", "gate_ref": "gate:model-update", "reason": "Owner choice.",
+                             "actor": "operator", "governance_task_id": "t_governance", "governance_run_id": 1})]
+    elif case == "payload-not-json":
+        texts = ['{"decision": "accepted", "owner_screen_ref": ']
+    elif case == "payload-empty":
+        texts = [""]
+    elif case == "payload-null":
+        texts = [None]
+    elif case == "payload-not-an-object":
+        texts = [json.dumps(["accepted", native["owner_screen_ref"]])]
+    elif case == "decision-not-a-string":
+        texts = [json.dumps({**native, "decision": ["accepted"]})]
+    elif case == "two-accepted-decisions":
+        texts = [json.dumps(native)] * 2
+    else:
+        texts = [json.dumps(native), '{"decision": ']
+    _decision_events(world, "shop", accepted, *texts)
+
+    _held_in_december(world)
+
+
+@pytest.mark.parametrize("case", [
+    "entry-without-decision-ref", "two-entries-of-its-decision", "its-entry-names-another-pair",
+])
+def test_the_record_must_hold_one_rolled_back_entry_of_that_decision_and_pair(world, case):
+    accepted = _undone(world)
+    if case == "entry-without-decision-ref":
+        # As a record of an earlier version could hold it: the record read leaves it out.
+        _undo_record((PAIR, "rolled_back", accepted))
+        path = model_policy._model_updates_path()
+        document = json.loads(path.read_text(encoding="utf-8"))
+        del document["updates"][0]["decision_ref"]
+        path.write_text(json.dumps(document), encoding="utf-8")
+        assert model_policy.read_model_updates() == ()
+    elif case == "two-entries-of-its-decision":
+        _undo_record((PAIR, "rolled_back", accepted), (PAIR, "rolled_back", accepted))
+    else:
+        _undo_record((NEWER_PAIR, "rolled_back", accepted), (PAIR, "rolled_back"))
+
+    _held_in_december(world)
+
+
+def _two_pair_fake():
+    return Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                lists={("anthropic", "gateway"): [OPUS, OPUS_NEW, OPUS_NEWER]})
+
+
+@pytest.mark.parametrize("other", ["pending-after-its-receipt", "failed-with-its-state-kept"])
+def test_an_undo_pending_for_another_decision_holds_only_that_decision(world, other):
+    undone = _undone(world)
+    held = _past_suggestion(world, "garden", _update(*NEWER_PAIR), "accepted", project=world.garden)
+    if other == "pending-after-its-receipt":
+        _undo_receipt("garden", held, new=OPUS_NEWER)
+    _undo_record((PAIR, "rolled_back", undone),
+                 (NEWER_PAIR, "rolled_back" if other == "pending-after-its-receipt" else "active", held))
+    _undo_state(_decision_ref(held), NEWER_PAIR)
+    fake = _two_pair_fake()
+
+    in_november = _run(world, fake)
+    fake.when = _at(2026, 12, 1)
+    in_december = _run(world, fake)
+
+    assert _held(in_november) == [(OPUS_NEWER, "accepted_before"), (OPUS_NEW, "accepted_this_month")]
+    assert _held(in_december) == [(OPUS_NEWER, "accepted_before"), (OPUS_NEW, "passed")]
+    assert in_december["filed"]["subject_id"] == _update(*PAIR, "2026-12")
+    assert [call[1] for call in fake.probe_calls] == [OPUS_NEW]
+    assert model_policy._model_update_undo_path().exists()
+
+
+class _Unreadable(type(Path())):
+    """The undo state's path, whose every read is refused, as root never sees from permission bits."""
+
+    def open(self, *args, **kwargs):
+        raise PermissionError(errno.EACCES, "Permission denied", str(self))
+
+
+_UNCERTAIN = {
+    "a-directory": None,
+    "permission-denied": None,  # it names another decision, but cannot be read
+    "empty": b"",
+    "not-utf8": b'\xff{"entry": {}}',
+    "not-json": b'{"entry": {"decision_ref": ',
+    "not-an-object": b'["decision_0"]',
+    "null": b"null",
+    "without-entry": b'{"phase": "committed"}',
+    "entry-not-an-object": b'{"entry": "decision_0"}',
+    "without-decision-ref": b'{"entry": {"provider": "anthropic"}}',
+    "decision-ref-empty": b'{"entry": {"decision_ref": ""}}',
+    "decision-ref-blank": b'{"entry": {"decision_ref": "  "}}',
+    "decision-ref-not-a-string": b'{"entry": {"decision_ref": 7}}',
+    "decision-ref-null": b'{"entry": {"decision_ref": null}}',
+}
+
+
+@pytest.mark.parametrize("case", sorted(_UNCERTAIN))
+def test_an_undo_state_without_a_readable_decision_keeps_every_hold(world, monkeypatch, case):
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone))
+    path = model_policy._model_update_undo_path()
+    if case == "a-directory":
+        path.mkdir()
+    elif case == "permission-denied":
+        _undo_state(_decision_ref("t_another"), NEWER_PAIR)
+        monkeypatch.setattr(model_policy, "_model_update_undo_path", lambda: _Unreadable(path))
+    else:
+        path.write_bytes(_UNCERTAIN[case])
+
+    _held_in_december(world)
+
+
+@pytest.mark.parametrize("text", ["multibyte", "nul"])
+def test_an_undo_state_names_one_exact_decision_never_a_look_alike(world, text):
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone))
+    ref = _decision_ref(undone)
+    _undo_state(ref.replace("o", "о") if text == "multibyte" else f"{ref}\x00")  # another decision's Undo
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], _held(receipt)) == ("filed", [(OPUS_NEW, "passed")])
+    assert receipt["filed"]["subject_id"] == _update(*PAIR, "2026-12")
+
+
+def test_a_proved_undo_still_yields_to_an_active_update_to_the_same_version(world):
+    """The proof lifts only the pair's own past hold: an active update of another model to that version holds."""
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone), (("anthropic", "claude-opus-5-4", OPUS_NEW), "active"))
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+    before = _suggestions(world)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], _held(receipt)) == ("nothing_filed", [(OPUS_NEW, "already_approved")])
+    assert _suggestions(world) == before
+    assert fake.probe_calls == []
+
+
+# ---------------------------------------------------------------------------
+# The filing step reads the holds again: a re-offer never outlives its evidence
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _as(env):
+    """Exactly ``env`` for a while, restored after: the owner's own env inside a worker's in-flight check."""
+    with pytest.MonkeyPatch.context() as patch:
+        for key in [key for key in os.environ if key not in env]:
+            patch.delenv(key)
+        for key, value in env.items():
+            if os.environ.get(key) != value:
+                patch.setenv(key, value)
+        yield
+
+
+class _InFlight(Fake):
+    """A Fake whose sample check waits for its reply while ``meanwhile`` runs: another check, an owner's choice."""
+
+    def __init__(self, *args, meanwhile, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.meanwhile = meanwhile
+
+    def seams(self, muc):
+        seams = super().seams(muc)
+
+        def probe(*args):
+            self.meanwhile()
+            return seams.probe(*args)
+
+        return replace(seams, probe=probe)
+
+
+def _filed_meanwhile(decision):
+    """Another Project's check files the same pair on Garden in 2026-12; the owner leaves or decides it."""
+    def land(world, undone, monkeypatch):
+        new = _past_suggestion(world, "garden", _update(*PAIR, "2026-12"), decision, project=world.garden)
+        if decision == "accepted":  # Update wrote its active entry
+            _undo_record((PAIR, "rolled_back", undone), (PAIR, "active", new))
+    return land
+
+
+def _record_text(text):
+    def land(world, undone, monkeypatch):
+        model_policy._model_updates_path().write_text(text, encoding="utf-8")
+    return land
+
+
+def _previous_version_record(world, undone, monkeypatch):
+    """The record as an earlier version stores it: its entry names no decision, and the record read leaves it out."""
+    _undo_record((PAIR, "rolled_back", undone))
+    path = model_policy._model_updates_path()
+    document = json.loads(path.read_text(encoding="utf-8"))
+    del document["updates"][0]["decision_ref"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def _row_gone(world, undone, monkeypatch):
+    """Garden's board is restored from before the undone suggestion was filed."""
+    conn = sqlite3.connect(_board_files(world.root)["garden"])
+    try:
+        with conn:
+            conn.execute("DELETE FROM task_events WHERE task_id = ?", (undone,))
+            conn.execute("DELETE FROM tasks WHERE id = ?", (undone,))
+    finally:
+        conn.close()
+
+
+def _undo_state_text(text):
+    def land(world, undone, monkeypatch):
+        path = model_policy._model_update_undo_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return land
+
+
+def _decide_on_screen(board, task_id, decision):
+    """The owner's choice on a waiting suggestion, as the Decisions screen records it."""
+    with kb.connect_closing(board=board) as conn:
+        kb.decide_recommendation_on_owner_screen(
+            conn, task_id, decision=decision, reason="Owner choice on the Decisions screen.", actor="raphael-owner",
+            owner_screen_ref=f"owner-workspace:decisions:{_decision_ref(task_id)}", expected_lifecycle_version=0,
+        )
+
+
+_MEANWHILE = {
+    # case: (what lands while the sample check waits for its reply, the hold the filing step finds)
+    "left-waiting": (_filed_meanwhile("pending"), "waiting_for_owner"),
+    "chosen-later": (_filed_meanwhile("deferred"), "deferred_this_month"),
+    "rejected": (_filed_meanwhile("rejected"), "rejected_before"),
+    "applied": (_filed_meanwhile("accepted"), "accepted_before"),
+    "another-model-updated-to-it": (
+        lambda world, undone, monkeypatch: _undo_record(
+            (PAIR, "rolled_back", undone), (("anthropic", "claude-opus-5-4", OPUS_NEW), "active")),
+        "already_approved",
+    ),
+    "its-undo-pending-again": (lambda world, undone, monkeypatch: _undo_state(_decision_ref(undone)),
+                               "accepted_before"),
+    "an-empty-undo-state": (_undo_state_text(""), "accepted_before"),
+    "the-record-unreadable": (_record_text('{"version": 1, "updates": ['), "accepted_before"),
+    "the-record-empty": (_record_text(""), "accepted_before"),
+    "a-record-of-the-previous-version": (_previous_version_record, "accepted_before"),
+    "its-events-read-raises": (
+        lambda world, undone, monkeypatch: _flaky_receipt_reads(monkeypatch, _board_files(world.root)["garden"]),
+        "accepted_before",
+    ),
+    "its-row-gone": (_row_gone, "accepted_before"),
+    "the-undo-state-unreadable": (
+        lambda world, undone, monkeypatch: model_policy._model_update_undo_path().mkdir(parents=True),
+        "accepted_before",
+    ),
+    # Controls: nothing lands, or an Undo of a look-alike decision is pending; the re-offer is filed.
+    "nothing": (lambda world, undone, monkeypatch: None, None),
+    "a-look-alike-pending-multibyte": (
+        lambda world, undone, monkeypatch: _undo_state(_decision_ref(undone).replace("o", "о")), None),
+    "a-look-alike-pending-nul": (
+        lambda world, undone, monkeypatch: _undo_state(f"{_decision_ref(undone)}\x00"), None),
+}
+
+
+@pytest.mark.parametrize("case", list(_MEANWHILE))
+def test_a_hold_recorded_while_the_sample_check_is_in_flight_stops_the_reoffer(world, monkeypatch, case):
+    """Review round 2: the holds a proved Undo lifted are read again, fresh, at the guarded filing step."""
+    undone = _undone(world, "garden", project=world.garden)  # another Project's board
+    _undo_record((PAIR, "rolled_back", undone))
+    land, held = _MEANWHILE[case]
+    owner_env = dict(os.environ)
+
+    def meanwhile():
+        with _as(owner_env):  # the other check and the owner write as themselves, never as this worker
+            land(world, undone, monkeypatch)
+
+    fake = _InFlight(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                     lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}, meanwhile=meanwhile)
+    fake.when = _at(2026, 12, 1)
+    before = _suggestions(world)
+
+    receipt = _run(world, fake)
+
+    # The sample check ran once and passed; the first read is reported once, as before.
+    assert [(call[1], call[2]) for call in fake.probe_calls] == [(OPUS_NEW, "gateway")]
+    assert [probe["passed"] for probe in receipt["candidates"][0]["probe"]] == [True]
+    assert sorted(receipt["boards_read"]) == sorted(_board_files(world.root))
+    assert receipt["budget"]["filed_before"] == []
+    landed = [row for row in _suggestions(world) if row["id"] not in {old["id"] for old in before}]
+    if held is None:
+        assert (receipt["result"], _held(receipt)) == ("filed", [(OPUS_NEW, "passed")])
+        assert receipt["filed"]["subject_id"] == _update(*PAIR, "2026-12")
+        assert [(row["board"], row["recommendation_subject_id"]) for row in landed] == [
+            ("shop", _update(*PAIR, "2026-12"))]
+        return
+    # Nothing is filed on stale evidence: the candidate takes the existing result of the hold that now stands.
+    assert (receipt["result"], receipt["filed"], _held(receipt)) == ("nothing_filed", None, [(OPUS_NEW, held)])
+    assert receipt["reason"] == "No newer version passed all three checks."
+    assert [row["board"] for row in landed] == (["garden"] if case in (
+        "left-waiting", "chosen-later", "rejected", "applied") else [])
+    assert [row["board"] for row in _suggestions(world)].count("shop") == 0
+    assert len(_receipts(world)) == 1
+
+
+def test_every_real_filing_reads_its_holds_again_a_first_offer_as_a_reoffer_and_practice_never(world, monkeypatch):
+    """Review round 4: a first offer, with no Undo, reads the boards again at its filing step, as a re-offer does.
+
+    A practice run takes no guard and files on its one read.
+    """
+    muc = _muc()
+    reads = []
+    real = muc._past_suggestions
+    monkeypatch.setattr(muc, "_past_suggestions", lambda receipt, card: reads.append(card) or real(receipt, card))
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], _held(receipt), len(reads)) == ("filed", [(OPUS_NEW, "passed")], 2)
+
+    world = _another_card(world)
+    for row in _suggestions(world):  # the first offer was accepted, then undone in full
+        _decide_on_screen(row["board"], row["id"], "accepted")
+        _undo_receipt(row["board"], row["id"])
+        _undo_record((PAIR, "rolled_back", row["id"]))
+    fake.when = _at(2027, 1, 4)
+    reads.clear()
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], _held(receipt), len(reads)) == ("filed", [(OPUS_NEW, "passed")], 2)
+    assert receipt["filed"]["subject_id"] == _update(*PAIR, "2027-01")
+
+    world = _another_card(world)
+    reads.clear()
+
+    receipt = _run(world, Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                               lists={("anthropic", "gateway"): [OPUS]}), practice_role=PLANNER)
+
+    assert (receipt["result"], receipt["practice"], len(reads)) == ("filed", True, 1)
+
+
+def _in_flight_reoffer(world, land):
+    """A proved November Undo on Garden; in 2026-12 ``land`` runs, as the owner, while the sample check waits."""
+    undone = _undone(world, "garden", project=world.garden)
+    _undo_record((PAIR, "rolled_back", undone))
+    owner_env = dict(os.environ)
+
+    def meanwhile():
+        with _as(owner_env):
+            land()
+
+    fake = _InFlight(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                     lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}, meanwhile=meanwhile)
+    fake.when = _at(2026, 12, 1)
+    return fake
+
+
+def _in_flight_first(land):
+    """No prior offer and no Undo; in 2026-12 ``land`` runs, as the owner, while the sample check waits."""
+    owner_env = dict(os.environ)
+
+    def meanwhile():
+        with _as(owner_env):
+            land()
+
+    fake = _InFlight(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                     lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}, meanwhile=meanwhile)
+    fake.when = _at(2026, 12, 1)
+    return fake
+
+
+@pytest.mark.parametrize("prior", ["a-proved-undo", "none"])
+def test_a_board_read_that_raises_at_the_filing_step_stops_the_run_and_files_nothing(world, monkeypatch, prior):
+    """As in the first read, a board list that cannot be read stops the run on its error; the filing rolls back.
+
+    Review round 4: a first offer, with no prior offer and no Undo, reads the boards again too.
+    """
+    def land():
+        def unreadable(**kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(kb, "list_boards", unreadable)
+
+    fake = _in_flight_reoffer(world, land) if prior == "a-proved-undo" else _in_flight_first(land)
+
+    with pytest.raises(sqlite3.OperationalError):
+        _run(world, fake)
+
+    # Only the undone November offer, or none at all.
+    assert [row["board"] for row in _suggestions(world)] == (["garden"] if prior == "a-proved-undo" else [])
+    [stored] = _receipts(world)
+    assert (stored["payload"]["result"], stored["payload"]["filed"], stored["payload"]["error"]) == (
+        "nothing_filed", None, "OperationalError",
+    )
+    assert stored["payload"]["reason"] == "The check stopped on an unexpected error."
+    assert [call[1] for call in fake.probe_calls] == [OPUS_NEW]
+    assert not _guard_is_held(world)
+
+
+def _first_filed_meanwhile(decision):
+    """Another Project's check files the pair first, on Garden in 2026-12; the owner leaves or decides it."""
+    def land(world, monkeypatch):
+        new = _past_suggestion(world, "garden", _update(*PAIR, "2026-12"), decision, project=world.garden)
+        if decision == "accepted":  # Update wrote its active entry
+            _undo_record((PAIR, "active", new))
+    return land
+
+
+def _first_filed_meanwhile_its_events_unread(world, monkeypatch):
+    """The pair filed on Garden and left waiting; every read of Garden's events raises from then on."""
+    _first_filed_meanwhile("pending")(world, monkeypatch)
+    _flaky_receipt_reads(monkeypatch, _board_files(world.root)["garden"])
+
+
+def _look_alike_filed_meanwhile(to_model):
+    """Another Project's check files a look-alike pair on Garden in 2026-12; it is left waiting."""
+    def land(world, monkeypatch):
+        _past_suggestion(world, "garden", _update(PAIR[0], PAIR[1], to_model, "2026-12"), "pending",
+                         project=world.garden)
+    return land
+
+
+def _previous_version_active(world, monkeypatch):
+    """An active entry of the pair as an earlier version stores it: it names no decision, so the record read
+    leaves it out, at the filing step as at the first read."""
+    _undo_record((PAIR, "active"))
+    path = model_policy._model_updates_path()
+    document = json.loads(path.read_text(encoding="utf-8"))
+    del document["updates"][0]["decision_ref"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert model_policy.read_model_updates() == ()
+
+
+_FIRST_MEANWHILE = {
+    # case: (what lands while a first offer's sample check waits for its reply, the hold the filing step finds)
+    "left-waiting": (_first_filed_meanwhile("pending"), "waiting_for_owner"),
+    "chosen-later": (_first_filed_meanwhile("deferred"), "deferred_this_month"),
+    "rejected": (_first_filed_meanwhile("rejected"), "rejected_before"),
+    "applied": (_first_filed_meanwhile("accepted"), "accepted_before"),
+    "another-model-updated-to-it": (
+        lambda world, monkeypatch: _undo_record((("anthropic", "claude-opus-5-4", OPUS_NEW), "active")),
+        "already_approved",
+    ),
+    "left-waiting-its-events-read-raises": (_first_filed_meanwhile_its_events_unread, "waiting_for_owner"),
+    # Controls: nothing lands (an empty history, no record), or nothing of this pair; the first offer files once.
+    "nothing": (lambda world, monkeypatch: None, None),
+    "a-look-alike-offer-multibyte": (_look_alike_filed_meanwhile(OPUS_NEW.replace("o", "о")), None),
+    "a-look-alike-offer-nul": (_look_alike_filed_meanwhile(f"{OPUS_NEW}\x00"), None),
+    "a-record-of-the-previous-version": (_previous_version_active, None),
+}
+
+
+@pytest.mark.parametrize("case", list(_FIRST_MEANWHILE))
+def test_a_hold_recorded_while_a_first_offers_sample_check_is_in_flight_stops_it(world, monkeypatch, case):
+    """Review round 4: no prior offer and no Undo; the holds are read again, fresh, at the guarded filing step."""
+    land, held = _FIRST_MEANWHILE[case]
+    assert _suggestions(world) == [] and not model_policy._model_updates_path().exists()
+    fake = _in_flight_first(lambda: land(world, monkeypatch))
+
+    receipt = _run(world, fake)
+
+    # The sample check ran once and passed; the first read is reported once, as before.
+    assert [(call[1], call[2]) for call in fake.probe_calls] == [(OPUS_NEW, "gateway")]
+    assert sorted(receipt["boards_read"]) == sorted(_board_files(world.root))
+    assert receipt["budget"]["filed_before"] == []
+    landed = [(row["board"], row["recommendation_subject_id"]) for row in _suggestions(world)]
+    assert len(_receipts(world)) == 1 and not _guard_is_held(world)
+    if held is None:
+        # An empty history or nothing of this pair: the first offer files once, on its own Project's board.
+        assert (receipt["result"], _held(receipt)) == ("filed", [(OPUS_NEW, "passed")])
+        assert receipt["filed"]["subject_id"] == _update(*PAIR, "2026-12")
+        assert [board for board, subject in landed if subject == _update(*PAIR, "2026-12")] == ["shop"]
+        return
+    # Nothing is filed on stale evidence: the candidate takes the existing result of the hold that now stands.
+    assert (receipt["result"], receipt["filed"], receipt["error"], _held(receipt)) == (
+        "nothing_filed", None, None, [(OPUS_NEW, held)])
+    assert receipt["reason"] == "No newer version passed all three checks."
+    assert [board for board, _subject in landed] == ([] if case == "another-model-updated-to-it" else ["garden"])
+
+
+@pytest.mark.parametrize("text", ['{"version": 1, "updates": [', "", "ünïcödé\x00"],
+                         ids=["cut-short", "empty", "multibyte-and-nul"])
+def test_a_record_that_cannot_be_read_at_a_first_offers_filing_step_files_nothing_and_names_no_hold(world, text):
+    """As at the first read: the run ends on that reason and files nothing; no hold is named, for none happened."""
+    def land():
+        path = model_policy._model_updates_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    fake = _in_flight_first(land)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], receipt["filed"], receipt["error"], _held(receipt)) == (
+        "nothing_filed", None, None, [(OPUS_NEW, "passed")])
+    assert receipt["reason"] == "The approved update record could not be read."
+    assert _suggestions(world) == [] and not _guard_is_held(world)
+    assert [stored["payload"] for stored in _receipts(world)] == [receipt]
+
+    model_policy._model_updates_path().unlink()  # the record reads again: the next run files the offer once
+    fake = _undo_fake()
+    fake.when = _at(2026, 12, 1)
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], receipt["filed"]["subject_id"]) == ("filed", _update(*PAIR, "2026-12"))
+    assert [row["board"] for row in _suggestions(world)] == ["shop"]
+
+
+def test_the_cards_one_suggestion_is_still_checked_first_at_the_filing_step(world):
+    """Another run of this planning card files while the sample check waits: the budget answers, as before."""
+    def land():
+        with kb.connect_closing(board="shop") as conn:
+            kb.create_recommendation(
+                conn, project_id=world.shop, target_profile=PLANNER, recommendation_kind="provider_model_policy",
+                recommendation_subject_id=_update(*PAIR, "2026-12"),
+                recommendation_label="A newer version of an AI model is ready for part of your team.",
+                recommendation_rationale="Another run of this card filed this.", recommendation_evidence=_PAST_EVIDENCE,
+                provenance_authority=f"hermes-profile:{PLANNER}", provenance_ref=f"kanban-task:{world.card}",
+            )
+
+    fake = _in_flight_reoffer(world, land)
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], receipt["filed"], _held(receipt)) == ("nothing_filed", None,
+                                                                     [(OPUS_NEW, "budget_spent")])
+    assert receipt["reason"] == "Another run of this planning card filed its one suggestion first."
+    assert [row["board"] for row in _suggestions(world)] == ["garden", "shop"]
+    assert receipt["budget"]["filed_before"] == []
+
+
+# ---------------------------------------------------------------------------
+# Review round 3: every real check on every Project files under one guard
+# ---------------------------------------------------------------------------
+
+# The test's own lock calls go straight to the OS, never through a watch below.
+_FLOCK = fcntl.flock
+# Another process that holds the guard until its stdin closes.
+_HOLDER = ("import fcntl, sys\nhandle = open(sys.argv[1], 'a+b')\nfcntl.flock(handle.fileno(), fcntl.LOCK_EX)\n"
+           "print('held', flush=True)\nsys.stdin.read()\n")
+
+
+def _guard(world):
+    return world.root / GUARD
+
+
+def _on_guard(world, fd):
+    """Whether ``fd`` is an open of the filing guard."""
+    try:
+        return os.path.samestat(os.fstat(fd if isinstance(fd, int) else fd.fileno()), os.stat(_guard(world)))
+    except OSError:
+        return False
+
+
+def _guard_is_held(world):
+    """Whether something holds the filing guard now: one try on an open of its own, let go at once."""
+    if not _guard(world).is_file():
+        return False
+    with open(_guard(world), "a+b") as handle:
+        try:
+            _FLOCK(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        _FLOCK(handle.fileno(), fcntl.LOCK_UN)
+    return False
+
+
+@contextlib.contextmanager
+def _guard_held(world, by="another-open"):
+    """The filing guard, held until the block ends: by another open of it in this process, or by another process."""
+    if by == "another-open":
+        with open(_guard(world), "a+b") as handle:
+            _FLOCK(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        return
+    holder = subprocess.Popen([sys.executable, "-c", _HOLDER, str(_guard(world))],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline() == "held\n"
+        yield
+    finally:
+        holder.stdin.close()
+        holder.wait(60)
+        holder.stdout.close()
+
+
+class _GuardWatch:
+    """The check's lock calls on the filing guard, in order, seen through ``fcntl.flock``.
+
+    ``taken`` runs right after the guard is taken; ``let_go`` right before it is let go.
+    """
+
+    def __init__(self, world, monkeypatch, *, taken=None, let_go=None):
+        self.steps, self.waiting = [], threading.Event()
+
+        def flock(fd, operation):
+            ours = _on_guard(world, fd)
+            if ours and operation == fcntl.LOCK_UN:
+                self.steps.append("let go")
+                if let_go:
+                    let_go()
+            try:
+                _FLOCK(fd, operation)
+            except BlockingIOError:
+                if ours and self.steps[-1:] != ["waits"]:
+                    self.steps.append("waits")
+                    self.waiting.set()
+                raise
+            if ours and operation & fcntl.LOCK_EX:
+                self.steps.append("taken")
+                if taken:
+                    taken()
+
+        monkeypatch.setattr(fcntl, "flock", flock)
+
+
+def _board_free(world, board):
+    """Whether a write transaction could begin on ``board`` now, without waiting for one."""
+    conn = sqlite3.connect(_board_files(world.root)[board], timeout=0)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.rollback()
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("by", ["another-process", "another-open"])
+def test_a_real_filing_waits_while_another_holds_the_guard_and_files_once_it_is_let_go(world, monkeypatch, by):
+    """A first offer, its three checks passed: its filing step waits for the guard and files nothing meanwhile."""
+    watch = _GuardWatch(world, monkeypatch)
+    fake, ran = _undo_fake(), {}
+    check = threading.Thread(target=lambda: ran.update(receipt=_run(world, fake)))
+
+    with _guard_held(world, by):
+        check.start()
+        while check.is_alive() and not watch.waiting.wait(0.05):
+            pass
+        # While another holds the guard, nothing is filed: the check waits at its filing step.
+        assert _suggestions(world) == []
+        assert check.is_alive() and watch.steps == ["waits"]
+    check.join(60)
+
+    assert not check.is_alive()
+    assert (ran["receipt"]["result"], ran["receipt"]["filed"]["subject_id"]) == ("filed", _update(*PAIR))
+    assert [row["board"] for row in _suggestions(world)] == ["shop"] and len(_receipts(world)) == 1
+    assert watch.steps == ["waits", "taken", "let go"] and not _guard_is_held(world)
+
+
+@pytest.mark.parametrize("bound", [0.2, 0, -1])
+def test_a_guard_held_past_its_bound_stops_the_run_on_its_error_and_the_next_run_files(world, monkeypatch, bound):
+    """The wait is bounded (zero or less: one try): the run ends on its error path, and nothing is filed."""
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", bound, raising=False)
+    fake = _undo_fake()
+
+    with _guard_held(world), pytest.raises(InitLockUnavailable):
+        _run(world, fake)
+
+    assert _suggestions(world) == []
+    [stored] = _receipts(world)
+    assert (stored["payload"]["result"], stored["payload"]["filed"], stored["payload"]["error"]) == (
+        "nothing_filed", None, "InitLockUnavailable",
+    )
+    assert stored["payload"]["reason"] == "The check stopped on an unexpected error."
+    assert [call[1] for call in fake.probe_calls] == [OPUS_NEW]  # the three checks ran before the filing step
+
+    receipt = _run(world, fake)  # the guard is free again: the next run files, under the same bound
+
+    assert (receipt["result"], receipt["filed"]["subject_id"]) == ("filed", _update(*PAIR))
+    assert [row["board"] for row in _suggestions(world)] == ["shop"] and len(_receipts(world)) == 2
+
+
+@pytest.mark.parametrize("ends", ["committed", "an-error-after-the-insert"])
+def test_the_guard_is_held_through_the_insert_and_let_go_only_after_the_commit_or_the_rollback(world, monkeypatch,
+                                                                                               ends):
+    seen = {}
+
+    def let_go():  # right before the guard is let go
+        seen["let go"] = ([row["recommendation_subject_id"] for row in _suggestions(world)],
+                          _board_free(world, "shop"), _guard_is_held(world))
+
+    watch = _GuardWatch(world, monkeypatch, let_go=let_go)
+    real = kb.create_recommendation
+
+    def create(conn, **kwargs):
+        seen["insert"] = _guard_is_held(world)
+        task_id = real(conn, **kwargs)
+        if ends != "committed":
+            raise sqlite3.OperationalError("disk I/O error")
+        return task_id
+
+    monkeypatch.setattr(kb, "create_recommendation", create)
+    filed = [_update(*PAIR)] if ends == "committed" else []
+
+    with contextlib.nullcontext() if filed else pytest.raises(sqlite3.OperationalError):
+        _run(world, _undo_fake())
+
+    assert seen["insert"] is True  # the guard is held at the insert
+    # The board's write transaction committed or rolled back, and the board is free, before the guard is let go.
+    assert seen["let go"] == (filed, True, True)
+    assert watch.steps == ["taken", "let go"] and not _guard_is_held(world)
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == filed
+    [stored] = _receipts(world)
+    assert stored["payload"]["error"] == (None if filed else "OperationalError")
+
+
+def test_a_practice_filing_takes_no_guard_and_files_while_another_holds_it(world, monkeypatch):
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 0.2, raising=False)
+    watch = _GuardWatch(world, monkeypatch)
+    fake = Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")], lists={("anthropic", "gateway"): [OPUS]})
+
+    with _guard_held(world):
+        receipt = _run(world, fake, practice_role=PLANNER)
+
+    assert (receipt["result"], receipt["practice"], receipt["error"]) == ("filed", True, None)
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [_update("anthropic", OPUS, OPUS)]
+    assert watch.steps == []
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing", "this-cards-other-run-filed"])
+def test_a_first_offer_reads_its_holds_again_under_the_guard_in_its_board_write_after_its_budget(world, monkeypatch,
+                                                                                                meanwhile):
+    """Review round 4: no Undo, and still a second read of the holds, under the guard and in the board write.
+
+    The card's budget is checked first in that write: when another run of this card filed, it answers, and the
+    holds are not read again.
+    """
+    muc, order = _muc(), []
+    _GuardWatch(world, monkeypatch, taken=lambda: order.append("guard taken"),
+                let_go=lambda: order.append("guard let go"))
+    real_txn, real_held_now, real_create = kb.write_txn, muc._held_now, kb.create_recommendation
+
+    @contextlib.contextmanager
+    def write_txn(conn, **kwargs):
+        order.append("board write begins")
+        with real_txn(conn, **kwargs):
+            yield
+        order.append("board write ends")
+
+    owner_env = dict(os.environ)
+
+    def land():  # another run of this planning card files its one suggestion while the sample check waits
+        if meanwhile != "nothing":
+            with _as(owner_env), kb.connect_closing(board="shop") as conn:
+                real_create(
+                    conn, project_id=world.shop, target_profile=PLANNER, recommendation_kind="provider_model_policy",
+                    recommendation_subject_id=_update(*PAIR),
+                    recommendation_label="A newer version of an AI model is ready for part of your team.",
+                    recommendation_rationale="Another run of this card filed this.",
+                    recommendation_evidence=_PAST_EVIDENCE, provenance_authority=f"hermes-profile:{PLANNER}",
+                    provenance_ref=f"kanban-task:{world.card}",
+                )
+        order.clear()  # the filing step's own steps follow
+
+    monkeypatch.setattr(kb, "write_txn", write_txn)
+    monkeypatch.setattr(muc, "_held_now", lambda *args: order.append("holds read again") or real_held_now(*args))
+    monkeypatch.setattr(kb, "create_recommendation", lambda *args, **kwargs: order.append("insert") or real_create(
+        *args, **kwargs))
+    fake = _InFlight(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                     lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}, meanwhile=land)
+
+    receipt = _run(world, fake)
+
+    assert [row["board"] for row in _suggestions(world)] == ["shop"]
+    if meanwhile == "nothing":
+        assert (receipt["result"], receipt["filed"]["subject_id"], _held(receipt)) == (
+            "filed", _update(*PAIR), [(OPUS_NEW, "passed")])
+        filing = order[:order.index("guard let go") + 1]  # the insert's own write nests in the filing's
+        assert filing[:4] == ["guard taken", "board write begins", "holds read again", "insert"]
+        assert filing[-2:] == ["board write ends", "guard let go"]
+        assert filing.count("board write begins") == filing.count("board write ends")
+        return
+    assert (receipt["result"], receipt["filed"], _held(receipt)) == ("nothing_filed", None,
+                                                                     [(OPUS_NEW, "budget_spent")])
+    assert order[:4] == ["guard taken", "board write begins", "board write ends", "guard let go"]
+    assert "holds read again" not in order and "insert" not in order
+
+
+def _its_open_raises(world, monkeypatch):
+    real = Path.open
+
+    def open_(path, *args, **kwargs):
+        if path.name == Path(GUARD).name:
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_)
+
+
+def _its_lock_call_fails(world, monkeypatch):
+    def flock(fd, operation):
+        if _on_guard(world, fd):
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+        return _FLOCK(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+
+
+_UNUSABLE_GUARD = {
+    # case: (what stands in the guard's way at the filing step, the error the run stops on)
+    "a-directory-in-its-place": (lambda world, monkeypatch: _guard(world).mkdir(), "IsADirectoryError"),
+    "its-open-raises": (_its_open_raises, "PermissionError"),
+    "its-lock-call-fails-after-the-open": (_its_lock_call_fails, "InitLockUnavailable"),
+}
+
+
+@pytest.mark.parametrize("case", list(_UNUSABLE_GUARD))
+def test_a_guard_that_cannot_be_opened_or_locked_stops_the_run_and_files_nothing(world, monkeypatch, case):
+    """Fail closed: the filing step raises, the run ends on its error path, and the next run files."""
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 0.2, raising=False)
+    block, error = _UNUSABLE_GUARD[case]
+    fake = _undo_fake()
+
+    with monkeypatch.context() as patch:
+        block(world, patch)
+        with pytest.raises(Exception) as raised:
+            _run(world, fake)
+
+    assert type(raised.value).__name__ == error
+    assert _suggestions(world) == []
+    [stored] = _receipts(world)
+    assert (stored["payload"]["result"], stored["payload"]["filed"], stored["payload"]["error"]) == (
+        "nothing_filed", None, error,
+    )
+    if _guard(world).is_dir():
+        _guard(world).rmdir()
+
+    receipt = _run(world, fake)
+
+    assert receipt["result"] == "filed" and [row["board"] for row in _suggestions(world)] == ["shop"]
+
+
+def test_a_guard_file_left_with_bytes_in_it_is_only_locked_never_read_or_rewritten(world):
+    """A lock file an earlier run or version left, multibyte text and a NUL in it: the filing goes on."""
+    _guard(world).write_bytes("left by an earlier version: ünïcödé, \x00, end\n".encode())
+    before = _guard(world).read_bytes()
+
+    receipt = _run(world, _undo_fake())
+
+    assert receipt["result"] == "filed" and [row["board"] for row in _suggestions(world)] == ["shop"]
+    assert _guard(world).read_bytes() == before
+
+
+def test_a_missing_guard_directory_is_made_again_and_the_real_filing_goes_on(fence_home, monkeypatch):
+    """Only the default board: the directory beside it that holds the guard is gone at the filing step."""
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_PROFILE", fallback_config.FALLBACKS_DISABLED_ENV):
+        monkeypatch.delenv(var, raising=False)
+    root = fence_home
+    kb.init_db()
+    with projects_db.connect_closing(root / "projects.db") as conn:
+        shop = projects_db.create_project(conn, name="Shop", board_slug=kb.DEFAULT_BOARD)
+    (root / "profiles" / PLANNER).mkdir(parents=True, exist_ok=True)
+    with kb.connect_closing(board=kb.DEFAULT_BOARD) as conn:
+        card = kb.create_task(conn, title="Monthly model check", assignee=PLANNER, project_id=shop)
+        task = kb.claim_task(conn, card)
+    (root / "workspace").mkdir()
+    world = World(root=root, card=card, run_id=task.current_run_id, shop=shop, garden="",
+                  env=_dispatcher_env(task, root / "workspace", board=kb.DEFAULT_BOARD))
+    assert world.env["HERMES_KANBAN_DB"] == str(root / "kanban.db")
+    fake = _InFlight(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                     lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]},
+                     meanwhile=lambda: shutil.rmtree(root / "kanban"))
+
+    receipt = _run(world, fake)
+
+    assert (receipt["result"], receipt["filed"]["board"]) == ("filed", kb.DEFAULT_BOARD)
+    assert [row["board"] for row in _suggestions(world)] == ["default"]
+    assert _guard(world).is_file() and _guard(world).read_bytes() == b""
+
+
+# ---------------------------------------------------------------------------
+# A check that spans midnight UTC: each filing decides on its own month
+# ---------------------------------------------------------------------------
+#
+# The last review's month-boundary finding: a real check read its holds again
+# at the filing step, under the guard, but with the UTC month it started in,
+# and saved that month in its subject; a check paused across midnight filed
+# December's offer after the owner chose Later on January's. A filing now
+# reads its own moment once, under the guard, and decides its holds and its
+# subject on that moment's UTC month; a Later of a later month holds a
+# backdated filing too.
+
+_BEFORE = datetime(2026, 12, 31, 23, 59, 59, tzinfo=timezone.utc)  # the last second of December, UTC
+_AFTER = datetime(2027, 1, 1, tzinfo=timezone.utc)  # the first second of January, UTC
+_RESUMED = datetime(2027, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
+_UTC_MONTH = {_BEFORE: "2026-12", _AFTER: "2027-01", _RESUMED: "2027-01"}
+
+
+class _Clock(Fake):
+    """An undo fake whose clock gives ``moments`` one per read, in turn: the run's start, then its filing step.
+
+    Each read notes whether the filing guard is held then. A moment that is an error is raised, and a read
+    past the last moment fails the run.
+    """
+
+    def __init__(self, world, *moments):
+        super().__init__(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                         lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]})
+        self.world, self.moments, self.guarded = world, list(moments), []
+
+    def seams(self, muc):
+        def now():
+            self.guarded.append(_guard_is_held(self.world))
+            moment = self.moments.pop(0)
+            if isinstance(moment, Exception):
+                raise moment
+            return moment
+
+        return replace(super().seams(muc), now=now)
+
+
+def _rechecks(monkeypatch):
+    """Each real filing's second read of its holds, as (its Project's board, the month it is decided on)."""
+    muc, seen = _muc(), []
+    real = muc._held_now
+    monkeypatch.setattr(muc, "_held_now", lambda *args: seen.append((args[0].project_board, args[2])) or real(*args))
+    return seen
+
+
+def _paused_after_its_first_history_read(monkeypatch, meanwhile):
+    """The next run's first read of every board's history returns only once ``meanwhile`` has run."""
+    muc, waiting = _muc(), [meanwhile]
+    real = muc._past_suggestions
+
+    def read(receipt, card):
+        past = real(receipt, card)
+        if waiting:
+            waiting.pop()()
+        return past
+
+    monkeypatch.setattr(muc, "_past_suggestions", read)
+
+
+def _after_the_undo(world, undone):
+    """(Suggestions filed after the Undo, those of them still waiting for the owner), counted straight off disk."""
+    rows = [row for row in _suggestions(world) if row["id"] != undone]
+    return len(rows), sum(row["recommendation_decision"] == "pending" for row in rows)
+
+
+_MIDNIGHT = {
+    # order: (the Project whose check is paused after its first history read, its clock: start, filing step;
+    #         the Project whose check files meanwhile, its clock; whether the paused check then files)
+    "before-then-after": ("garden", (_BEFORE, _AFTER), "shop", (_BEFORE, _BEFORE), True),
+    "after-then-before": ("shop", (_BEFORE, _BEFORE), "garden", (_AFTER, _AFTER), False),
+    # The reviewer's reproduction: the paused check resumes after midnight, behind January's Later.
+    "the-reviewers-reproduction": ("shop", (_BEFORE, _RESUMED), "garden", (_AFTER, _AFTER), False),
+}
+
+
+@pytest.mark.parametrize("order", list(_MIDNIGHT))
+def test_two_projects_filing_across_midnight_utc_each_decide_and_save_on_their_own_filing_month(world, monkeypatch,
+                                                                                               order):
+    """The last review's month-boundary finding: Later holds what its own month holds, whatever the filing order.
+
+    A November offer was accepted and undone in full. One Project's real check is paused after its first history
+    read; meanwhile the other Project's check files the pair and the owner chooses Later on it. Each filing reads
+    its own moment once, under the guard, and decides its holds and saves its subject on that moment's UTC month.
+    A January filing after December's Later is the new month's offer; a filing behind January's Later, resumed
+    after midnight or backdated before it, is held and asks the owner nothing.
+    """
+    paused_on, paused_at, first_on, first_at, files = _MIDNIGHT[order]
+    undone = _undone(world)  # November's offer on Shop, accepted and undone in full
+    record = _undo_record((PAIR, "rolled_back", undone))
+    assert len(_receipts_of(world, "shop", undone)) == 1  # its native rollback receipt
+    cards = {"shop": world, "garden": _another_card(world, project=world.garden)}
+    paused, first = cards[paused_on], cards[first_on]
+    paused_clock, first_clock = _Clock(world, *paused_at), _Clock(world, *first_at)
+    boards = _board_files(world.root)
+    before = _count(boards)
+    rechecks = _rechecks(monkeypatch)
+    owner_env = dict(os.environ)
+    meanwhile = {}
+
+    def file_first_and_choose_later():
+        meanwhile["receipt"] = filed = _run(first, first_clock)
+        with _as(owner_env):  # the owner chooses as the owner, never as this worker
+            _decide_on_screen(first_on, filed["filed"]["task_id"], "deferred")
+        meanwhile["rows"] = [row for row in _suggestions(world) if row["id"] == filed["filed"]["task_id"]]
+        meanwhile["counts"] = _after_the_undo(world, undone)
+
+    _paused_after_its_first_history_read(monkeypatch, file_first_and_choose_later)
+
+    receipt = _run(paused, paused_clock)
+
+    first_receipt, [chosen] = meanwhile["receipt"], meanwhile["rows"]
+    # The reviewer's counts: new decisions after the one proved Undo, and those of them still waiting.
+    assert (meanwhile["counts"], _after_the_undo(world, undone)) == ((1, 0), (2, 1) if files else (1, 0))
+    if files:  # December's Later held December; January is the new month's offer
+        assert (receipt["result"], _held(receipt)) == ("filed", [(OPUS_NEW, "passed")])
+        assert (receipt["filed"]["board"], receipt["filed"]["subject_id"]) == (
+            paused_on, _update(*PAIR, _UTC_MONTH[paused_at[1]]))
+    else:  # January's Later holds it, resumed after midnight or backdated before it: no second prompt
+        assert (receipt["result"], receipt["filed"], _held(receipt)) == (
+            "nothing_filed", None, [(OPUS_NEW, "deferred_this_month")])
+    # Each filing decided its holds again, and saved its subject, on its own filing moment's UTC month; that
+    # moment also stamps its row.
+    assert rechecks == [(first_on, _UTC_MONTH[first_at[1]]), (paused_on, _UTC_MONTH[paused_at[1]])]
+    assert (first_receipt["result"], first_receipt["filed"]["board"], first_receipt["filed"]["subject_id"]) == (
+        "filed", first_on, _update(*PAIR, _UTC_MONTH[first_at[1]]))
+    stamps = {row["id"]: (row["recommendation_decision"], row["provenance_observed_at"]) for row in _suggestions(world)}
+    assert stamps[chosen["id"]] == ("deferred", int(first_at[1].timestamp()))
+    if files:
+        assert stamps[receipt["filed"]["task_id"]] == ("pending", int(paused_at[1].timestamp()))
+    # Neither Project blocks, overwrites or re-offers the other's update: each card's budget is its own, the
+    # first offer stays as the owner left it, and no subject is filed twice.
+    assert first_receipt["budget"]["filed_before"] == receipt["budget"]["filed_before"] == []
+    assert [row for row in _suggestions(world) if row["id"] == chosen["id"]] == [chosen]
+    assert sorted((row["board"], row["recommendation_subject_id"]) for row in _suggestions(world)) == sorted(
+        [("shop", _update(*PAIR)), (first_on, _update(*PAIR, _UTC_MONTH[first_at[1]]))]
+        + ([(paused_on, _update(*PAIR, _UTC_MONTH[paused_at[1]]))] if files else []))
+    # Each check read its clock twice: at its start, outside the guard, and at its filing step, under it.
+    assert (first_clock.guarded, first_clock.moments) == (paused_clock.guarded, paused_clock.moments) == (
+        [False, True], [])
+    assert [call[1] for call in first_clock.probe_calls] == [call[1] for call in paused_clock.probe_calls] == [
+        OPUS_NEW]
+    # Both ran in their pinned worker envs and read every board; the counts off disk agree with their receipts.
+    for card, its_receipt in ((first, first_receipt), (paused, receipt)):
+        assert (card.after["env"]["HERMES_KANBAN_BOARD"], card.after["env"]["HERMES_KANBAN_TASK"]) == (
+            "planning", card.card)
+        assert sorted(its_receipt["boards_read"]) == sorted(boards)
+        assert [stored["payload"]["filed"] for stored in _receipts(card)] == [its_receipt["filed"]]
+    after = _count(boards)
+    filed = [its_receipt["filed"]["board"] for its_receipt in (first_receipt, receipt) if its_receipt["filed"]]
+    assert {board: (after[board][0] - before[board][0], after[board][1] - before[board][1]) for board in boards} == {
+        board: (filed.count(board), 2 if board == "planning" else 0) for board in boards}
+    # The Undo's record and its receipt are untouched, and the guard is free.
+    assert model_policy._model_updates_path().read_bytes() == record
+    assert len(_receipts_of(world, "shop", undone)) == 1
+    assert not _guard_is_held(world)
+
+
+def test_a_filing_moment_that_cannot_be_read_stops_the_run_under_the_guard_and_files_nothing(world, monkeypatch):
+    """The filing moment is read once, under the guard and before the holds are read again.
+
+    A clock that raises there stops the run on its error: the board write rolls back and the guard is let go.
+    """
+    undone = _undone(world)
+    _undo_record((PAIR, "rolled_back", undone))
+    rechecks = _rechecks(monkeypatch)
+    clock = _Clock(world, _BEFORE, OSError("the clock cannot be read"))
+
+    with pytest.raises(OSError):
+        _run(world, clock)
+
+    assert [row["id"] for row in _suggestions(world)] == [undone]
+    [stored] = _receipts(world)
+    assert (stored["payload"]["result"], stored["payload"]["filed"], stored["payload"]["error"]) == (
+        "nothing_filed", None, "OSError",
+    )
+    assert stored["payload"]["reason"] == "The check stopped on an unexpected error."
+    assert (clock.guarded, clock.moments, rechecks) == ([False, True], [], [])
+    assert [call[1] for call in clock.probe_calls] == [OPUS_NEW]
+    assert not _guard_is_held(world)
+
+
+def test_a_practice_run_across_midnight_keeps_the_month_it_started_in_and_takes_no_guard(world, monkeypatch):
+    """Practice is unchanged: no guard and no second read of its holds, and its subject keeps its start month.
+
+    Its one filing moment is read in its board write, and only stamps the row.
+    """
+    rechecks = _rechecks(monkeypatch)
+    clock = _Clock(world, _BEFORE, _AFTER)
+
+    receipt = _run(world, clock, practice_role=PLANNER)
+
+    assert (receipt["result"], receipt["filed"]["subject_id"]) == (
+        "filed", _update("anthropic", OPUS, OPUS, "2026-12"))
+    [row] = _suggestions(world)
+    assert row["provenance_observed_at"] == int(_AFTER.timestamp())
+    assert (clock.guarded, clock.moments, rechecks) == ([False, False], [], [])
+
+
+_NO_LATER_MONTH = {
+    # case: the month a deferred row's subject carries, which is no well-formed UTC month after December's
+    "empty": "",
+    "missing": None,  # a four-part subject: no month at all
+    "zero": "0000-00",
+    "negative": "-2027-01",
+    "out-of-range": "2027-13",
+    "multibyte": "２０２７-０１",
+    "nul": "2027-01\x00",
+}
+
+
+@pytest.mark.parametrize("case", [*_NO_LATER_MONTH, "a-later-month-as-the-previous-version-stored-it"])
+def test_only_a_well_formed_later_utc_month_holds_an_earlier_filing(world, case):
+    """A stored month is text in a subject: only a well-formed UTC month after the run's own one holds it.
+
+    The deferred row is filed and decided as the previous version did. A look-alike of a later month is no month,
+    and holds nothing, as before: the December check files.
+    """
+    month = _NO_LATER_MONTH.get(case, "2027-01")
+    subject = "model-update:" + ":".join(PAIR) if month is None else _update(*PAIR, month)
+    _past_suggestion(world, "garden", subject, "deferred", project=world.garden)
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [subject]  # stored as given
+    later = case not in _NO_LATER_MONTH
+    clock = _Clock(world, *([_BEFORE] if later else [_BEFORE, _BEFORE]))
+
+    receipt = _run(world, clock)
+
+    if later:  # held at the first read, on the month the run started in
+        assert (receipt["result"], _held(receipt)) == ("nothing_filed", [(OPUS_NEW, "deferred_this_month")])
+        assert clock.probe_calls == []
+    else:
+        assert (receipt["result"], receipt["filed"]["subject_id"]) == ("filed", _update(*PAIR, "2026-12"))
+    assert clock.moments == []
