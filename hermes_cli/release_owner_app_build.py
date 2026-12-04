@@ -91,10 +91,10 @@ def _end(docker: subprocess.Popen) -> None:
     """Kill docker's process group, then wait, with no time limit of its own, until no process of it can still write
     to the log, and reap docker."""
     try:
-        os.killpg(docker.pid, signal.SIGKILL)
+        os.killpg(docker.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX only: the release runs on Linux
         while True:
             docker.poll()  # reaps docker once it has ended: until then, it is in its group
-            os.killpg(docker.pid, 0)  # raises ProcessLookupError when no process of the group is left
+            os.killpg(docker.pid, 0)  # windows-footgun: ok — POSIX only: the release runs on Linux; raises ProcessLookupError when no process of the group is left
             if _none_can_write(docker.pid):
                 break
             time.sleep(_POLL_SECONDS)
