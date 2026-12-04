@@ -1584,6 +1584,11 @@ def _cron_status(_engine: HermesConsoleEngine, args: list[str]) -> str:
     return _capture_output(cron_status)
 
 
+# cron.jobs raises this before any write when the jobs file lock wait times out.
+_CRON_LOCK_UNAVAILABLE = "Cron jobs file lock is unavailable"
+_CRON_STORE_BUSY = "The automation store is busy. Try again in a moment."
+
+
 def _cron_pause(_engine: HermesConsoleEngine, args: list[str]) -> str:
     if len(args) != 1:
         raise ConsoleCommandError("Usage: cron pause <job>")
@@ -1593,6 +1598,10 @@ def _cron_pause(_engine: HermesConsoleEngine, args: list[str]) -> str:
         job = pause_job(args[0], reason="paused from hermes console")
     except AmbiguousJobReference as exc:
         raise ConsoleCommandError(str(exc)) from exc
+    except OSError as exc:
+        if exc.args != (_CRON_LOCK_UNAVAILABLE,):
+            raise
+        raise ConsoleCommandError(_CRON_STORE_BUSY) from exc
     if not job:
         raise ConsoleCommandError(f"Job not found: {args[0]}")
     return _format_job(job, "Paused")
@@ -1607,6 +1616,10 @@ def _cron_resume(_engine: HermesConsoleEngine, args: list[str]) -> str:
         job = resume_job(args[0])
     except AmbiguousJobReference as exc:
         raise ConsoleCommandError(str(exc)) from exc
+    except OSError as exc:
+        if exc.args != (_CRON_LOCK_UNAVAILABLE,):
+            raise
+        raise ConsoleCommandError(_CRON_STORE_BUSY) from exc
     if not job:
         raise ConsoleCommandError(f"Job not found: {args[0]}")
     return _format_job(job, "Resumed")
@@ -1621,6 +1634,10 @@ def _cron_run(_engine: HermesConsoleEngine, args: list[str]) -> str:
         job = trigger_job(args[0])
     except AmbiguousJobReference as exc:
         raise ConsoleCommandError(str(exc)) from exc
+    except OSError as exc:
+        if exc.args != (_CRON_LOCK_UNAVAILABLE,):
+            raise
+        raise ConsoleCommandError(_CRON_STORE_BUSY) from exc
     if not job:
         raise ConsoleCommandError(f"Job not found: {args[0]}")
     return _format_job(job, "Triggered")

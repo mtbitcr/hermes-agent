@@ -25,16 +25,62 @@ from hermes_time import now as _hermes_now
 # home.
 EXECUTIONS_FILE: Optional[Path] = None
 MAX_TERMINAL_EXECUTIONS = 1000
+_MAX_OWNER_MANUAL_EXECUTIONS = 100
+OWNER_MANUAL_SOURCE = "owner_manual"
 HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
 _TERMINAL_STATES = ("completed", "failed", "unknown")
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
+# Owner manual attempts whose worker in this process may still write their result.
+_owner_manual_in_flight: set[str] = set()
 
 
 # --- executions ledger --------------------------------------------------------------------------
 
+def _ledger_path() -> Path:
+    return EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db")
+
+
 def _connect() -> sqlite3.Connection:
-    return open_ledger(EXECUTIONS_FILE or (get_hermes_home().resolve() / "cron" / "executions.db"))
+    return open_ledger(_ledger_path())
+
+
+def _owner_manual_dir() -> Path:
+    return _ledger_path().parent / "owner-manual"
+
+
+def _owner_manual_lock_path(job_id: str) -> Path:
+    return _owner_manual_dir() / f"{job_id}.lock"
+
+
+@contextmanager
+def _try_exclusive_file(path: Path, *, create: bool = False) -> Iterator[Optional[int]]:
+    from cron.jobs import fcntl
+
+    if fcntl is None:
+        raise OSError("Owner manual runs require flock support")
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield None
+        else:
+            yield fd
+    finally:
+        # The script may inherit this descriptor. LOCK_UN would release its lock too.
+        os.close(fd)
+
+
+def _owner_manual_worker_is_live(job_id: str) -> bool:
+    try:
+        with _try_exclusive_file(_owner_manual_lock_path(job_id)) as fd:
+            return fd is None
+    except OSError:
+        return True
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
@@ -76,6 +122,11 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     )
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
+    add_column_if_missing(conn, "executions", "owner_request_digest", "owner_request_digest TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_executions_owner_request "
+        "ON executions(owner_request_digest) WHERE owner_request_digest IS NOT NULL"
+    )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
@@ -88,9 +139,85 @@ def _transaction() -> Iterator[sqlite3.Connection]:
         yield conn
 
 
+def _record(row: sqlite3.Row) -> Dict[str, Any]:
+    record = dict(row)
+    record.pop("owner_request_digest", None)
+    return record
+
+
 def _fetch(conn: sqlite3.Connection, execution_id: str) -> Optional[Dict[str, Any]]:
     row = conn.execute("SELECT * FROM executions WHERE id=?", (execution_id,)).fetchone()
-    return dict(row) if row is not None else None
+    return _record(row) if row is not None else None
+
+
+def _find_owner_request(conn: sqlite3.Connection, digest: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute(
+        "SELECT * FROM executions WHERE owner_request_digest=?", (digest,),
+    ).fetchone()
+    return _record(row) if row is not None else None
+
+
+def get_owner_manual_execution(digest: str) -> Optional[Dict[str, Any]]:
+    if not _owner_manual_dir().exists() or not _ledger_path().exists():
+        return None
+    with _transaction() as conn:
+        return _find_owner_request(conn, digest)
+
+
+def create_owner_manual_execution(
+    job_id: str, *, digest: str,
+) -> tuple[Optional[Dict[str, Any]], str]:
+    """Admit one request under the jobs lock and return its native receipt."""
+    with _transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = _find_owner_request(conn, digest)
+        if existing is not None:
+            return existing, "replay"
+        if conn.execute(
+            "SELECT 1 FROM executions WHERE job_id=? AND status IN ('claimed','running') LIMIT 1",
+            (job_id,),
+        ).fetchone():
+            return None, "busy"
+        count = conn.execute(
+            "SELECT count(*) FROM executions WHERE job_id=? AND owner_request_digest IS NOT NULL",
+            (job_id,),
+        ).fetchone()[0]
+        if count >= _MAX_OWNER_MANUAL_EXECUTIONS:
+            return None, "receipt_limit"
+        execution_id = uuid.uuid4().hex
+        pid = os.getpid()
+        conn.execute(
+            """INSERT INTO executions
+               (id, job_id, source, process_id, pid, process_started_at,
+                status, claimed_at, owner_request_digest)
+               VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?)""",
+            (execution_id, job_id, OWNER_MANUAL_SOURCE, _PROCESS_ID, pid,
+             _process_start_time(pid), _hermes_now().isoformat(), digest),
+        )
+        _owner_manual_in_flight.add(execution_id)
+        record = _fetch(conn, execution_id)
+    _emit_execution_state(record)
+    return record, "created"
+
+
+def release_owner_manual_execution(execution_id: str) -> None:
+    """Let recovery settle this process's attempt once its worker stops writing."""
+    with _lock:
+        _owner_manual_in_flight.discard(execution_id)
+
+
+def active_owner_manual_jobs() -> set[str]:
+    # The locked run creates this directory before it can commit a receipt.
+    if not _owner_manual_dir().exists():
+        return set()
+    recover_interrupted_executions(owner_manual_only=True)
+    with _transaction() as conn:
+        return {
+            row["job_id"] for row in conn.execute(
+                "SELECT job_id FROM executions WHERE owner_request_digest IS NOT NULL "
+                "AND status IN ('claimed','running')"
+            )
+        }
 
 
 def _emit_execution_state(
@@ -113,7 +240,7 @@ def _process_start_time(pid: int) -> Optional[int]:
         return None
 
 
-def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
+def _owner_is_live(pid: int, started_at: Optional[int], *, fail_closed: bool = False) -> bool:
     try:
         from gateway.status import _pid_exists
         if not _pid_exists(pid):
@@ -121,9 +248,11 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
     except Exception:
         return True  # fail safe: inability to prove death must not rewrite state
     if started_at is None:
-        return pid == os.getpid()
+        return fail_closed or pid == os.getpid()
     current = _process_start_time(pid)
-    return current is not None and current == started_at
+    if current is None:
+        return fail_closed
+    return current == started_at
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
@@ -131,6 +260,7 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
         """DELETE FROM executions WHERE id IN (
              SELECT id FROM executions
              WHERE status IN ('completed','failed','unknown')
+               AND owner_request_digest IS NULL
              ORDER BY finished_at DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
            )""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
@@ -255,28 +385,43 @@ def finish_execution(
         )
         if cur.rowcount != 1:
             return None
-        _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
+        if record is not None and record["source"] != OWNER_MANUAL_SOURCE:
+            _prune_unlocked(conn)
+            record = _fetch(conn, execution_id)
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     return record
 
 
-def recover_interrupted_executions() -> int:
+def recover_interrupted_executions(*, owner_manual_only: bool = False) -> int:
     """Mark provably abandoned attempts unknown without scheduling retries."""
     now = _hermes_now().isoformat()
     changed = 0
+    scheduled_changed = False
     recovered: List[Dict[str, Any]] = []
     with _transaction() as conn:
         rows = conn.execute(
-            """SELECT id, status, process_id, pid, process_started_at,
-                      handoff_pending, handoff_started_at
+            """SELECT id, job_id, status, process_id, pid, process_started_at,
+                      handoff_pending, handoff_started_at,
+                      owner_request_digest IS NOT NULL AS owner_manual
                FROM executions
-               WHERE status IN ('claimed','running')"""
+               WHERE status IN ('claimed','running')
+                 AND (NOT ? OR owner_request_digest IS NOT NULL)""",
+            (owner_manual_only,),
         ).fetchall()
         for row in rows:
-            if row["process_id"] == _PROCESS_ID:
+            same_process = row["process_id"] == _PROCESS_ID
+            if same_process and (not row["owner_manual"] or row["pid"] == os.getpid()):
+                # This process settles only a manual attempt that its worker released.
+                if not row["owner_manual"] or row["id"] in _owner_manual_in_flight:
+                    continue
+            elif same_process and not (isinstance(row["pid"], int) and row["pid"] > 0):
+                continue  # A worker forked from this process can prove its death only by its PID.
+            elif _owner_is_live(
+                int(row["pid"]), row["process_started_at"], fail_closed=bool(row["owner_manual"]),
+            ):
                 continue
-            if _owner_is_live(int(row["pid"]), row["process_started_at"]):
+            if row["owner_manual"] and _owner_manual_worker_is_live(row["job_id"]):
                 continue
             handoff_started_at = row["handoff_started_at"]
             if (
@@ -301,10 +446,11 @@ def recover_interrupted_executions() -> int:
             )
             changed += cur.rowcount
             if cur.rowcount:
+                scheduled_changed |= not row["owner_manual"]
                 record = _fetch(conn, row["id"])
                 if record is not None:
                     recovered.append(record)
-        if changed:
+        if scheduled_changed:
             _prune_unlocked(conn)
     for record in recovered:
         _emit_execution_state(record)
@@ -313,9 +459,10 @@ def recover_interrupted_executions() -> int:
 
 def list_executions(
     *, job_id: Optional[str] = None, limit: int = 50, before_claimed_at: Optional[str] = None,
+    include_owner_manual: bool = False,
 ) -> List[Dict[str, Any]]:
     """Return indexed, newest-first execution history with cursor pagination."""
-    clauses: List[str] = []
+    clauses = [] if include_owner_manual else ["owner_request_digest IS NULL"]
     params: List[Any] = []
     if job_id is not None:
         clauses.append("job_id=?")
@@ -331,17 +478,13 @@ def list_executions(
             + " ORDER BY claimed_at DESC, id DESC LIMIT ?",
             params,
         ).fetchall()
-    return [dict(row) for row in rows]
+    return [_record(row) for row in rows]
 
 
 def get_execution(execution_id: str) -> Optional[Dict[str, Any]]:
     """Return one exact execution attempt, or ``None`` when it is absent."""
     with _transaction() as conn:
-        row = conn.execute(
-            "SELECT * FROM executions WHERE id=?",
-            (str(execution_id),),
-        ).fetchone()
-    return dict(row) if row is not None else None
+        return _fetch(conn, str(execution_id))
 
 
 def latest_execution(job_id: str) -> Optional[Dict[str, Any]]:
@@ -360,8 +503,8 @@ def latest_executions(job_ids: List[str]) -> Dict[str, Dict[str, Any]]:
             f"""SELECT e.* FROM executions e
                 WHERE e.job_id IN ({placeholders})
                   AND e.id=(SELECT e2.id FROM executions e2
-                            WHERE e2.job_id=e.job_id
+                            WHERE e2.job_id=e.job_id AND e2.owner_request_digest IS NULL
                             ORDER BY e2.claimed_at DESC, e2.id DESC LIMIT 1)""",
             clean,
         ).fetchall()
-    return {row["job_id"]: dict(row) for row in rows}
+    return {row["job_id"]: _record(row) for row in rows}
