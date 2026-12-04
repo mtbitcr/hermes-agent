@@ -130,7 +130,8 @@ def _unpack(archive: str | os.PathLike, temp: Path) -> None:
     try:
         _remove(temp)
         os.mkdir(temp, 0o700)
-        with tarfile.open(archive, "r:") as source:  # a plain tar, as fetch_source makes it
+        # errorlevel 2: a non-fatal error (a mode or a time that cannot be set) refuses too
+        with tarfile.open(archive, "r:", errorlevel=2) as source:  # a plain tar, as fetch_source makes it
             source.extractall(temp, filter="data")
     except Exception:  # each error of the unpacking; a hard link to no member raises KeyError
         raise PageCheckRefused("unpack_refused") from None

@@ -901,6 +901,28 @@ def test_copies_folder_that_is_missing_refuses_unpack_refused(site):
     assert _snapshot(site.root) == before
 
 
+@pytest.mark.parametrize("call", ["chmod", "utime"])  # no owner case: tarfile sets the owner only as root
+def test_a_mode_or_time_that_cannot_be_set_while_unpacking_refuses_unpack_refused(site, monkeypatch, call):
+    executable = site.temp(NEW) / "tools" / "page-check" / "run.sh"  # the member with mode 0755
+    real, failed = getattr(os, call), []
+
+    def fake(path, *args, **kwargs):  # fake: tarfile cannot set the mode or the time of the executable (EIO)
+        if not isinstance(path, int) and Path(os.fsdecode(path)) == executable:
+            failed.append(call)
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real(path, *args, **kwargs)
+
+    script = site.script.read_bytes(), _mode(site.script)
+    before = _snapshot(site.root)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, call, fake)
+        _refused("unpack_refused", move, NEW, site.archive, **site.folders)
+    assert failed == [call]  # the refusal comes from the executable's mode or time
+    assert _snapshot(site.root) == before
+    assert not os.path.lexists(site.temp(NEW))
+    assert (site.script.read_bytes(), _mode(site.script)) == script
+
+
 # --- point 10 g: lock files, packages and the rename (points 22 b and f) ---
 
 
