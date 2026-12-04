@@ -1706,6 +1706,9 @@ class GatewayKanbanWatchersMixin:
                     )
             out: list[tuple[str, "Optional[object]"]] = []
             for slug in _boards_in_turn(boards, "dispatch"):
+                # Asked again: a pause or hold can start while the work before runs.
+                if not _kanban_dispatch_allowed():
+                    break
                 out.append((slug, _tick_once_for_board(
                     slug, profile_running, profile_running_unknown,
                 )))
@@ -1821,6 +1824,9 @@ class GatewayKanbanWatchersMixin:
                     for tid in triage_ids:
                         if attempted >= auto_decompose_per_tick:
                             break
+                        # Asked again: a pause or hold can start while the job before runs.
+                        if not _kanban_dispatch_allowed():
+                            return successes
                         attempted += 1
                         try:
                             outcome = _decomp.decompose_task(
