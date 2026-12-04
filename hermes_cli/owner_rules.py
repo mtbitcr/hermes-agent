@@ -9,45 +9,49 @@ No code calls this module yet.
 The writer runs inside the caller's write transaction. It never opens, commits or rolls back a transaction and never
 saves a point to roll back to. One write adds exactly one attachment row and exactly one event, the
 ``owner_rule_added`` event that indexes the rule; the kernel's ``attached`` receipt event is not written. The file is
-staged by the kernel's staged attachment write (``kanban_db._write_exclusive_stage_blob``).
+staged by the kernel's staged attachment write (``kanban_db._write_exclusive_stage_blob``). The module has no scope,
+no guard object and no lock file. A write makes no file but the rule file and no folder but the attachments folder of
+the card, with the folders above it that were missing.
 
-The staged file is the one artifact that is not transactional, so the caller owns a scope that follows its
-transaction to the end::
+What may stay on disk. The staged file is not part of the database transaction. When the caller cancels a save after
+the call returned (it rolls back its transaction, rolls back to a savepoint, or raises before the commit), the
+attachment row and the event are gone, and the file of the rule may stay in the attachments folder of the card. That
+leftover is not a defect and does no harm. No committed ``owner_rule_added`` event names it, so the reader never reads
+it and never serves it (a rule is read only through its event), and the number of the next rule does not depend on it,
+because a file name never stands for a number. The next writer that gets that number replaces the leftover (step 6
+below). A call that itself raises removes what it staged before it raises (see the end of the steps).
 
-    with OwnerRuleScope(conn) as scope:
-        with kb.write_txn(conn):
-            record_owner_rule(scope, task_id, stop_ref=..., kind=..., finding=..., choice=...)
+The write guard is the single writer lock of the store. A caller that uses ``kanban_db.write_txn`` holds it from the
+start of its immediate transaction. A caller that began a deferred transaction gets it from the first statement of the
+writer that needs it: a DELETE that matches no row and so changes nothing. When another writer holds the lock, that
+statement raises the database's own error (the database is locked) and the call has changed nothing. A leftover is
+replaced only after this statement, so only by the one writer that holds the lock.
 
-- The scope starts BEFORE the caller's write transaction and ends AFTER it. It refuses to start inside a transaction,
-  and a write refuses to run outside an active scope or outside a transaction.
-- A scope on a store with a database file holds a guard from its start to the very end of its exit, also when the exit
-  raises: an exclusive lock on the file ``<database file name>.owner-rules.lock``, in the directory of the database
-  file, which is never removed. A second writer of the same store, in this process or in another, waits for it, so it
-  never meets the staged file of a rolled back call before the scope has removed that file. The wait is up to 10
-  seconds, then the scope raises TimeoutError, stays unused and has written nothing; a lock file that cannot be opened
-  raises its OSError and leaves the scope unused too. The scopes of one store are serialized, so two of them are never
-  open at once, not even in one thread. A scope refused at its start takes no guard, and a store with no database file
-  (in memory) has none.
-- When the scope ends, the database decides, never the exception: a file whose attachment row (same id, same stored
-  path) was committed stays, and every other file that a call of the scope staged is removed. So a caller rollback
-  leaves no row, no event and no file, whether the caller raised after a successful call or rolled back without an
-  exception, and an exception raised after a successful commit keeps the rule. A savepoint that the caller rolls back
-  inside a committed transaction keeps the committed rules only; its file stays until the scope ends, so a write of
-  the same number inside that same scope is refused as a collision.
-- A call that raises leaves nothing of itself in the caller's transaction: it removes the file it staged and, while
-  that transaction is still open, the attachment row it inserted, found by that row's id, card and stored path, so
-  never by name and never an ordinary attachment. A caller that swallows the error and still commits keeps nothing
-  that the call wrote, and the next call gets the same number. When SQLite has already rolled the transaction back, the
-  call runs no statement, and when the removal of the row fails with a database error, the error of the call is the
-  one that is raised.
-- A scope that ends while the caller's transaction is still open raises RuntimeError and keeps every file: the
-  outcome is not known yet.
+The steps of one call, in this order:
 
-A number is 1 + the highest valid ``number`` among the ``owner_rule_added`` events of the card (1 when it has none).
-A file name never stands for a number. The module never deletes or overwrites a file it did not create in the call.
-An ordinary attachment of the card that already has the name ``owner-rule-N.md``, and a file of that name that no row
-holds, are a storage collision: FileExistsError, before the sequence advances or anything is written. Neither is
-removed, renamed or numbered around.
+1. Every form is checked: the transaction, the board, the stop reference, the card, the kind, the finding, the choice
+   and the owner's words. A refusal raises here, takes no lock and touches nothing.
+2. The write guard is taken.
+3. The number is 1 + the highest valid ``number`` among the ``owner_rule_added`` events of the card (1 when it has
+   none), and the text and its SHA-256 fingerprint are made.
+4. An attachment row of the card that already has the name ``owner-rule-N.md`` is a storage collision: FileExistsError
+   before anything is made, and the sequence does not advance. The row is an ordinary attachment of the card, not a
+   leftover, and it is neither removed, renamed nor numbered around.
+5. The attachments folder of the card is made, one missing folder at a time, and the call notes each folder it made.
+6. A file at the name ``owner-rule-N.md`` that is a plain file (no link, folder or pipe) and that no attachment row of
+   the store names is a leftover: it is removed, and an error of that removal is raised as it is. Anything else at that
+   name is a storage collision, FileExistsError, and stays as it is. A file that a row names is never replaced.
+7. The kernel stages the file. If a file of that name appeared in the meantime, the kernel stages a numbered copy; the
+   call removes that copy and raises FileExistsError.
+8. The attachment row and then the event are written.
+
+A call that raises after step 5 removes the file it staged, the attachment row it inserted (found by that row's id,
+card and stored path, so never by name and never an ordinary attachment) while the caller's transaction is still open,
+and the folders it made, deepest first, when they are empty, and then raises its own error. A leftover that it had
+replaced in step 6 is not restored: no committed event named it. A caller that swallows the error and still commits
+keeps nothing that the call wrote, and the next call gets the same number. When SQLite has already rolled the
+transaction back, the call runs no statement, and when the removal of the row fails with a database error, the error of
+the call is the one that is raised.
 
 The template has one line for each of the finding, the choice and the owner's words, so each of them must be one line
 (no line boundary that ``str.splitlines`` knows), and an accepted value is stored byte for byte. Only the choice has
@@ -77,12 +81,12 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import stat
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_db_connect import _try_lock_nb, _unlock
 from hermes_cli.owner_questions import MAX_CHOICE_LENGTH, WORDS_LIMIT, _plain_text
 from hermes_cli.owner_text import check_owner_text
 
@@ -107,9 +111,6 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LAST_ROW_ID = 2**63 - 1
 _CANNOT_READ = "Owner rule {} of this work cannot be read. The worker must stop and ask the owner."
 _ONE_CANNOT_READ = "One owner rule of this work cannot be read. The worker must stop and ask the owner."
-# A scope waits up to _GUARD_WAIT seconds for the guard of its store and tries again every _GUARD_POLL seconds.
-_GUARD_WAIT = 10.0
-_GUARD_POLL = 0.05
 
 
 def _whole(value: object, least: int) -> bool:
@@ -182,12 +183,6 @@ def compose_owner_rule(
     return text
 
 
-def _guard_path(conn: sqlite3.Connection) -> Path | None:
-    """The lock file that guards the scopes of the store of *conn*; None for a store with no database file."""
-    database = kb._conn_main_db_path(conn)
-    return None if database is None else database.with_name(database.name + ".owner-rules.lock")
-
-
 def _board_of(conn: sqlite3.Connection, board: object) -> str | None:
     """The board of the attachments folder of the cards of *conn*; None when neither the connection nor *board* tells.
 
@@ -205,72 +200,6 @@ def _board_of(conn: sqlite3.Connection, board: object) -> str | None:
     return own
 
 
-class OwnerRuleScope:
-    """The caller's scope for the files that ``record_owner_rule`` stages; see the module docstring.
-
-    Enter it before the caller's own write transaction and leave it after that transaction ended. It is used once.
-    """
-
-    def __init__(self, conn: sqlite3.Connection) -> None:
-        self._conn = conn
-        self._phase = "new"
-        self._staged: list[tuple[Path, int]] = []
-        self._guard = None
-
-    def __enter__(self) -> OwnerRuleScope:
-        if self._phase != "new":
-            raise RuntimeError("an owner rule scope is used once")
-        if self._conn.in_transaction:
-            raise RuntimeError("an owner rule scope starts before the caller's write transaction, and one is open")
-        path = _guard_path(self._conn)
-        if path is not None:
-            handle = path.open("a+b")
-            try:
-                deadline = time.monotonic() + _GUARD_WAIT
-                while True:
-                    try:
-                        if _try_lock_nb(handle):
-                            break
-                    except OSError:
-                        pass
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "Another owner rule scope of this store did not end in time, so this one did not start."
-                        )
-                    time.sleep(_GUARD_POLL)
-            except BaseException:
-                handle.close()
-                raise
-            self._guard = handle
-        self._phase = "active"
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
-        self._phase = "done"
-        try:
-            staged, self._staged = self._staged, []
-            if not staged:
-                return
-            if self._conn.in_transaction:
-                raise RuntimeError(
-                    "an owner rule scope must end after the caller's transaction ended; every staged file was kept"
-                )
-            # The database decides, not the exception: a file stays only when its attachment row was committed.
-            for path, attachment_id in staged:
-                held = self._conn.execute(
-                    "SELECT 1 FROM task_attachments WHERE id = ? AND stored_path = ?", (attachment_id, str(path)),
-                ).fetchone()
-                if held is None:
-                    kb._unlink_staged_blob(path)
-        finally:
-            guard, self._guard = self._guard, None
-            if guard is not None:
-                try:
-                    _unlock(guard)
-                finally:
-                    guard.close()
-
-
 def _highest_number(conn: sqlite3.Connection, task_id: str) -> int:
     """The highest valid rule number among the events of the card, 0 when it holds none."""
     held = [0]
@@ -285,26 +214,57 @@ def _collision(name: str) -> FileExistsError:
     return FileExistsError(f"the name {name} is already taken in the attachments of this work; no owner rule was written")
 
 
+def _make_folders(directory: Path, made: list[Path]) -> None:
+    """Make *directory* and the folders above it that are missing, one at a time, noting each folder this call made."""
+    missing = []
+    folder = directory
+    while not folder.exists():
+        missing.append(folder)
+        folder = folder.parent
+    for folder in reversed(missing):
+        try:
+            folder.mkdir()
+        except FileExistsError:
+            if not folder.is_dir():
+                raise
+        else:
+            made.append(folder)
+
+
+def _clear_leftover(conn: sqlite3.Connection, path: Path, name: str) -> None:
+    """Remove the leftover of a cancelled save at *path*: a plain file that no attachment row of the store names.
+
+    Anything else there (a folder, a link, a pipe, a file that a row names) is not ours: FileExistsError, untouched.
+    """
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(mode) or conn.execute(
+        "SELECT 1 FROM task_attachments WHERE stored_path IN (?, ?)", (str(path), str(path.resolve())),
+    ).fetchone() is not None:
+        raise _collision(name)
+    path.unlink(missing_ok=True)
+
+
 def record_owner_rule(
-    scope: OwnerRuleScope, task_id: str, *, stop_ref: str, kind: str, finding: str, choice: str,
+    conn: sqlite3.Connection, task_id: str, *, stop_ref: str, kind: str, finding: str, choice: str,
     words: str | None = None, board: str | None = None, now: int | None = None,
 ) -> dict[str, int | str]:
     """Write the next owner rule of the card *task_id* inside the caller's write transaction; return its record.
 
-    The record holds ``number``, ``attachment_id`` and ``fingerprint`` (the SHA-256 of the stored bytes). *scope* is the
-    ``OwnerRuleScope`` that the caller entered before its transaction. *stop_ref* names the stop that the rule
-    answers. *board* (None: the board of the connection) must be the board of the connection, and is needed only when
-    that board cannot be told. *now* (None: the current second) dates the rule text and its attachment row.
+    The record holds ``number``, ``attachment_id`` and ``fingerprint`` (the SHA-256 of the stored bytes). *stop_ref*
+    names the stop that the rule answers. *board* (None: the board of the connection) must be the board of the
+    connection, and is needed only when that board cannot be told. *now* (None: the current second) dates the rule
+    text and its attachment row.
 
-    Every form is checked before anything is staged or written: RuntimeError when *scope* is not active or the
-    connection holds no transaction, ValueError for a bad board (checked first), a bad form or an unknown card,
-    FileExistsError when the name ``owner-rule-N.md`` is already taken in the attachments of the card. The caller's
-    write transaction makes a second writer wait, so numbers have no gap and no repeat. A call that fails after its
-    attachment row was inserted removes that row (and its file) before it raises; see the module docstring.
+    Every form is checked before the write guard is taken and before anything is made: RuntimeError when the
+    connection holds no transaction, ValueError for a bad board (checked first), a bad form or an unknown card.
+    FileExistsError when the name ``owner-rule-N.md`` is taken in the attachments of the card by a row or by anything
+    but a leftover. The write guard makes a second writer wait, so numbers have no gap and no repeat; when the lock
+    cannot be had, the database's own error is raised and nothing was changed. A call that fails after it made its
+    first folder or file removes what it made before it raises; see the module docstring.
     """
-    if not isinstance(scope, OwnerRuleScope) or scope._phase != "active":
-        raise RuntimeError("an owner rule is written inside an active OwnerRuleScope, entered before the transaction")
-    conn = scope._conn
     if not conn.in_transaction:
         raise RuntimeError("an owner rule is written inside the caller's write transaction, and none is open")
     board = _board_of(conn, board)
@@ -320,10 +280,15 @@ def record_owner_rule(
         "SELECT 1 FROM tasks WHERE id = ? AND task_kind = 'work'", (task_id,),
     ).fetchone() is None:
         raise ValueError(f"unknown task {task_id}")
-    number = _highest_number(conn, task_id) + 1
     added_at = int(time.time()) if now is None else now
-    text = compose_owner_rule(number, kind, finding, choice, words, added_at=added_at)
-    data = text.encode("utf-8")
+    # Every refusal of a form is raised here, before the write guard is taken and before anything is touched.
+    compose_owner_rule(1, kind, finding, choice, words, added_at=added_at)
+
+    # The write guard: one statement that changes no row and needs the write lock of the store. In the caller's
+    # immediate transaction the lock is held already; in a deferred one this statement takes it or raises.
+    conn.execute("DELETE FROM task_attachments WHERE 0")
+    number = _highest_number(conn, task_id) + 1
+    data = compose_owner_rule(number, kind, finding, choice, words, added_at=added_at).encode("utf-8")
     fingerprint = hashlib.sha256(data).hexdigest()
 
     safe_name = kb._safe_attachment_name(f"owner-rule-{number}.md")
@@ -332,18 +297,22 @@ def record_owner_rule(
     ).fetchone() is not None:
         raise _collision(safe_name)
     dest_dir = kb.task_attachments_dir(task_id, board=board)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    staged = kb._write_exclusive_stage_blob(dest_dir, safe_name, data)
+    made: list[Path] = []
+    staged = None
+    stored = None
     attachment_id = None
     try:
+        _make_folders(dest_dir, made)
+        _clear_leftover(conn, dest_dir / safe_name, safe_name)
+        staged = kb._write_exclusive_stage_blob(dest_dir, safe_name, data)
         if staged.name != safe_name:
-            # A file of this name is there and no row of the card holds it: it is not ours to remove.
+            # A file of this name appeared after the check: the kernel numbered its own copy, which is removed below.
             raise _collision(safe_name)
-        stored = staged.resolve()
+        stored = str(staged.resolve())
         attachment_id = conn.execute(
             "INSERT INTO task_attachments (task_id, filename, stored_path, content_type, size, uploaded_by, created_at,"
             " source_attachment_id) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-            (task_id, staged.name, str(stored), "text/markdown", len(data), "raphael", added_at),
+            (task_id, staged.name, stored, "text/markdown", len(data), "raphael", added_at),
         ).lastrowid
         kb._append_event(
             conn, task_id, _EVENT_KIND,
@@ -353,19 +322,24 @@ def record_owner_rule(
             },
         )
     except BaseException:
-        kb._unlink_staged_blob(staged)
+        if staged is not None:
+            kb._unlink_staged_blob(staged)
         # The row of this call only, while the caller's transaction is open: a transaction that SQLite already rolled
         # back has no row left, and the caller's own rollback or commit is not ours to issue.
         if attachment_id is not None and conn.in_transaction:
             try:
                 conn.execute(
                     "DELETE FROM task_attachments WHERE id = ? AND task_id = ? AND stored_path = ?",
-                    (attachment_id, task_id, str(stored)),
+                    (attachment_id, task_id, stored),
                 )
             except sqlite3.Error:
                 pass
+        for folder in reversed(made):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
         raise
-    scope._staged.append((stored, attachment_id))
     return {"number": number, "attachment_id": attachment_id, "fingerprint": fingerprint}
 
 
