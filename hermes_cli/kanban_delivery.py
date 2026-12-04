@@ -1406,8 +1406,10 @@ def _red_body(row: dict, reason: str, tests: list) -> str:
 
 def _continued(conn: sqlite3.Connection, source: str, head: str) -> tuple:
     """Owner rule 3: the identity of the source, H and "continuation", and the card the source card's own
-    review_followup_recorded events name for it with that card's status, done or archived included; the
-    card and status are None while none is recorded."""
+    review_followup_recorded events name for it with that card's status, done or archived included, but not an
+    archived card a release spent (:func:`spent`); the card and status are None while none counts."""
+    from hermes_cli.kanban_delivery_return_release import spent
+
     identity = kb._review_followup_identity_key(reviewed_task_id=source, candidate=f"{head} continuation")
     for (payload,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? "
                                    "AND kind = 'review_followup_recorded' ORDER BY id DESC", (source,)):
@@ -1415,6 +1417,8 @@ def _continued(conn: sqlite3.Connection, source: str, head: str) -> tuple:
         if recorded.get("identity") == identity and recorded.get("followup_task_id"):
             item = recorded["followup_task_id"]
             status = conn.execute("SELECT status FROM tasks WHERE id = ?", (item,)).fetchone()
+            if status and status[0] == "archived" and spent(conn, source, head, item):
+                continue
             return identity, item, status[0] if status else None
     return identity, None, None
 
@@ -1821,6 +1825,7 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
     and any other answer but 200, with or without a status, is read back once (:func:`_read_back`): armed at
     exactly H, else unknown, never refused, and never sent again."""
     from hermes_cli.kanban_delivery_github import GitHubTransport, GitHubTransportError
+    from hermes_cli.kanban_delivery_return_release import release_return
 
     source, head, number, repository = (row[key] for key in (
         "source_task_id", "pull_request_head", "pull_request_number", "repository"))
@@ -1849,10 +1854,7 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
         raise _transport_refusal(error) from None
     returned = [card[0] for card in evidence[3] if whole and _requests_changes(reviews, head, card[0])]
     if returned:
-        from hermes_cli.kanban_delivery_return_release import release_return
-
-        released = release_return(db_path, row, evidence, github, returned)
-        return released or _return_review(db_path, row, evidence, github, returned)
+        return release_return(db_path, row, evidence, github, returned)
     if not evidence[2] or whole and not _lenses_approve(reviews, head, evidence[2]):
         return None  # a card returned changes, or a lens or the bot's latest review does not approve H
     attempt, exact, moved, observed = secrets.token_hex(8), whole and exact_base_settings(), None, {}
