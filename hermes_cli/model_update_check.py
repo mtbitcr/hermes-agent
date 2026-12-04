@@ -41,19 +41,21 @@ memory, and an error is recorded by its type, never its text.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from hermes_cli import fallback_config
 from hermes_cli import kanban_db as kb
+from hermes_cli.sqlite_util import cross_process_init_lock
 from plugins.dashboard_auth.raphael_workspace import model_policy
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,15 @@ logger = logging.getLogger(__name__)
 RECEIPT_KIND = "model_update_checked"
 SUBJECT_PREFIX = "model-update:"
 RECOMMENDATION_KIND = "provider_model_policy"
+# The receipt a completed Undo leaves on its suggestion's own row (hermes_cli/owner_model_updates.py).
+_ROLLED_BACK_KIND = "model_update_rolled_back"
+# An owner decision on a suggestion's own row; the Decisions screen names its decision after this prefix,
+# and Update records that decision in its record entry (hermes_cli/owner_model_updates.py).
+_DECIDED_KIND = "recommendation_decided"
+_DECISIONS_SCREEN = "owner-workspace:decisions:"
+# A real filing waits at most this long for the one filing guard every real check on every Project
+# shares (``kanban/model-update-filing.init.lock`` beside the boards); then its run stops on its error.
+_FILING_GUARD_SECONDS = 120.0
 
 PROBE_QUESTION = (
     "What does the Python expression sum(range(10)) evaluate to? "
@@ -110,6 +121,8 @@ _PRACTICE_EVIDENCE = {
 _TIER_RANK = {"deep": 0, "routine": 1}
 _NO_EFFORT = frozenset({"", "none"})
 _VERSION_PART_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+# The UTC month a subject ends with, as the filing step writes it; any other text there is no month.
+_MONTH_RE = re.compile(r"[0-9]{4}-(?:0[1-9]|1[0-2])")
 
 
 class UpdateCheckRefused(RuntimeError):
@@ -751,12 +764,20 @@ def _provenance_ref(card: _Card) -> str:
 
 
 def _past_suggestions(receipt: dict, card: _Card) -> dict:
-    """``(provider, from, to) -> [(month, decision)]`` from every board.
+    """``(provider, from, to) -> [(month, decision, undone)]`` from every board.
 
-    A suggestion this planning card filed, in any run, is also noted in the
-    receipt's budget: the card files at most one.
+    ``undone`` is the owner decision of an accepted real suggestion whose own
+    row carries exactly one Undo receipt, naming its pair, and exactly one
+    accepted owner decision, which the Decisions screen named; any other
+    suggestion has False. A decision that another suggestion row on any board
+    also names marks nothing, nor does any decision when the decisions of a
+    board cannot all be read. ``_prove_undos`` keeps a mark only where the
+    record and the undo state prove the Undo of that decision. A suggestion
+    this planning card filed, in any run, is also noted in the receipt's
+    budget: the card files at most one.
     """
     past: dict = {}
+    claims: Optional[dict] = {}  # owner decision -> the suggestion rows naming it; None when not all are read
     for meta in kb.list_boards(include_archived=True):
         slug = meta.get("slug")
         store = _board_store(slug) if slug else None
@@ -769,7 +790,17 @@ def _past_suggestions(receipt: dict, card: _Card) -> dict:
                 "ORDER BY rowid",
                 (SUBJECT_PREFIX + "%",),
             ).fetchall()
+            undos = _suggestion_events(conn, _ROLLED_BACK_KIND)
+            decided = _suggestion_events(conn, _DECIDED_KIND)
         receipt["boards_read"].append(slug)
+        named = {task_id: [_decision_named(payload) for payload in payloads]
+                 for task_id, payloads in (decided or {}).items()}
+        if decided is None or any(made is None for events in named.values() for made, _ref in events):
+            claims = None
+        elif claims is not None:
+            for events in named.values():
+                for owner_ref in {owner_ref for _made, owner_ref in events if owner_ref}:
+                    claims[owner_ref] = claims.get(owner_ref, 0) + 1
         for task_id, subject, decision, ref in rows:
             if ref == _provenance_ref(card):
                 receipt["budget"]["filed_before"].append(
@@ -777,8 +808,120 @@ def _past_suggestions(receipt: dict, card: _Card) -> dict:
                 )
             parts = str(subject).split(":")
             if len(parts) == 5:
-                past.setdefault(tuple(parts[1:4]), []).append((parts[4], decision))
+                pair = tuple(parts[1:4])
+                accepted = [owner_ref for made, owner_ref in named.get(task_id, ()) if made == "accepted"]
+                receipted = _names_pair((undos or {}).get(task_id), pair)
+                undone = decision == "accepted" and pair[1] != pair[2] and receipted and len(accepted) == 1
+                past.setdefault(pair, []).append((parts[4], decision, undone and accepted[0] or False))
+    for decisions in past.values():
+        decisions[:] = [
+            (month, decision, undone if claims is not None and claims.get(undone) == 1 else False)
+            for month, decision, undone in decisions
+        ]
     return past
+
+
+def _suggestion_events(conn: sqlite3.Connection, kind: str) -> Optional[dict]:
+    """``suggestion id -> [payload text]``: the ``kind`` events on one board's own suggestion rows.
+
+    None when the read fails, which proves no Undo: the suggestions keep their holds.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT task_events.task_id, task_events.payload FROM task_events "
+            "JOIN tasks ON tasks.id = task_events.task_id "
+            "WHERE task_events.kind = ? AND tasks.task_kind = 'recommendation' "
+            "AND tasks.recommendation_subject_id LIKE ? ORDER BY task_events.id",
+            (kind, SUBJECT_PREFIX + "%"),
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    found: dict = {}
+    for task_id, payload in rows:
+        found.setdefault(task_id, []).append(payload)
+    return found
+
+
+def _decision_named(payload: Any) -> tuple:
+    """``(decision, owner decision)`` of one owner decision event; ``(None, None)`` when it cannot be read.
+
+    The owner decision is the one the Decisions screen names after its exact
+    prefix; it is None when the event names none, as an operator decision
+    does, or an empty or blank one.
+    """
+    try:
+        event = json.loads(payload)
+    except (TypeError, ValueError, RecursionError):
+        return None, None
+    if not isinstance(event, dict) or not isinstance(event.get("decision"), str):
+        return None, None
+    screen = event.get("owner_screen_ref")
+    if not isinstance(screen, str) or not screen.startswith(_DECISIONS_SCREEN):
+        return event["decision"], None
+    owner_ref = screen[len(_DECISIONS_SCREEN):]
+    return event["decision"], (owner_ref if owner_ref.strip() else None)
+
+
+def _names_pair(payloads: Optional[list], pair: tuple) -> bool:
+    """Whether a row's Undo receipts are exactly one, and it names ``pair``; an unparsable one names nothing."""
+    if payloads is None or len(payloads) != 1:
+        return False
+    try:
+        payload = json.loads(payloads[0])
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return isinstance(payload, dict) and (
+        payload.get("provider"), payload.get("from_model"), payload.get("to_model")
+    ) == pair
+
+
+def _undo_pending() -> bool | str:
+    """Whose Undo may still be pending: False for none, the owner decision its state names, or True for any.
+
+    Its state file being there means an Undo is pending; a state that cannot
+    be read, or names no decision in its entry, may be any decision's.
+    """
+    try:
+        path = model_policy._model_update_undo_path()
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return True
+    entry = state.get("entry") if isinstance(state, dict) else None
+    owner_ref = entry.get("decision_ref") if isinstance(entry, dict) else None
+    return owner_ref if isinstance(owner_ref, str) and owner_ref.strip() else True
+
+
+def _prove_undos(past: dict, updates: tuple) -> None:
+    """Keep an ``undone`` mark only where the current record and the undo state prove the Undo of its decision.
+
+    The record holds exactly one entry of that decision, of the same pair and
+    rolled back; the pair has no active entry; and no Undo of that decision,
+    or of a decision the undo state does not name, is pending. The undo state
+    is read once, after the boards and the record: an Undo writes its receipt
+    before it removes its state, and removes it only once its whole outcome
+    was read back.
+    """
+    pending = None
+    for pair, decisions in past.items():
+        if not any(undone for _month, _decision, undone in decisions):
+            continue
+        if pending is None:
+            pending = _undo_pending()
+        active = any(update["state"] == "active" for update in updates
+                     if (update["provider"], update["from_model"], update["to_model"]) == pair)
+        for index, (month, decision, undone) in enumerate(decisions):
+            if not undone:
+                continue
+            entries = [(update["provider"], update["from_model"], update["to_model"], update["state"])
+                       for update in updates if update["decision_ref"] == undone]
+            if active or pending is True or pending == undone or entries != [(*pair, "rolled_back")]:
+                decisions[index] = (month, decision, False)
 
 
 def _blocked_by_past(decisions: list, month: str, practice: bool) -> Optional[str]:
@@ -786,18 +929,23 @@ def _blocked_by_past(decisions: list, month: str, practice: bool) -> Optional[st
 
     A rejected or accepted pair is never asked again; a deferred pair is asked
     again only in a new month, which is why the month is part of the subject
-    id. A practice pair is asked again whenever no practice of it is waiting
-    or was filed this month.
+    id. An accepted pair whose Undo is proved counts as deferred: it is held
+    through its own offer month, never from the month the Undo completed (the
+    Founder's Later rule of 2026-12-01). For a real pair a month is new only
+    after every month it was held in: a filing whose own UTC month is behind
+    a stored, well-formed one is held as in that month, so a backdated filing
+    never asks again what Later held. A practice pair is asked again
+    whenever no practice of it is waiting or was filed this month.
     """
-    seen = {decision for _month, decision in decisions}
+    seen = {decision for _month, decision, undone in decisions if not undone}
     if not practice:
         for decision in ("rejected", "accepted"):
             if decision in seen:
                 return f"{decision}_before"
     if "pending" in seen:
         return "waiting_for_owner"
-    for past_month, decision in decisions:
-        if past_month == month:
+    for past_month, decision, _undone in decisions:
+        if past_month == month or (not practice and _MONTH_RE.fullmatch(past_month) and past_month > month):
             return f"{decision}_this_month"
     return None
 
@@ -1166,16 +1314,59 @@ def _accounts(model: _Model) -> list:
     ]
 
 
-def _file(card: _Card, checked: dict, month: str, practice: bool) -> Optional[dict]:
+def _held_now(card: _Card, pair: tuple, month: str, proved: frozenset) -> Optional[str]:
+    """The hold that stands on ``pair`` now, or None while nothing holds it.
+
+    Read again at every real filing step, after the slow checks, as ``_run``
+    first read it: the record, every board's suggestions with their Undo
+    receipts and owner decisions, then the undo state. Each owner decision in
+    ``proved``, the Undos a re-offer rests on, must still be proved undone;
+    then the pair's past holds and an active update to its version are
+    decided again, for a first offer as for a re-offer. A record that cannot
+    be read proves no Undo, so a re-offer's acceptance keeps its own hold;
+    with no Undo to prove, it raises as at the first read, and no hold is
+    named. The first read stays the one the receipt reports.
+    """
+    try:
+        updates = model_policy.read_model_updates()
+    except model_policy.EnrollmentUnavailable:
+        if not proved:
+            raise
+        return "accepted_before"
+    past = _past_suggestions({"boards_read": [], "budget": {"filed_before": []}}, card)
+    _prove_undos(past, updates)
+    decisions = past.get(pair, [])
+    if not proved <= {undone for _month, _decision, undone in decisions}:
+        return "accepted_before"
+    blocked = _blocked_by_past(decisions, month, False)
+    if blocked is None and any(update["state"] == "active" and (update["provider"], update["to_model"])
+                               == (pair[0], pair[2]) for update in updates):
+        blocked = "already_approved"
+    return blocked
+
+
+def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[[], datetime],
+          proved: frozenset = frozenset()) -> Optional[dict | str]:
     """File the one suggestion, or None when this planning card already filed one.
 
     The budget check and the new row share one write transaction on the
     project's board, so of two runs of the card at the same time only one
-    files; the other sees the first one's row.
+    files; the other sees the first one's row. A real filing first takes the
+    one filing guard every real check on every Project shares, and keeps it
+    until that transaction commits or rolls back; it waits at most
+    ``_FILING_GUARD_SECONDS``, then raises, and nothing is filed. Practice
+    takes no guard. After the budget check, the filing moment is read once
+    from the run's clock ``now``, and stamps the row. Every real filing is
+    then decided again in that transaction on fresh reads, under the guard,
+    so any Project's filing before it is seen: a first offer as a re-offer
+    that proved Undos made eligible (``proved`` names their owner decisions).
+    A real filing decides its holds and its subject on the filing moment's
+    UTC month, never on ``month``, the month its run started in; practice
+    keeps ``month``. The result of a hold that stands now is returned
+    instead, and nothing is filed; a record that cannot be read then raises,
+    as at the first read.
     """
-    subject = SUBJECT_PREFIX + ":".join(
-        (checked["provider"], checked["from_model"], checked["to_model"], month)
-    )
+    pair = (checked["provider"], checked["from_model"], checked["to_model"])
     evidence = dict(_PRACTICE_EVIDENCE if practice else _EVIDENCE)
     # Accepting a real update changes the route new work runs on; a practice
     # one changes nothing.
@@ -1184,7 +1375,10 @@ def _file(card: _Card, checked: dict, month: str, practice: bool) -> Optional[di
         flag: flag == "production_effect" and not practice
         for flag in kb.RECOMMENDATION_SCOPE_FLAGS
     }
-    with kb.connect_closing(db_path=_board_store(card.project_board)) as conn, kb.write_txn(conn):
+    guard = nullcontext() if practice else cross_process_init_lock(
+        kb.kanban_home() / "kanban" / "model-update-filing", timeout_seconds=_FILING_GUARD_SECONDS, required=True,
+    )
+    with guard, kb.connect_closing(db_path=_board_store(card.project_board)) as conn, kb.write_txn(conn):
         spent = conn.execute(
             "SELECT 1 FROM tasks WHERE task_kind = 'recommendation' AND provenance_ref = ? "
             "AND recommendation_subject_id LIKE ? LIMIT 1",
@@ -1192,6 +1386,13 @@ def _file(card: _Card, checked: dict, month: str, practice: bool) -> Optional[di
         ).fetchone()
         if spent is not None:
             return None
+        moment = now()
+        if not practice:
+            month = moment.strftime("%Y-%m")
+        held = None if practice else _held_now(card, pair, month, proved)
+        if held is not None:
+            return held
+        subject = SUBJECT_PREFIX + ":".join((*pair, month))
         task_id = kb.create_recommendation(
             conn,
             project_id=card.project_id,
@@ -1203,7 +1404,7 @@ def _file(card: _Card, checked: dict, month: str, practice: bool) -> Optional[di
             recommendation_evidence=evidence,
             provenance_authority=f"hermes-profile:{card.profile}",
             provenance_ref=_provenance_ref(card),
-            provenance_observed_at=int(time.time()),
+            provenance_observed_at=int(moment.timestamp()),
         )
     return {
         "board": card.project_board,
@@ -1254,19 +1455,18 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
             return
         routes = [min(routes, key=lambda route: _TIER_RANK.get(route.tier, len(_TIER_RANK)))]
     try:
-        approved = {
-            (update["provider"], update["to_model"])
-            for update in model_policy.read_model_updates()
-            if update["state"] == "active"
-        }
+        updates = model_policy.read_model_updates()
     except model_policy.EnrollmentUnavailable:
         receipt["reason"] = "The approved update record could not be read."
         return
+    approved = {(update["provider"], update["to_model"]) for update in updates if update["state"] == "active"}
     past = _past_suggestions(receipt, card)
     if receipt["budget"]["filed_before"]:
         # Checked before any pair is chosen: the card's one suggestion is spent.
         receipt["reason"] = "This planning card already filed its one suggestion."
         return
+    if not practice:
+        _prove_undos(past, updates)
     lists: dict = {}  # (provider, sign-in) -> that account's one list in this run: (ids, rows)
     catalog: dict = {}  # the run's one catalog refresh, made before its first capability read
     models = _models_in_use(routes, roles)
@@ -1310,11 +1510,25 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                 return
             receipt["candidates"].append(checked)
             if checked["result"] == "passed":
-                filed = _file(card, checked, month, practice)
+                # The Undos a re-offer rests on; the filing step reads the holds again, in the UTC month
+                # of its filing moment, and proves them again.
+                proved = frozenset() if practice else frozenset(
+                    undone for _month, _decision, undone in past.get((model.provider, model.model, to_model), [])
+                    if undone)
+                try:
+                    filed = _file(card, checked, month, practice, seams.now, proved)
+                except model_policy.EnrollmentUnavailable:
+                    # As at the first read: nothing is filed, and no hold is named.
+                    receipt["reason"] = "The approved update record could not be read."
+                    return
                 if filed is None:
                     checked["result"] = "budget_spent"
                     receipt["reason"] = "Another run of this planning card filed its one suggestion first."
                     return
+                if isinstance(filed, str):
+                    # A hold recorded while the checks ran: the candidate takes its result, as if read first.
+                    checked["result"] = filed
+                    continue
                 receipt["filed"] = filed
                 receipt["result"] = "filed"
                 receipt["reason"] = "One suggestion was filed."

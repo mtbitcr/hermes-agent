@@ -23,6 +23,7 @@ import io
 import itertools
 import json
 import os
+import select
 import shutil
 import signal
 import sqlite3
@@ -60,7 +61,7 @@ from tests.gateway.test_api_server_owner_model_updates import (  # noqa: F401  (
     owner,
     roles,
 )
-from tests.hermes_cli.test_model_update_check import Fake
+from tests.hermes_cli.test_model_update_check import Fake, _as, _at, _InFlight
 from tests.hermes_cli.test_web_router_build_sign_in import (  # noqa: F401  (fixtures)
     GATED_REFUSALS,
     _audit_text,
@@ -162,9 +163,9 @@ def _revision(profile):
     return hermes_config.profile_route_revision(get_profile_dir(profile))
 
 
-def _apply(team, subject=_SUBJECT):
+def _apply(team, subject=_SUBJECT, project=None):
     """Update on a filed suggestion through card 3's apply, as the owner's click does."""
-    suggestion_id = _suggestion(team.project, subject)
+    suggestion_id = _suggestion(project or team.project, subject)
     ref = ow._owner_decision_ref(team.owner, authority="recommendation", native_id=suggestion_id)
     omu.apply_model_update(team.owner, decision_ref=ref, reason="Update")
     return suggestion_id
@@ -1142,29 +1143,534 @@ def test_a_failed_practice_run_files_no_decision_and_its_receipt_is_on_the_card(
     assert json.loads(stored["payload"])["result"] == receipt["result"]
 
 
-def test_after_an_undo_the_check_does_not_suggest_the_undone_pair_again(team):
-    """Owner decision 3, from a worker pinned to another Project's board."""
-    _apply(team)
+def _check_card(team, project=None):
+    """A monthly planning card of ``project`` (the team's own by default) and its worker's env."""
+    project = project or team.project
+    with contextlib.closing(kanban_db.connect(board=project["board"])) as conn:
+        card = kanban_db.create_task(conn, title="Monthly model check", assignee=PLANNER,
+                                     project_id=project["project_id"])
+    return card, _worker_env(team, card, board=project["board"])
+
+
+def test_after_an_undo_the_check_holds_the_undone_pair_in_its_offer_month_and_offers_it_again_the_next(team):
+    """Owner decision 3 as the Founder changed it on 2026-12-01, from a worker pinned to another Project's board."""
+    suggestion_id = _apply(team)
     assert _undo(team).json()["state"] == "undone"
     garden = _project(team.owner, "Garden")
-    with contextlib.closing(kanban_db.connect(board=garden["board"])) as conn:
-        card = kanban_db.create_task(conn, title="Monthly model check", assignee=PLANNER,
-                                     project_id=garden["project_id"])
-    env = _worker_env(team, card, board=garden["board"])
+    card, env = _check_card(team, garden)
     counts = _suggestion_counts()
     assert counts[team.project["board"]] == 1 and counts[garden["board"]] == 0
     fake = Fake(
         routes=[(role, _PROVIDER, _model(role), "max", "routine") for role in (*MOVED, PLANNER)],
         lists={(_PROVIDER, "gateway"): [A, B, "claude-opus-5-5"]},
     )
+    before = (_record_bytes(), _configs())
 
     receipt = _run_check(env, fake)
 
+    # The offer month: still held, under the Later month rule.
     assert _suggestion_counts() == counts
     assert not receipt.get("filed")
     assert team.project["board"] in receipt["boards_read"]
-    assert [(c["to_model"], c["result"]) for c in receipt["candidates"]] == [(B, "accepted_before")]
+    assert [(c["to_model"], c["result"]) for c in receipt["candidates"]] == [(B, "accepted_this_month")]
     assert len(_receipts_on(garden["board"], card)) == 1
+
+    fake.when = _at(2026, 12, 1)
+    receipt = _run_check(env, fake)
+
+    # The next month: offered again, once, on the card's own Project board, after all three checks.
+    after = _suggestion_counts()
+    assert {slug: after[slug] - counts.get(slug, 0) for slug in after} == {
+        slug: int(slug == garden["board"]) for slug in after
+    }
+    assert (receipt["result"], receipt["filed"]["board"]) == ("filed", garden["board"])
+    assert receipt["filed"]["subject_id"] == f"model-update:{_PROVIDER}:{A}:{B}:2026-12"
+    [checked] = receipt["candidates"]
+    assert (checked["to_model"], checked["result"], checked["account"]) == (B, "passed", {"gateway": True})
+    assert [probe["passed"] for probe in checked["probe"]] == [True]
+    assert len(_receipts_on(garden["board"], card)) == 2
+    # A fresh owner decision, waiting on Decisions; nothing was applied and no history was rewritten.
+    new_id = receipt["filed"]["task_id"]
+    ref = ow._owner_decision_ref(team.owner, authority="recommendation", native_id=new_id)
+    assert omu._pending_update(team.owner, ref)[1] == new_id
+    assert (_record_bytes(), _configs()) == before
+    assert _entries() == [(A, B, "rolled_back")] and [_model(role) for role in MOVED] == [A, A]
+    assert len(_rolled_back(team, suggestion_id)) == 1
+    [old] = _rows(_board_file(team.project["board"]), "SELECT * FROM tasks WHERE id = ?", (suggestion_id,))
+    assert old["recommendation_decision"] == "accepted"
+
+
+@pytest.mark.parametrize("undo", ["pending-after-its-receipt", "failed", "without-its-receipt", "none"])
+def test_an_undo_that_is_not_proved_keeps_the_hold_in_the_next_month(team, monkeypatch, undo):
+    suggestion_id = _apply(team)
+    if undo == "pending-after-its-receipt":
+        original = omu._append_receipt
+
+        def stop_after(*args, **kwargs):
+            original(*args, **kwargs)
+            raise _AbruptStop()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(omu, "_append_receipt", stop_after)
+            with pytest.raises(BaseException):
+                _undo(team)
+        # Whole but for its state's removal: only the pending state tells it is not complete.
+        assert _entries() == [(A, B, "rolled_back")] and len(_rolled_back(team, suggestion_id)) == 1
+        assert _undo_state_path().exists()
+    elif undo == "failed":
+        def fail(*args, **kwargs):
+            raise model_policy.AuditWriteError("synthetic pre-commit failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(model_policy, "begin_audit_batch", fail)
+            assert _undo(team).status_code == 503
+        assert _entries() == [(A, B, "active")] and _rolled_back(team, suggestion_id) == []
+    elif undo == "without-its-receipt":
+        with monkeypatch.context() as patch:
+            patch.setattr(ow, "_owner_decision_ref", lambda *args, **kwargs: "decision:gone")
+            assert _undo(team).json()["state"] == "undone"
+        assert _rolled_back(team, suggestion_id) == [] and not _undo_state_path().exists()
+    card, env = _check_card(team)
+    counts, before = _suggestion_counts(), (_record_bytes(), _configs())
+    # A role still runs A, so the pair is a candidate whatever the Undo did to the routes.
+    fake = Fake(routes=[(ROLE, _PROVIDER, A, "max", "routine")], lists={(_PROVIDER, "gateway"): [A, B]})
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run_check(env, fake)
+
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert [(c["to_model"], c["result"]) for c in receipt["candidates"]] == [(B, "accepted_before")]
+    assert _suggestion_counts() == counts and (_record_bytes(), _configs()) == before
+    assert fake.probe_calls == []
+    assert len(_receipts_on(team.project["board"], card)) == 1
+    if undo == "pending-after-its-receipt":
+        # Once the Undo is settled whole, the same pair is offered again that month.
+        assert _undo(team).json()["state"] == "already_undone"
+        assert not _undo_state_path().exists()
+        receipt = _run_check(env, fake)
+        assert (receipt["result"], receipt["filed"]["subject_id"]) == (
+            "filed", f"model-update:{_PROVIDER}:{A}:{B}:2026-12",
+        )
+
+
+def _receipts_of(project, suggestion_id):
+    """The suggestion's rollback events on ``project``'s own board."""
+    return _rows(_board_file(project["board"]), "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+                 (suggestion_id, "model_update_rolled_back"))
+
+
+def _decision_of(team, suggestion_id):
+    return ow._owner_decision_ref(team.owner, authority="recommendation", native_id=suggestion_id)
+
+
+def test_a_receipt_beside_a_restored_entry_of_another_decision_keeps_the_hold(team):
+    """Finding A through the real writers: the one rolled-back entry of the pair is another decision's."""
+    first = _apply(team)
+    assert _undo(team).json()["state"] == "undone"
+    older = _record_bytes()  # a backup of the record: the first decision, rolled back
+    conn = sqlite3.connect(_board_file(team.project["board"]))
+    try:
+        with conn:  # the first suggestion's board is restored from before it was filed
+            conn.execute("DELETE FROM task_events WHERE task_id = ?", (first,))
+            conn.execute("DELETE FROM tasks WHERE id = ?", (first,))
+    finally:
+        conn.close()
+    garden = _project(team.owner, "Garden")
+    second = _apply(team, project=garden)
+    assert _undo(team).json()["state"] == "undone"
+    assert len(_receipts_of(garden, second)) == 1 and _entries() == [(A, B, "rolled_back")] * 2
+    _record_path().write_bytes(older)  # the record is restored from that backup
+    assert [entry["decision_ref"] for entry in model_policy.read_model_updates()] == [_decision_of(team, first)]
+    card, env = _check_card(team)
+    counts, before = _suggestion_counts(), (_record_bytes(), _configs())
+    fake = Fake(routes=[(ROLE, _PROVIDER, A, "max", "routine")], lists={(_PROVIDER, "gateway"): [A, B]})
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run_check(env, fake)
+
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert [(c["to_model"], c["result"]) for c in receipt["candidates"]] == [(B, "accepted_before")]
+    assert _suggestion_counts() == counts and (_record_bytes(), _configs()) == before
+    assert fake.probe_calls == []
+
+
+@pytest.mark.parametrize("other", ["audit-write-failed", "stopped-after-its-receipt"])
+def test_an_unsettled_undo_of_another_decision_holds_only_that_decision(team, monkeypatch, other):
+    """Finding B through the real writers: the undo state names its own decision, and only that one stays held."""
+    first = _apply(team)
+    assert _undo(team).json()["state"] == "undone"  # whole: its own entry and receipt, no state left
+    team.listed[_PROVIDER] = [A, B, C, "claude-opus-5-5"]
+    garden = _project(team.owner, "Garden")
+    second = _apply(team, f"model-update:{_PROVIDER}:{A}:{C}:2026-11", project=garden)
+    with monkeypatch.context() as patch:
+        if other == "audit-write-failed":
+            def fail(*args, **kwargs):
+                raise model_policy.AuditWriteError("synthetic commit failure")
+
+            patch.setattr(model_policy, "commit_audit_batch", fail)
+            assert _undo(team).status_code == 503
+        else:
+            original = omu._append_receipt
+
+            def stop_after(*args, **kwargs):
+                original(*args, **kwargs)
+                raise _AbruptStop()
+
+            patch.setattr(omu, "_append_receipt", stop_after)
+            with pytest.raises(BaseException):
+                _undo(team)
+            assert len(_receipts_of(garden, second)) == 1
+    assert json.loads(_undo_state_path().read_text())["entry"]["decision_ref"] == _decision_of(team, second)
+    assert _entries() == [(A, B, "rolled_back"), (A, C, "rolled_back")] and len(_rolled_back(team, first)) == 1
+    card, env = _check_card(team)
+    before = (_record_bytes(), _configs(), _undo_state_path().read_bytes())
+    fake = Fake(routes=[(ROLE, _PROVIDER, A, "max", "routine")], lists={(_PROVIDER, "gateway"): [A, B, C]})
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run_check(env, fake)
+
+    assert [(c["to_model"], c["result"]) for c in receipt["candidates"]] == [(C, "accepted_before"), (B, "passed")]
+    assert (receipt["result"], receipt["filed"]["subject_id"]) == (
+        "filed", f"model-update:{_PROVIDER}:{A}:{B}:2026-12",
+    )
+    assert [call[1] for call in fake.probe_calls] == [B]
+    assert (_record_bytes(), _configs(), _undo_state_path().read_bytes()) == before
+
+
+_IN_FLIGHT_HOLDS = {
+    # the owner's choice on the offer the other check filed: the decision it leaves, the hold it gives
+    "left-waiting": ("pending", "waiting_for_owner"),
+    "chosen-later": ("deferred", "deferred_this_month"),
+    "rejected": ("rejected", "rejected_before"),
+    "applied": ("accepted", "accepted_before"),
+}
+
+
+@pytest.mark.parametrize("hold", [*_IN_FLIGHT_HOLDS, "no-interleaving"])
+def test_a_hold_recorded_while_the_sample_check_is_in_flight_leaves_one_offer(team, hold):
+    """Review round 2: two Projects' checks after a completed November Undo; one files while the other's probe waits."""
+    first = _apply(team)
+    assert _undo(team).json()["state"] == "undone"
+    garden = _project(team.owner, "Garden")
+    card, env = _check_card(team, garden)  # its sample check is the one in flight
+    other, other_env = _check_card(team)  # the team Project's check, which files the same pair meanwhile
+    owner_env, counts, before = dict(os.environ), _suggestion_counts(), (_record_bytes(), _configs())
+    december = f"model-update:{_PROVIDER}:{A}:{B}:2026-12"
+
+    def other_check():
+        other_fake = Fake(routes=[(ROLE, _PROVIDER, A, "max", "routine")], lists={(_PROVIDER, "gateway"): [A, B]})
+        other_fake.when = _at(2026, 12, 1)
+        return _run_check(other_env, other_fake)
+
+    meanwhile = {}
+
+    def file_and_decide():
+        meanwhile["receipt"] = filed = other_check()
+        assert (filed["result"], filed["filed"]["board"], filed["filed"]["subject_id"]) == (
+            "filed", team.project["board"], december,
+        )
+        ref = _decision_of(team, filed["filed"]["task_id"])
+        with _as(owner_env):  # through the owner's own entry points
+            if hold == "chosen-later":
+                ow.decide_owner_suggestion(team.owner, decision_ref=ref, action="defer", reason="Later")
+            elif hold == "rejected":
+                ow.decide_owner_suggestion(team.owner, decision_ref=ref, action="reject", reason="Keep it as is")
+            elif hold == "applied":
+                omu.apply_model_update(team.owner, decision_ref=ref, reason="Update")
+
+    fake = _InFlight(routes=[(ROLE, _PROVIDER, A, "max", "routine")], lists={(_PROVIDER, "gateway"): [A, B]},
+                     meanwhile=(lambda: None) if hold == "no-interleaving" else file_and_decide)
+    fake.when = _at(2026, 12, 1)
+
+    receipt = _run_check(env, fake)
+
+    after = _suggestion_counts()
+    assert [call[1] for call in fake.probe_calls] == [B]  # one sample check, of the pair, and it passed
+    assert [probe["passed"] for probe in receipt["candidates"][0]["probe"]] == [True]
+    assert len(receipt["boards_read"]) == len(set(receipt["boards_read"]))
+    assert {team.project["board"], garden["board"]} <= set(receipt["boards_read"])
+    assert receipt["budget"]["filed_before"] == []
+    [stored] = _receipts_on(garden["board"], card)
+    assert json.loads(stored["payload"])["result"] == receipt["result"]
+    assert len(_rolled_back(team, first)) == 1
+    if hold == "no-interleaving":
+        # The control: the check files normally, and the team's check after it holds the waiting offer.
+        assert (receipt["result"], receipt["filed"]["board"], receipt["filed"]["subject_id"]) == (
+            "filed", garden["board"], december,
+        )
+        late = other_check()
+        assert (late["result"], late["filed"]) == ("nothing_filed", None)
+        assert [(c["to_model"], c["result"]) for c in late["candidates"]] == [(B, "waiting_for_owner")]
+        assert {slug: after[slug] - counts.get(slug, 0) for slug in after} == {
+            slug: int(slug == garden["board"]) for slug in after
+        }
+        assert _suggestion_counts() == after
+        return
+    decision, held = _IN_FLIGHT_HOLDS[hold]
+    # The resumed check files nothing: its candidate takes the existing result of the hold that now stands.
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert [(c["to_model"], c["result"]) for c in receipt["candidates"]] == [(B, held)]
+    assert {slug: after[slug] - counts.get(slug, 0) for slug in after} == {
+        slug: int(slug == team.project["board"]) for slug in after
+    }
+    new_id = meanwhile["receipt"]["filed"]["task_id"]
+    [new] = _rows(_board_file(team.project["board"]), "SELECT * FROM tasks WHERE id = ?", (new_id,))
+    assert new["recommendation_decision"] == decision  # the owner's newer decision stands as recorded
+    assert len(_receipts_on(team.project["board"], other)) == 1
+    if hold == "applied":
+        assert _entries() == [(A, B, "rolled_back"), (A, B, "active")]
+    else:
+        assert (_record_bytes(), _configs()) == before
+
+
+# Review round 3: the one filing guard every real check on every Project shares, beside the boards at the root.
+_GUARD = ("kanban", "model-update-filing.init.lock")
+_PATIENCE = 60  # how long the test waits for a worker's next step; never how long a step takes
+
+# A check card's worker in its own OS process: the real check, with only the worker's env and the fake
+# seams rebuilt here. It tells the test each step it reaches on one pipe and waits on another to go on.
+_WORKER = """\
+import dataclasses, fcntl, json, os, sys
+
+steps, go, spec = int(sys.argv[1]), int(sys.argv[2]), json.loads(sys.argv[3])
+from hermes_cli import kanban_db, model_update_check as muc
+from tests.hermes_cli.test_model_update_check import Fake, _at
+
+
+def say(step):
+    os.write(steps, (step + "\\n").encode())
+
+
+def wait():
+    if os.read(go, 1) != b"g":  # the test is gone: stop here, never go on alone
+        os._exit(97)
+
+
+def on_guard(fd):
+    try:
+        return os.path.samestat(os.fstat(fd if isinstance(fd, int) else fd.fileno()), os.stat(spec["guard"]))
+    except OSError:
+        return False
+
+
+flock, waited = fcntl.flock, []
+
+
+def watched_flock(fd, operation):
+    try:
+        flock(fd, operation)
+    except OSError:
+        if on_guard(fd) and not waited:
+            waited.append(True)
+            say("guard-wait")
+        raise
+    if operation & fcntl.LOCK_EX and on_guard(fd):
+        say("guard-taken")
+        if spec["pause_on_guard"]:
+            wait()
+
+
+held_now, create = muc._held_now, kanban_db.create_recommendation
+
+
+def reread(*args, **kwargs):
+    say("reread")
+    return held_now(*args, **kwargs)
+
+
+def insert(*args, **kwargs):
+    say("insert")
+    wait()
+    return create(*args, **kwargs)
+
+
+fcntl.flock, muc._held_now, kanban_db.create_recommendation = watched_flock, reread, insert
+fake = Fake(routes=[tuple(spec["route"])], lists={tuple(spec["sign_in"]): spec["listed"]})
+fake.when = _at(2026, 12, 1)
+seams, paused = fake.seams(muc), []
+
+
+def probe(*args):
+    if spec["pause_in_probe"] and not paused:  # its first sample check waits, its first reads done
+        paused.append(True)
+        say("probe")
+        wait()
+    return sample(*args)
+
+
+sample, seams = seams.probe, dataclasses.replace(seams, probe=probe)
+try:
+    receipt = muc.run_update_check(seams=seams)
+except Exception as exc:
+    say("error " + type(exc).__name__)
+else:
+    say("receipt " + json.dumps(receipt))
+"""
+
+
+class _Worker:
+    """One check card's worker process, run step by step: ``until`` reads its steps, ``go`` lets it go on."""
+
+    def __init__(self, env, log, *, pause_in_probe=False, pause_on_guard=False):
+        steps_read, steps_write = os.pipe()
+        go_read, go_write = os.pipe()
+        spec = {
+            "guard": str(get_default_hermes_root().joinpath(*_GUARD)),
+            "pause_in_probe": pause_in_probe,
+            "pause_on_guard": pause_on_guard,
+            "route": [ROLE, _PROVIDER, A, "max", "routine"],
+            "sign_in": [_PROVIDER, "gateway"],
+            "listed": [A, B],
+        }
+        self.log, self.steps, self.receipt, self.error, self._buffer = log, [], None, None, b""
+        with open(log, "wb") as out:
+            self.process = subprocess.Popen(
+                [sys.executable, "-c", _WORKER, str(steps_write), str(go_read), json.dumps(spec)],
+                env=env, cwd=Path(__file__).resolve().parents[2], pass_fds=(steps_write, go_read),
+                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            )
+        os.close(steps_write)
+        os.close(go_read)
+        self._steps, self._go = steps_read, go_write
+
+    def until(self, *wanted):
+        """The first of ``wanted``, ``receipt`` or ``error`` the worker reaches; None if it ends without one."""
+        deadline = time.monotonic() + _PATIENCE
+        while True:
+            while b"\n" in self._buffer:
+                line, self._buffer = self._buffer.split(b"\n", 1)
+                step, _, rest = line.decode().partition(" ")
+                self.steps.append(step)
+                if step == "receipt":
+                    self.receipt = json.loads(rest)
+                elif step == "error":
+                    self.error = rest
+                if step in (*wanted, "receipt", "error"):
+                    return step
+            left = deadline - time.monotonic()
+            assert left > 0, f"the worker reached none of {wanted}: {self.steps}\n{self.output()}"
+            if select.select([self._steps], [], [], left)[0]:
+                chunk = os.read(self._steps, 4096)
+                if not chunk:
+                    return None
+                self._buffer += chunk
+
+    def go(self):
+        os.write(self._go, b"g")
+
+    def result(self):
+        """The receipt the worker's check returned, once the worker ran to its end."""
+        while self.until() is not None:
+            pass
+        assert self.process.wait(_PATIENCE) == 0, self.output()
+        assert self.steps[-1:] == ["receipt"], f"{self.steps}\n{self.output()}"
+        return self.receipt
+
+    def output(self):
+        return Path(self.log).read_text(errors="replace")[-4000:]
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(_PATIENCE)
+        os.close(self._steps)
+        os.close(self._go)
+
+
+def _owner_chooses(team, suggestion_id, hold):
+    """The owner's choice on a waiting offer through the owner's own entry points; left waiting, none."""
+    ref = _decision_of(team, suggestion_id)
+    if hold == "chosen-later":
+        ow.decide_owner_suggestion(team.owner, decision_ref=ref, action="defer", reason="Later")
+    elif hold == "rejected":
+        ow.decide_owner_suggestion(team.owner, decision_ref=ref, action="reject", reason="Keep it as is")
+    elif hold == "applied":
+        omu.apply_model_update(team.owner, decision_ref=ref, reason="Update")
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("hold", list(_IN_FLIGHT_HOLDS))
+@pytest.mark.parametrize("prior", ["a-completed-undo", "none"])
+def test_two_projects_checks_in_two_processes_file_one_offer_and_the_second_finds_its_hold(team, tmp_path, prior,
+                                                                                         hold):
+    """Review round 3: after a completed November Undo, two Projects' checks race for the December offer.
+
+    Review round 4: and with no prior offer and no Undo, for a first offer.
+
+    The second has read every board and waits in its sample check; the first runs to right before its
+    insert, after its second read of the holds. Then the second goes on until it waits for the filing
+    guard, reaches its own insert, or ends; only then does the first go on. Paused once it takes the
+    guard and before its second read, the second finds the owner's choice on the first one's offer.
+    """
+    first = None
+    if prior == "a-completed-undo":
+        first = _apply(team)
+        assert _undo(team).json()["state"] == "undone"
+    garden = _project(team.owner, "Garden")
+    card, env = _check_card(team, garden)  # its worker files first
+    other, other_env = _check_card(team)  # the team Project's worker, which loses the race
+    counts, before = _suggestion_counts(), (_record_bytes(), _configs())
+    rolled = _rolled_back(team, first) if first else None
+    if first is None:  # no offer on any board, and no update record
+        assert set(counts.values()) == {0} and before[0] is None
+    december = f"model-update:{_PROVIDER}:{A}:{B}:2026-12"
+    guard = get_default_hermes_root().joinpath(*_GUARD)
+
+    loser = _Worker(other_env, tmp_path / "loser.log", pause_in_probe=True, pause_on_guard=True)
+    winner = None
+    try:
+        assert loser.until("probe") == "probe"
+        winner = _Worker(env, tmp_path / "winner.log")
+        assert winner.until("insert") == "insert"
+        loser.go()
+        step = loser.until("guard-wait", "insert")
+        winner.go()
+        won = winner.result()
+        while step in ("guard-wait", "guard-taken", "insert"):
+            if step == "guard-taken":  # the second holds the guard, before its second read
+                _owner_chooses(team, won["filed"]["task_id"], hold)
+            if step != "guard-wait":
+                loser.go()
+            step = loser.until("guard-taken", "insert")
+        lost = loser.result()
+    finally:
+        for worker in (winner, loser):
+            if worker:
+                worker.close()
+
+    after = _suggestion_counts()
+    # One new December offer, counted straight off the board files: the first one's, on its Project's board.
+    assert {slug: after[slug] - counts.get(slug, 0) for slug in after} == {
+        slug: int(slug == garden["board"]) for slug in after
+    }
+    if first is None:  # the one offer of the pair on both Projects' boards
+        assert (after[garden["board"]], after[team.project["board"]]) == (1, 0)
+    assert (won["result"], won["filed"]["board"], won["filed"]["subject_id"]) == ("filed", garden["board"], december)
+    decision, held = _IN_FLIGHT_HOLDS[hold]
+    [new] = _rows(_board_file(garden["board"]), "SELECT * FROM tasks WHERE id = ?", (won["filed"]["task_id"],))
+    assert (new["recommendation_subject_id"], new["recommendation_decision"]) == (december, decision)
+    # The second files nothing: its candidate takes the result of the hold that stands under the guard.
+    assert (lost["result"], lost["filed"], lost["error"]) == ("nothing_filed", None, None)
+    assert [(c["to_model"], c["result"]) for c in lost["candidates"]] == [(B, held)]
+    for board, check, receipt in ((garden["board"], card, won), (team.project["board"], other, lost)):
+        # Both read every board the root registry lists, against the board files on disk.
+        assert sorted(receipt["boards_read"]) == sorted(after)
+        [stored] = _receipts_on(board, check)  # each receipt once, on its own card
+        payload = json.loads(stored["payload"])
+        assert (payload["result"], payload["filed"], payload["candidates"]) == (
+            receipt["result"], receipt["filed"], receipt["candidates"],
+        )
+    if first:
+        assert _rolled_back(team, first) == rolled
+    if hold == "applied":
+        assert _entries() == [*([(A, B, "rolled_back")] if first else []), (A, B, "active")]
+    else:
+        assert (_record_bytes(), _configs()) == before
+    # One guard for both Projects' workers, beside the boards: never in a profile home or a board's folder.
+    assert winner.steps == ["guard-taken", "reread", "insert", "receipt"]
+    assert loser.steps == ["probe", "guard-wait", "guard-taken", "reread", "receipt"]
+    assert sorted(get_default_hermes_root().rglob("model-update-filing*")) == [guard]
+    assert guard.read_bytes() == b""
 
 
 def _repository(team):
