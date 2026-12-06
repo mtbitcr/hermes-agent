@@ -3120,6 +3120,44 @@ def test_a_ratchet_key_below_a_folder_that_cannot_be_traversed_is_unreadable_and
 
 @LINUX
 @needs_ordinary_user
+def test_a_ratchet_key_below_a_folder_that_can_be_listed_but_not_traversed_is_unreadable_and_the_scan_finishes():
+    def build(repo: Path) -> None:
+        _write(repo / "lib" / "b.py", "x = 1\ny = 2\nz = 3\n")
+        _write(repo / "docs" / "n.md", "See lib/b.py here.\n")
+        _write(repo / "sealed" / "a.py", "x = 1\n")
+        _write(repo / "sealed" / "other.py", "y = 1\n")
+        _write(repo / "tests" / "fork_freeze" / "line_ratchet.json",
+               json.dumps({"_reasons": {}, "sealed/a.py": 5, "lib/b.py": 3}))
+
+    run = _run_cli_unprivileged(["--owned", "sealed/a.py", "--owned", "lib/b.py"], build, {"sealed": 0o444})
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert lines.count("unreadable\tsealed/a.py") == 1
+    assert f"lib/b.py\t{_label_9(3, 3)}" in lines
+    assert not [line for line in lines if line.startswith("sealed/a.py\t")]
+    assert [line for line in lines if line.startswith("docs/n.md\t")]
+    assert "unreadable\tsealed/other.py" in lines
+    unreadable = [line for line in lines if line.startswith("unreadable\t")]
+    assert [line for line in lines if line.startswith("# unreadable")] == [f"# unreadable: {len(unreadable)}"]
+    assert COUNT_9 + "1" in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+
+
+@LINUX
+@needs_ordinary_user
+def test_a_named_ratchet_file_in_a_folder_that_can_be_listed_but_not_traversed_is_unreadable_and_exits_zero():
+    def build(repo: Path) -> None:
+        _write(repo / "lib" / "b.py", "x = 1\ny = 2\nz = 3\n")
+        _write(repo / "tests" / "fork_freeze" / "line_ratchet.json", json.dumps({"lib/b.py": 3}))
+
+    run = _run_cli_unprivileged(["--owned", RATCHET, "--owned", "lib/b.py"], build, {"tests/fork_freeze": 0o444})
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert lines.count(UNREADABLE_RATCHET) == 1 and not [line for line in lines if "\trule 9 (" in line]
+    assert COUNT_9 + "0" in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+
+
+@LINUX
+@needs_ordinary_user
 def test_an_owned_folder_that_cannot_be_traversed_is_still_a_folder_and_gives_no_rule_9_row():
     def build(repo: Path) -> None:
         _write(repo / "sealed" / "a.py", "x = 1\n")
@@ -3313,6 +3351,64 @@ def test_an_owned_path_that_resolves_outside_the_checkout_still_raises(ceiling_r
     (ceiling_repo / "lib" / "out.py").symlink_to(tmp_path / "out.py")
     with pytest.raises(ValueError):
         _owned_9(ceiling_repo, "lib/out.py")
+
+
+def _assert_cli_refused(run, unreadable: str, rows: dict[str, str] | None = None) -> None:
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert lines.count(f"unreadable\t{unreadable}") == 1
+    assert sorted(line for line in lines if "\trule 9 (" in line) == sorted(f"{p}\t{label}" for p, label in (rows or {}).items())
+    assert COUNT_9 + str(len(rows or {})) in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+
+
+@pytest.mark.parametrize("form", ["leaf-loop", "leaf-outside", "leaf-dangling", "parent-loop", "parent-outside"])
+def test_cli_a_named_ratchet_file_that_is_or_sits_below_an_unresolvable_or_outside_link_is_unreadable_and_exits_zero(ceiling_repo, tmp_path, form):
+    outside = tmp_path / "outside"
+    _put(outside, "line_ratchet.json", json.dumps({"lib/a.py": 10}).encode())
+    if form.startswith("leaf"):
+        target = {"leaf-loop": "line_ratchet.json", "leaf-outside": outside / "line_ratchet.json", "leaf-dangling": "gone.json"}[form]
+        _link_ratchet(ceiling_repo, target)
+    else:
+        shutil.rmtree(ceiling_repo / "tests" / "fork_freeze")
+        (ceiling_repo / "tests" / "fork_freeze").symlink_to("fork_freeze" if form == "parent-loop" else outside)
+    for named in (RATCHET, str(ceiling_repo / RATCHET), "tests/./fork_freeze/line_ratchet.json"):
+        _assert_cli_refused(_run_cli(ceiling_repo, named), RATCHET)
+        _assert_cli_refused(_run_cli(ceiling_repo, named, "lib/b.py"), RATCHET)
+
+
+@pytest.mark.parametrize("pointing", ["inside", "outside"])
+@pytest.mark.parametrize("named", [RATCHET, "lib/a.py"])
+def test_cli_a_link_removed_by_dotdot_folding_still_refuses_the_path_as_written(ceiling_repo, tmp_path, pointing, named):
+    (tmp_path / "outside").mkdir()
+    (ceiling_repo / "lnk").symlink_to("lib" if pointing == "inside" else tmp_path / "outside")
+    written = f"lnk/../{named}"
+    _assert_cli_refused(_run_cli(ceiling_repo, written), named)
+    _assert_cli_refused(_run_cli(ceiling_repo, written, "lib/b.py"), named, {"lib/b.py": _label_9(3, 3)})
+    if pointing == "inside":
+        absolute = str(ceiling_repo / "lnk" / ".." / named)
+        _assert_cli_refused(_run_cli(ceiling_repo, absolute), named)
+
+
+def test_cli_the_ordinary_dotdot_folding_with_no_link_gives_the_row_and_no_unreadable_line(ceiling_repo):
+    for named in ("lib/../lib/a.py", "tests/../lib/a.py", str(ceiling_repo / "lib" / ".." / "lib" / "a.py")):
+        run = _run_cli(ceiling_repo, named)
+        assert run.returncode == 0, run.stderr
+        lines = run.stdout.splitlines()
+        assert f"lib/a.py\t{_label_9(10, 3)}" in lines and not [line for line in lines if line.startswith("unreadable")]
+    run = _run_cli(ceiling_repo, "tests/../tests/fork_freeze/line_ratchet.json", "lib/b.py")
+    assert run.returncode == 0, run.stderr
+    assert f"lib/b.py\t{_label_9(3, 3)}" in run.stdout.splitlines() and "unreadable" not in run.stdout
+
+
+def test_cli_a_link_to_a_key_file_outside_the_checkout_is_unreadable_for_rule_9_and_a_non_key_still_raises(ceiling_repo, tmp_path):
+    (tmp_path / "out.py").write_bytes(THREE_LINES)
+    (ceiling_repo / "lib" / "a.py").unlink()
+    (ceiling_repo / "lib" / "a.py").symlink_to(tmp_path / "out.py")
+    _assert_cli_refused(_run_cli(ceiling_repo, "lib/a.py", "lib/b.py"), "lib/a.py", {"lib/b.py": _label_9(3, 3)})
+    (ceiling_repo / "lib" / "plain.py").unlink()
+    (ceiling_repo / "lib" / "plain.py").symlink_to(tmp_path / "out.py")
+    run = _run_cli(ceiling_repo, "lib/plain.py")
+    assert run.returncode == 2 and "outside the repository" in run.stderr
 
 
 def test_a_link_in_the_checkout_does_not_change_the_other_rules_for_the_path_it_leads_to(ceiling_repo):

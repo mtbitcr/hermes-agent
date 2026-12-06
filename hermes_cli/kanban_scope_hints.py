@@ -99,7 +99,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Sequence
 
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", ".worktrees", "__pycache__"})
@@ -191,26 +191,63 @@ def _ratchet_names(root: Path) -> frozenset[str]:
     return frozenset(key for key, _ in entries) if ok else frozenset()
 
 
-def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = ()) -> list[tuple[str, bool, str | None]]:
+def _names_ratchet_file(root: Path, name: str | None) -> bool:
+    """Whether the written *name* is the line ratchet or a key of it: rule 9 reads or refuses that path itself."""
+    return name is not None and (name == RATCHET_LIST or name in _ratchet_names(root))
+
+
+def _written_has_link(roots: Sequence[Path], root: Path, raw: str) -> bool:
+    """Whether a component of *raw* below the checkout, as written (``..`` not folded), is a link or redirect.
+    The walk stops at a component that cannot be examined: the reader of the file decides then."""
+    parts = PurePath(str(raw)).parts
+    if os.path.isabs(str(raw)):
+        base = next((b.parts for b in roots if parts[: len(b.parts)] == b.parts), None)
+        if base is None:
+            return False
+        parts = parts[len(base):]
+    path = str(root)
+    for part in parts:
+        path = os.path.join(path, part)
+        if part == "..":
+            continue
+        try:
+            if _is_redirect(os.lstat(path)):
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = ()) -> list[tuple[str | None, bool, str | None, bool]]:
     """Each owned path as (path relative to *root* with ``/`` where links are resolved, is a folder, the name relative
-    to the checkout as written with no link resolved or ``None``). A permission failure while telling a file from a
-    folder only passes for a path whose written name is a key of the line ratchet: it is a file, and rule 9 reports it."""
+    to the checkout as written with no link resolved or ``None``, whether a component as written is a link). The
+    resolved path is ``None`` when the written name is the line ratchet or a key of it and the path cannot be resolved
+    or resolves outside the checkout: rule 9 refuses it and rules 1 to 8 have no target. A permission failure while
+    telling a file from a folder passes for such a name too: it is a file, and rule 9 reports it."""
     result = []
     for raw in owned:
         full = Path(raw) if Path(raw).is_absolute() else root / raw
-        resolved = full.resolve()
-        try:
-            rel = resolved.relative_to(root).as_posix()
-        except ValueError:
-            raise ValueError(f"owned path {raw!r} resolves outside the repository") from None
         name = _checkout_name((root, *roots), raw)
+        linked = name is not None and _written_has_link((root, *roots), root, raw)
+        try:
+            resolved = full.resolve()
+        except (OSError, RuntimeError):
+            if not _names_ratchet_file(root, name):
+                raise
+            result.append((None, False, name, linked))
+            continue
+        if not resolved.is_relative_to(root):
+            if not _names_ratchet_file(root, name):
+                raise ValueError(f"owned path {raw!r} resolves outside the repository")
+            result.append((None, False, name, linked))
+            continue
         try:
             is_dir = str(raw).endswith("/") or resolved.is_dir()
         except PermissionError:
-            if name is None or name not in _ratchet_names(root):
+            if not _names_ratchet_file(root, name):
                 raise
             is_dir = False
-        result.append((rel, is_dir, name))
+        result.append((resolved.relative_to(root).as_posix(), is_dir, name, linked))
     return result
 
 
@@ -307,18 +344,23 @@ def _ratchet_ceilings(text: str) -> Iterable[tuple[str, int]]:
     return ceilings
 
 
-def _ceiling_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[str]]:
-    """The rule 9 rows for the owned *files* (names relative to the checkout as the caller wrote them, no link resolved)
-    that are keys of the line ratchet, and the paths that could not be read."""
-    files = list(dict.fromkeys(files))
+def _ceiling_hints(root: Path, files: Iterable[tuple[str, bool]]) -> tuple[list[Hint], list[str]]:
+    """The rule 9 rows for the owned *files* (names relative to the checkout as the caller wrote them, no link resolved,
+    each with whether a component as written is a link) that are keys of the line ratchet, and the paths that could
+    not be read. A name written through a link is refused, whether it is the ratchet or a key."""
+    files = list(files)
     if not files:
         return [], []
     entries, ratchet_ok = _load_list(root, RATCHET_LIST, _ratchet_ceilings)
     if not ratchet_ok:
         return [], [RATCHET_LIST]
     ceilings = dict(entries)
+    linked = {name for name, is_linked in files if is_linked}
     rows, unreadable = [], []
-    for rel in files:
+    for rel in dict.fromkeys(name for name, _ in files):
+        if rel in linked and (rel == RATCHET_LIST or rel in ceilings):
+            unreadable.append(rel)
+            continue
         if rel not in ceilings:
             continue
         try:
@@ -546,16 +588,16 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     given_root = Path(os.path.abspath(root))
     root = _resolve_root(root)
     owned_paths = _normalize_owned(root, owned, (given_root,))
-    owned_dirs = [rel for rel, is_dir, _ in owned_paths if is_dir]
+    owned_dirs = [rel for rel, is_dir, _, _ in owned_paths if is_dir]
     keys = tuple(dict.fromkeys(keys))
     symbols = _check_symbols(symbols)
     wanted = frozenset(symbols)
     if "." in owned_dirs:
         return Report((), {rule: 0 for rule in RULE_NAMES})
-    owned_files = {rel for rel, is_dir, _ in owned_paths if not is_dir}
+    owned_files = {rel for rel, is_dir, _, _ in owned_paths if not is_dir and rel is not None}
     dormant_rows, unreadable_lists = _dormant_hints(root, owned_files)
     ceiling_rows, unreadable_ceilings = _ceiling_hints(
-        root, [name for _, is_dir, name in owned_paths if not is_dir and name is not None])
+        root, [(name, linked) for _, is_dir, name, linked in owned_paths if not is_dir and name is not None])
     unlistable: set[str] = set()
     for rel in owned_dirs:
         owned_files.update(p.relative_to(root).as_posix() for p in _walk_files(root / rel, root, unlistable))
@@ -613,7 +655,12 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     unreadable: list[str] = []
     for path in _walk_files(root, root, unlistable):
         rel = path.relative_to(root).as_posix()
-        real = scan_target(path)
+        try:
+            real = scan_target(path)
+        except PermissionError:  # the folder can be listed but not traversed: the file cannot be examined
+            if not is_owned_path(rel):
+                unreadable.append(rel)
+            continue
         if real is None:
             continue
         is_python = rel.endswith(".py")
