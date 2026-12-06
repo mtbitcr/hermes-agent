@@ -8,7 +8,11 @@ review limit records its summary of its corrections as the question instead,
 and the platform fixes that stop's two choices. A builder whose work needs one
 more test file records its plain question and the path of that file (card
 F2): the platform checks the path with card F1, fixes the one choice, and
-records the path, the blob and the base as data, never as text.
+records the path, the blob and the base as data, never as text. A card that a
+delivery sent back and that needs one or two files outside its owned paths
+asks for them the same way, with the stop ``files``: the platform checks the
+paths with ``kanban_added_files``, fixes the two choices, and records the paths,
+the blobs and the base as data, never as text.
 
 :func:`declare_owner_question` records the question once, as the task event
 ``owner_question_declared`` (no schema migration), in the same write
@@ -43,9 +47,10 @@ SCHEMA_VERSION = 1
 # The task event that records a card's question (S1).
 DECLARED_EVENT = "owner_question_declared"
 # The stops a worker declares: its own question, a reviewer at its review
-# limit (S3), or a builder that asks for one test file (card F2). A stop
-# without a declaration is the reader's to serve (S4, S5).
-STOPS = ("question", "review_limit", "test_file")
+# limit (S3), a builder that asks for one test file (card F2), or a card a
+# delivery sent back that asks for one or two files. A stop without a
+# declaration is the reader's to serve (S4, S5).
+STOPS = ("question", "review_limit", "test_file", "files")
 # Whether the owner's answer may or must hold the owner's own words (S1).
 WORDS = ("optional", "required")
 # The longest question and the longest choice, in code points (S2).
@@ -61,6 +66,13 @@ REVIEW_LIMIT_CHOICES = (
 )
 # The one choice of a test file stop, fixed by the platform too (card F2).
 TEST_FILE_CHOICES = ("Add this one check to this work.",)
+# The two choices of a files stop, in order, fixed by the platform too; and the last line of a comment that answers No.
+FILES_CHOICES = (
+    "Allow the files this fix needs for this work.",
+    "Do not allow them; the work stays inside its own files.",
+)
+FILES_NOT_ALLOWED_LINE = "The owner did not allow more files."
+FILES_PATHS_REFUSAL = "the stop files needs the paths of one or two different files"
 # The sentence of the refusal ``review_run``, the one code of card F2 that card F1 does not give.
 REVIEW_RUN_SENTENCE = (
     "This work is in a review, so no check can be added to it and the work needs a replacement as before."
@@ -129,9 +141,34 @@ def _file_keys(path: Any, blob: Any, base: Any) -> dict:
     return {"path": path, "blob": blob, "base": base}
 
 
+def _files_keys(paths: Any, blobs: Any, base: Any) -> dict:
+    """The three keys a files stop adds to the payload, or ``ValueError``.
+
+    The paths are one or two different strings that come back from
+    ``normalize_owned_paths`` as they are; there is one blob for each path. The
+    blobs and the base are 40 lower-case hexadecimal characters each.
+    """
+    from hermes_cli import kanban_added_files, kanban_db
+
+    if not kanban_added_files.is_one_or_two_files(paths):
+        raise ValueError(FILES_PATHS_REFUSAL)
+    try:
+        canonical = kanban_db.normalize_owned_paths(paths) == list(paths)
+    except ValueError:
+        canonical = False
+    if not canonical:
+        raise ValueError("each path must be one canonical path relative to the root of the project")
+    if not (
+        isinstance(blobs, (list, tuple)) and len(blobs) == len(paths)
+        and all(_object_id(blob) for blob in blobs) and _object_id(base)
+    ):
+        raise ValueError("the base and the blob of each path must be 40 lower-case hexadecimal characters")
+    return {"paths": list(paths), "blobs": list(blobs), "base": base}
+
+
 def _declaration(
     stop: Any, question: Any, choices: Any, words: Any,
-    path: Any = None, blob: Any = None, base: Any = None,
+    path: Any = None, blob: Any = None, base: Any = None, paths: Any = None, blobs: Any = None,
 ) -> dict:
     """The S1 payload of a worker's question, or ``ValueError`` (S2, S3).
 
@@ -139,13 +176,15 @@ def _declaration(
     exactly :data:`REVIEW_LIMIT_CHOICES`, and the owner's words are optional.
     A test file stop does the same with :data:`TEST_FILE_CHOICES` (card F2),
     and it alone holds *path*, *blob* and *base*, as three more keys after the
-    six; the other stops leave them out.
+    six. A files stop does the same with :data:`FILES_CHOICES`, and it alone
+    holds *paths*, *blobs* and *base*, as three more keys after the six; the
+    other stops leave them out.
     """
     if stop not in STOPS:
-        raise ValueError('stop must be "question", "review_limit" or "test_file"')
+        raise ValueError('stop must be "question", "review_limit", "test_file" or "files"')
     question = _plain_text(question, "the question", limit=MAX_QUESTION_LENGTH, sentence=False)
-    if stop in ("review_limit", "test_file"):
-        fixed = REVIEW_LIMIT_CHOICES if stop == "review_limit" else TEST_FILE_CHOICES
+    if stop != "question":
+        fixed = {"review_limit": REVIEW_LIMIT_CHOICES, "test_file": TEST_FILE_CHOICES, "files": FILES_CHOICES}[stop]
         choices = [{"n": n, "sentence": sentence} for n, sentence in enumerate(fixed, start=1)]
         words = "optional"
     else:
@@ -175,6 +214,8 @@ def _declaration(
     }
     if stop == "test_file":
         declared.update(_file_keys(path, blob, base))
+    elif stop == "files":
+        declared.update(_files_keys(paths, blobs, base))
     return declared
 
 
@@ -189,6 +230,7 @@ def declare_owner_question(
     board: str,
     expected_run_id: int,
     path: Any = None,
+    paths: Any = None,
 ) -> None:
     """Record the worker's question on *task_id* and hold the card for the owner.
 
@@ -204,7 +246,7 @@ def declare_owner_question(
     whole number of at least 1. Anything else, None or a bool included, is
     refused before the transaction opens, so a card that no worker claimed, or
     that a newer run claimed, is never held. *stop* is "question",
-    "review_limit" or "test_file"; *choices* is a list of 0 to 4 ``{"n",
+    "review_limit", "test_file" or "files"; *choices* is a list of 0 to 4 ``{"n",
     "sentence"}`` numbered from 1 in order; *words* is "optional" or
     "required". A card held now cannot declare; once it was resumed it may
     declare again. A refused run id, text or shape, or a card that cannot be
@@ -223,15 +265,27 @@ def declare_owner_question(
     ``base_commit`` and records it with the path and the file's blob as
     ``path``, ``blob`` and ``base``, as data; the question is the card's
     reason and holds no path. A *path* with any other stop is refused.
+
+    The stop "files" asks the owner to add one or two files to a card that a
+    delivery sent back: *paths* is a list or tuple of one or two different
+    strings, the exact files, and the question says in plain words what the
+    fix needs. It ignores *choices* and *words* and goes through the same steps
+    as "test_file" with ``kanban_added_files`` as the check, which reads git
+    for every path before the write transaction. The transaction records the
+    card's ``base_commit`` with the paths and their blobs as ``paths``,
+    ``blobs`` and ``base``, as data; the question holds no path. *paths* with
+    any other stop is refused, and so is *path* with this one.
     """
-    from hermes_cli import kanban_added_test_file, kanban_db
+    from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db
 
     if type(expected_run_id) is not int or expected_run_id < 1:
         raise ValueError(
             "the worker's run id is required: the whole number of at least 1 "
             "its dispatcher gave it"
         )
-    blob = None
+    if paths is not None and stop in STOPS and stop != "files":
+        raise ValueError("the paths are only for the stop files")
+    blob = blobs = None
     if stop == "test_file":
         if not isinstance(path, str):
             raise ValueError("the stop test_file needs the path of one test file")
@@ -248,12 +302,27 @@ def declare_owner_question(
         blob = checked.blob
     elif path is not None and stop in STOPS:
         raise ValueError("the path is only for the stop test_file")
+    elif stop == "files":
+        if not kanban_added_files.is_one_or_two_files(paths):
+            raise ValueError(FILES_PATHS_REFUSAL)
+        # No event may hold a name that is not UTF-8 text: a reader of the card would fail on it.
+        try:
+            for each in paths:
+                each.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(f"not_canonical: {kanban_added_files.SENTENCES['not_canonical']}") from None
+        if kanban_db.run_claimed_from_review(conn, task_id, expected_run_id):
+            raise ValueError(f"review_run: {kanban_added_files.SENTENCES['review_run']}")
+        checked_files = kanban_added_files.check_added_files(conn, task_id, paths)
+        if not checked_files.ok:
+            raise ValueError(f"{checked_files.code}: {kanban_added_files.SENTENCES[checked_files.code]}")
+        blobs = list(checked_files.blobs)
     with kanban_db.write_txn(conn):
         base = None
-        if stop == "test_file":
+        if stop in ("test_file", "files"):
             row = conn.execute("SELECT base_commit FROM tasks WHERE id = ?", (task_id,)).fetchone()
             base = row[0] if row is not None else None
-        payload = _declaration(stop, question, choices, words, path, blob, base)
+        payload = _declaration(stop, question, choices, words, path, blob, base, paths, blobs)
         kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
         blocked = kanban_db._block_task_within_txn(
             conn, task_id, reason=payload["question"], kind="needs_input",
@@ -342,10 +411,11 @@ def _served_declaration(payload: Any) -> dict | None:
     """*payload* when the S2 and S3 checks still pass on it as declared, else None.
 
     A test file stop (card F2) passes again only with its path, blob and base
-    as :func:`_file_keys` takes them, after the six keys and in the order it
-    was declared in, and with its schema version and its choice number as
-    whole numbers: ``true`` and ``1.0`` are equal to 1 but are not 1. Git is
-    not asked: the check was made once, when it was declared.
+    as :func:`_file_keys` takes them, and a files stop only with its paths,
+    blobs and base as :func:`_files_keys` takes them, after the six keys and in
+    the order it was declared in, and with its schema version and its choice
+    numbers as whole numbers: ``true`` and ``1.0`` are equal to 1 but are not
+    1. Git is not asked: the check was made once, when it was declared.
     """
     if not isinstance(payload, dict) or payload.get("object") != OBJECT:
         return None
@@ -353,15 +423,16 @@ def _served_declaration(payload: Any) -> dict | None:
         checked = _declaration(
             payload.get("stop"), payload.get("question"), payload.get("choices"),
             payload.get("words"), payload.get("path"), payload.get("blob"), payload.get("base"),
+            payload.get("paths"), payload.get("blobs"),
         )
     except ValueError:
         return None
     if checked != payload:
         return None
-    if checked["stop"] == "test_file" and (
+    if checked["stop"] in ("test_file", "files") and (
         list(checked) != list(payload)
         or type(payload["schema_version"]) is not int
-        or type(payload["choices"][0]["n"]) is not int
+        or any(type(choice["n"]) is not int for choice in payload["choices"])
     ):
         return None
     return payload
@@ -482,9 +553,9 @@ def decision_questions(
     the caller already found to hold no missing named input and no design
     options. A card that waits on the owner now (``task_owner_waits``) and
     whose current declaration passes S2 and S3 again is served as that
-    declaration; a test file stop (card F2) is served as an ordinary
-    question: the stop ``question``, its question, its one fixed choice,
-    optional words, and nothing of its path, blob or base. A card whose
+    declaration; a test file stop (card F2) and a files stop are served as an
+    ordinary question: the stop ``question``, its question, its fixed
+    choices, optional words, and nothing of its paths, blobs or base. A card whose
     current declaration fails them is left out, and its item stays today's.
     A card with no current declaration is a plain stop (S4): the question is
     the text ``owner_stop_reason`` gives, there are no choices and the
@@ -538,8 +609,8 @@ def decision_questions(
             if payload is None:
                 continue
             stop, text = payload["stop"], payload["question"]
-            if stop == "test_file":
-                stop = "question"  # the owner sees an ordinary question; the path, blob and base stay unserved (card F2)
+            if stop in ("test_file", "files"):
+                stop = "question"  # the owner sees an ordinary question; the paths, blobs and base stay unserved (card F2)
             choices, words = payload["choices"], payload["words"]
         else:
             stop, text = "plain", owner_stop_reason(wait["reason"])
@@ -649,8 +720,15 @@ def accept_answer(
     the sentence of the refusal: no path is added, the card is not resumed, the
     call returns "recorded", the stop counts as answered and the card waits on
     its ordinary item again.
+
+    The stop ``files`` is answered the same way, with the same scope check for
+    both of its choices: choice 1 checks the files again with the blobs and the
+    base the declaration named (:func:`kanban_added_files.check_added_files`),
+    ``add_owned_paths`` adds them and the comment ends with "Owner added these
+    owned paths: ..."; choice 2 adds nothing, the comment ends with
+    :data:`FILES_NOT_ALLOWED_LINE` and the card is resumed.
     """
-    from hermes_cli import kanban_added_test_file, kanban_db, kanban_owned_path_addition
+    from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
     from hermes_cli.owner_named_inputs import decision_missing_inputs
     from hermes_cli.owner_workspace import _owner_timestamp
@@ -664,8 +742,8 @@ def accept_answer(
             if question is None or question["stop_ref"] != stop_ref:
                 return "not_waiting"
             declared = current_questions(conn, [task_id]).get(task_id)
-            file_stop = declared is not None and declared[1].get("stop") == "test_file"
-            if file_stop:
+            stop_name = declared[1].get("stop") if declared is not None else None
+            if stop_name in ("test_file", "files"):
                 recorded = _recorded_scope(conn, task_id, declared[0])
                 # With no record of the scope, nothing shows that the list is still the one the stop was declared for.
                 if recorded is None:
@@ -689,7 +767,29 @@ def accept_answer(
             if (words if question["words"] == "required" else choice) is None:
                 return "not_allowed"
             last, refused = None, False
-            if file_stop:
+            if stop_name == "files" and choice == 2:
+                last = FILES_NOT_ALLOWED_LINE
+            elif stop_name == "files":
+                paths, blobs, base = declared[1]["paths"], declared[1]["blobs"], declared[1]["base"]
+                declared_blobs = dict(zip(paths, blobs))
+                # Git does not run inside this transaction: the declaration is the one reader of the base.
+                checked_files = kanban_added_files.check_added_files(
+                    conn, task_id, paths,
+                    read_base_entry=lambda _worktree, base_commit, candidate: (
+                        ("100644", declared_blobs[candidate])
+                        if base_commit == base and candidate in declared_blobs else None
+                    ),
+                )
+                if not checked_files.ok:
+                    last, refused = kanban_added_files.SENTENCES[checked_files.code], True
+                elif kanban_owned_path_addition.add_owned_paths(
+                    conn, task_id, paths, blobs=list(checked_files.blobs), stop_ref=stop_ref,
+                    actor=owner.actor, added_at=_owner_timestamp(now),
+                ):
+                    last = kanban_added_files.added_line(paths, checked_files.blobs)
+                else:
+                    raise _NothingAdded
+            elif stop_name == "test_file":
                 path, blob, base = declared[1]["path"], declared[1]["blob"], declared[1]["base"]
                 # Git does not run inside this transaction: the declaration is the one reader of the base.
                 checked = kanban_added_test_file.check_added_test_file(
