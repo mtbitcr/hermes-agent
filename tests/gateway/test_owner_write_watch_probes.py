@@ -8,8 +8,9 @@ Each control applies a test's own check to a case where it must fail: a real wri
 same listener, a permitted route with the right key, and a job that does not keep its state.
 
 The Claude organization sign-in check (card 3959) runs here with the coding worker's real
-read-only credential selection in this home and the provider adapter's real request build, on a
-synthetic SDK whose HTTP client has a mock transport: no request leaves the process.
+read-only credential selection in this home and the provider adapter's real request build, on the
+pinned SDK whose own HTTP transport connects only to a synthetic network: no request leaves the
+process.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import socket
 import sqlite3
 import threading
@@ -24,7 +26,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
+import h11
+import httpcore
 import httpx
 import pytest
 import yaml
@@ -84,6 +89,7 @@ RECOVERED_TEXT = "Raphael can sign in to Claude again."
 # Synthetic sign-ins in the shapes the Anthropic route tells apart; never a real value.
 SIGN_IN = "sk-ant-oat01-SYNTHETIC-SECRET-" + "5e1c0ad4" * 5
 CONSOLE_KEY = "sk-ant-api03-SYNTHETIC-SECRET-" + "b8d1f0e2" * 5
+PROCESS_ONLY = "sk-ant-oat01-SYNTHETIC-PROCESS-ONLY-" + "0f3b9d27" * 5
 RAW_ERROR = "RAW-PROVIDER-ERROR-7f3a91"
 MESSAGE = {"id": "msg_01XFDUDYJgAACzvnptvVoYEL", "type": "message", "role": "assistant",
            "model": "claude-haiku-5-5", "content": [{"type": "text", "text": "OK"}],
@@ -92,6 +98,13 @@ REFUSAL = {"type": "error", "request_id": "req_011CZ8",
            "error": {"type": "permission_error",
                      "message": f"OAuth authentication is currently not allowed for this organization. {RAW_ERROR}",
                      "details": {"error_code": "oauth_not_allowed_for_organization"}}}
+# HTTP 200 answers the pinned SDK hands back as a Message without validating them, and a 206.
+MALFORMED = {"usage-empty": (200, {**MESSAGE, "usage": {}}),
+             "usage-not-usage": (200, {**MESSAGE, "usage": "21 tokens"}),
+             "block-without-text": (200, {**MESSAGE, "content": [{"type": "text"}]}),
+             "block-unknown": (200, {**MESSAGE, "content": [{"type": "speech", "text": "OK"}]}),
+             "stop-reason-invalid": (200, {**MESSAGE, "stop_reason": "finished"}),
+             "206": (206, MESSAGE)}
 REAL_LOGIN = watch._claude_login
 
 
@@ -471,100 +484,108 @@ def no_provider_request(monkeypatch):
     monkeypatch.setattr(watch, "_claude_login", lambda: watch.UNKNOWN)
 
 
-class _Omit:
-    """The SDK's marker for a default header that is not sent."""
+class _Stream(httpcore.NetworkStream):
+    """One synthetic connection. What the client writes is read as HTTP/1.1; the first read after a
+    complete request answers it with the provider's answer, or raises the provider's fault."""
 
+    def __init__(self, provider):
+        self.provider, self.closed, self.request, self.out = provider, False, None, b""
+        self.server, self.parts = h11.Connection(h11.SERVER), None
 
-class _SDKError(Exception):
-    """anthropic.APIError: as the SDK's own, its message carries the raw body."""
+    def write(self, buffer, timeout=None):
+        if not buffer:  # the client marks the end of a sized body with no bytes
+            return
+        self.provider.writes.append(buffer)
+        self.server.receive_data(buffer)
+        while True:
+            event = self.server.next_event()
+            if event is h11.NEED_DATA or event is h11.PAUSED:
+                return
+            if isinstance(event, h11.Request):
+                self.parts = [event, b""]
+            elif isinstance(event, h11.Data):
+                self.parts[1] += event.data
+            elif isinstance(event, h11.EndOfMessage):
+                head, content = self.parts
+                self.request = httpx.Request(
+                    head.method.decode(), "https://api.anthropic.com" + head.target.decode(),
+                    headers=[(name.decode(), value.decode()) for name, value in head.headers], content=content)
+                self.provider.requests.append(self.request)
+                return
 
-    def __init__(self, message, body=None):
-        super().__init__(message)
-        self.body = body
+    def read(self, max_bytes, timeout=None):
+        if self.request is not None:
+            request, self.request = self.request, None
+            answer = self.provider.answer_with(request)
+            sized = answer.status_code not in (204, 304)
+            headers = [(name, value) for name, value in answer.headers.items()
+                       if name.lower() not in ("content-length", "transfer-encoding")]
+            if sized:
+                headers.append(("content-length", str(len(answer.content))))
+            self.out = self.server.send(h11.Response(status_code=answer.status_code, headers=headers))
+            if sized and answer.content:
+                self.out += self.server.send(h11.Data(data=answer.content))
+            self.out += self.server.send(h11.EndOfMessage())
+        data, self.out = self.out[:max_bytes], self.out[max_bytes:]
+        return data
 
+    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+        self.provider.tls.append(server_hostname)
+        self.provider.handshaking()
+        return self
 
-class _StatusError(_SDKError):
-    """anthropic.APIStatusError as v0.87.0 builds it from an answer that is no success: the body is the
-    answer's JSON, or its text when that is no JSON."""
-
-    def __init__(self, response):
-        text = response.text.strip()
-        try:
-            body = json.loads(text)
-        except ValueError:
-            body = text
-        super().__init__(f"Error code: {response.status_code} - {body}", body)
-        self.response, self.status_code = response, response.status_code
-
-
-class _TimeoutError(_SDKError):
-    pass
-
-
-class _ConnectionError(_SDKError):
-    pass
-
-
-def _attributes(value):
-    """The SDK's unvalidated model build: each JSON object read as an object with attributes."""
-    if isinstance(value, dict):
-        return SimpleNamespace(**{name: _attributes(item) for name, item in value.items()})
-    if isinstance(value, list):
-        return [_attributes(item) for item in value]
-    return value
-
-
-class _Client:
-    """anthropic.Anthropic over the provider's mock transport: its own httpx client, which follows
-    redirects as the SDK's does, and ``messages.create`` as one POST of the request body."""
-
-    def __init__(self, provider, *, base_url, timeout, max_retries, default_headers=None,
-                 auth_token=None, api_key=None, **rest):
-        provider.clients.append(self)
-        self.base_url, self.timeout, self.max_retries, self.rest = base_url, timeout, max_retries, rest
-        self.closed = False
-        headers = {"anthropic-version": "2023-06-01"}
-        if auth_token is not None:
-            headers["Authorization"] = f"Bearer {auth_token}"
-        if api_key is not None:
-            headers["X-Api-Key"] = api_key
-        for name, value in (default_headers or {}).items():
-            if isinstance(value, _Omit):
-                headers = {key: kept for key, kept in headers.items() if key.lower() != name.lower()}
-            else:
-                headers[name] = value
-        self._client = httpx.Client(base_url=base_url, timeout=timeout, headers=headers, follow_redirects=True,
-                                    transport=httpx.MockTransport(provider.answer))
-        self.messages = SimpleNamespace(create=self._create)
-
-    def _create(self, **body):
-        try:
-            response = self._client.post("/v1/messages", json=body)
-        except httpx.TimeoutException as exc:
-            raise _TimeoutError("Request timed out.") from exc
-        except Exception as exc:
-            raise _ConnectionError("Connection error.") from exc
-        if not response.is_success:
-            raise _StatusError(response)
-        if not response.headers.get("content-type", "").split(";")[0].strip().endswith("json"):
-            return response.text
-        return _attributes(response.json())
+    def get_extra_info(self, info):
+        return None
 
     def close(self):
         self.closed = True
-        self._client.close()
 
 
-class _Provider:
-    """The synthetic provider: each request it got and each client built; ``answer_with`` answers."""
+class _Provider(httpcore.NetworkBackend):
+    """The synthetic network under every httpx transport: each address other than this test's own
+    loopback listener, each connection, each write and each request; each client the adapter built
+    and its arguments. Only the provider's host answers, with ``answer_with``; ``connecting`` and
+    ``handshaking`` run while a connection to it, and its TLS, are being made."""
 
     def __init__(self):
-        self.requests, self.clients = [], []
+        self.addresses, self.streams, self.tls, self.writes, self.requests = [], [], [], [], []
+        self.clients, self.built = [], []
         self.answer_with = _answer(200, MESSAGE)
+        self.connecting = self.handshaking = lambda: None
+        self.loopback = httpcore.SyncBackend()
 
-    def answer(self, request):
-        self.requests.append(request)
-        return self.answer_with(request)
+    def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        if host == "127.0.0.1":  # the watch's own probes to this test's listener
+            return self.loopback.connect_tcp(host, port, timeout, local_address, socket_options)
+        self.addresses.append((host, port))
+        if host != "api.anthropic.com":
+            raise httpcore.ConnectError("no network here")
+        stream = _Stream(self)
+        self.streams.append(stream)
+        self.connecting()
+        return stream
+
+    def connect_unix_socket(self, path, timeout=None, socket_options=None):
+        raise httpcore.ConnectError("no such socket")
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+
+class _SDK:
+    """The pinned SDK as the adapter loads it, keeping each client it builds and its arguments."""
+
+    def __init__(self, sdk, provider):
+        self._sdk, self._provider = sdk, provider
+
+    def __getattr__(self, name):
+        return getattr(self._sdk, name)
+
+    def Anthropic(self, **kwargs):  # noqa: N802 - the SDK's own name
+        client = self._sdk.Anthropic(**kwargs)
+        self._provider.clients.append(client)
+        self._provider.built.append(kwargs)
+        return client
 
 
 def _answer(status, body, content_type="application/json", headers=None):
@@ -575,19 +596,23 @@ def _answer(status, body, content_type="application/json", headers=None):
 
 def _raises(error):
     def answer(request):
-        raise error(f"synthetic transport fault {RAW_ERROR}", request=request)
+        raise error(f"synthetic transport fault {RAW_ERROR}")
     return answer
 
 
 @pytest.fixture
 def provider(monkeypatch):
-    """The SDK as the adapter loads it, on the synthetic provider; the SDK counts as installed."""
+    """The pinned SDK as the adapter loads it, on the synthetic network: every connection its own
+    HTTP transport makes is the provider's, with no proxy; the SDK counts as installed."""
     from tools import lazy_deps
 
+    sdk = pytest.importorskip("anthropic")
     fake = _Provider()
     available = lazy_deps.is_available
-    monkeypatch.setattr(anthropic_adapter, "_anthropic_sdk",
-                        SimpleNamespace(Anthropic=lambda **kwargs: _Client(fake, **kwargs), Omit=_Omit))
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("httpcore._sync.connection_pool.SyncBackend", lambda: fake)
+    monkeypatch.setattr(anthropic_adapter, "_anthropic_sdk", _SDK(sdk, fake))
     monkeypatch.setattr(anthropic_adapter, "_claude_code_version_cache", "2.1.0")
     monkeypatch.setattr(lazy_deps, "is_available",
                         lambda feature, *args, **kwargs: feature == "provider.anthropic" or available(feature, *args, **kwargs))
@@ -643,8 +668,12 @@ def test_claude_probe_one_request_on_the_workers_own_oauth_sign_in(provider):
         "claude-haiku-5-5", [{"role": "user", "content": "Reply OK."}], 8, {"type": "disabled"})
     assert body["system"] == [{"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}]
     assert b"cache_control" not in request.content and b"tools" not in request.content
-    assert (client.max_retries, client.rest, client.closed) == (0, {}, True)
-    assert 0 < client.timeout.read <= 15 and client.timeout.connect <= 15
+    [built] = provider.built
+    assert set(built) == {"base_url", "timeout", "max_retries", "auth_token", "default_headers"}
+    assert (built["base_url"], built["max_retries"], client.max_retries) == ("https://api.anthropic.com", 0, 0)
+    assert 0 < built["timeout"].read <= 15 and built["timeout"].connect <= 15
+    assert (provider.addresses, provider.tls) == ([("api.anthropic.com", 443)], ["api.anthropic.com"])
+    assert client._client.is_closed and [stream.closed for stream in provider.streams] == [True]
     assert watch.CLAUDE_LOGIN_SECONDS == 15
 
 
@@ -732,15 +761,19 @@ def test_claude_probe_a_redirect_gets_no_second_request(provider):
     (_answer(200, {"type": "message"}), watch.UNKNOWN),
     (_answer(200, {**MESSAGE, "type": "error"}), watch.UNKNOWN),
     (_answer(204, ""), watch.UNKNOWN),
-    (_raises(httpx.ReadTimeout), watch.UNKNOWN),
-    (_raises(httpx.ConnectError), watch.UNKNOWN),
+    (_raises(httpcore.ReadTimeout), watch.UNKNOWN),
+    (_raises(httpcore.ReadError), watch.UNKNOWN),
+    *[(_answer(status, body), watch.UNKNOWN) for status, body in MALFORMED.values()],
+    (_answer(200, {**MESSAGE, "content": [{"type": "text", "text": "O\u0000K Ö✓"}]}), watch.OK),
+    (_answer(200, {**MESSAGE, "content": []}), watch.OK),
 ], ids=["refused", "refused-changed-message", "ok", "ok-at-the-cap", "429", "503", "529", "401",
         "other-403", "403-wrong-type", "403-wrong-code", "403-text", "model-error", "400", "500",
         "invalid-json", "missing-json", "plain-text", "partial-message", "error-message", "204",
-        "timeout", "connection-error"])
+        "timeout", "connection-error", *MALFORMED, "ok-nul-and-multibyte-text", "ok-no-content"])
 def test_claude_probe_verdict_of_each_answer(provider, answer, verdict):
-    """Points 12, 13 and 24: only the exact structured 403 refuses and only a complete Messages reply
-    signs in; every other answer or fault is unknown. Each run sends one request."""
+    """Points 12, 13 and 24, finding 1: only the exact structured 403 refuses and only an HTTP 200
+    whose payload the pinned SDK's Message schema accepts signs in; every other answer or fault is
+    unknown. Each run sends one request."""
     _worker(_grant())
     provider.answer_with = answer
 
@@ -777,7 +810,7 @@ def test_claude_probe_the_deadline_closes_the_client_and_ends_the_wait(provider,
     try:
         verdict = REAL_LOGIN()
         waited = time.monotonic() - started
-        closed = [client.closed for client in provider.clients]
+        closed = [client._client.is_closed for client in provider.clients]
     finally:
         late.set()
         worker = _thread_named("claude-org-login")
@@ -821,18 +854,18 @@ def test_claude_probe_an_answer_after_the_deadline_is_unknown(provider, monkeypa
 
 def test_claude_probe_the_credential_selection_counts_against_the_deadline(provider, monkeypatch):
     """Point 9 with a controlled clock: a selection that takes 16 s leaves no time, so no request."""
-    from hermes_cli import model_update_check
+    from agent import credential_pool
 
     _worker(_grant())
     clock = _Clock()
     monkeypatch.setattr(watch, "time", clock)
-    select = model_update_check._gateway_token
+    select = credential_pool.preview_runtime_selection
 
-    def slow_selection():
+    def slow_selection(*args, **kwargs):
         clock.now += 8
-        return select()
+        return select(*args, **kwargs)
 
-    monkeypatch.setattr(model_update_check, "_gateway_token", slow_selection)
+    monkeypatch.setattr(credential_pool, "preview_runtime_selection", slow_selection)
 
     assert _login_on_the_clock() == watch.UNKNOWN
     assert (provider.requests, provider.clients) == ([], [])
@@ -853,7 +886,7 @@ def _watch_data(home) -> str:
     (_answer(403, REFUSAL), watch.REFUSED, REFUSED_TEXT),
     (_answer(429, {"type": "error", "error": {"type": "rate_limit_error", "message": RAW_ERROR + SIGN_IN}}),
      watch.UNKNOWN, ""),
-    (_raises(httpx.ConnectError), watch.UNKNOWN, ""),
+    (_raises(httpcore.ReadError), watch.UNKNOWN, ""),
     (_answer(200, {**MESSAGE, "content": [{"type": "text", "text": RAW_ERROR}]}), watch.OK, ""),
 ], ids=["refused", "429", "connection-error", "ok"])
 async def test_claude_probe_through_the_hourly_job(home, provider, capsys, caplog, answer, verdict, text):
@@ -912,3 +945,186 @@ async def test_claude_probe_main_prints_the_sentence_for_the_scheduler(home, pro
     assert activation.startswith("Owner actions check:") and REFUSED_TEXT not in activation
     assert printed.out == REFUSED_TEXT + "\n"
     assert _markers(printed.out + printed.err) == []
+
+
+@pytest.mark.asyncio
+async def test_claude_probe_a_malformed_success_keeps_a_saved_refusal_and_sends_nothing(home, provider):
+    """Finding 1 (points 13, 16, 17 and 31), through the hourly job on the pinned SDK: with the refusal
+    saved, each HTTP 200 the SDK's Message schema rejects and an HTTP 206 is unknown, keeps the refusal
+    and sends nothing; the first valid reply sends the recovery sentence, once."""
+    _worker(_grant())
+    runs = []
+
+    def hourly(status, body):
+        provider.answer_with = _answer(status, body)
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=REAL_LOGIN)
+        runs.append((outcome.text, json.loads((home.root / watch.REPORT_FILE).read_text())["claude_org_login"]))
+
+    async with listening(home):
+        for status, body in [(200, MESSAGE), (403, REFUSAL), *MALFORMED.values(), (200, MESSAGE), (200, MESSAGE)]:
+            await asyncio.to_thread(hourly, status, body)
+
+    assert runs[1] == (REFUSED_TEXT, watch.REFUSED)
+    assert runs[2:-2] == [("", watch.UNKNOWN)] * len(MALFORMED)
+    assert runs[-2:] == [(RECOVERED_TEXT, watch.OK), ("", watch.OK)]
+    assert len(provider.requests) == len(runs)
+
+
+@pytest.mark.parametrize("phase", ["connecting", "handshaking"])
+def test_claude_probe_a_connection_made_after_the_deadline_writes_nothing(provider, monkeypatch, phase):
+    """Finding 2 (points 9 and 31): a connection, or its TLS, still being made at the deadline. The
+    check ends unknown at the deadline; when the connection is made after it, not one byte is
+    written, and the connection, the client and its transport are closed."""
+    _worker(_grant())
+    connecting, release = threading.Event(), threading.Event()
+
+    def slow_connect():
+        connecting.set()
+        release.wait(30)
+
+    setattr(provider, phase, slow_connect)
+    monkeypatch.setattr(watch, "CLAUDE_LOGIN_SECONDS", 1.0)
+    try:
+        verdict = REAL_LOGIN()
+        at_the_deadline = (connecting.is_set(), list(provider.writes))
+    finally:
+        release.set()
+        worker = _thread_named("claude-org-login")
+        if worker is not None:
+            worker.join(10)
+
+    [client] = provider.clients
+    [stream] = provider.streams
+    assert (verdict, at_the_deadline) == (watch.UNKNOWN, (True, []))
+    assert (provider.writes, provider.requests) == ([], [])
+    assert provider.tls == ([] if phase == "connecting" else ["api.anthropic.com"])
+    assert stream.closed and client._client.is_closed
+    assert client._client._transport._pool.connections == []
+
+
+@pytest.mark.parametrize("token", [SIGN_IN + "\u0000", SIGN_IN + "Ö✓"], ids=["nul", "multibyte"])
+def test_claude_probe_a_grant_that_cannot_be_a_header_writes_nothing(provider, token):
+    """Edge cases of the selected grant: with a NUL or a multibyte character it cannot be sent as a
+    bearer: unknown, and not one byte written."""
+    _worker(_grant(token))
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (provider.writes, provider.requests) == ([], [])
+
+
+def _corrupt(store: Path) -> None:
+    store.parent.mkdir(parents=True, exist_ok=True)
+    store.write_text('{"credential_pool": {"anthropic": [{"access_token": "' + SIGN_IN, encoding="utf-8")
+
+
+@pytest.mark.parametrize("corrupt", ["worker", "root"])
+def test_claude_probe_a_malformed_store_is_unknown_and_copies_nothing(provider, corrupt):
+    """Finding 3 (points 8, 13 and 31): a malformed worker store beside a valid root grant, or a
+    malformed root store beside the worker's valid grant: unknown, no file created or changed in
+    either home (no ``auth.json.corrupt``), no client and no request."""
+    root, worker = get_hermes_home(), get_hermes_home() / "profiles" / WORKER
+    if corrupt == "worker":
+        _store(root, _grant())
+        _corrupt(worker / "auth.json")
+    else:
+        _worker(_grant())
+        _corrupt(root / "auth.json")
+    before = _stores(root)
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert _changed(before, _stores(root)) == []
+    assert [path.name for path in root.rglob("auth.json*")] == ["auth.json", "auth.json"]
+    assert (provider.requests, provider.clients) == ([], [])
+
+
+@pytest.mark.parametrize("root_grant", [False, True], ids=["no-grant", "root-store-grant"])
+def test_claude_probe_a_process_only_sign_in_is_never_sent(provider, monkeypatch, root_grant):
+    """Finding 4 (points 8 and 31): the cron child's environment as the scheduler's own builder makes
+    it keeps a process-only ``CLAUDE_CODE_OAUTH_TOKEN``. The worker's gateway scope never reads it:
+    with no grant the check is unknown with no request, and a real root-store grant is still the one
+    sent. The placeholder is never written."""
+    from tools.environments.local import build_subprocess_env
+
+    (get_hermes_home() / "profiles" / WORKER).mkdir(parents=True)
+    if root_grant:
+        _store(get_hermes_home(), _grant())
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", PROCESS_ONLY)
+    child = build_subprocess_env()
+    assert child["CLAUDE_CODE_OAUTH_TOKEN"] == PROCESS_ONLY
+
+    with mock.patch.dict(os.environ, child, clear=True):
+        verdict = REAL_LOGIN()
+
+    assert all(PROCESS_ONLY.encode() not in written for written in provider.writes)
+    if root_grant:
+        assert verdict == watch.OK
+        assert [request.headers["authorization"] for request in provider.requests] == [f"Bearer {SIGN_IN}"]
+    else:
+        assert (verdict, provider.requests, provider.clients) == (watch.UNKNOWN, [], [])
+
+
+@pytest.mark.parametrize("config, verdict", [
+    ("model: {provider: anthropic\n", watch.UNKNOWN),
+    ("- anthropic\n", watch.UNKNOWN),
+    (None, watch.UNKNOWN),
+    ("", watch.OK),
+    ("model: {provider: anthropic}\n", watch.OK),
+    (False, watch.OK),
+], ids=["unparseable", "not-a-mapping", "unreadable", "empty", "mapping", "missing"])
+def test_claude_probe_a_malformed_worker_config_is_unknown_and_copies_nothing(provider, config, verdict):
+    """Findings 3 and 5: the worker's config cannot be read as its runtime reads it, so its route is
+    unproven: unknown, no backup copy or other file change in the home, no client and no request. A
+    missing or empty config, or a mapping, still signs in, and the check sets up nothing in the
+    worker's home (no folder, no default SOUL.md)."""
+    root, worker = get_hermes_home(), get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    if config is None:
+        (worker / "config.yaml").mkdir()
+    elif config is not False:
+        (worker / "config.yaml").write_text(config, encoding="utf-8")
+    before, made = _stores(root), sorted(worker.rglob("*"))
+
+    assert REAL_LOGIN() == verdict
+    assert _changed(before, _stores(root)) == [] and sorted(worker.rglob("*")) == made
+    assert len(provider.requests) == (verdict == watch.OK) and len(provider.clients) == (verdict == watch.OK)
+
+
+def test_claude_probe_a_grant_routed_elsewhere_sends_nothing(provider):
+    """Finding 5 (points 8, 9 and 31): the worker's own runtime resolves the selected grant to an
+    endpoint that is not the native one: unknown, no client and no request to either endpoint."""
+    _worker({**_grant(), "base_url": "https://claude-relay.example.invalid"})
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (provider.addresses, provider.requests, provider.clients) == ([], [], [])
+
+
+def _ms_from_now(seconds):
+    return int(time.time() * 1000) + seconds * 1000
+
+
+@pytest.mark.parametrize("expires, verdict", [
+    (lambda: _ms_from_now(-3600), watch.UNKNOWN),
+    (lambda: _ms_from_now(60), watch.UNKNOWN),
+    (lambda: 0, watch.UNKNOWN),
+    (lambda: -1, watch.UNKNOWN),
+    (lambda: str(_ms_from_now(3600)), watch.UNKNOWN),
+    (lambda: True, watch.UNKNOWN),
+    (lambda: float("nan"), watch.UNKNOWN),
+    (lambda: _ms_from_now(3600), watch.OK),
+], ids=["expired-an-hour-ago", "inside-the-refresh-margin", "zero", "negative", "text", "true", "nan",
+        "valid-for-an-hour"])
+def test_claude_probe_an_expired_selected_grant_sends_nothing(provider, expires, verdict):
+    """Finding 6 (points 8, 23 and 31), distinct from a missing grant: the selected grant's recorded
+    expiry has passed, falls inside the runtime's refresh margin or is no expiry: unknown, no refresh
+    (the store unchanged), no other sign-in tried, no client and no request. A live expiry signs in."""
+    other = {**_grant(SIGN_IN.replace("SECRET", "OTHER")), "id": "synthetic-claude-org-2", "priority": 1}
+    store = _worker({**_grant(), "expires_at_ms": expires()}, other)
+    before = store.read_bytes()
+
+    assert REAL_LOGIN() == verdict
+    assert store.read_bytes() == before
+    if verdict == watch.OK:
+        assert [request.headers["authorization"] for request in provider.requests] == [f"Bearer {SIGN_IN}"]
+    else:
+        assert (provider.requests, provider.clients) == ([], [])

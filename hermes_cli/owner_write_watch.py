@@ -81,6 +81,8 @@ CLAUDE_MODEL = "claude-haiku-5-5"
 CLAUDE_PROMPT = "Reply OK."
 CLAUDE_MAX_TOKENS = 8
 CLAUDE_LOGIN_SECONDS = 15.0
+# The credential pool refreshes an Anthropic grant this close to its recorded expiry.
+_CLAUDE_REFRESH_MARGIN_MS = 120_000
 CLAUDE_REFUSED_TEXT = "The Claude organization is refusing Raphael's sign-in, so please check the payment."
 CLAUDE_RECOVERED_TEXT = "Raphael can sign in to Claude again."
 _CLAUDE_TEXTS = {REFUSED: CLAUDE_REFUSED_TEXT, OK: CLAUDE_RECOVERED_TEXT}
@@ -780,17 +782,182 @@ def _claude_login() -> str:
     return UNKNOWN
 
 
+def _claude_grant() -> str:
+    """The OAuth grant raphael-claude-worker's runtime would use now, or "" when that is not proven.
+
+    Run in the role's scope by ``model_update_check._role_value``. As in the multiplexing gateway, a
+    secret the role's scope lacks is no secret: every value of this process's environment that is
+    not a global setting is blanked first. The preview copies a malformed store aside, and the config
+    loader a malformed config, so it reads nothing until both stores and the role's config read
+    cleanly (the role's runtime refuses a config that is no mapping). The grant must be OAuth, its
+    recorded expiry (if any) outside the runtime's refresh margin, and the role's runtime must route
+    it to the native endpoint. Nothing is healed, stored, refreshed or written: every config read
+    would first set up the home it reads (its folders, a default SOUL.md), so the role's own home is
+    taken as set up while this runs.
+    """
+    from agent.anthropic_credentials import claude_code_credentials_path
+    from agent.credential_pool import AUTH_TYPE_OAUTH, preview_runtime_selection
+    from agent.secret_scope import _is_global_env, current_secret_scope, reset_secret_scope, set_secret_scope
+    from hermes_cli import runtime_provider
+    from hermes_cli.config import _HERMES_HOME_ENSURED, get_config_path, load_config
+    from hermes_cli.owner_retry_route import _auth_stores, _store_is_well_formed, _writer_holds
+    from hermes_constants import get_hermes_home
+    from utils import fast_safe_load
+
+    home = str(get_hermes_home())
+    adopted = home not in _HERMES_HOME_ENSURED
+    _HERMES_HOME_ENSURED.add(home)
+    blank = {name: "" for name in os.environ if not _is_global_env(name)}
+    token = set_secret_scope({**blank, **(current_secret_scope() or {})})
+    try:
+        if not all(not _writer_holds(store) and _store_is_well_formed(store) for store in _auth_stores()):
+            return ""
+        try:
+            with open(get_config_path(), encoding="utf-8") as f:
+                config = fast_safe_load(f)
+        except FileNotFoundError:
+            config = None
+        except Exception:
+            return ""
+        if config is not None and not isinstance(config, dict):
+            return ""
+        if _writer_holds(claude_code_credentials_path()):
+            return ""
+        entry, _borrowed = preview_runtime_selection("anthropic")
+        if entry is None or entry.auth_type != AUTH_TYPE_OAUTH:
+            return ""
+        # A grant the runtime would refresh first is unusable here: this check refreshes nothing.
+        expiry = entry.expires_at_ms
+        now_ms = datetime.now(timezone.utc).timestamp() * 1000
+        if expiry is not None and (type(expiry) not in (int, float)
+                                   or not now_ms + _CLAUDE_REFRESH_MARGIN_MS < expiry < float("inf")):
+            return ""
+        base_url = runtime_provider._pool_entry_base_url(entry)
+        if not isinstance(base_url, str):
+            return ""
+        model = load_config().get("model")
+        _mode, endpoint = runtime_provider._pool_entry_mode_and_url(
+            "anthropic", entry, model if isinstance(model, dict) else {}, None, base_url.rstrip("/"))
+        if endpoint != runtime_provider._ANTHROPIC_DEFAULT_BASE_URL:
+            return ""
+        return str(runtime_provider._pool_entry_api_key(entry) or "").strip()
+    finally:
+        reset_secret_scope(token)
+        if adopted:
+            _HERMES_HOME_ENSURED.discard(home)
+
+
+class _DeadlineStream:
+    """One connection of the sign-in check: no read or write starts after the deadline, and none
+    may wait past it."""
+
+    def __init__(self, stream: Any, deadline: float) -> None:
+        self._stream, self._deadline = stream, deadline
+
+    def _left(self, timeout: Optional[float], fault: Callable[[str], Exception]) -> float:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise fault("the check's deadline has passed")
+        return left if timeout is None else min(timeout, left)
+
+    def read(self, max_bytes: int, timeout: Optional[float] = None) -> bytes:
+        import httpcore
+
+        return self._stream.read(max_bytes, self._left(timeout, httpcore.ReadTimeout))
+
+    def write(self, buffer: bytes, timeout: Optional[float] = None) -> None:
+        import httpcore
+
+        self._stream.write(buffer, self._left(timeout, httpcore.WriteTimeout))
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def start_tls(self, ssl_context: Any, server_hostname: Optional[str] = None,
+                  timeout: Optional[float] = None) -> "_DeadlineStream":
+        import httpcore
+
+        stream = self._stream.start_tls(ssl_context, server_hostname=server_hostname,
+                                        timeout=self._left(timeout, httpcore.ConnectTimeout))
+        return _DeadlineBackend.made(stream, self._deadline)
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._stream.get_extra_info(info)
+
+
+class _DeadlineBackend:
+    """The network under the sign-in check's client: each connection, TLS included, waits no longer
+    than the deadline, and one made after it is closed before anything is written."""
+
+    def __init__(self, backend: Any, deadline: float) -> None:
+        self._backend, self._deadline = backend, deadline
+
+    @staticmethod
+    def made(stream: Any, deadline: float) -> _DeadlineStream:
+        import httpcore
+
+        if time.monotonic() >= deadline:
+            stream.close()
+            raise httpcore.ConnectTimeout("the check's deadline has passed")
+        return _DeadlineStream(stream, deadline)
+
+    def _left(self, timeout: Optional[float]) -> float:
+        import httpcore
+
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise httpcore.ConnectTimeout("the check's deadline has passed")
+        return left if timeout is None else min(timeout, left)
+
+    def connect_tcp(self, host: str, port: int, timeout: Optional[float] = None, local_address: Any = None,
+                    socket_options: Any = None) -> _DeadlineStream:
+        stream = self._backend.connect_tcp(host, port, timeout=self._left(timeout), local_address=local_address,
+                                           socket_options=socket_options)
+        return self.made(stream, self._deadline)
+
+    def connect_unix_socket(self, path: str, timeout: Optional[float] = None,
+                            socket_options: Any = None) -> _DeadlineStream:
+        stream = self._backend.connect_unix_socket(path, timeout=self._left(timeout), socket_options=socket_options)
+        return self.made(stream, self._deadline)
+
+    def sleep(self, seconds: float) -> None:
+        self._backend.sleep(seconds)
+
+
+def _claude_bound(http: Any, deadline: float) -> None:
+    """Every transport of the check's HTTP client connects through the deadline; one whose network
+    cannot be reached raises, so nothing is sent."""
+    for transport in (http._transport, *http._mounts.values()):
+        if transport is None:
+            continue
+        pool = getattr(transport, "_pool", None)
+        if getattr(pool, "_network_backend", None) is None:
+            raise LookupError("a transport the check's deadline cannot reach")
+        pool._network_backend = _DeadlineBackend(pool._network_backend, deadline)
+
+
+def _claude_complete(answers: List[Any]) -> bool:
+    """The one answer is HTTP 200 and its payload passes the pinned SDK's Message schema, which the
+    SDK itself does not check, and reads as signed in."""
+    from anthropic.types import Message
+
+    if len(answers) != 1 or answers[0].status_code != 200:
+        return False
+    return _claude_signed_in(Message.model_validate_json(answers[0].content))
+
+
 def _claude_attempt(deadline: float, held: Dict[str, Any]) -> str:
-    """One sign-in on the OAuth sign-in raphael-claude-worker's own runtime selects, read in that role's
-    scope as model_update_check reads it: it heals, stores, leases and refreshes nothing, and no other
-    sign-in stands in. One plain ``messages.create`` on the native endpoint, with no install, retry,
-    redirect or fallback, and no log record while the sign-in is held. Nothing from the sign-in or
-    the answer is kept: only the verdict leaves."""
+    """One sign-in on the OAuth grant raphael-claude-worker's own runtime selects (``_claude_grant``),
+    read in that role's scope as model_update_check reads it: it heals, stores, leases and refreshes
+    nothing, and no other sign-in stands in. One plain ``messages.create`` on the native endpoint,
+    with no install, retry, redirect or fallback, every connection behind the deadline, and no log
+    record while the sign-in is held. Nothing from the sign-in or the answer is kept: only the
+    verdict leaves."""
     from hermes_cli import model_update_check
     from tools import lazy_deps
 
     with model_update_check._no_log_records():
-        value = model_update_check._role_value(CLAUDE_ROLE, model_update_check._gateway_token)
+        value = model_update_check._role_value(CLAUDE_ROLE, _claude_grant)
         from agent import anthropic_adapter
         from agent.anthropic_credentials import _is_oauth_token
         from agent.auxiliary_client import _ANTHROPIC_DEFAULT_BASE_URL
@@ -822,14 +989,17 @@ def _claude_attempt(deadline: float, held: Dict[str, Any]) -> str:
         try:
             model_update_check._one_request(client)
             http = client._client
+            _claude_bound(http, deadline)
+            answers: List[Any] = []
 
             def in_time(_request) -> None:
                 if time.monotonic() >= deadline:
                     raise LookupError("the check's deadline has passed")
 
-            http.event_hooks = {**http.event_hooks, "request": [*http.event_hooks["request"], in_time]}
-            reply = anthropic_adapter.create_anthropic_message(client, kwargs, prefer_stream=False)
-            verdict = OK if _claude_signed_in(reply) else UNKNOWN
+            http.event_hooks = {"request": [*http.event_hooks["request"], in_time],
+                                "response": [*http.event_hooks["response"], answers.append]}
+            anthropic_adapter.create_anthropic_message(client, kwargs, prefer_stream=False)
+            verdict = OK if _claude_complete(answers) else UNKNOWN
         except Exception as exc:
             verdict = REFUSED if _claude_refused(exc) else UNKNOWN
         finally:

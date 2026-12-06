@@ -1939,8 +1939,8 @@ def test_fallback_the_first_try_without_a_pipe_starts_only_before_the_deadline(t
 
 
 # The Claude organization sign-in check (card 3959, facts points 12 to 17 and 24 to 26). Here the
-# provider request is the run's ``claude_login`` seam, one verdict per run; the request itself, over a
-# synthetic SDK transport with a real credential selection, is pinned in the gateway probes file.
+# provider request is the run's ``claude_login`` seam, one verdict per run; the request itself, on the
+# pinned SDK over a synthetic network with a real credential selection, is pinned in the gateway probes file.
 
 REFUSED_TEXT = "The Claude organization is refusing Raphael's sign-in, so please check the payment."
 RECOVERED_TEXT = "Raphael can sign in to Claude again."
