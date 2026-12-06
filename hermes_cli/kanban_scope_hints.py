@@ -4,7 +4,7 @@ Owned paths cannot change after a card exists, so the proposer needs to see what
 or reads them before the card is created. Given a repository root, the owned paths and
 optionally the keys the card will change, ``find_hints`` lists the files outside the
 owned paths that match one of rules 1 to 7 (rule 7 only for each ``symbols`` name given), and, by
-rule 8, the owned files that are on a dormant list:
+rules 8 and 9, the owned files that are on a dormant list or have a line ceiling:
 
 1. a Python file under ``tests/`` that imports a module in the owned paths; one step
    further, a test that imports a module of a test file listed by this rule (it has no
@@ -58,6 +58,16 @@ rule 8, the owned files that are on a dormant list:
    path from the checkout root, parent folders included: no link is followed or resolved, even one that stays inside the
    checkout) is listed in ``Report.unreadable`` like any unreadable file. The two lists are read only when a file is
    owned by name. Nothing is written. The count of rule 8 counts these rows.
+9. a line ceiling: each distinct file the caller owns by name (the files of rule 8; a folder, and ``.``, gives no
+   row) whose path is a key of ``tests/fork_freeze/line_ratchet.json`` (a JSON object; its key ``_reasons`` is not a
+   file; every other value is an integer of 0 or more, ``true`` and ``false`` excluded). One row per file with the
+   ceiling (the value), the lines of the file (the newline bytes, plus one when the data is not empty and does not
+   end with a newline, as ``tests/test_fork_freeze.py`` counts) and the headroom (ceiling minus lines; it can be below
+   0), after the rule 8 row of the file when it has one. A missing ratchet gives no row. A ratchet that is there but
+   is refused (a link or redirect on its path, not a regular file), cannot be read or is not such an object is listed
+   in ``Report.unreadable`` and gives no row; so is an owned key file that is missing, refused or cannot be read. The
+   ratchet is read only when a file is owned by name, with the same no-link read as the dormant lists. Nothing is
+   written. The count of rule 9 counts these rows.
 
 An owned folder owns every file in it, for every rule; ``.`` owns the whole repository
 (nothing is listed). The search only reads. It never follows a path outside the repository
@@ -101,9 +111,11 @@ RULE_NAMES = {
     6: "whole-answer comparison",
     7: "calls a named function",
     8: "dormant list",
+    9: "line ceiling",
 }
 SKIP_LIST = "tests/fork_dormant_skips.txt"
 MODULE_LIST = "tests/fork_freeze/dormant_modules.json"
+RATCHET_LIST = "tests/fork_freeze/line_ratchet.json"
 EXAMPLES_DIR = "tests/contracts/owner_payloads"
 EXAMPLE_CALL = "owner_payload_example"
 EVERY_EXAMPLE = "every example of the family"
@@ -116,7 +128,8 @@ class Hint:
     (``every_example``: a rule 5 row listed because the record kind was not resolved;
     ``unresolved_line``: a rule 5 row for a test file, for the call at that line whose family
     was not resolved; a rule 6 row for a test file, for the comparison at that line; a rule 7 row,
-    for the call of ``symbol`` at that line; a rule 8 row, ``lists``: the dormant lists that name the file)."""
+    for the call of ``symbol`` at that line; a rule 8 row, ``lists``: the dormant lists that name the file;
+    a rule 9 row, ``ceiling`` and ``line_count``: the ceiling of the file in the line ratchet and its lines)."""
 
     path: str
     rules: tuple[int, ...]
@@ -126,6 +139,8 @@ class Hint:
     unresolved_line: int = 0
     symbol: str = ""
     lists: tuple[str, ...] = ()
+    ceiling: int = 0
+    line_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -240,6 +255,42 @@ def _dormant_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[s
         if lists:
             rows.append(Hint(rel, (8,), lists=lists))
     return rows, [name for name, ok in ((SKIP_LIST, skip_ok), (MODULE_LIST, modules_ok)) if not ok]
+
+
+def _line_count(data: bytes) -> int:
+    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+
+def _ratchet_ceilings(text: str) -> Iterable[tuple[str, int]]:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("the line ratchet is not a JSON object")
+    ceilings = [(key, value) for key, value in data.items() if key != "_reasons"]
+    if any(type(value) is not int or value < 0 for _, value in ceilings):
+        raise ValueError("a ceiling of the line ratchet is not an integer of 0 or more")
+    return ceilings
+
+
+def _ceiling_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[str]]:
+    """The rule 9 rows for the owned *files* (repository paths) that are keys of the line ratchet, and the paths that could not be read."""
+    files = list(dict.fromkeys(files))
+    if not files:
+        return [], []
+    entries, ratchet_ok = _load_list(root, RATCHET_LIST, _ratchet_ceilings)
+    if not ratchet_ok:
+        return [], [RATCHET_LIST]
+    ceilings = dict(entries)
+    rows, unreadable = [], []
+    for rel in files:
+        if rel not in ceilings:
+            continue
+        try:
+            lines = _line_count(_read_list_file(root, rel))
+        except OSError:
+            unreadable.append(rel)
+            continue
+        rows.append(Hint(rel, (9,), ceiling=ceilings[rel], line_count=lines))
+    return rows, unreadable
 
 
 def _module_name(rel: str) -> str | None:
@@ -465,6 +516,7 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
         return Report((), {rule: 0 for rule in RULE_NAMES})
     owned_files = {rel for rel, is_dir in owned_paths if not is_dir}
     dormant_rows, unreadable_lists = _dormant_hints(root, owned_files)
+    ceiling_rows, unreadable_ceilings = _ceiling_hints(root, owned_files)
     unlistable: set[str] = set()
     for rel in owned_dirs:
         owned_files.update(p.relative_to(root).as_posix() for p in _walk_files(root / rel, root, unlistable))
@@ -592,17 +644,18 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     hints.extend(Hint(rel, (6,), (), False, False, line) for rel, lines in whole_lines.items() if rel in listed for line in lines)
     hints.extend(call_hints)
     hints.extend(dormant_rows)
+    hints.extend(ceiling_rows)
     keyed = {h.path for h in hints if 4 in h.rules}
     hints.sort(key=lambda h: (
         h.path not in keyed, h.path, h.rules == (7,), h.imports_pinning_test or h.rules == (6,), h.rules in ((5,), (6,))))
     counts = {rule: sum(rule in h.rules for h in hints) for rule in RULE_NAMES}
-    return Report(tuple(hints), counts, tuple(sorted({*unreadable, *unlistable, *unreadable_lists})))
+    return Report(tuple(hints), counts, tuple(sorted({*unreadable, *unlistable, *unreadable_lists, *unreadable_ceilings})))
 
 
 def format_report(report: Report) -> list[str]:
     """One ``path<TAB>rules`` line per hint, one ``unreadable<TAB>path`` line per file that
     could not be read or folder (``path/``) that could not be listed, then one
-    ``# rule N (...): count`` line per rule (1 to 8) and, only when some path was unreadable, a
+    ``# rule N (...): count`` line per rule (1 to 9) and, only when some path was unreadable, a
     ``# unreadable: N`` line."""
     lines = []
     for hint in report.hints:
@@ -614,6 +667,9 @@ def format_report(report: Report) -> list[str]:
                 labels.append(f"rule 7 ({RULE_NAMES[7]}: {hint.symbol}): line {hint.unresolved_line}")
             elif rule == 8:
                 labels.append(f"rule 8 ({RULE_NAMES[8]}: {', '.join(hint.lists)})")
+            elif rule == 9:
+                labels.append(
+                    f"rule 9 ({RULE_NAMES[9]}: ceiling {hint.ceiling}, lines {hint.line_count}, headroom {hint.ceiling - hint.line_count})")
             elif rule in (5, 6) and hint.unresolved_line:
                 labels.append(f"rule {rule} ({NOT_RESOLVED if rule == 5 else RULE_NAMES[6]}): line {hint.unresolved_line}")
             else:

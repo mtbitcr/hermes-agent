@@ -170,7 +170,7 @@ def test_output_without_a_test_helper_is_unchanged(repo):
     report = hints.find_hints(repo, [OWNED], [KEY])
     assert HELPER_LABEL not in "\n".join(hints.format_report(report))
     assert not any(getattr(h, "imports_pinning_test", False) for h in report.hints)
-    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 3, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 3, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
     assert _lines(report)["tests/test_pin_plain.py"] == "rule 1 (test imports owned module)"
 
 
@@ -233,7 +233,7 @@ def test_key_lists_exactly_the_files_with_that_quoted_key_first_and_prints_count
         "scripts/tool.py": (2, 3),
         "tests/test_pin_plain.py": (1,),
     }
-    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 4, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 4, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
 
     # Through the script: same order, every rule on the line, one count per rule.
     script = _load_script()
@@ -244,14 +244,14 @@ def test_key_lists_exactly_the_files_with_that_quoted_key_first_and_prints_count
     by_path = {line.split("\t")[0]: line.split("\t")[1] for line in out if line and not line.startswith("#")}
     assert "rule 1" in by_path["tests/test_pin_key.py"] and "rule 4" in by_path["tests/test_pin_key.py"]
     counts = [line for line in out if line.startswith("#")]
-    assert len(counts) == 8
-    assert [line.split(":")[-1].strip() for line in counts] == ["2", "2", "2", "4", "0", "0", "0", "0"]
-    assert all(f"rule {n}" in line for n, line in zip((1, 2, 3, 4, 5, 6, 7, 8), counts))
+    assert len(counts) == 9
+    assert [line.split(":")[-1].strip() for line in counts] == ["2", "2", "2", "4", "0", "0", "0", "0", "0"]
+    assert all(f"rule {n}" in line for n, line in zip((1, 2, 3, 4, 5, 6, 7, 8, 9), counts))
 
-    # Without a key all eight counts are still printed, rule 4 at zero.
+    # Without a key all nine counts are still printed, rule 4 at zero.
     assert script.main(["--root", str(repo), OWNED]) == 0
     counts = [line for line in capsys.readouterr().out.splitlines() if line.startswith("#")]
-    assert len(counts) == 8 and counts[3].endswith(": 0")
+    assert len(counts) == 9 and counts[3].endswith(": 0")
 
 
 def test_search_writes_nothing(repo, capsys):
@@ -315,7 +315,7 @@ def test_owned_folder_is_read_like_an_owned_file_by_each_rule(tmp_path, capsys):
 
     by_file = hints.find_hints(root, ["pkg/widget.py", "pkg/__init__.py"], [KEY])
     assert _rules(by_file) == expected
-    assert by_file.counts == {1: 1, 2: 1, 3: 1, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert by_file.counts == {1: 1, 2: 1, 3: 1, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
     for folder in ("pkg", "pkg/", str(root / "pkg")):
         by_folder = hints.find_hints(root, [folder], [KEY])
         assert _paths(by_folder) == _paths(by_file)
@@ -325,12 +325,12 @@ def test_owned_folder_is_read_like_an_owned_file_by_each_rule(tmp_path, capsys):
     # The whole repository as the owned scope owns every file: nothing to list, all counts zero.
     for whole in (".", "./", str(root)):
         report = hints.find_hints(root, [whole], [KEY])
-        assert report.hints == () and report.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
+        assert report.hints == () and report.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
     script = _load_script()
     assert script.main(["--root", str(root), "--owned", ".", "--key", KEY]) == 0
     out = capsys.readouterr().out.splitlines()
     assert _output_paths("\n".join(out)) == []
-    assert [line.split(":")[-1].strip() for line in out] == ["0"] * 8
+    assert [line.split(":")[-1].strip() for line in out] == ["0"] * 9
 
 
 def test_file_the_search_cannot_read_is_named_and_counted(repo, capsys):
@@ -347,9 +347,9 @@ def test_file_the_search_cannot_read_is_named_and_counted(repo, capsys):
     out = capsys.readouterr().out.splitlines()
     assert [line for line in out if "bad.txt" in line] == ["unreadable\tdata/bad.txt"]
     assert [line for line in out if line.startswith("# unreadable")] == ["# unreadable: 1"]
-    # The key matches are still first, and the eight rule counts are still printed.
+    # The key matches are still first, and the nine rule counts are still printed.
     assert _output_paths("\n".join(out))[:3] == ["config/settings.json", "docs/notes.md", "tests/test_pin_key.py"]
-    assert len([line for line in out if line.startswith("# rule")]) == 8
+    assert len([line for line in out if line.startswith("# rule")]) == 9
 
 
 def _run_cli_unprivileged(args: list[str], build, locked: dict[str, int]) -> subprocess.CompletedProcess:
@@ -428,7 +428,7 @@ def test_helper_with_a_key_hit_keeps_its_rule_4_row_and_the_counts(helper_repo):
     rows = [line for line in hints.format_report(report) if line.startswith("tests/b.py\t")]
     assert rows == [f'tests/b.py\trule 4 (quoted key: "{KEY}")', f"tests/b.py\t{HELPER_LABEL}"]
     assert [h.rules for h in report.hints if h.path == "tests/b.py"] == [(4,), ()]
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
 
 
 def test_helper_naming_the_owned_path_keeps_its_rule_3_row_and_the_counts(helper_repo):
@@ -437,7 +437,7 @@ def test_helper_naming_the_owned_path_keeps_its_rule_3_row_and_the_counts(helper
     rows = [line for line in hints.format_report(report) if line.startswith("tests/b.py\t")]
     assert rows == ["tests/b.py\trule 3 (names owned path)", f"tests/b.py\t{HELPER_LABEL}"]
     assert [h.rules for h in report.hints if h.path == "tests/b.py"] == [(3,), ()]
-    assert report.counts == {1: 2, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
 
 
 SAVED = "tests/contracts/owner_payloads"
@@ -594,7 +594,7 @@ def test_saved_example_with_its_own_rule_4_row_keeps_it_and_gets_a_separate_rule
     plain = hints.find_hints(saved_repo, [OWNED], ["unit_running"])
     plain_lines = hints.format_report(plain)
     own = f'{SAVED}/fam/one.json\trule 4 (quoted key: "unit_running")'
-    assert plain_lines[0] == own and plain.counts == {1: 0, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert plain_lines[0] == own and plain.counts == {1: 0, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
 
     _write(saved_repo / "tests" / "test_lit.py",
            "import hermes_cli.widget\n\n"
@@ -604,7 +604,7 @@ def test_saved_example_with_its_own_rule_4_row_keeps_it_and_gets_a_separate_rule
     assert lines[:2] == [own, f"{SAVED}/fam/one.json\t{SAVED_LABEL}"]
     assert [h.rules for h in report.hints[:2]] == [(4,), (5,)]
     assert [h.keys for h in report.hints[:2]] == [("unit_running",), ()]
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 1, 5: 1, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 1, 5: 1, 6: 0, 7: 0, 8: 0, 9: 0}
     # Besides the rule 5 row and its count line, the new test file's own row is the only change.
     rest = [line for line in lines if SAVED_LABEL not in line and not line.startswith("# rule 5")]
     assert [line for line in rest if "test_lit.py" not in line and not line.startswith("# rule 1")] == [
@@ -619,7 +619,7 @@ def test_helper_row_that_calls_owner_payload_example_is_read_too(helper_repo):
     report = hints.find_hints(helper_repo, [OWNED])
     assert _lines(report)["tests/b.py"] == HELPER_LABEL
     assert _lines(report)[f"{SAVED}/fam/one.json"] == SAVED_LABEL
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 1, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 1, 6: 0, 7: 0, 8: 0, 9: 0}
 
 
 def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
@@ -629,7 +629,7 @@ def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
            "    owner_payload_example('other', 'three', {})\n"
            "    return {k: owner_payload_example('fam', k, a) for k, a in answers.items()}\n")
     report = hints.find_hints(saved_repo, [OWNED])
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 3, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 3, 6: 0, 7: 0, 8: 0, 9: 0}
     assert hints.RULE_NAMES[5] == "saved example"
     counts = [line for line in hints.format_report(report) if line.startswith("#")]
     assert counts == [
@@ -641,8 +641,9 @@ def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
         "# rule 6 (whole-answer comparison): 0",
         "# rule 7 (calls a named function): 0",
         "# rule 8 (dormant list): 0",
+        "# rule 9 (line ceiling): 0",
     ]
-    assert hints.find_hints(saved_repo, ["."]).counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert hints.find_hints(saved_repo, ["."]).counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
 
 
 def _one_row(saved_repo, source: str) -> dict[str, str]:
@@ -1001,7 +1002,7 @@ def test_the_rule_5_count_line_equals_the_number_of_its_rows(saved_repo):
     rows = [line for line in out if not line.startswith("#") and "rule 5" in line]
     assert len(rows) == 4 and sum(1 for h in report.hints if 5 in h.rules) == 4
     assert [line for line in out if line.startswith("# rule 5")] == ["# rule 5 (saved example): 4"]
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 4, 6: 0, 7: 0, 8: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 4, 6: 0, 7: 0, 8: 0, 9: 0}
 
 
 def test_a_test_file_that_is_not_listed_gets_no_not_resolved_row(saved_repo):
@@ -1127,9 +1128,9 @@ def _six_hints(report) -> list:
 
 def test_rule_6_is_named_in_rule_names_and_has_its_count_line_before_rule_8():
     assert hints.RULE_NAMES[6] == "whole-answer comparison"
-    assert list(hints.RULE_NAMES) == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert list(hints.RULE_NAMES) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-3] == "# rule 6 (whole-answer comparison): 0"
+    assert hints.format_report(report)[-4] == "# rule 6 (whole-answer comparison): 0"
 
 
 @pytest.mark.parametrize("op", ["==", "!="])
@@ -1294,10 +1295,10 @@ def test_a_test_file_with_a_syntax_error_gives_no_rule_6_row_and_rules_1_to_5_ar
     report, rows, expected = _six(saved_repo, good)
     assert rows == expected and len(rows) == 1 and report.counts[6] == 1
     assert [h.rules for h in report.hints if h.path == "tests/test_broken.py"] == [(3,)]
-    assert report.counts == {1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 1, 7: 0, 8: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 1, 7: 0, 8: 0, 9: 0}
     only_broken = hints.find_hints(saved_repo, [OWNED, WHOLE])
     assert [h for h in only_broken.hints if 6 in h.rules] == []
-    assert only_broken.counts == {1: 0, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert only_broken.counts == {1: 0, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
     assert "# rule 6 (whole-answer comparison): 0" in hints.format_report(only_broken)
 
 
@@ -1382,8 +1383,8 @@ def test_the_count_line_of_rule_6_equals_the_number_of_its_rows(saved_repo, caps
     all_rows = [line for line in out if RULE_6 in line and not line.startswith("#")]
     assert len(all_rows) == 4 == report.counts[6] == len(_six_hints(report))
     assert [line for line in out if line.startswith("# rule 6")] == ["# rule 6 (whole-answer comparison): 4"]
-    assert out[-3] == "# rule 6 (whole-answer comparison): 4"
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 2, 6: 4, 7: 0, 8: 0}
+    assert out[-4] == "# rule 6 (whole-answer comparison): 4"
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 2, 6: 4, 7: 0, 8: 0, 9: 0}
     # The reader prints the same lines.
     script = _load_script()
     assert script.main(["--root", str(saved_repo), "--owned", OWNED]) == 0
@@ -1478,7 +1479,7 @@ def _calls(root, source: str, *, path: str = "lib/mod.py", symbols=(SYM,), owned
 def test_rule_7_is_named_and_has_its_count_line_before_rule_8():
     assert hints.RULE_NAMES[7] == "calls a named function"
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-2] == COUNT_7 + "0"
+    assert hints.format_report(report)[-3] == COUNT_7 + "0"
 
 
 @pytest.mark.parametrize("path", ["tests/test_calls.py", "lib/mod.py"])
@@ -1587,7 +1588,7 @@ def test_a_call_in_an_owned_file_or_owned_folder_gives_no_row(calls_repo):
     assert _call_rows(report) == [_row_line("lib/mod.py", SYM, 1)] and report.counts[7] == 1
     assert _paths(report) == ["lib/mod.py"]
     whole = hints.find_hints(calls_repo, ["."], symbols=[SYM])
-    assert whole.hints == () and whole.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0}
+    assert whole.hints == () and whole.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
 
 
 def test_a_file_with_a_syntax_error_gives_no_rule_7_row_and_rules_1_to_6_are_as_before(calls_repo):
@@ -1724,14 +1725,14 @@ def test_with_no_symbol_the_output_has_no_rule_7_row_and_the_count_line_zero(cal
     _write(calls_repo / "lib" / "mod.py", _src("NAME(1)\nmod.NAME(2)\n"))
     report = hints.find_hints(calls_repo, [OWNED])
     assert report.hints == () and report.counts[7] == 0
-    assert hints.format_report(report)[-2] == COUNT_7 + "0"
+    assert hints.format_report(report)[-3] == COUNT_7 + "0"
     assert hints.find_hints(calls_repo, [OWNED], ()).counts[7] == 0
     assert hints.find_hints(calls_repo, [OWNED]) == hints.find_hints(calls_repo, [OWNED], symbols=())
     script = _load_script()
     assert script.main(["--root", str(calls_repo), "--owned", OWNED]) == 0
     out = capsys.readouterr().out.splitlines()
     assert not [line for line in out if f"{RULE_7}: " in line]
-    assert out[-2] == COUNT_7 + "0"
+    assert out[-3] == COUNT_7 + "0"
 
 
 def _everything_repo(root: Path) -> None:
@@ -1788,8 +1789,8 @@ def test_a_file_that_only_rule_7_names_is_not_a_listed_file_for_rules_5_and_6(tm
     root = tmp_path / "only"
     _caller_only_repo(root, "")
     report = hints.find_hints(root, [OWNED], symbols=[SYM])
-    assert hints.format_report(report) == [_row_line(CALLER_ONLY, SYM, 4), *COUNT_LINES_0, COUNT_7 + "1", COUNT_8 + "0"]
-    assert hints.format_report(hints.find_hints(root, [OWNED])) == [*COUNT_LINES_0, COUNT_7 + "0", COUNT_8 + "0"]
+    assert hints.format_report(report) == [_row_line(CALLER_ONLY, SYM, 4), *COUNT_LINES_0, COUNT_7 + "1", COUNT_8 + "0", COUNT_9 + "0"]
+    assert hints.format_report(hints.find_hints(root, [OWNED])) == [*COUNT_LINES_0, COUNT_7 + "0", COUNT_8 + "0", COUNT_9 + "0"]
 
 
 def test_the_same_test_file_listed_by_rule_3_gets_its_rule_5_and_6_rows_and_then_its_rule_7_row(tmp_path):
@@ -1804,6 +1805,7 @@ def test_the_same_test_file_listed_by_rule_3_gets_its_rule_5_and_6_rows_and_then
         *[f"# rule {n} ({hints.RULE_NAMES[n]}): {1 if n in (3, 5, 6) else 0}" for n in range(1, 7)],
         COUNT_7 + "1",
         COUNT_8 + "0",
+        COUNT_9 + "0",
     ]
 
 
@@ -1859,7 +1861,7 @@ def test_the_count_line_of_rule_7_equals_the_number_of_its_rows(tmp_path, capsys
     script = _load_script()
     assert script.main(["--root", str(root), "--owned", OWNED, "--symbol", SYM]) == 0
     printed = capsys.readouterr().out.splitlines()
-    assert printed == hints.format_report(report) and printed[-2] == COUNT_7 + "5"
+    assert printed == hints.format_report(report) and printed[-3] == COUNT_7 + "5"
     assert script.main(["--root", str(root), "--owned", OWNED, "--symbol", SYM, "--symbol", "other_name", "--symbol", SYM]) == 0
     assert capsys.readouterr().out.splitlines() == printed
 
@@ -1917,7 +1919,7 @@ def test_the_script_passes_each_symbol_and_writes_nothing_into_the_repository(ca
     assert script.main(["--root", str(calls_repo), "--owned", OWNED, "--symbol", "alpha_fn", "--symbol", "beta_fn"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[:2] == [_row_line("lib/mod.py", "alpha_fn", 1), _row_line("lib/mod.py", "beta_fn", 2)]
-    assert out[-2] == COUNT_7 + "2"
+    assert out[-3] == COUNT_7 + "2"
     assert _snapshot(calls_repo) == snapshot
 
 
@@ -1933,7 +1935,7 @@ def test_the_command_with_a_symbol_lists_a_synthetic_caller_with_its_line(tmp_pa
     )
     assert run.returncode == 0, run.stderr
     assert [line for line in run.stdout.splitlines() if not line.startswith("#")] == [_row_line("scripts/caller.py", SYM, 3)]
-    assert run.stdout.splitlines()[-2] == COUNT_7 + "1"
+    assert run.stdout.splitlines()[-3] == COUNT_7 + "1"
 
 
 # ---------------------------------------------------------------------------
@@ -1944,6 +1946,7 @@ SKIPS = "tests/fork_dormant_skips.txt"
 MODULES = "tests/fork_freeze/dormant_modules.json"
 LABEL_8 = "rule 8 (dormant list: "
 COUNT_8 = "# rule 8 (dormant list): "
+COUNT_9 = "# rule 9 (line ceiling): "
 SKIP_ROW = f"{LABEL_8}{SKIPS})"
 MODULE_ROW = f"{LABEL_8}{MODULES})"
 BOTH_ROW = f"{LABEL_8}{SKIPS}, {MODULES})"
@@ -2040,18 +2043,18 @@ def _raise_on_list_access(monkeypatch, name: str, error: Exception, after_open: 
     monkeypatch.setattr(os, "fdopen", fdopen)
 
 
-def test_rule_8_is_named_and_its_count_line_is_printed_last_even_at_zero():
+def test_rule_8_is_named_and_its_count_line_is_printed_before_rule_9_even_at_zero():
     assert hints.RULE_NAMES[8] == "dormant list"
-    assert list(hints.RULE_NAMES)[-1] == 8
+    assert list(hints.RULE_NAMES)[-2] == 8
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-1] == COUNT_8 + "0"
+    assert hints.format_report(report)[-2] == COUNT_8 + "0"
 
 
 def test_a_file_on_the_test_skip_list_only_gives_one_row_naming_that_list(dormant_repo):
     report = _rule_8(dormant_repo, "tests/test_skipped.py")
     assert _rows_8(report) == {"tests/test_skipped.py": (SKIPS,)}
     assert _lines_8(report) == [f"tests/test_skipped.py\t{SKIP_ROW}"]
-    assert report.counts[8] == 1 and hints.format_report(report)[-1] == COUNT_8 + "1"
+    assert report.counts[8] == 1 and hints.format_report(report)[-2] == COUNT_8 + "1"
 
 
 def test_a_file_on_the_dormant_module_list_only_gives_one_row_naming_that_list(dormant_repo):
@@ -2065,16 +2068,16 @@ def test_a_file_on_both_lists_gives_one_row_naming_both_and_counts_once(dormant_
     report = _rule_8(dormant_repo, "tests/test_both.py")
     assert _rows_8(report) == {"tests/test_both.py": (SKIPS, MODULES)}
     assert _lines_8(report) == [f"tests/test_both.py\t{BOTH_ROW}"]
-    assert report.counts[8] == 1 and hints.format_report(report)[-1] == COUNT_8 + "1"
+    assert report.counts[8] == 1 and hints.format_report(report)[-2] == COUNT_8 + "1"
 
 
 def test_a_file_on_neither_list_gives_no_row_and_the_count_line_zero(dormant_repo, capsys):
     report = _rule_8(dormant_repo, "tests/test_clean.py", "agent/live.py")
     assert _rows_8(report) == {} and _lines_8(report) == [] and report.counts[8] == 0
-    assert hints.format_report(report)[-1] == COUNT_8 + "0"
+    assert hints.format_report(report)[-2] == COUNT_8 + "0"
     script = _load_script()
     assert script.main(["--root", str(dormant_repo), "--owned", "tests/test_clean.py"]) == 0
-    assert capsys.readouterr().out.splitlines()[-1] == COUNT_8 + "0"
+    assert capsys.readouterr().out.splitlines()[-2] == COUNT_8 + "0"
 
 
 def test_each_supplied_file_gets_its_own_row_and_the_count_adds_them(dormant_repo):
@@ -2182,7 +2185,7 @@ def test_the_module_list_gives_the_same_rows_with_every_digest_changed_or_cut(do
 @pytest.mark.parametrize("owned", [["tests"], ["tests/"], ["tests/sub"], ["tests/test_dir.py"], ["agent/"], ["tests/nowhere/"]])
 def test_a_supplied_folder_gives_no_rule_8_result_even_when_a_list_names_it(dormant_repo, owned):
     report = hints.find_hints(dormant_repo, owned)
-    assert _rows_8(report) == {} and report.counts[8] == 0 and hints.format_report(report)[-1] == COUNT_8 + "0"
+    assert _rows_8(report) == {} and report.counts[8] == 0 and hints.format_report(report)[-2] == COUNT_8 + "0"
 
 
 def test_a_folder_gives_no_row_for_the_files_in_it_but_a_file_named_beside_it_does(dormant_repo):
@@ -2197,8 +2200,8 @@ def test_owned_dot_stays_empty_with_all_eight_counts_zero_and_reads_no_list(dorm
     monkeypatch.setattr(Path, "read_bytes", refuse)
     for owned in (["."], [".", "tests/test_skipped.py", "agent/dormant_mod.py"], ["./"]):
         report = hints.find_hints(dormant_repo, owned)
-        assert report.hints == () and report.counts == {n: 0 for n in range(1, 9)} and report.unreadable == ()
-        assert hints.format_report(report)[-1] == COUNT_8 + "0"
+        assert report.hints == () and report.counts == {n: 0 for n in range(1, 10)} and report.unreadable == ()
+        assert hints.format_report(report)[-2] == COUNT_8 + "0"
 
 
 def test_a_call_that_supplies_no_file_reads_no_list(dormant_repo, monkeypatch):
@@ -2241,6 +2244,7 @@ def test_rule_8_rows_come_in_the_report_path_order_and_rules_1_to_7_keep_rows_la
         "# rule 6 (whole-answer comparison): 0",
         "# rule 7 (calls a named function): 0",
         "# rule 8 (dormant list): 2",
+        "# rule 9 (line ceiling): 0",
     ]
 
 
@@ -2267,7 +2271,7 @@ def test_a_missing_list_has_no_entries_and_is_not_reported_unreadable(dormant_re
         shutil.rmtree(target) if target.is_dir() else target.unlink()
     report = _rule_8(dormant_repo, "tests/test_skipped.py", "agent/dormant_mod.py", "tests/test_both.py")
     assert _rows_8(report) == expected and report.unreadable == ()
-    assert hints.format_report(report)[-1] == COUNT_8 + str(len(expected))
+    assert hints.format_report(report)[-2] == COUNT_8 + str(len(expected))
     assert not [line for line in hints.format_report(report) if "unreadable" in line]
 
 
@@ -2296,7 +2300,7 @@ def test_a_present_list_that_is_not_a_file_is_named_as_unreadable_and_the_other_
     assert _rows_8(report) == survivors and report.unreadable == tuple(sorted(broken))
     lines = hints.format_report(report)
     assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{rel}" for rel in sorted(broken)]
-    assert lines[-1] == f"# unreadable: {len(broken)}" and lines[-2] == COUNT_8 + str(len(survivors))
+    assert lines[-1] == f"# unreadable: {len(broken)}" and lines[-3] == COUNT_8 + str(len(survivors))
     script = _load_script()
     assert script.main(["--root", str(dormant_repo), *[a for p in owned for a in ("--owned", p)]]) == 0
     assert capsys.readouterr().out.splitlines() == lines
@@ -2337,7 +2341,7 @@ def test_a_module_list_that_cannot_be_parsed_is_unreadable_while_the_skip_list_s
     assert _rows_8(report) == {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}
     assert report.unreadable == (MODULES,)
     lines = hints.format_report(report)
-    assert f"unreadable\t{MODULES}" in lines and lines[-1] == "# unreadable: 1" and lines[-2] == COUNT_8 + "2"
+    assert f"unreadable\t{MODULES}" in lines and lines[-1] == "# unreadable: 1" and lines[-3] == COUNT_8 + "2"
 
 
 def test_a_skip_list_that_is_not_utf_8_is_unreadable_and_the_module_list_still_gives_its_match(dormant_repo):
@@ -2432,7 +2436,7 @@ def test_a_list_that_is_a_link_is_unreadable_wherever_it_points_and_the_other_li
     report = _rule_8(dormant_repo, *OWNED_UNIT)
     assert _rows_8(report) == SURVIVORS[broken] and report.unreadable == (broken,)
     lines = hints.format_report(report)
-    assert f"unreadable\t{broken}" in lines and lines[-2] == COUNT_8 + str(len(SURVIVORS[broken]))
+    assert f"unreadable\t{broken}" in lines and lines[-3] == COUNT_8 + str(len(SURVIVORS[broken]))
 
 
 @LINUX
@@ -2475,7 +2479,7 @@ PARENT_LINK_FORMS = [
 def test_a_link_as_the_folder_of_the_module_list_makes_that_list_unreadable_and_the_skip_list_still_matches(dormant_repo, tmp_path, form):
     _link_parent(dormant_repo, tmp_path / "outside", "tests/fork_freeze", form)
     report = _rule_8(dormant_repo, *OWNED_UNIT)
-    assert _rows_8(report) == SURVIVORS[MODULES] and report.unreadable == (MODULES,)
+    assert _rows_8(report) == SURVIVORS[MODULES] and report.unreadable == (MODULES, RATCHET)
 
 
 @LINUX
@@ -2483,7 +2487,7 @@ def test_a_link_as_the_folder_of_the_module_list_makes_that_list_unreadable_and_
 def test_a_link_as_the_tests_folder_makes_both_lists_unreadable_and_the_other_rules_are_unaffected(dormant_repo, tmp_path, form):
     _link_parent(dormant_repo, tmp_path / "outside", "tests", form)
     report = _rule_8(dormant_repo, "agent/dormant_mod.py", "agent/live.py")
-    assert _rows_8(report) == {} and report.unreadable == (SKIPS, MODULES) and report.counts[8] == 0
+    assert _rows_8(report) == {} and report.unreadable == (SKIPS, MODULES, RATCHET) and report.counts[8] == 0
 
 
 @LINUX
@@ -2617,7 +2621,7 @@ def test_the_script_prints_the_rule_8_row_and_count_and_the_command_exits_zero(d
     )
     assert run.returncode == 0, run.stderr
     assert f"tests/test_both.py\t{BOTH_ROW}" in run.stdout.splitlines()
-    assert run.stdout.splitlines()[-1] == COUNT_8 + "1"
+    assert run.stdout.splitlines()[-2] == COUNT_8 + "1"
 
 
 def test_the_script_help_describes_rule_8_and_the_file_input_and_keeps_its_arguments(capsys):
@@ -2626,7 +2630,7 @@ def test_the_script_help_describes_rule_8_and_the_file_input_and_keeps_its_argum
         script.main(["--help"])
     assert stop.value.code == 0
     text = " ".join(capsys.readouterr().out.split())
-    assert "rule 8" in text and "dormant list" in text and "rules 1 to 8" in text
+    assert "rule 8" in text and "dormant list" in text and "rules 1 to 9" in text
     assert "tests/fork_dormant_skips.txt" in text and "tests/fork_freeze/dormant_modules.json" in text
     for option in ("--owned PATH", "--key VALUE", "--symbol NAME", "--root ROOT"):
         assert option in text
@@ -2662,9 +2666,9 @@ def _assert_cli_report(run, rows: dict[str, tuple[str, ...]], unreadable: tuple[
     assert sorted(rule_8) == sorted(f"{path}\t{LABEL_8}{', '.join(lists)})" for path, lists in rows.items())
     assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{rel}" for rel in sorted(unreadable)]
     if unreadable:
-        assert lines[-1] == f"# unreadable: {len(unreadable)}" and lines[-2] == COUNT_8 + str(len(rows))
+        assert lines[-1] == f"# unreadable: {len(unreadable)}" and lines[-3] == COUNT_8 + str(len(rows))
     else:
-        assert lines[-1] == COUNT_8 + str(len(rows))
+        assert lines[-2] == COUNT_8 + str(len(rows))
 
 
 def _replace_with_link(root: Path, rel: str, target) -> None:
@@ -2739,22 +2743,22 @@ def test_cli_a_link_as_the_folder_of_the_module_list_is_unreadable_wherever_it_p
     skips_only = {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}
     _move_folder_out_and_link(dormant_repo, "tests/fork_freeze", tmp_path / "away")
     assert (tmp_path / "away" / "dormant_modules.json").is_file()
-    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES,))
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES, RATCHET))
     (dormant_repo / "tests" / "fork_freeze").unlink()
     shutil.move(str(tmp_path / "away"), str(dormant_repo / "kept_dir"))
     (dormant_repo / "tests" / "fork_freeze").symlink_to("../kept_dir", target_is_directory=True)
     assert (dormant_repo / MODULES).is_file()
-    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES,))
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES, RATCHET))
 
 
 @LINUX
 def test_cli_a_link_as_the_tests_folder_makes_both_lists_unreadable(dormant_repo, tmp_path):
     _move_folder_out_and_link(dormant_repo, "tests", tmp_path / "away")
-    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES))
+    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES, RATCHET))
     (dormant_repo / "tests").unlink()
     shutil.move(str(tmp_path / "away"), str(dormant_repo / "kept_tests"))
     (dormant_repo / "tests").symlink_to("kept_tests", target_is_directory=True)
-    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES))
+    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES, RATCHET))
 
 
 @BROKEN_LIST
@@ -2786,3 +2790,564 @@ def test_cli_refusing_a_list_link_changes_no_file_inside_or_outside_the_checkout
     before = _snapshot(tmp_path)
     _run_cli(dormant_repo, *OWNED_8)
     assert _snapshot(dormant_repo) == snapshot and _snapshot(tmp_path) == before
+
+
+# ---------------------------------------------------------------------------
+# Rule 9: the line ceiling of each owned file that the line ratchet names
+# ---------------------------------------------------------------------------
+
+RATCHET = "tests/fork_freeze/line_ratchet.json"
+REAL_ROOT = SCRIPT.parent.parent
+THREE_LINES = b"x = 1\ny = 2\nz = 3\n"
+UNREADABLE_RATCHET = f"unreadable\t{RATCHET}"
+
+
+def _label_9(ceiling: int, lines: int) -> str:
+    return f"rule 9 (line ceiling: ceiling {ceiling}, lines {lines}, headroom {ceiling - lines})"
+
+
+def _rows_9(report) -> dict[str, tuple[int, int]]:
+    return {h.path: (h.ceiling, h.line_count) for h in report.hints if 9 in h.rules}
+
+
+def _lines_9(report) -> list[str]:
+    return [line for line in hints.format_report(report) if "\trule 9 (" in line]
+
+
+def _put(root: Path, rel: str, data: bytes) -> None:
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_bytes(data)
+
+
+def _ratchet(root: Path, mapping: dict) -> None:
+    _put(root, RATCHET, json.dumps({"_reasons": {k: "why" for k in mapping}, **mapping}, indent=2).encode() + b"\n")
+
+
+@pytest.fixture
+def ceiling_repo(tmp_path):
+    """A checkout with a ratchet of two keys and ``_reasons``, two key files and two files that are not keys."""
+    root = tmp_path / "checkout"
+    _write(root / ".git" / "config", "")
+    _put(root, "lib/a.py", THREE_LINES)
+    _put(root, "lib/b.py", THREE_LINES)
+    _put(root, "lib/plain.py", THREE_LINES)
+    _put(root, "_reasons", THREE_LINES)
+    _ratchet(root, {"lib/a.py": 10, "lib/b.py": 3})
+    return root
+
+
+def _owned_9(root, *owned: str):
+    return hints.find_hints(root, list(owned))
+
+
+def test_rule_9_is_named_and_its_count_line_is_printed_last_even_at_zero():
+    assert hints.RULE_NAMES[9] == "line ceiling"
+    assert list(hints.RULE_NAMES)[-1] == 9
+    report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
+    assert hints.format_report(report)[-1] == COUNT_9 + "0"
+    assert hints.format_report(hints.Report((), {**report.counts, 9: 4}, ("x",)))[-2:] == [COUNT_9 + "4", "# unreadable: 1"]
+
+
+def test_a_headroom_above_zero_gives_one_row_with_the_ceiling_the_lines_and_the_headroom(ceiling_repo):
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {"lib/a.py": (10, 3)} and report.counts[9] == 1 and report.unreadable == ()
+    assert hints.format_report(report)[0] == f"lib/a.py\t{_label_9(10, 3)}"
+    assert _label_9(10, 3) == "rule 9 (line ceiling: ceiling 10, lines 3, headroom 7)"
+    assert hints.format_report(report)[-1] == COUNT_9 + "1"
+
+
+def test_a_headroom_of_zero_gives_the_row_with_headroom_0(ceiling_repo):
+    report = _owned_9(ceiling_repo, "lib/b.py")
+    assert _rows_9(report) == {"lib/b.py": (3, 3)}
+    assert _lines_9(report) == ["lib/b.py\trule 9 (line ceiling: ceiling 3, lines 3, headroom 0)"]
+
+
+def test_a_headroom_below_zero_gives_the_row_with_a_negative_headroom(ceiling_repo):
+    _ratchet(ceiling_repo, {"lib/a.py": 2, "lib/b.py": 0})
+    report = _owned_9(ceiling_repo, "lib/a.py", "lib/b.py")
+    assert _rows_9(report) == {"lib/a.py": (2, 3), "lib/b.py": (0, 3)}
+    assert _lines_9(report) == [
+        "lib/a.py\trule 9 (line ceiling: ceiling 2, lines 3, headroom -1)",
+        "lib/b.py\trule 9 (line ceiling: ceiling 0, lines 3, headroom -3)",
+    ]
+
+
+@pytest.mark.parametrize("data, lines", [
+    (b"", 0),
+    (b"\n", 1),
+    (b"\n\n", 2),
+    (b"x", 1),
+    (b"x\n", 1),
+    (b"x\ny", 2),
+    (b"x\ny\n", 2),
+    (b"x\ny\nlast line without a newline", 3),
+    (b"a\r\nb\r\n", 2),
+    (b"a\rb\r", 1),
+    ("é\n日本語\n".encode(), 2),
+    ("é\n日本語".encode(), 2),
+    (b"a\x00b\n\x00\n\x00", 3),
+    (b"\xff\xfe\n\x80\n", 2),
+    (b"\xef\xbb\xbfx\n", 1),
+    (b"x\n" * 5000, 5000),
+])
+def test_the_line_count_is_the_newline_bytes_plus_one_for_an_unterminated_last_line(ceiling_repo, data, lines):
+    _put(ceiling_repo, "lib/a.py", data)
+    _ratchet(ceiling_repo, {"lib/a.py": 4})
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {"lib/a.py": (4, lines)} and report.unreadable == ()
+    assert _lines_9(report) == [f"lib/a.py\t{_label_9(4, lines)}"]
+
+
+def test_an_empty_owned_file_has_zero_lines_and_the_whole_ceiling_as_headroom(ceiling_repo):
+    _put(ceiling_repo, "lib/a.py", b"")
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {"lib/a.py": (10, 0)}
+    assert _lines_9(report) == ["lib/a.py\trule 9 (line ceiling: ceiling 10, lines 0, headroom 10)"]
+
+
+def test_a_ceiling_of_zero_is_a_value_and_gives_a_row(ceiling_repo):
+    _put(ceiling_repo, "lib/a.py", b"")
+    _ratchet(ceiling_repo, {"lib/a.py": 0})
+    assert _rows_9(_owned_9(ceiling_repo, "lib/a.py")) == {"lib/a.py": (0, 0)}
+
+
+def test_a_file_that_is_not_a_key_gives_no_row_and_the_count_line_zero(ceiling_repo, capsys):
+    report = _owned_9(ceiling_repo, "lib/plain.py", RATCHET, ".git/config")
+    assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == ()
+    assert hints.format_report(report)[-1] == COUNT_9 + "0"
+    assert _lines_9(report) == []
+
+
+def test_a_path_only_matches_a_key_when_the_normalized_paths_are_equal(ceiling_repo):
+    assert _rows_9(_owned_9(ceiling_repo, "lib/../lib/./a.py")) == {"lib/a.py": (10, 3)}
+    assert _rows_9(_owned_9(ceiling_repo, str(ceiling_repo / "lib" / "a.py"))) == {"lib/a.py": (10, 3)}
+    _ratchet(ceiling_repo, {"./lib/a.py": 10, "lib/a.py/": 10, "LIB/a.py": 10, "lib/a": 10, "a.py": 10, "lib": 10})
+    assert _rows_9(_owned_9(ceiling_repo, "lib/a.py")) == {}
+
+
+def test_the_same_file_owned_twice_in_different_spellings_gives_one_row_and_counts_once(ceiling_repo):
+    report = _owned_9(ceiling_repo, "lib/a.py", "lib/./a.py", "lib/../lib/a.py")
+    assert _rows_9(report) == {"lib/a.py": (10, 3)} and len(_lines_9(report)) == 1 and report.counts[9] == 1
+
+
+def test_each_owned_key_file_gives_its_own_row_and_the_count_adds_them(ceiling_repo):
+    report = _owned_9(ceiling_repo, "lib/b.py", "lib/a.py", "lib/plain.py")
+    assert _rows_9(report) == {"lib/a.py": (10, 3), "lib/b.py": (3, 3)} and report.counts[9] == 2
+    assert _lines_9(report) == [f"lib/a.py\t{_label_9(10, 3)}", f"lib/b.py\t{_label_9(3, 3)}"]
+    assert hints.format_report(report)[-1] == COUNT_9 + "2"
+
+
+def test_an_owned_folder_that_holds_a_key_file_gives_no_row(ceiling_repo):
+    for folder in ("lib", "lib/"):
+        report = _owned_9(ceiling_repo, folder)
+        assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == ()
+
+
+def test_a_folder_gives_no_row_even_when_the_ratchet_names_it_as_a_key(ceiling_repo):
+    _ratchet(ceiling_repo, {"lib": 5, "lib/a.py": 10})
+    assert _rows_9(_owned_9(ceiling_repo, "lib")) == {}
+
+
+def test_a_key_file_named_beside_an_owned_folder_still_gives_its_row_and_the_folder_files_give_none(ceiling_repo):
+    report = _owned_9(ceiling_repo, "lib/", "lib/b.py")
+    assert _rows_9(report) == {"lib/b.py": (3, 3)}
+
+
+def test_owned_dot_gives_no_row_all_counts_zero_and_reads_no_ratchet(ceiling_repo):
+    (ceiling_repo / RATCHET).write_bytes(b"{")
+    for owned in (["."], [".", "lib/a.py"], ["lib/a.py", "./"]):
+        report = hints.find_hints(ceiling_repo, owned)
+        assert report.hints == () and report.counts == {n: 0 for n in range(1, 10)} and report.unreadable == ()
+        assert hints.format_report(report)[-1] == COUNT_9 + "0"
+
+
+def test_the_reasons_key_owned_by_name_gives_no_row_and_its_value_is_not_read(ceiling_repo):
+    report = _owned_9(ceiling_repo, "_reasons")
+    assert _rows_9(report) == {} and report.unreadable == ()
+    data = json.loads((ceiling_repo / RATCHET).read_text())
+    for value in (5, "text", None, [1], True, -3):
+        data["_reasons"] = value
+        (ceiling_repo / RATCHET).write_text(json.dumps(data))
+        report = _owned_9(ceiling_repo, "_reasons", "lib/a.py")
+        assert _rows_9(report) == {"lib/a.py": (10, 3)} and report.unreadable == ()
+
+
+def test_a_ratchet_without_the_reasons_key_and_an_empty_object_are_readable(ceiling_repo):
+    (ceiling_repo / RATCHET).write_text('{"lib/a.py": 10}')
+    assert _rows_9(_owned_9(ceiling_repo, "lib/a.py", "lib/b.py")) == {"lib/a.py": (10, 3)}
+    (ceiling_repo / RATCHET).write_text("{}")
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == ()
+
+
+def test_a_missing_ratchet_gives_no_row_and_no_unreadable_line(ceiling_repo, capsys):
+    (ceiling_repo / RATCHET).unlink()
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == () and report.counts[9] == 0
+    assert not [line for line in hints.format_report(report) if "unreadable" in line or "\trule 9" in line]
+    assert hints.format_report(report)[-1] == COUNT_9 + "0"
+
+
+@pytest.mark.parametrize("missing", ["tests/fork_freeze", "tests"])
+def test_a_missing_folder_above_the_ratchet_is_a_missing_ratchet(ceiling_repo, missing):
+    shutil.rmtree(ceiling_repo / missing)
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == ()
+
+
+def test_a_file_where_the_folder_of_the_ratchet_should_be_is_a_missing_ratchet(ceiling_repo):
+    shutil.rmtree(ceiling_repo / "tests")
+    _put(ceiling_repo, "tests", b"not a folder")
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == ()
+
+
+@pytest.mark.parametrize("raw", [
+    pytest.param(b"\xff\xfe{}", id="not-utf-8"),
+    pytest.param(b'{"lib/a.py": 10}\xc3', id="cut-multibyte-tail"),
+    pytest.param(b'\xef\xbb\xbf{"lib/a.py": 10}', id="bom"),
+    pytest.param(b"", id="empty-file"),
+    pytest.param(b"{", id="cut-object"),
+    pytest.param(b'{"lib/a.py": 10,}', id="trailing-comma"),
+    pytest.param(b'{"lib/a.py": 10}\x00', id="nul-after-json"),
+    pytest.param(b"not json", id="text"),
+    pytest.param(b"[" * 300000, id="nesting-too-deep"),
+    pytest.param(b"[]", id="array"),
+    pytest.param(b"[10]", id="array-with-number"),
+    pytest.param(b"10", id="number"),
+    pytest.param(b'"lib/a.py"', id="string"),
+    pytest.param(b"null", id="null"),
+    pytest.param(b"true", id="true-document"),
+    pytest.param(b'{"lib/a.py": "10"}', id="string-value"),
+    pytest.param(b'{"lib/a.py": 10.5}', id="float-value"),
+    pytest.param(b'{"lib/a.py": 10.0}', id="float-with-integer-value"),
+    pytest.param(b'{"lib/a.py": 1e1}', id="exponent-value"),
+    pytest.param(b'{"lib/a.py": NaN}', id="nan-value"),
+    pytest.param(b'{"lib/a.py": Infinity}', id="infinity-value"),
+    pytest.param(b'{"lib/a.py": null}', id="null-value"),
+    pytest.param(b'{"lib/a.py": []}', id="array-value"),
+    pytest.param(b'{"lib/a.py": {}}', id="object-value"),
+    pytest.param(b'{"lib/a.py": true}', id="true-value"),
+    pytest.param(b'{"lib/a.py": false}', id="false-value"),
+    pytest.param(b'{"lib/a.py": -1}', id="negative-value"),
+    pytest.param(b'{"lib/a.py": -0.0}', id="negative-zero-float"),
+    pytest.param(b'{"lib/a.py": 10, "lib/b.py": -5}', id="negative-value-of-another-key"),
+    pytest.param(b'{"lib/a.py": 10, "lib/other.py": true}', id="true-value-of-a-file-that-is-not-owned"),
+    pytest.param(b'{"lib/a.py": 10, "lib/other.py": "x"}', id="string-value-of-a-file-that-is-not-owned"),
+    pytest.param(b'{"_reasons": {}, "lib/a.py": 10, "lib/other.py": 1.5}', id="float-value-with-reasons"),
+])
+def test_each_unreadable_form_of_the_ratchet_gives_the_unreadable_line_and_no_rule_9_row(ceiling_repo, raw, capsys):
+    (ceiling_repo / RATCHET).write_bytes(raw)
+    report = _owned_9(ceiling_repo, "lib/a.py", "lib/b.py")
+    assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == (RATCHET,)
+    lines = hints.format_report(report)
+    assert lines[-2:] == [COUNT_9 + "0", "# unreadable: 1"]
+    assert lines.count(UNREADABLE_RATCHET) == 1 and not _lines_9(report)
+    script = _load_script()
+    assert script.main(["--root", str(ceiling_repo), "--owned", "lib/a.py"]) == 0
+    assert UNREADABLE_RATCHET in capsys.readouterr().out.splitlines()
+
+
+def test_a_ratchet_that_is_unreadable_does_not_hide_the_other_rules(ceiling_repo):
+    _put(ceiling_repo, "docs/n.md", b"See lib/a.py here.\n")
+    _put(ceiling_repo, "tests/fork_freeze/dormant_modules.json", b'{"lib/a.py": "d"}')
+    (ceiling_repo / RATCHET).write_bytes(b"{")
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and _rows_8(report) == {"lib/a.py": (MODULES,)}
+    assert "docs/n.md" in _paths(report) and report.unreadable == (RATCHET,)
+
+
+def test_a_ratchet_that_is_unreadable_but_read_by_no_owned_file_is_not_named(ceiling_repo):
+    (ceiling_repo / RATCHET).write_bytes(b"{")
+    assert _owned_9(ceiling_repo, "lib/").unreadable == ()
+
+
+def _link_ratchet(root: Path, target) -> None:
+    (root / RATCHET).unlink()
+    (root / RATCHET).symlink_to(target)
+
+
+def test_a_ratchet_that_is_a_link_to_a_good_ratchet_inside_the_checkout_is_unreadable(ceiling_repo):
+    _put(ceiling_repo, "copy.json", (ceiling_repo / RATCHET).read_bytes())
+    _link_ratchet(ceiling_repo, ceiling_repo / "copy.json")
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == (RATCHET,)
+
+
+def test_a_ratchet_that_is_a_link_to_a_good_ratchet_outside_the_checkout_is_unreadable(ceiling_repo, tmp_path):
+    (tmp_path / "outside.json").write_text('{"lib/a.py": 10}')
+    _link_ratchet(ceiling_repo, tmp_path / "outside.json")
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == (RATCHET,)
+
+
+@pytest.mark.parametrize("target", ["missing.json", "line_ratchet.json"])
+def test_a_ratchet_that_is_a_dangling_or_looping_link_is_unreadable_and_not_a_missing_ratchet(ceiling_repo, target):
+    _link_ratchet(ceiling_repo, target)
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == (RATCHET,)
+
+
+def test_a_ratchet_that_is_a_folder_is_unreadable(ceiling_repo):
+    (ceiling_repo / RATCHET).unlink()
+    (ceiling_repo / RATCHET).mkdir()
+    assert _owned_9(ceiling_repo, "lib/a.py").unreadable == (RATCHET,)
+
+
+@LINUX
+def test_a_ratchet_that_is_a_named_pipe_is_unreadable_and_does_not_hang(ceiling_repo):
+    (ceiling_repo / RATCHET).unlink()
+    os.mkfifo(ceiling_repo / RATCHET)
+    run = _run_cli(ceiling_repo, "lib/a.py")
+    assert run.returncode == 0, run.stderr
+    assert UNREADABLE_RATCHET in run.stdout.splitlines() and "\trule 9" not in run.stdout
+
+
+@pytest.mark.parametrize("folder", ["tests/fork_freeze", "tests"])
+@pytest.mark.parametrize("form", ["valid-target", "dangling"])
+def test_a_link_as_a_folder_on_the_path_of_the_ratchet_makes_it_unreadable(ceiling_repo, tmp_path, folder, form):
+    if form == "valid-target":
+        shutil.move(str(ceiling_repo / folder), str(tmp_path / "away"))
+        (ceiling_repo / folder).symlink_to(tmp_path / "away", target_is_directory=True)
+    else:
+        shutil.rmtree(ceiling_repo / folder)
+        (ceiling_repo / folder).symlink_to(tmp_path / "nowhere", target_is_directory=True)
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and RATCHET in report.unreadable and report.counts[9] == 0
+    assert hints.format_report(report).count(UNREADABLE_RATCHET) == 1
+
+
+def test_a_link_elsewhere_in_the_checkout_does_not_matter(ceiling_repo, tmp_path):
+    (ceiling_repo / "lib" / "alias.py").symlink_to(tmp_path)
+    (ceiling_repo / "docs").symlink_to(ceiling_repo / "lib", target_is_directory=True)
+    assert _rows_9(_owned_9(ceiling_repo, "lib/a.py")) == {"lib/a.py": (10, 3)}
+
+
+@pytest.mark.parametrize("error, after_open", [
+    (PermissionError(13, "denied"), False),
+    (OSError(5, "input/output error"), False),
+    (OSError(5, "input/output error"), True),
+    (IsADirectoryError(21, "is a directory"), True),
+])
+def test_a_ratchet_whose_read_raises_is_unreadable_and_gives_no_row(ceiling_repo, monkeypatch, error, after_open):
+    _raise_on_list_access(monkeypatch, "line_ratchet.json", error, after_open)
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {} and report.unreadable == (RATCHET,)
+
+
+def test_an_owned_key_file_that_is_missing_gives_the_unreadable_line_and_no_row(ceiling_repo):
+    (ceiling_repo / "lib" / "a.py").unlink()
+    report = _owned_9(ceiling_repo, "lib/a.py", "lib/b.py")
+    assert _rows_9(report) == {"lib/b.py": (3, 3)} and report.unreadable == ("lib/a.py",)
+    lines = hints.format_report(report)
+    assert "unreadable\tlib/a.py" in lines and UNREADABLE_RATCHET not in lines
+    assert lines[-2:] == [COUNT_9 + "1", "# unreadable: 1"]
+
+
+def test_an_owned_key_file_below_a_missing_folder_or_a_file_is_unreadable(ceiling_repo):
+    _ratchet(ceiling_repo, {"gone/dir/x.py": 5, "lib/a.py/inner.py": 5})
+    report = _owned_9(ceiling_repo, "gone/dir/x.py", "lib/a.py/inner.py")
+    assert _rows_9(report) == {} and report.unreadable == ("gone/dir/x.py", "lib/a.py/inner.py")
+
+
+def test_an_owned_missing_file_that_is_not_a_key_is_not_named_unreadable_by_rule_9(ceiling_repo):
+    report = _owned_9(ceiling_repo, "lib/never_created.py")
+    assert report.unreadable == () and _rows_9(report) == {}
+
+
+@LINUX
+def test_an_owned_key_file_that_is_a_named_pipe_is_unreadable_and_does_not_hang(ceiling_repo):
+    _ratchet(ceiling_repo, {"lib/pipe.py": 5, "lib/a.py": 10})
+    os.mkfifo(ceiling_repo / "lib" / "pipe.py")
+    run = _run_cli(ceiling_repo, "lib/pipe.py", "lib/a.py")
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert "unreadable\tlib/pipe.py" in lines and f"lib/a.py\t{_label_9(10, 3)}" in lines
+    assert not [line for line in lines if line.startswith("lib/pipe.py\t")]
+
+
+def test_an_owned_key_file_that_is_a_link_is_read_at_the_path_it_resolves_to_and_a_dangling_one_is_unreadable(ceiling_repo, tmp_path):
+    (ceiling_repo / "lib" / "alias.py").symlink_to("a.py")
+    assert _rows_9(_owned_9(ceiling_repo, "lib/alias.py")) == {"lib/a.py": (10, 3)}
+    _ratchet(ceiling_repo, {"lib/gone.py": 5})
+    (ceiling_repo / "lib" / "dangling.py").symlink_to("gone.py")
+    report = _owned_9(ceiling_repo, "lib/dangling.py")
+    assert _rows_9(report) == {} and report.unreadable == ("lib/gone.py",)
+    (ceiling_repo / "lib" / "out.py").symlink_to(tmp_path / "out.py")
+    with pytest.raises(ValueError):
+        _owned_9(ceiling_repo, "lib/out.py")
+
+
+@pytest.mark.parametrize("error, after_open", [
+    (PermissionError(13, "denied"), False),
+    (OSError(5, "input/output error"), False),
+    (OSError(5, "input/output error"), True),
+    (IsADirectoryError(21, "is a directory"), True),
+])
+def test_an_owned_key_file_whose_read_raises_is_unreadable_and_the_other_row_stays(ceiling_repo, monkeypatch, error, after_open):
+    _raise_on_list_access(monkeypatch, "a.py", error, after_open)
+    report = _owned_9(ceiling_repo, "lib/a.py", "lib/b.py")
+    assert _rows_9(report) == {"lib/b.py": (3, 3)} and report.unreadable == ("lib/a.py",)
+
+
+def test_an_owned_key_file_is_read_whole_with_no_size_limit_and_no_text_decoding(ceiling_repo):
+    _put(ceiling_repo, "lib/a.py", b"\xff\x00\n" * 300000 + b"tail")
+    _ratchet(ceiling_repo, {"lib/a.py": 300000})
+    assert _rows_9(_owned_9(ceiling_repo, "lib/a.py")) == {"lib/a.py": (300000, 300001)}
+    assert _lines_9(_owned_9(ceiling_repo, "lib/a.py")) == [f"lib/a.py\t{_label_9(300000, 300001)}"]
+
+
+@pytest.mark.parametrize("dump", [
+    lambda mapping: json.dumps(mapping, ensure_ascii=True).encode(),
+    lambda mapping: json.dumps(mapping, ensure_ascii=False).encode("utf-8"),
+])
+def test_a_multibyte_key_matches_a_multibyte_path_whether_written_directly_or_escaped(ceiling_repo, dump):
+    name = "lib/é日本.py"
+    _put(ceiling_repo, name, b"a\nb\n")
+    (ceiling_repo / RATCHET).write_bytes(dump({"_reasons": {}, name: 7, "lib/é.py": 1}))
+    report = _owned_9(ceiling_repo, name)
+    assert _rows_9(report) == {name: (7, 2)} and _lines_9(report) == [f"{name}\t{_label_9(7, 2)}"]
+
+
+def test_a_nul_in_a_key_is_a_key_that_matches_no_file_and_stops_nothing(ceiling_repo):
+    (ceiling_repo / RATCHET).write_bytes(b'{"lib/a.py\\u0000": 5, "lib/\\u0000a.py": 5, "lib/a.py": 10}')
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {"lib/a.py": (10, 3)} and report.unreadable == ()
+
+
+def test_a_duplicate_key_in_the_ratchet_takes_the_last_value_as_json_does(ceiling_repo):
+    (ceiling_repo / RATCHET).write_bytes(b'{"lib/a.py": 4, "lib/a.py": 12}')
+    assert _rows_9(_owned_9(ceiling_repo, "lib/a.py")) == {"lib/a.py": (12, 3)}
+
+
+def test_a_very_large_ceiling_is_an_integer_like_any_other(ceiling_repo):
+    big = 10 ** 30
+    (ceiling_repo / RATCHET).write_text('{"lib/a.py": %d}' % big)
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {"lib/a.py": (big, 3)}
+    assert _lines_9(report) == [f"lib/a.py\t{_label_9(big, 3)}"]
+
+
+def test_the_rule_9_row_comes_after_the_rule_8_row_of_the_same_file_and_both_count(ceiling_repo):
+    _put(ceiling_repo, "tests/fork_freeze/dormant_modules.json", b'{"lib/a.py": "d", "lib/b.py": "d"}')
+    _put(ceiling_repo, "tests/fork_dormant_skips.txt", b"")
+    report = _owned_9(ceiling_repo, "lib/b.py", "lib/a.py", "lib/plain.py")
+    rows = [(h.path, h.rules) for h in report.hints if h.path.startswith("lib/")]
+    assert rows == [("lib/a.py", (8,)), ("lib/a.py", (9,)), ("lib/b.py", (8,)), ("lib/b.py", (9,))]
+    lines = [line for line in hints.format_report(report) if line.startswith("lib/")]
+    assert lines == [
+        f"lib/a.py\t{LABEL_8}{MODULES})", f"lib/a.py\t{_label_9(10, 3)}",
+        f"lib/b.py\t{LABEL_8}{MODULES})", f"lib/b.py\t{_label_9(3, 3)}",
+    ]
+    assert report.counts[8] == 2 and report.counts[9] == 2
+    assert [line for line in hints.format_report(report) if line.startswith("# rule 8") or line.startswith("# rule 9")] == [
+        COUNT_8 + "2", COUNT_9 + "2"]
+
+
+def test_rule_9_changes_nothing_in_rules_1_to_8_rows_labels_counts_or_order(ceiling_repo):
+    _put(ceiling_repo, "docs/n.md", b"See lib/a.py and lib/b.py.\n")
+    _put(ceiling_repo, "tests/test_pin.py", b"import lib.a\n")
+    _put(ceiling_repo, "tests/fork_freeze/dormant_modules.json", b'{"lib/a.py": "d"}')
+    with_ratchet = hints.find_hints(ceiling_repo, ["lib/a.py", "lib/b.py", "lib/plain.py"], ["x"])
+    (ceiling_repo / RATCHET).write_text('{"_reasons": {"lib/a.py": "why", "lib/b.py": "why"}}')
+    without = hints.find_hints(ceiling_repo, ["lib/a.py", "lib/b.py", "lib/plain.py"], ["x"])
+    drop = lambda lines: [line for line in lines if "\trule 9 (" not in line and not line.startswith("# rule 9")]
+    assert drop(hints.format_report(with_ratchet)) == drop(hints.format_report(without))
+    assert [h for h in with_ratchet.hints if 9 not in h.rules] == list(without.hints)
+    assert {r: c for r, c in with_ratchet.counts.items() if r != 9} == {r: c for r, c in without.counts.items() if r != 9}
+    assert with_ratchet.counts[9] == 2 and without.counts[9] == 0
+
+
+def test_the_whole_report_lists_rule_9_rows_in_path_order_with_the_other_rows_and_the_count_lines(ceiling_repo):
+    _put(ceiling_repo, "docs/n.md", b"See lib/a.py.\n")
+    report = _owned_9(ceiling_repo, "lib/b.py", "lib/a.py")
+    assert hints.format_report(report) == [
+        "docs/n.md\trule 3 (names owned path)",
+        f"lib/a.py\t{_label_9(10, 3)}",
+        f"lib/b.py\t{_label_9(3, 3)}",
+        f"{RATCHET}\trule 3 (names owned path)",
+        "# rule 1 (test imports owned module): 0",
+        "# rule 2 (imports name from owned module): 0",
+        "# rule 3 (names owned path): 2",
+        "# rule 4 (quoted key): 0",
+        "# rule 5 (saved example): 0",
+        "# rule 6 (whole-answer comparison): 0",
+        "# rule 7 (calls a named function): 0",
+        "# rule 8 (dormant list): 0",
+        "# rule 9 (line ceiling): 2",
+    ]
+
+
+def test_a_hint_stored_by_the_previous_version_has_no_ceiling_or_lines_and_prints_as_before():
+    old = hints.Hint("lib/a.py", (8,), (), False, False, 0, "", (MODULES,))
+    assert (old.ceiling, old.line_count) == (0, 0)
+    report = hints.Report((hints.Hint("lib/b.py", (1, 3)), old), {rule: 0 for rule in hints.RULE_NAMES})
+    assert hints.format_report(report)[:2] == [
+        "lib/b.py\trule 1 (test imports owned module); rule 3 (names owned path)", f"lib/a.py\t{LABEL_8}{MODULES})"]
+    assert hints.Report((old,), {}).unreadable == ()
+
+
+def test_rule_9_writes_no_file_and_changes_no_list_whatever_the_ratchet_holds(ceiling_repo, tmp_path, capsys):
+    script = _load_script()
+    for raw in (None, b"{", (ceiling_repo / RATCHET).read_bytes()):
+        if raw is None:
+            (ceiling_repo / RATCHET).unlink()
+        else:
+            (ceiling_repo / RATCHET).write_bytes(raw)
+        before, outside = _snapshot(ceiling_repo), _snapshot(tmp_path)
+        _owned_9(ceiling_repo, "lib/a.py", "lib/gone.py", "_reasons")
+        assert script.main(["--root", str(ceiling_repo), "--owned", "lib/a.py", "--owned", "lib/b.py"]) == 0
+        capsys.readouterr()
+        assert _snapshot(ceiling_repo) == before and _snapshot(tmp_path) == outside
+
+
+def test_the_script_prints_the_rule_9_row_and_count_and_the_command_exits_zero(ceiling_repo):
+    run = _run_cli(ceiling_repo, "lib/a.py", "lib/b.py", "lib/plain.py")
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}", f"lib/b.py\t{_label_9(3, 3)}"]
+    assert lines[-1] == COUNT_9 + "2"
+    plain = _run_cli(ceiling_repo, "lib/plain.py")
+    assert plain.returncode == 0 and plain.stdout.splitlines()[-1] == COUNT_9 + "0"
+
+
+def test_the_script_exits_zero_and_names_the_ratchet_when_it_is_unreadable(ceiling_repo):
+    (ceiling_repo / RATCHET).write_bytes(b"[]")
+    run = _run_cli(ceiling_repo, "lib/a.py")
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.splitlines()[-3:] == [COUNT_8 + "0", COUNT_9 + "0", "# unreadable: 1"]
+    assert UNREADABLE_RATCHET in run.stdout.splitlines()
+
+
+def test_the_script_help_describes_rule_9_for_the_text_path_and_owned_and_keeps_its_arguments(capsys):
+    script = _load_script()
+    with pytest.raises(SystemExit) as stop:
+        script.main(["--help"])
+    assert stop.value.code == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "rules 1 to 9" in text and "rules 1 to 8" not in text
+    assert "line ceiling" in text and RATCHET in text
+    assert text.lower().count("rule 9") >= 3
+    for option in ("--owned PATH", "--key VALUE", "--symbol NAME", "--root ROOT"):
+        assert option in text
+    for wrong in (["--ceiling", "1", "x"], ["--ratchet", "r", "x"]):
+        with pytest.raises(SystemExit) as refused:
+            script.main(wrong)
+        assert refused.value.code == 2
+
+
+def test_the_real_repository_owning_kanban_db_gives_one_rule_9_row_with_the_real_ceiling_and_count():
+    ceiling = json.loads((REAL_ROOT / RATCHET).read_text(encoding="utf-8"))["hermes_cli/kanban_db.py"]
+    data = (REAL_ROOT / "hermes_cli" / "kanban_db.py").read_bytes()
+    expected = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+    report = hints.find_hints(REAL_ROOT, ["hermes_cli/kanban_db.py"])
+    assert [h for h in report.hints if 9 in h.rules] == [hints.Hint("hermes_cli/kanban_db.py", (9,), ceiling=ceiling, line_count=expected)]
+    assert report.counts[9] == 1 and expected > 0 and isinstance(ceiling, int)
+    assert f"hermes_cli/kanban_db.py\t{_label_9(ceiling, expected)}" in hints.format_report(report)
+    assert hints.format_report(report)[-1] == COUNT_9 + "1"
+
+
+def test_the_real_repository_owning_the_module_of_this_card_gives_no_rule_9_row():
+    report = hints.find_hints(REAL_ROOT, ["hermes_cli/kanban_scope_hints.py"])
+    assert _rows_9(report) == {} and report.counts[9] == 0
+    assert hints.format_report(report)[-1] == COUNT_9 + "0"
