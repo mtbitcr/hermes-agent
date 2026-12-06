@@ -59,8 +59,11 @@ rules 8 and 9, the owned files that are on a dormant list or have a line ceiling
    checkout) is listed in ``Report.unreadable`` like any unreadable file. The two lists are read only when a file is
    owned by name. Nothing is written. The count of rule 8 counts these rows.
 9. a line ceiling: each distinct file the caller owns by name (the files of rule 8; a folder, and ``.``, gives no
-   row) whose path is a key of ``tests/fork_freeze/line_ratchet.json`` (a JSON object; its key ``_reasons`` is not a
-   file; every other value is an integer of 0 or more, ``true`` and ``false`` excluded). One row per file with the
+   row) whose path is a key of ``tests/fork_freeze/line_ratchet.json`` (a JSON object with no ``NaN`` or ``Infinity``
+   anywhere; its key ``_reasons`` is not a file; every other value is an integer of 0 or more, ``true`` and ``false``
+   excluded). The path is the name the caller wrote, relative to the checkout with ``.`` and ``..`` folded and no link
+   resolved: a link on a named key path makes the file unreadable, and a name that is not a key gives no row for the
+   file it leads to. One row per file with the
    ceiling (the value), the lines of the file (the newline bytes, plus one when the data is not empty and does not
    end with a newline, as ``tests/test_fork_freeze.py`` counts) and the headroom (ceiling minus lines; it can be below
    0), after the rule 8 row of the file when it has one. A missing ratchet gives no row. A ratchet that is there but
@@ -168,8 +171,30 @@ def _resolve_root(root: Path | str) -> Path:
     return resolved
 
 
-def _normalize_owned(root: Path, owned: Iterable[str]) -> list[tuple[str, bool]]:
-    """Each owned path as (path relative to *root* with ``/``, is a folder)."""
+def _checkout_name(roots: Sequence[Path], raw: str) -> str | None:
+    """The path *raw* as the caller wrote it, relative to the checkout with ``/``: ``.`` and ``..`` folded, no link
+    resolved. ``None`` when that name is not below the checkout (or is the checkout itself)."""
+    text = str(raw)
+    if os.path.isabs(text):
+        full = Path(os.path.normpath(text))
+        rel = next((full.relative_to(base) for base in roots if full.is_relative_to(base)), None)
+    else:
+        rel = Path(os.path.normpath(text))
+    if rel is None or not rel.parts or rel.parts[0] == "..":
+        return None
+    return rel.as_posix()
+
+
+def _ratchet_names(root: Path) -> frozenset[str]:
+    """The keys of the line ratchet; none when it is missing or cannot be read."""
+    entries, ok = _load_list(root, RATCHET_LIST, _ratchet_ceilings)
+    return frozenset(key for key, _ in entries) if ok else frozenset()
+
+
+def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = ()) -> list[tuple[str, bool, str | None]]:
+    """Each owned path as (path relative to *root* with ``/`` where links are resolved, is a folder, the name relative
+    to the checkout as written with no link resolved or ``None``). A permission failure while telling a file from a
+    folder only passes for a path whose written name is a key of the line ratchet: it is a file, and rule 9 reports it."""
     result = []
     for raw in owned:
         full = Path(raw) if Path(raw).is_absolute() else root / raw
@@ -178,7 +203,14 @@ def _normalize_owned(root: Path, owned: Iterable[str]) -> list[tuple[str, bool]]
             rel = resolved.relative_to(root).as_posix()
         except ValueError:
             raise ValueError(f"owned path {raw!r} resolves outside the repository") from None
-        result.append((rel, str(raw).endswith("/") or resolved.is_dir()))
+        name = _checkout_name((root, *roots), raw)
+        try:
+            is_dir = str(raw).endswith("/") or resolved.is_dir()
+        except PermissionError:
+            if name is None or name not in _ratchet_names(root):
+                raise
+            is_dir = False
+        result.append((rel, is_dir, name))
     return result
 
 
@@ -261,8 +293,12 @@ def _line_count(data: bytes) -> int:
     return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
 
 
+def _reject_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def _ratchet_ceilings(text: str) -> Iterable[tuple[str, int]]:
-    data = json.loads(text)
+    data = json.loads(text, parse_constant=_reject_constant)
     if not isinstance(data, dict):
         raise ValueError("the line ratchet is not a JSON object")
     ceilings = [(key, value) for key, value in data.items() if key != "_reasons"]
@@ -272,7 +308,8 @@ def _ratchet_ceilings(text: str) -> Iterable[tuple[str, int]]:
 
 
 def _ceiling_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[str]]:
-    """The rule 9 rows for the owned *files* (repository paths) that are keys of the line ratchet, and the paths that could not be read."""
+    """The rule 9 rows for the owned *files* (names relative to the checkout as the caller wrote them, no link resolved)
+    that are keys of the line ratchet, and the paths that could not be read."""
     files = list(dict.fromkeys(files))
     if not files:
         return [], []
@@ -506,17 +543,19 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     Raises ``ValueError`` when *root* is not a folder, an owned path resolves outside it, or a
     symbol is not a plain name in NFKC form (before any file is read).
     """
+    given_root = Path(os.path.abspath(root))
     root = _resolve_root(root)
-    owned_paths = _normalize_owned(root, owned)
-    owned_dirs = [rel for rel, is_dir in owned_paths if is_dir]
+    owned_paths = _normalize_owned(root, owned, (given_root,))
+    owned_dirs = [rel for rel, is_dir, _ in owned_paths if is_dir]
     keys = tuple(dict.fromkeys(keys))
     symbols = _check_symbols(symbols)
     wanted = frozenset(symbols)
     if "." in owned_dirs:
         return Report((), {rule: 0 for rule in RULE_NAMES})
-    owned_files = {rel for rel, is_dir in owned_paths if not is_dir}
+    owned_files = {rel for rel, is_dir, _ in owned_paths if not is_dir}
     dormant_rows, unreadable_lists = _dormant_hints(root, owned_files)
-    ceiling_rows, unreadable_ceilings = _ceiling_hints(root, owned_files)
+    ceiling_rows, unreadable_ceilings = _ceiling_hints(
+        root, [name for _, is_dir, name in owned_paths if not is_dir and name is not None])
     unlistable: set[str] = set()
     for rel in owned_dirs:
         owned_files.update(p.relative_to(root).as_posix() for p in _walk_files(root / rel, root, unlistable))

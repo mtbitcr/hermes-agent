@@ -3035,6 +3035,18 @@ def test_a_file_where_the_folder_of_the_ratchet_should_be_is_a_missing_ratchet(c
     pytest.param(b'{"lib/a.py": 10, "lib/other.py": true}', id="true-value-of-a-file-that-is-not-owned"),
     pytest.param(b'{"lib/a.py": 10, "lib/other.py": "x"}', id="string-value-of-a-file-that-is-not-owned"),
     pytest.param(b'{"_reasons": {}, "lib/a.py": 10, "lib/other.py": 1.5}', id="float-value-with-reasons"),
+    pytest.param(b'{"lib/a.py": -Infinity}', id="minus-infinity-value"),
+    pytest.param(b'{"_reasons": {"lib/a.py": NaN}, "lib/a.py": 10}', id="valid-ceiling-nan-in-reasons"),
+    pytest.param(b'{"_reasons": {"lib/a.py": Infinity}, "lib/a.py": 10}', id="valid-ceiling-infinity-in-reasons"),
+    pytest.param(b'{"_reasons": {"lib/a.py": -Infinity}, "lib/a.py": 10}', id="valid-ceiling-minus-infinity-in-reasons"),
+    pytest.param(b'{"lib/a.py": 10, "_reasons": [NaN]}', id="valid-ceiling-nan-in-a-reasons-array"),
+    pytest.param(b'{"lib/a.py": 10, "_reasons": {"x": {"y": [[-Infinity]]}}}', id="valid-ceiling-deeply-nested-constant"),
+    pytest.param(b'{"lib/a.py": 10, "_reasons": NaN}', id="valid-ceiling-reasons-is-nan"),
+    pytest.param(b'{"lib/a.py": 10, "lib/other.py": NaN}', id="nan-at-top-level-of-another-value"),
+    pytest.param(b'{"lib/a.py": 10, "lib/other.py": Infinity}', id="infinity-at-top-level-of-another-value"),
+    pytest.param(b'{"lib/a.py": 10, "lib/other.py": -Infinity}', id="minus-infinity-at-top-level-of-another-value"),
+    pytest.param(b'{"lib/a.py": 10, "lib/other.py": [NaN]}', id="nan-inside-an-array-value-of-another-key"),
+    pytest.param(b'{"lib/a.py": 10, "_reasons": {"k\xc3\xa9": NaN}}', id="multibyte-key-then-nan-in-reasons"),
 ])
 def test_each_unreadable_form_of_the_ratchet_gives_the_unreadable_line_and_no_rule_9_row(ceiling_repo, raw, capsys):
     (ceiling_repo / RATCHET).write_bytes(raw)
@@ -3046,6 +3058,106 @@ def test_each_unreadable_form_of_the_ratchet_gives_the_unreadable_line_and_no_ru
     script = _load_script()
     assert script.main(["--root", str(ceiling_repo), "--owned", "lib/a.py"]) == 0
     assert UNREADABLE_RATCHET in capsys.readouterr().out.splitlines()
+
+
+def test_the_words_nan_and_infinity_as_strings_in_the_reasons_are_text_and_keep_the_row(ceiling_repo):
+    (ceiling_repo / RATCHET).write_bytes(
+        b'{"_reasons": {"lib/a.py": "NaN", "x": ["Infinity", "-Infinity"], "NaN": 1.5}, "lib/a.py": 10, "NaN": 1}')
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert _rows_9(report) == {"lib/a.py": (10, 3)} and report.unreadable == ()
+
+
+def test_rule_8_still_reads_a_list_with_a_nan_the_way_it_did(ceiling_repo):
+    _put(ceiling_repo, "tests/fork_freeze/dormant_modules.json", b'{"lib/a.py": NaN, "other": [Infinity]}')
+    report = _owned_9(ceiling_repo, "lib/a.py")
+    assert [(h.path, h.rules) for h in report.hints if h.path == "lib/a.py"] == [("lib/a.py", (8,)), ("lib/a.py", (9,))]
+    assert report.unreadable == ()
+
+
+def _can_drop_privileges() -> bool:
+    """Whether a child process can run as an ordinary user here (root cannot be refused a mode, so a test of a mode needs this)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if os.geteuid() != 0:
+        return True
+
+    def drop() -> None:
+        os.setgroups([])
+        os.setgid(65534)
+        os.setuid(65534)
+
+    try:
+        return subprocess.run([sys.executable, "-c", "pass"], preexec_fn=drop, capture_output=True, timeout=30).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+needs_ordinary_user = pytest.mark.skipif(
+    not _can_drop_privileges(), reason="needs Linux and a child process that runs as an ordinary user (root ignores file modes)")
+
+
+@LINUX
+@needs_ordinary_user
+def test_a_ratchet_key_below_a_folder_that_cannot_be_traversed_is_unreadable_and_keeps_the_rest_of_the_report():
+    def build(repo: Path) -> None:
+        _write(repo / "lib" / "b.py", "x = 1\ny = 2\nz = 3\n")
+        _write(repo / "sealed" / "a.py", "x = 1\n")
+        _write(repo / "sealed" / "deeper" / "c.py", "x = 1\n")
+        _write(repo / "tests" / "fork_freeze" / "line_ratchet.json",
+               json.dumps({"_reasons": {}, "sealed/a.py": 5, "sealed/deeper/c.py": 5, "lib/b.py": 3}))
+
+    run = _run_cli_unprivileged(
+        ["--owned", "sealed/a.py", "--owned", "lib/b.py", "--owned", "sealed/deeper/c.py"], build, {"sealed": 0o000})
+    assert run.returncode == 0, run.stderr
+    lines = run.stdout.splitlines()
+    assert lines.count("unreadable\tsealed/a.py") == 1 and lines.count("unreadable\tsealed/deeper/c.py") == 1
+    assert f"lib/b.py\t{_label_9(3, 3)}" in lines
+    assert not [line for line in lines if line.startswith(("sealed/a.py\t", "sealed/deeper/c.py\t"))]
+    unreadable = [line for line in lines if line.startswith("unreadable\t")]
+    assert [line for line in lines if line.startswith("# unreadable")] == [f"# unreadable: {len(unreadable)}"]
+    assert COUNT_9 + "1" in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+
+
+@LINUX
+@needs_ordinary_user
+def test_an_owned_folder_that_cannot_be_traversed_is_still_a_folder_and_gives_no_rule_9_row():
+    def build(repo: Path) -> None:
+        _write(repo / "sealed" / "a.py", "x = 1\n")
+        _write(repo / "tests" / "fork_freeze" / "line_ratchet.json", json.dumps({"sealed/a.py": 5}))
+
+    run = _run_cli_unprivileged(["--owned", "sealed/"], build, {"sealed": 0o000})
+    assert run.returncode == 0, run.stderr
+    assert not [line for line in run.stdout.splitlines() if "rule 9 (" in line.split(":")[0] and line.startswith("sealed")]
+    assert COUNT_9 + "0" in run.stdout.splitlines() and "unreadable\ttests/fork_freeze/line_ratchet.json" not in run.stdout
+
+
+def test_a_permission_failure_while_classifying_a_named_ratchet_path_does_not_abort_and_the_reader_decides(ceiling_repo, monkeypatch):
+    real_is_dir = Path.is_dir
+
+    def is_dir(self, *args, **kwargs):
+        if self.name == "a.py":
+            raise PermissionError(13, "denied")
+        return real_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    report = _owned_9(ceiling_repo, "lib/a.py", "lib/b.py")
+    assert _rows_9(report) == {"lib/a.py": (10, 3), "lib/b.py": (3, 3)} and report.unreadable == () and report.counts[9] == 2
+    _raise_on_list_access(monkeypatch, "a.py", PermissionError(13, "denied"), False)
+    report = _owned_9(ceiling_repo, "lib/a.py", "lib/b.py")
+    assert _rows_9(report) == {"lib/b.py": (3, 3)} and report.unreadable == ("lib/a.py",) and report.counts[9] == 1
+
+
+def test_a_permission_failure_while_classifying_a_path_that_is_not_a_key_is_not_swallowed(ceiling_repo, monkeypatch):
+    real_is_dir = Path.is_dir
+
+    def is_dir(self, *args, **kwargs):
+        if self.name == "plain.py":
+            raise PermissionError(13, "denied")
+        return real_is_dir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    with pytest.raises(PermissionError):
+        _owned_9(ceiling_repo, "lib/plain.py")
 
 
 def test_a_ratchet_that_is_unreadable_does_not_hide_the_other_rules(ceiling_repo):
@@ -3166,16 +3278,49 @@ def test_an_owned_key_file_that_is_a_named_pipe_is_unreadable_and_does_not_hang(
     assert not [line for line in lines if line.startswith("lib/pipe.py\t")]
 
 
-def test_an_owned_key_file_that_is_a_link_is_read_at_the_path_it_resolves_to_and_a_dangling_one_is_unreadable(ceiling_repo, tmp_path):
+@pytest.mark.parametrize("target", ["a.py", "gone.py"])
+def test_a_named_ratchet_path_that_is_a_link_is_unreadable_and_gives_no_row(ceiling_repo, target):
+    (ceiling_repo / "lib" / "alias.py").symlink_to(target)
+    _ratchet(ceiling_repo, {"lib/alias.py": 10, "lib/a.py": 10})
+    for named in ("lib/alias.py", str(ceiling_repo / "lib" / "alias.py"), "lib/../lib/alias.py"):
+        report = _owned_9(ceiling_repo, named)
+        assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == ("lib/alias.py",), named
+        assert "unreadable\tlib/alias.py" in hints.format_report(report)
+    both = _owned_9(ceiling_repo, "lib/alias.py", "lib/a.py")
+    assert _rows_9(both) == {"lib/a.py": (10, 3)} and both.unreadable == ("lib/alias.py",)
+
+
+def test_a_named_ratchet_path_below_a_linked_folder_is_unreadable_and_gives_no_row(ceiling_repo):
+    (ceiling_repo / "linked").symlink_to("lib")
+    (ceiling_repo / "dangling").symlink_to("gone")
+    _ratchet(ceiling_repo, {"linked/a.py": 10, "dangling/a.py": 10, "lib/a.py": 10})
+    report = _owned_9(ceiling_repo, "linked/a.py", "dangling/a.py")
+    assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == ("dangling/a.py", "linked/a.py")
+
+
+def test_a_name_that_is_not_a_key_gives_no_row_for_the_key_file_it_leads_to(ceiling_repo):
     (ceiling_repo / "lib" / "alias.py").symlink_to("a.py")
-    assert _rows_9(_owned_9(ceiling_repo, "lib/alias.py")) == {"lib/a.py": (10, 3)}
-    _ratchet(ceiling_repo, {"lib/gone.py": 5})
+    (ceiling_repo / "linked").symlink_to("lib")
     (ceiling_repo / "lib" / "dangling.py").symlink_to("gone.py")
-    report = _owned_9(ceiling_repo, "lib/dangling.py")
-    assert _rows_9(report) == {} and report.unreadable == ("lib/gone.py",)
+    _ratchet(ceiling_repo, {"lib/a.py": 10, "lib/gone.py": 5})
+    for named in ("lib/alias.py", "linked/a.py", "lib/dangling.py", str(ceiling_repo / "linked" / "a.py")):
+        report = _owned_9(ceiling_repo, named)
+        assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == (), named
+    assert hints.format_report(_owned_9(ceiling_repo, "lib/alias.py"))[-1] == COUNT_9 + "0"
+
+
+def test_an_owned_path_that_resolves_outside_the_checkout_still_raises(ceiling_repo, tmp_path):
     (ceiling_repo / "lib" / "out.py").symlink_to(tmp_path / "out.py")
     with pytest.raises(ValueError):
         _owned_9(ceiling_repo, "lib/out.py")
+
+
+def test_a_link_in_the_checkout_does_not_change_the_other_rules_for_the_path_it_leads_to(ceiling_repo):
+    (ceiling_repo / "lib" / "alias.py").symlink_to("a.py")
+    _put(ceiling_repo, "tests/fork_freeze/dormant_modules.json", b'{"lib/a.py": "d"}')
+    report = _owned_9(ceiling_repo, "lib/alias.py")
+    assert [(h.path, h.rules) for h in report.hints if h.path == "lib/a.py"] == [("lib/a.py", (8,))]
+    assert report.counts[8] == 1 and report.counts[9] == 0
 
 
 @pytest.mark.parametrize("error, after_open", [
