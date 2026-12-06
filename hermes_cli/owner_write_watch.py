@@ -11,6 +11,13 @@ runs the page check and asks the deployed route policy whether each Automations,
 Models route the owner app calls is still registered for its key (indirect signals: those keys stay
 with the owner app, and no request is sent to those routes).
 
+That job, when the scheduler runs it with its own job id, also checks the Claude organization sign-in
+(owner decision 238(b)): one ``Reply OK.`` request on the OAuth sign-in the raphael-claude-worker
+role's own runtime selects, read-only, 15 s in all. Only the exact structured refusal (403
+permission_error, oauth_not_allowed_for_organization) reads refused and only a complete reply reads
+ok; anything else keeps the last known state and prints nothing. One sentence follows the first
+refusal and one the first sign-in after it, on its own line after any other message.
+
 Printed output is the job's message: nothing while the state stays the same, one alert when checks
 start to fail, one update when the failing set changes, one recovery message. A message whose
 delivery failed prints again hourly when HERMES_CRON_JOB_ID gives the job's own id; without it
@@ -22,6 +29,7 @@ logged or written.
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 import re
@@ -29,6 +37,7 @@ import selectors
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -63,6 +72,18 @@ INDIRECT_PROFILE = "default"
 # equal): the port when the root listener section gives none, and the address every request goes to.
 DEFAULT_PORT = 8642
 DEFAULT_HOST = "127.0.0.1"
+# The Claude sign-in check: its state entry, the role whose sign-in it uses, its one request and the
+# deadline of the whole check, the credential selection included.
+CLAUDE_LOGIN = "claude_org_login"
+REFUSED = "refused"
+CLAUDE_ROLE = "raphael-claude-worker"
+CLAUDE_MODEL = "claude-haiku-5-5"
+CLAUDE_PROMPT = "Reply OK."
+CLAUDE_MAX_TOKENS = 8
+CLAUDE_LOGIN_SECONDS = 15.0
+CLAUDE_REFUSED_TEXT = "The Claude organization is refusing Raphael's sign-in, so please check the payment."
+CLAUDE_RECOVERED_TEXT = "Raphael can sign in to Claude again."
+_CLAUDE_TEXTS = {REFUSED: CLAUDE_REFUSED_TEXT, OK: CLAUDE_RECOVERED_TEXT}
 
 
 class Inconclusive(Exception):
@@ -279,10 +300,13 @@ def run(
     route_policy: Optional[Callable[[str, str], Any]] = None,
     now: Optional[Callable[[], datetime]] = None,
     job_id: Optional[str] = None,
+    claude_login: Optional[Callable[[], str]] = None,
 ) -> Outcome:
     """One hourly run. Every argument after ``page_check`` defaults to the production one.
     ``job_id`` is the watch job's own cron job id, which main() reads from HERMES_CRON_JOB_ID:
-    without it no delivery can be read, so every announcement reads unknown and never prints again."""
+    without it no delivery can be read, so every announcement reads unknown and never prints again.
+    ``claude_login`` is the Claude sign-in check (``refused``, ``ok`` or ``unknown``); only the
+    default profile's run with its job id calls it, and any other run keeps the stored entry."""
     clock = now or (lambda: datetime.now(timezone.utc))
     if profile is None:
         from hermes_cli.profiles import get_active_profile_name
@@ -315,10 +339,20 @@ def run(
         results.append(_journeys(moment, clock))
     reader = delivery_state or (lambda announced: _previous_delivery(announced, job_id))
     state, kind, text = _decide(previous, results, moment, profile, reader)
+    # The sign-in check is no check of the failing set: its sentence goes on its own last line and
+    # leaves the watch's own text, kind and state as they are.
+    claude = _claude_verdict(claude_login or _claude_login) if indirect and job_id else None
+    entry, claude_text = _decide_claude(previous, claude, moment, reader)
+    if entry is not None:
+        state[CLAUDE_LOGIN] = entry
+    if claude_text:
+        text = f"{text}\n{claude_text}" if text else claude_text
     try:
         report = {"profile": profile, "run_at": moment.isoformat(), "state": state["state"],
                   "checks": [{k: v for k, v in asdict(result).items() if k not in ("page_lines", "page_tries") or v is not None}
                              for result in results]}
+        if claude is not None:
+            report[CLAUDE_LOGIN] = claude
         _write(report_path(), report)
         _write(state_path(), state)
     except OSError as exc:
@@ -500,6 +534,28 @@ def _failing_lines(results: List[Result], failing: set) -> str:
     return "\n".join(lines)
 
 
+def _decide_claude(previous, verdict, moment, delivery_state):
+    """The Claude sign-in entry and its sentence: ``(entry, text)``. Only refused or ok is a verdict;
+    without one the entry stays as stored and nothing prints. A state file without the entry knows no
+    refusal, so a first ok prints nothing. The entry has its own announcement, repeated by the same
+    rule as the watch's own: on a later run in the same state, after a send read as failed."""
+    entry = previous.get(CLAUDE_LOGIN) if previous else None
+    if verdict not in _CLAUDE_TEXTS:
+        return entry, ""
+    before = entry["state"] if entry else OK
+    announced = entry["announced"] if entry else None
+    sentence, text = _CLAUDE_TEXTS[verdict], ""
+    if verdict != before:
+        text, announced = sentence, {"text": sentence, "at": moment.isoformat()}
+    elif announced and not announced.get("settled") and announced["text"] == sentence \
+            and _repeat_due(announced, moment):
+        if delivery_state(announced) == "failed":
+            text, announced = sentence, {"text": sentence, "at": moment.isoformat()}
+        else:
+            announced = dict(announced, settled=True)
+    return {"state": verdict, "announced": announced}, text
+
+
 def _repeat_due(announced: Dict[str, Any], moment: datetime) -> bool:
     at = _moment(announced.get("at"))
     return isinstance(announced.get("text"), str) and at is not None and moment - at >= REPEAT_AFTER
@@ -529,6 +585,15 @@ def _read_state(path: Path) -> Optional[Dict[str, Any]]:
         announced = state.get("announced")
         if announced is not None and not isinstance(announced, dict):
             raise ValueError("unexpected shape")
+        # The Claude sign-in entry is optional: a file written before it has none.
+        entry = state.get(CLAUDE_LOGIN)
+        if entry is not None:
+            if not isinstance(entry, dict) or entry.get("state") not in _CLAUDE_TEXTS:
+                raise ValueError("unexpected shape")
+            marker = entry["announced"]
+            if marker is not None and (not isinstance(marker, dict) or not isinstance(marker.get("text"), str)
+                                       or _moment(marker.get("at")) is None):
+                raise ValueError("unexpected shape")
     except (KeyError, TypeError, ValueError) as exc:
         raise StateUnreadable(type(exc).__name__) from None
     return state
@@ -675,6 +740,130 @@ def _deployed_route_policy(method: str, path: str):
         register_models_machine_routes()
         _ROUTE_POLICIES_LOADED = True
     return get_token_route_policy(method, path)
+
+
+def _claude_verdict(check: Callable[[], str]) -> str:
+    """The sign-in check's verdict: anything but refused or ok, a raised error included, is unknown."""
+    try:
+        verdict = check()
+    except Exception:
+        return UNKNOWN
+    return verdict if isinstance(verdict, str) and verdict in _CLAUDE_TEXTS else UNKNOWN
+
+
+def _claude_login() -> str:
+    """The Claude sign-in check: ``refused``, ``ok`` or ``unknown``. The attempt runs on its own thread,
+    in this context (the profile home override is a context variable), so the wait ends at the
+    deadline whatever the attempt is doing; a client still open then is closed, and a late answer
+    changes nothing."""
+    deadline = time.monotonic() + CLAUDE_LOGIN_SECONDS
+    held: Dict[str, Any] = {}
+    done = threading.Event()
+
+    def attempt() -> None:
+        try:
+            held["verdict"] = _claude_attempt(deadline, held)
+        except Exception:
+            held["verdict"] = UNKNOWN
+        finally:
+            done.set()
+
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(attempt,), name="claude-org-login", daemon=True).start()
+    if done.wait(max(0.0, deadline - time.monotonic())):
+        return held.get("verdict", UNKNOWN)
+    try:
+        if held.get("client") is not None:
+            held["client"].close()
+    except Exception:
+        pass
+    return UNKNOWN
+
+
+def _claude_attempt(deadline: float, held: Dict[str, Any]) -> str:
+    """One sign-in on the OAuth sign-in raphael-claude-worker's own runtime selects, read in that role's
+    scope as model_update_check reads it: it heals, stores, leases and refreshes nothing, and no other
+    sign-in stands in. One plain ``messages.create`` on the native endpoint, with no install, retry,
+    redirect or fallback, and no log record while the sign-in is held. Nothing from the sign-in or
+    the answer is kept: only the verdict leaves."""
+    from hermes_cli import model_update_check
+    from tools import lazy_deps
+
+    with model_update_check._no_log_records():
+        value = model_update_check._role_value(CLAUDE_ROLE, model_update_check._gateway_token)
+        from agent import anthropic_adapter
+        from agent.anthropic_credentials import _is_oauth_token
+        from agent.auxiliary_client import _ANTHROPIC_DEFAULT_BASE_URL
+
+        # No proven OAuth selection, or no SDK already installed: nothing is sent and nothing installed.
+        if not _is_oauth_token(value) or not lazy_deps.is_available("provider.anthropic"):
+            return UNKNOWN
+        kwargs = anthropic_adapter.build_anthropic_kwargs(
+            model=CLAUDE_MODEL,
+            messages=[{"role": "user", "content": CLAUDE_PROMPT}],
+            tools=None,
+            max_tokens=CLAUDE_MAX_TOKENS,
+            reasoning_config={"enabled": False},
+            is_oauth=True,
+            base_url=_ANTHROPIC_DEFAULT_BASE_URL,
+        )
+        # Exactly this model, prompt, cap and no thinking; beside them only the sign-in's system block.
+        request = {"model": CLAUDE_MODEL, "messages": [{"role": "user", "content": CLAUDE_PROMPT}],
+                   "max_tokens": CLAUDE_MAX_TOKENS, "thinking": {"type": "disabled"}}
+        if {k: v for k, v in kwargs.items() if k != "system"} != request \
+                or "cache_control" in json.dumps(kwargs.get("system")):
+            return UNKNOWN
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return UNKNOWN
+        # max_retries=0, and the timeout bounds read, write and pool (connect: 10 s).
+        client = anthropic_adapter.build_anthropic_client(value, _ANTHROPIC_DEFAULT_BASE_URL, timeout=left)
+        held["client"] = client
+        try:
+            model_update_check._one_request(client)
+            http = client._client
+
+            def in_time(_request) -> None:
+                if time.monotonic() >= deadline:
+                    raise LookupError("the check's deadline has passed")
+
+            http.event_hooks = {**http.event_hooks, "request": [*http.event_hooks["request"], in_time]}
+            reply = anthropic_adapter.create_anthropic_message(client, kwargs, prefer_stream=False)
+            verdict = OK if _claude_signed_in(reply) else UNKNOWN
+        except Exception as exc:
+            verdict = REFUSED if _claude_refused(exc) else UNKNOWN
+        finally:
+            client.close()
+    # An answer after the deadline is no verdict.
+    return UNKNOWN if time.monotonic() > deadline else verdict
+
+
+def _claude_refused(exc: BaseException) -> bool:
+    """The organization's exact refusal of the sign-in, read only from the structured error envelope
+    as error_classifier reads a body: HTTP 403, ``error.type`` permission_error and
+    ``error.details.error_code`` oauth_not_allowed_for_organization. No message text is read."""
+    from agent.error_classifier import _body_of
+
+    status = getattr(exc, "status_code", None)
+    if type(status) is not int or status != 403:
+        return False
+    body = _body_of(exc)
+    error = body.get("error") if isinstance(body, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return isinstance(details, dict) and error.get("type") == "permission_error" \
+        and details.get("error_code") == "oauth_not_allowed_for_organization"
+
+
+def _claude_signed_in(reply: Any) -> bool:
+    """A complete Messages answer: a message from the assistant with its id, model, content list, stop
+    reason and usage. Text, an error body or a partial message proves no sign-in."""
+    def named(field: str) -> bool:
+        value = getattr(reply, field, None)
+        return isinstance(value, str) and value != ""
+
+    return getattr(reply, "type", None) == "message" and getattr(reply, "role", None) == "assistant" \
+        and named("id") and named("model") and named("stop_reason") \
+        and isinstance(getattr(reply, "content", None), list) and getattr(reply, "usage", None) is not None
 
 
 def _previous_delivery(announced: Dict[str, Any], job_id: Optional[str]) -> str:
