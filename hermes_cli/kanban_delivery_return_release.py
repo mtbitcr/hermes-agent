@@ -7,7 +7,8 @@ and reports every refusal as a PublishRefused, which the arm step logs. In every
 path itself (``_return_review``). A continuation a release spent (:func:`spent`) is no longer H's continuation, so
 a refused update hands the work to its builder on a new card, on a branch of its own at H
 (:func:`continuation_branch`). A pull request GitHub shows closed is recorded by the same write transaction that
-rechecks the evidence."""
+rechecks the evidence. Either outcome needs the answer to be the recorded pull request, its number an int, and a
+release or a waiting record needs it open at H against main as well."""
 
 from __future__ import annotations
 
@@ -31,8 +32,9 @@ def release_return(db_path: Path, row: dict, evidence: tuple, github, returned: 
     stores as well. Today's return path runs instead when no continuation is
     recorded (or only a spent one), H was not returned yet, the setting is not exactly true, the continuation is open
     or done, or another card's pull request replaces this one (the replace-close owns the row). A row not waiting on
-    its review, a continuation status this step does not list, an unreadable main, a base or head git cannot read, or
-    evidence that changed while GitHub was read is refused, with nothing stored."""
+    its review, a continuation status this step does not list, an unreadable main, a base or head git cannot read, a
+    pull request answer that is neither the recorded number (an int) open at H against main nor that number closed
+    with a merged flag, or evidence that changed while GitHub was read is refused, with nothing stored."""
     from hermes_cli.kanban_delivery_github import GitHubTransportError
 
     if row["pull_request_state"] != _ROW_STATE:
@@ -66,9 +68,13 @@ def release_return(db_path: Path, row: dict, evidence: tuple, github, returned: 
         pull = kd._pull(github, repository, row)
     except GitHubTransportError as error:
         raise kd._transport_refusal(error) from None
-    closed = (pull.get("number"), pull.get("state")) == (number, "closed") and type(pull.get("merged")) is bool
-    if not closed and not kd._open_at_head(github, repository, row, pull):
-        raise kd.PublishRefused("return_pull_request", "the pull request is no longer open at H")
+    named = type(pull.get("number")) is int and pull["number"] == number
+    closed = named and pull.get("state") == "closed" and type(pull.get("merged")) is bool
+    base = pull["base"].get("ref") if isinstance(pull.get("base"), dict) else None
+    opened = named and base == kd._PULL_REQUEST_BASE and kd._open_at_head(github, repository, row, pull)
+    if not (closed or opened):
+        raise kd.PublishRefused("return_pull_request", f"GitHub does not show pull request {number} open at {head} "
+                                                       f"against {kd._PULL_REQUEST_BASE}, or closed")
     refusal = stored = None
     with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
         refusal = _stale(conn, row, evidence, item)

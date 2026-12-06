@@ -17,6 +17,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -24,7 +25,9 @@ from tests.hermes_cli.test_kanban_delivery import IMPLEMENTER, _git, board  # no
 from tests.hermes_cli.test_kanban_delivery_auto_merge import (  # noqa: F401  (armed is a fixture)
     _arms, _done, _published_as, _reviews, armed,
 )
-from tests.hermes_cli.test_kanban_delivery_exact_base_arm import MAIN, _setting, exact  # noqa: F401  (a fixture)
+from tests.hermes_cli.test_kanban_delivery_exact_base_arm import (  # noqa: F401  (exact_scene is a fixture)
+    MAIN, _setting, exact as exact_scene,
+)
 from tests.hermes_cli.test_kanban_delivery_github import REPO
 from tests.hermes_cli.test_kanban_delivery_publish_step import _events, _tick
 from tests.hermes_cli.test_kanban_delivery_red_check import _waited, red  # noqa: F401  (red is a fixture)
@@ -320,6 +323,40 @@ def _recorded_continuation(source, head, card) -> tuple:
 def _released(source, head, card) -> tuple:
     """The source card's delivery_base_moved of H; ``card`` is the continuation its release spent, none when None."""
     return source, "delivery_base_moved", {"head": head, **({} if card is None else {"released_return": card})}
+
+
+MISSING = ...  # in a shown answer: the key is not there at all
+PULLS = re.compile(rf"/repos/{re.escape(REPO)}/pulls/\d+")  # one pull request's own read, whatever its number
+
+
+def _shown(pull, key, value):
+    """``pull`` with ``key`` holding ``value``, or not there at all for MISSING; where ``key`` is None ``value`` is the
+    whole answer."""
+    if key is None:
+        return value
+    return {name: item for name, item in pull.items() if name != key} if value is MISSING else {**pull, key: value}
+
+
+@pytest.fixture
+def exact(exact_scene, monkeypatch):
+    """The exact-base scene where GitHub's answer for an open pull request also shows its base, main (the table gives
+    a base only for a merged one), and where gh["shown"] = (key, value) makes every read of a pull request from then
+    on show ``key`` as ``value`` (see ``_shown``)."""
+    kb, root, repo, gh = exact_scene
+    from hermes_cli import kanban_delivery_github as transport
+
+    inner = transport._exchange
+    gh["shown"] = None
+
+    def exchange(method, target, authorization, payload=None):
+        answer = inner(method, target, authorization, payload)
+        if method != "GET" or not PULLS.fullmatch(urlsplit(target).path) or answer[0] != 200:
+            return answer
+        pull = {"base": {"ref": "main"}, **answer[1]} if answer[1]["state"] == "open" else answer[1]
+        return 200, (_shown(pull, *gh["shown"]) if gh["shown"] else pull)
+
+    monkeypatch.setattr(transport, "_exchange", exchange)
+    return exact_scene
 
 
 @pytest.mark.parametrize("status", OPEN)
@@ -1704,3 +1741,149 @@ def test_the_setting_turned_off_while_main_was_read_records_nothing(exact, caplo
 
     _unchanged(exact, tid, head, snapshot)
     assert (len(_main_reads(gh, snapshot)), _refused(caplog)) == (1, ["return_changed"])
+
+
+NUMBERS = [("number", shown) for shown in (MISSING, None, "41", 41.0, True, False, -41, 0, 42, 10 ** 12)]
+OPEN_STATES = [("state", shown) for shown in (  # multibyte (U+00F6), look-alike (Cyrillic U+043E), upper case, NUL
+    MISSING, None, 1, "Open", "OPEN", "öpen", "оpen", "open\x00", "op\x00en")]
+CLOSED_STATES = [("state", shown) for shown in (  # the same kinds, the look-alike being Cyrillic U+0441
+    MISSING, None, 1, "Closed", "CLOSED", "clösed", "сlosed", "closed\x00", "clo\x00sed")]
+MERGED = [("merged", shown) for shown in (MISSING, None, 0, 1, "true")]
+BASES = [("base", shown) for shown in (MISSING, None, "main", ["main"], {}, {"ref": None}, {"ref": 5})] + [
+    ("base", {"ref": text}) for text in (  # the same kinds, the look-alike being Cyrillic U+0430
+        "master", "refs/heads/main", " main", "Main", "MAIN", "mäin", "mаin", "日本語",
+        "main\x00", "ma\x00in")]
+HEADS = [("head", shown) for shown in (MISSING, None, "main", [], {}, {"sha": None}, {"sha": "e" * 40}, {"sha": 5})]
+ANSWERS = [(None, shown) for shown in ({}, [], "open", None, 41, True)]
+OPEN_FAMILIES = {"number": NUMBERS, "state": OPEN_STATES, "base": BASES, "head": HEADS, "answer": ANSWERS}
+REFUSED = {
+    "release": OPEN_FAMILIES, "waiting": OPEN_FAMILIES,
+    "closed": {"number": NUMBERS, "state": CLOSED_STATES, "merged": MERGED, "answer": ANSWERS},
+}
+CASES = [(path, family) for path, families in REFUSED.items() for family in families]
+CLOSURES = {"closed": False, "merged": True}  # the paths where GitHub shows the pull request closed, and its merged
+RESULTS = {  # per path: delivery_base_moved records, waiting records, the merged of each closure, row still waiting
+    "release": (1, 0, [], False), "waiting": (0, 1, [], True), "closed": (0, 0, [False], False),
+    "merged": (0, 0, [True], False),
+}
+
+
+def _board(kb) -> dict:
+    """Every table of the board and every row in it: the same before and after a pass means the pass wrote nothing."""
+    db = kb.kanban_db_path()
+    tables = [row["name"] for row in _raw(db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+    return {table: _raw(db, f"SELECT * FROM {table}") for table in tables}
+
+
+def _scene(scene, path) -> tuple:
+    """H sent back by its review, its continuation archived and the setting exactly true, with no waiting record yet:
+    main moved on (paths release, closed and merged) or still H's reviewed base (waiting). Returns the source card
+    and H."""
+    kb, root, repo, gh = scene
+    tid, head, base, rework, card = _returned_by_review(scene)
+    if path == "waiting":
+        gh["main"] = base
+    else:
+        _main_moves(scene)
+    _setting(root, "true")
+    _archive(kb, rework)
+    return tid, head
+
+
+def _shows(gh, path, variant, number=41):
+    """The hook that runs while main is read: from then on GitHub shows pull request ``number`` as ``variant`` says (the
+    exact pull request for None) and, on the closure paths, closed (or merged)."""
+    def show():
+        gh["shown"] = variant
+        if path in CLOSURES:
+            gh["ended"][number] = CLOSURES[path]
+    return show
+
+
+def _refused_pass(scene, caplog, path, tid, variant, number=41) -> None:
+    """One whole dispatcher pass in which GitHub shows pull request ``number`` as the exact one until main is read and
+    then as ``variant`` says (closed, or merged, too on the closure paths) changes nothing: the board is as it was,
+    one return_pull_request refusal is reported, main is read once, the pull request's read right after it is the
+    pass's last request, and GitHub is only read."""
+    kb, root, repo, gh = scene
+    before, snapshot = _board(kb), _snapshot(scene, tid)
+    gh["hooks"]["MAIN"] = _shows(gh, path, variant, number)
+    caplog.clear()
+
+    _dispatch_pass(kb, root)
+
+    gh.update(shown=None)
+    gh["ended"].clear()
+    assert _board(kb) == before, ascii(variant)
+    assert (_refused(caplog), len(_main_reads(gh, snapshot))) == (["return_pull_request"], 1), ascii(variant)
+    assert gh["calls"][-2:] == [("GET", MAIN), ("GET", f"/repos/{REPO}/pulls/{number}")], ascii(variant)
+    _only_reads(gh, snapshot)
+
+
+def _outcome(kb, tid, head) -> tuple:
+    """What the board holds of the return: its delivery_base_moved and waiting records, the merged of each closure, and
+    whether the row still waits on its review."""
+    return (len(_base_moved(kb, tid)), len(_waited(kb, tid, CODE)), _closure(kb, tid, head)[1],
+            _state(kb, head) == "review_cards_created")
+
+
+@pytest.mark.parametrize("path, family", CASES, ids=[f"{path}-{family}" for path, family in CASES])
+def test_an_answer_that_is_not_the_exact_pull_request_is_refused_and_read_again(exact, caplog, path, family):
+    """Whole dispatcher passes on the release path (main moved on), the waiting path (main did not) and the closure
+    path: GitHub shows the exact pull request when it is first read and, once main was read, an answer of the family
+    (a number, state, merged, base or head that is not the recorded one, an empty answer, an answer that is not an
+    object). Each pass leaves the board exactly as it was, reports one return_pull_request refusal and only reads
+    GitHub; once GitHub shows the exact pull request again, the next pass does what that pull request gets."""
+    kb, root, repo, gh = exact
+    tid, head = _scene(exact, path)
+    caplog.set_level(logging.WARNING, logger=LOG)
+
+    for variant in REFUSED[path][family]:
+        _refused_pass(exact, caplog, path, tid, variant)
+
+    gh["hooks"]["MAIN"] = _shows(gh, path, None)
+    _dispatch_pass(kb, root)
+
+    assert _outcome(kb, tid, head) == RESULTS[path]
+
+
+@pytest.mark.parametrize("path", RESULTS)
+def test_the_exact_pull_request_still_releases_waits_or_closes_through_the_dispatcher(exact, path):
+    """Controls: GitHub shows the exact pull request once main was read (number 41, open at H against main; closed or
+    merged on the closure paths). One whole pass records the release, the one waiting record or the closure, reads
+    main once and only reads GitHub, and a second pass records nothing more."""
+    kb, root, repo, gh = exact
+    tid, head = _scene(exact, path)
+    gh["hooks"]["MAIN"] = _shows(gh, path, None)
+    snapshot = _snapshot(exact, tid)
+
+    _dispatch_pass(kb, root)
+
+    assert _outcome(kb, tid, head) == RESULTS[path]
+    assert len(_main_reads(gh, snapshot)) == 1
+    _only_reads(gh, snapshot)
+
+    _dispatch_pass(kb, root)
+
+    assert _outcome(kb, tid, head) == RESULTS[path]
+
+
+@pytest.mark.parametrize("path", ["release", "closed"])
+def test_a_bool_is_not_the_number_of_pull_request_1(exact, caplog, path):
+    """``true`` equals 1, so for a pull request recorded as number 1 only the type of the number shown holds it back:
+    ``true`` is refused on both outcomes, and the int 1 still releases or closes."""
+    kb, root, repo, gh = exact
+    tid, head = _scene(exact, path)
+    db = kb.kanban_db_path()  # the row's repository is read from the receipt that names its number: renumber both
+    _raw(db, "UPDATE kanban_deliveries SET pull_request_number = 1 WHERE source_head = ?", head)
+    _raw(db, "UPDATE task_events SET payload = json_set(payload, '$.pull_request_number', 1) "
+             "WHERE kind = 'delivery_published' AND json_extract(payload, '$.pull_request_number') = 41")
+    gh["pulls"][1], gh["reviews"][1] = gh["head"], gh["reviews"][41]
+    caplog.set_level(logging.WARNING, logger=LOG)
+
+    _refused_pass(exact, caplog, path, tid, ("number", True), number=1)
+
+    gh["hooks"]["MAIN"] = _shows(gh, path, None, 1)
+    _dispatch_pass(kb, root)
+
+    assert _outcome(kb, tid, head) == RESULTS[path]
