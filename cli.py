@@ -4089,7 +4089,8 @@ _KANBAN_USAGE_LIMIT_REASONS = frozenset({"rate_limit", "billing", "overloaded"})
 def _single_query_exit_code(result, *, default: int) -> int:
     """Automation exit code of a one-shot turn: ``default``, except for a kanban provider stop.
 
-    A kanban worker whose turn still failed at the provider's usage limit after its retries exits
+    A kanban worker whose turn still failed at the provider's usage limit after its retries, or on
+    the provider's organization-access refusal (``kanban_provider_wait``), exits
     with the EX_TEMPFAIL sentinel, so the dispatcher releases the task without counting a failure
     (a quota window must not trip the breaker) and starts it again by itself. One whose provider
     refused the work (a ``content_policy_blocked`` turn) exits with its own code, so the dispatcher
@@ -4105,7 +4106,7 @@ def _single_query_exit_code(result, *, default: int) -> int:
                 return KANBAN_PROVIDER_REFUSED_EXIT_CODE
     if not (
         os.environ.get("HERMES_KANBAN_TASK") and isinstance(result, dict) and result.get("failed")
-        and result.get("failure_reason") in _KANBAN_USAGE_LIMIT_REASONS
+        and (result.get("failure_reason") in _KANBAN_USAGE_LIMIT_REASONS or result.get("kanban_provider_wait") is True)
     ):
         return default
     try:

@@ -38,6 +38,8 @@ import pytest
 import cli
 from agent import vertex_adapter
 from agent.credential_pool import STATUS_EXHAUSTED, CredentialPool, PooledCredential
+from agent.error_classifier import classify_api_error
+from agent.turn_recovery import nonretryable_client_error_result
 from hermes_cli import kanban_db as kb
 from hermes_cli.auth import resolve_provider
 from hermes_cli.kanban_provider_stops import KANBAN_PROVIDER_REFUSED_EXIT_CODE
@@ -1207,3 +1209,194 @@ def test_the_stop_recorder_writes_only_the_open_run_the_dispatcher_gave_this_wor
     assert record(mine, given, exit_code=KANBAN_PROVIDER_REFUSED_EXIT_CODE)
     assert kb.get_run(conn, given).metadata["provider_stop"] == "provider_refused"
     assert [run for run in runs() if run[0] != given] == [run for run in before if run[0] != given]
+
+
+# --- The provider's organization-access refusal waits like a rate limit, end to end ---
+
+REFUSAL_MESSAGE = "OAuth authentication is currently not allowed for this organization."
+REFUSAL_BODY = {
+    "type": "error",
+    "error": {
+        "type": "permission_error", "message": REFUSAL_MESSAGE,
+        "details": {"error_code": "oauth_not_allowed_for_organization"},
+    },
+}
+WAIT_FAILURES = kb.DEFAULT_FAILURE_LIMIT + 2
+
+
+class _ProviderError(Exception):
+    def __init__(self, status_code, body, message):
+        super().__init__(message)
+        self.status_code, self.body = status_code, body
+
+
+class _TerminalAgent:
+    log_prefix = ""
+    verbose = False
+
+    def _summarize_api_error(self, error):
+        return str(error)
+
+    def __getattr__(self, name):
+        return lambda *args, **kwargs: None
+
+
+def _terminal_result(status_code=403, body=REFUSAL_BODY, message=REFUSAL_MESSAGE, provider="anthropic"):
+    """The real terminal result of a turn that ends on this provider response."""
+    error = _ProviderError(status_code, body, message)
+    classified = classify_api_error(error, provider=provider, model="claude-sonnet-5")
+    return nonretryable_client_error_result(
+        _TerminalAgent(), error, classified, status_code=status_code, api_kwargs=None, api_messages=[],
+        messages=[], conversation_history=None, api_call_count=1, approx_tokens=10, provider=provider,
+        base_url="https://api.anthropic.com", model="claude-sonnet-5",
+    )
+
+
+@pytest.fixture
+def one_shot(conn, monkeypatch):
+    """Run the worker's real one-shot entry for a claimed card, under the dispatcher's environment."""
+    # The one-shot entry sets this marker on os.environ itself; registering it here undoes that.
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    monkeypatch.setattr(cli, "_should_seed_interactive", lambda *_args: False)
+    monkeypatch.setattr(cli, "_collect_query_images", lambda query, _image: (query, []))
+    monkeypatch.setattr(cli, "_collect_kanban_task_images", lambda _images: [])
+    monkeypatch.setattr(cli, "_finalize_single_query", lambda _worker: None)
+
+    def run(task_id, result, *, quiet=True):
+        env = _dispatcher_env(monkeypatch, conn, task_id)
+        with _as_worker_process(monkeypatch, env):
+            try:
+                cli._run_single_query_mode(
+                    _StoppedWorker(result), f"work kanban task {task_id}", None, quiet, False,
+                )
+            except SystemExit as exited:
+                return exited.code
+        return None
+
+    return run
+
+
+def _no_failure_booked(conn, task_id):
+    kinds = [event.kind for event in kb.list_events(conn, task_id)]
+    assert not {"crashed", "protocol_violation", "provider_refused", "gave_up", "reclaimed", "stale"} & set(kinds)
+    assert kb.get_task(conn, task_id).consecutive_failures == 0
+    return kinds
+
+
+@pytest.mark.parametrize("receipt_only", [False, True], ids=["reaped-exit-75", "unknown-exit-with-recorded-stop"])
+@pytest.mark.parametrize("lane", ["ready", "review"])
+def test_organization_refusal_waits_then_the_same_card_starts_and_completes(
+    conn, clock, signals, monkeypatch, one_shot, lane, receipt_only,
+):
+    task_id = _card_in(conn, clock, lane)
+    pid_base = 7100 if lane == "ready" else 7200
+    runs, resumes = [], []
+    for stop in range(WAIT_FAILURES):
+        if resumes:
+            clock["t"] = resumes[-1]
+            assert kb.check_respawn_guard(conn, task_id, lane=lane) is None  # eligible again at resume_at
+        pid = pid_base + stop
+        run_id = _start_worker(conn, task_id, pid, lane=lane)
+        result = _terminal_result()
+        assert result["kanban_provider_wait"] is True and result["failure_reason"] == "auth"
+        assert one_shot(task_id, result) == kb.KANBAN_RATE_LIMIT_EXIT_CODE  # the exit a usage limit gives
+        assert kb.get_run(conn, run_id).metadata["provider_stop"] == "rate_limited"  # the stop receipt
+        if receipt_only:
+            monkeypatch.setattr(kb, "_recent_worker_exits", {})  # a restart lost the reaped exit
+            _full_tick(conn, [])
+        else:
+            kb._record_worker_exit(pid, kb.KANBAN_RATE_LIMIT_EXIT_CODE << 8)
+            kb.detect_crashed_workers(conn)
+        run = kb.get_run(conn, run_id)
+        assert run.outcome == "rate_limited" and run.ended_at is not None
+        task = kb.get_task(conn, task_id)
+        assert task.status == lane and task.worker_pid is None  # the source phase is kept
+        assert run.metadata.get("rate_limit_reset_source") == "kernel"  # the response gives no reset
+        assert "oauth_not_allowed" not in json.dumps(run.metadata)  # nothing of its body is copied
+        resume_at = _resume_at(run)
+        assert isinstance(resume_at, (int, float)) and resume_at > run.ended_at + COOLDOWN
+        runs.append(run)
+        resumes.append(resume_at)
+    assert resumes[-1] - runs[-1].ended_at > resumes[0] - runs[0].ended_at  # the stops double the wait
+
+    kinds = _no_failure_booked(conn, task_id)  # more stops than the failure limit: no failure counted
+    assert "oauth_not_allowed" not in json.dumps([event.payload for event in kb.list_events(conn, task_id)])
+    assert kinds.count("rate_limited") == WAIT_FAILURES
+    assert [run.outcome for run in runs] == ["rate_limited"] * WAIT_FAILURES
+
+    # The guard holds the card until resume_at and says so once.
+    spawned = []
+    for moment in (runs[-1].ended_at + 1, resumes[-1] - 1):
+        clock["t"] = moment
+        assert kb.check_respawn_guard(conn, task_id, lane=lane) == "rate_limit_cooldown"
+        assert (task_id, "rate_limit_cooldown") in _tick(conn, _spawn_recorder(spawned)).respawn_guarded
+    assert spawned == []
+    guarded = [event for event in kb.list_events(conn, task_id) if event.kind == "respawn_guarded"]
+    assert guarded[-1].payload["reason"] == "rate_limit_cooldown"
+    assert guarded[-1].payload["resume_at"] == resumes[-1]
+    assert isinstance(guarded[-1].payload["resume_at"], (int, float))
+    _no_failure_booked(conn, task_id)
+
+    # The provider recovers: the same card starts at resume_at and completes.
+    clock["t"] = resumes[-1]
+    assert kb.check_respawn_guard(conn, task_id, lane=lane) is None
+    assert task_id not in _tick(conn, _spawn_recorder(spawned)).respawn_guarded
+    assert spawned == [task_id]
+    run_id = _latest_run(conn, task_id).id
+    assert run_id not in {run.id for run in runs}
+    assert kb.complete_task(conn, task_id, result="done after the provider recovered", expected_run_id=run_id)
+    assert kb.get_task(conn, task_id).status == "done"
+    assert signals == []
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_organization_refusal_leaves_with_75_on_both_one_shot_paths_and_books_no_failure(
+    conn, clock, monkeypatch, one_shot, tmp_path, quiet,
+):
+    task_id = kb.create_task(conn, title="refused card", assignee="worker")
+    run_id = _start_worker(conn, task_id, 7300)
+    assert one_shot(task_id, _terminal_result(), quiet=quiet) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+    assert _recorded_stops_under(tmp_path) == [(kb.kanban_db_path(board=BOARD).resolve(), run_id, "rate_limited")]
+
+
+@pytest.mark.parametrize(
+    "status_code, body, message, provider",
+    [
+        pytest.param(
+            401, {"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}},
+            "invalid x-api-key", "anthropic", id="wrong-credential-401",
+        ),
+        pytest.param(
+            403, {"type": "error", "error": {"type": "permission_error", "message": "OAuth token has been revoked."}},
+            "OAuth token has been revoked.", "anthropic", id="revoked-credential-403",
+        ),
+        pytest.param(
+            403, {"type": "error", "error": {"type": "permission_error", "message": REFUSAL_MESSAGE}},
+            REFUSAL_MESSAGE, "anthropic", id="same-message-without-the-code",
+        ),
+        pytest.param(
+            400, {"type": "error", "error": {"type": "invalid_request_error", "message": "Your organization is on hold."}},
+            "Your organization is on hold.", "anthropic", id="organization-on-hold-400",
+        ),
+        pytest.param(403, REFUSAL_BODY, REFUSAL_MESSAGE, "openrouter", id="another-provider"),
+        pytest.param(400, REFUSAL_BODY, REFUSAL_MESSAGE, "anthropic", id="another-status"),
+    ],
+)
+def test_other_provider_errors_keep_their_exit_and_record_no_stop(
+    conn, one_shot, tmp_path, status_code, body, message, provider,
+):
+    task_id = kb.create_task(conn, title="credential card", assignee="worker")
+    _start_worker(conn, task_id, 7400)
+    result = _terminal_result(status_code, body, message, provider)
+    assert result.get("kanban_provider_wait") is not True
+    assert one_shot(task_id, result, quiet=True) == 1  # the plain failed-turn exit of the quiet path
+    assert one_shot(task_id, result, quiet=False) is None  # the ordinary path exits 0 as before
+    assert _recorded_stops_under(tmp_path) == []
+
+
+@pytest.mark.parametrize("code", sorted(STOP_KINDS))
+def test_rate_limit_and_prompt_refusal_controls_keep_their_stops(conn, one_shot, tmp_path, code):
+    task_id = kb.create_task(conn, title="control card", assignee="worker")
+    run_id = _start_worker(conn, task_id, 7500)
+    assert one_shot(task_id, STOPPED_BY[code]) == code
+    assert _recorded_stops_under(tmp_path) == [(kb.kanban_db_path(board=BOARD).resolve(), run_id, STOP_KINDS[code])]

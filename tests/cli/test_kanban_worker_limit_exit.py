@@ -416,3 +416,148 @@ def test_goal_worker_is_judged_and_blocked_as_before_unless_a_turn_hit_a_usage_l
         _one_shot(limited, quiet=True)
     assert (excinfo.value.code, card.judged, card.blocked) == (TEMPFAIL, [first["final_response"]], [])
     assert recorded == [(True, TASK, 42, now + 7200)]
+
+
+# --- The provider's organization-access refusal (``kanban_provider_wait``) waits like a usage limit ---
+
+
+def _org_refused(**overrides):
+    """A terminal result of that refusal: the classifier's plain auth verdict plus the wait signal."""
+    result = {
+        "final_response": "OAuth authentication is currently not allowed for this organization.",
+        "failed": True, "error": "OAuth authentication is currently not allowed for this organization.",
+        "failure_reason": "auth", "failure_retryable": False, "kanban_provider_wait": True,
+    }
+    result.update(overrides)
+    return result
+
+
+def test_ordinary_worker_exits_tempfail_after_the_organization_refusal(recorded, monkeypatch):
+    receipts = []
+    monkeypatch.setattr(
+        kanban_db, "record_run_provider_stop",
+        lambda conn, task_id, *, run_id, exit_code, **_kwargs: receipts.append((task_id, run_id, exit_code)) or True,
+        raising=False,
+    )
+    worker = _Worker(_org_refused())
+
+    with pytest.raises(SystemExit) as excinfo:
+        _one_shot(worker)
+
+    assert excinfo.value.code == TEMPFAIL
+    assert worker.calls == ["chat", "summary", "finalize"]
+    assert receipts == [(TASK, 42, TEMPFAIL)]  # the same stop receipt as a usage limit
+    assert recorded == []  # the response supplies no reset time
+
+
+def test_quiet_worker_exits_tempfail_after_the_organization_refusal(recorded, monkeypatch):
+    receipts = []
+    monkeypatch.setattr(
+        kanban_db, "record_run_provider_stop",
+        lambda conn, task_id, *, run_id, exit_code, **_kwargs: receipts.append((task_id, run_id, exit_code)) or True,
+        raising=False,
+    )
+    worker = _Worker(_org_refused())
+
+    with pytest.raises(SystemExit) as excinfo:
+        _one_shot(worker, quiet=True)
+
+    assert excinfo.value.code == TEMPFAIL
+    assert worker.calls == ["run", "finalize"]
+    assert receipts == [(TASK, 42, TEMPFAIL)]
+    assert recorded == []
+
+
+@pytest.mark.parametrize(
+    "result, ordinary, quiet",
+    [
+        pytest.param(_org_refused(kanban_provider_wait=False), 0, 1, id="signal-false"),
+        pytest.param(_org_refused(kanban_provider_wait=None), 0, 1, id="signal-null"),
+        pytest.param(_org_refused(kanban_provider_wait=1), 0, 1, id="signal-int"),
+        pytest.param(_org_refused(kanban_provider_wait="true"), 0, 1, id="signal-string"),
+        pytest.param(_org_refused(kanban_provider_wait=[True]), 0, 1, id="signal-list"),
+        pytest.param(
+            {k: v for k, v in _org_refused().items() if k != "kanban_provider_wait"}, 0, 1,
+            id="unmarked-credential-error",
+        ),
+        pytest.param(_org_refused(failed=False), 0, 0, id="not-a-failed-turn"),
+        pytest.param(_org_refused(failed=None), 0, 0, id="failed-null"),
+    ],
+)
+def test_unmarked_or_malformed_signal_keeps_the_current_exit_inside_kanban(result, ordinary, quiet):
+    for is_quiet, code in ((False, ordinary), (True, quiet)):
+        worker = _Worker(result)
+        if code == 0 and not is_quiet:
+            assert _one_shot(worker) is None  # a normal return: the process exits 0
+        else:
+            with pytest.raises(SystemExit) as excinfo:
+                _one_shot(worker, quiet=is_quiet)
+            assert excinfo.value.code == code
+
+
+def test_the_organization_refusal_outside_kanban_keeps_the_current_exits(monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+
+    assert _one_shot(_Worker(_org_refused())) is None  # a normal return: the process exits 0 as before
+    with pytest.raises(SystemExit) as excinfo:
+        _one_shot(_Worker(_org_refused()), quiet=True)
+    assert excinfo.value.code == 1
+
+    # Control: inside the task the same result leaves with the sentinel.
+    monkeypatch.setenv("HERMES_KANBAN_TASK", TASK)
+    with pytest.raises(SystemExit) as excinfo:
+        _one_shot(_Worker(_org_refused()), quiet=True)
+    assert excinfo.value.code == TEMPFAIL
+
+
+def test_exit_code_helper_covers_non_dict_results_and_the_prompt_refusal_branch(monkeypatch):
+    for result in (None, "plain text", ["failed"], 7):
+        assert cli._single_query_exit_code(result, default=5) == 5
+    assert cli._single_query_exit_code(_org_refused(), default=5) == TEMPFAIL
+
+    # A prompt safety refusal keeps its own exit even when the signal is also set.
+    from hermes_cli.kanban_provider_stops import KANBAN_PROVIDER_REFUSED_EXIT_CODE, PROVIDER_REFUSED_ERROR_PREFIX
+
+    refusal = _org_refused(error=f"{PROVIDER_REFUSED_ERROR_PREFIX} blocked", failure_reason="content_policy_blocked")
+    assert cli._single_query_exit_code(refusal, default=5) == KANBAN_PROVIDER_REFUSED_EXIT_CODE
+
+
+@pytest.mark.parametrize("max_turns", [1, 3], ids=["turn-budget-of-one", "turn-budget-left"])
+def test_goal_worker_stops_at_a_first_turn_organization_refusal(recorded, goal_card, capsys, max_turns):
+    card = goal_card(max_turns, ["continue"] * max_turns)
+    worker = _GoalWorker(_org_refused(), SUCCESS, SUCCESS)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _one_shot(worker, quiet=True)
+
+    assert excinfo.value.code == TEMPFAIL
+    assert (card.judged, card.blocked) == ([], [])
+    assert worker.calls == ["run", "finalize"]  # no model call after the refused one
+    assert "\nsession_id: worker-session\n" in capsys.readouterr().err
+
+
+def test_goal_worker_stops_at_a_later_turn_organization_refusal(recorded, goal_card, capsys):
+    card = goal_card(3, ["continue"] * 3)
+    worker = _GoalWorker(SUCCESS, _org_refused(), SUCCESS)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _one_shot(worker, quiet=True)
+
+    assert excinfo.value.code == TEMPFAIL
+    assert (card.judged, card.blocked) == (["done"], [])  # only the first turn was judged
+    assert worker.calls == ["run", "run", "finalize"]
+    assert "\nsession_id: worker-session\n" in capsys.readouterr().err
+
+
+def test_goal_worker_is_judged_and_blocked_as_before_after_an_unmarked_credential_error(recorded, goal_card):
+    unmarked = _org_refused(kanban_provider_wait=False)
+    card = goal_card(2, ["continue", "continue"])
+    worker = _GoalWorker(SUCCESS, unmarked)
+
+    with pytest.raises(SystemExit) as excinfo:
+        _one_shot(worker, quiet=True)
+
+    assert excinfo.value.code == 0
+    assert card.judged == ["done", unmarked["final_response"]]
+    assert [(task, run) for task, run, _reason in card.blocked] == [(TASK, 42)]
+    assert worker.calls == ["run", "run", "finalize"]
