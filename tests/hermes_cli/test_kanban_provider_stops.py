@@ -42,7 +42,7 @@ from agent.error_classifier import classify_api_error
 from agent.turn_recovery import nonretryable_client_error_result
 from hermes_cli import kanban_db as kb
 from hermes_cli.auth import resolve_provider
-from hermes_cli.kanban_provider_stops import KANBAN_PROVIDER_REFUSED_EXIT_CODE
+from hermes_cli.kanban_provider_stops import KANBAN_PROVIDER_REFUSED_EXIT_CODE, is_provider_refusal
 from hermes_cli.runtime_provider import resolve_runtime_provider
 from plugins.dashboard_auth.raphael_workspace import model_policy
 
@@ -1392,6 +1392,33 @@ def test_other_provider_errors_keep_their_exit_and_record_no_stop(
     assert one_shot(task_id, result, quiet=True) == 1  # the plain failed-turn exit of the quiet path
     assert one_shot(task_id, result, quiet=False) is None  # the ordinary path exits 0 as before
     assert _recorded_stops_under(tmp_path) == []
+
+
+@pytest.mark.parametrize("quiet", [False, True])
+def test_exact_organization_match_wins_over_a_prompt_safety_message_and_a_genuine_refusal_keeps_77(
+    conn, one_shot, tmp_path, quiet,
+):
+    conflicting = (
+        "This is an organization-wide OAuth refusal, not because your prompt was flagged by our safety filter."
+    )
+    matched_body = {"type": "error", "error": {**REFUSAL_BODY["error"], "message": conflicting}}
+    matched = _terminal_result(403, matched_body, conflicting)
+    assert is_provider_refusal(matched) and matched["kanban_provider_wait"] is True  # both signals are set
+
+    genuine_message = "Your prompt was flagged by our safety filter."
+    genuine_body = {"type": "error", "error": {"type": "permission_error", "message": genuine_message}}
+    genuine = _terminal_result(403, genuine_body, genuine_message)
+    assert is_provider_refusal(genuine) and genuine.get("kanban_provider_wait") is not True
+
+    task_id = kb.create_task(conn, title="conflicting message card", assignee="worker")
+    run_id = _start_worker(conn, task_id, 7600)
+    assert one_shot(task_id, matched, quiet=quiet) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+    assert _recorded_stops_under(tmp_path) == [(kb.kanban_db_path(board=BOARD).resolve(), run_id, "rate_limited")]
+
+    task_id = kb.create_task(conn, title="genuine safety refusal card", assignee="worker")
+    run_id = _start_worker(conn, task_id, 7601)
+    assert one_shot(task_id, genuine, quiet=quiet) == KANBAN_PROVIDER_REFUSED_EXIT_CODE
+    assert (kb.kanban_db_path(board=BOARD).resolve(), run_id, "provider_refused") in _recorded_stops_under(tmp_path)
 
 
 @pytest.mark.parametrize("code", sorted(STOP_KINDS))

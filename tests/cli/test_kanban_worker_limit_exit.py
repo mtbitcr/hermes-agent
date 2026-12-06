@@ -515,11 +515,21 @@ def test_exit_code_helper_covers_non_dict_results_and_the_prompt_refusal_branch(
         assert cli._single_query_exit_code(result, default=5) == 5
     assert cli._single_query_exit_code(_org_refused(), default=5) == TEMPFAIL
 
-    # A prompt safety refusal keeps its own exit even when the signal is also set.
     from hermes_cli.kanban_provider_stops import KANBAN_PROVIDER_REFUSED_EXIT_CODE, PROVIDER_REFUSED_ERROR_PREFIX
 
-    refusal = _org_refused(error=f"{PROVIDER_REFUSED_ERROR_PREFIX} blocked", failure_reason="content_policy_blocked")
-    assert cli._single_query_exit_code(refusal, default=5) == KANBAN_PROVIDER_REFUSED_EXIT_CODE
+    # The exact structured match wins over a text-derived prompt refusal (its message names a safety filter).
+    conflicting = _org_refused(
+        error=f"{PROVIDER_REFUSED_ERROR_PREFIX} organization-wide OAuth refusal, not a flagged prompt",
+        failure_reason="content_policy_blocked",
+    )
+    assert cli._single_query_exit_code(conflicting, default=5) == TEMPFAIL
+
+    # An unmarked prompt safety refusal keeps its own exit.
+    unmarked = {k: v for k, v in conflicting.items() if k != "kanban_provider_wait"}
+    assert cli._single_query_exit_code(unmarked, default=5) == KANBAN_PROVIDER_REFUSED_EXIT_CODE
+    assert cli._single_query_exit_code({**conflicting, "kanban_provider_wait": False}, default=5) == (
+        KANBAN_PROVIDER_REFUSED_EXIT_CODE
+    )
 
 
 @pytest.mark.parametrize("max_turns", [1, 3], ids=["turn-budget-of-one", "turn-budget-left"])
