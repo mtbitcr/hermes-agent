@@ -71,11 +71,18 @@ def _kanban_dispatch_allowed() -> bool:
     except ImportError:
         return True
     paused = check_paused("kanban", logger)
+    held = False
     try:  # After the pause check, the owner journeys of a release hold new work too; an error counts as no hold.
         from hermes_cli import journeys_hold
-        return not paused and not journeys_hold.state(time.time())["active"]
+        held = journeys_hold.state(time.time())["active"]
     except Exception:
-        return not paused
+        pass
+    try:  # So does a release that is due or was just accepted, asked on its own so an error in one rule keeps the other.
+        from hermes_cli import release_due_hold
+        held = held or release_due_hold.state(time.time)["active"]
+    except Exception:
+        pass
+    return not paused and not held
 
 
 def _acquire_singleton_lock(lock_path) -> "tuple[Optional[object], str]":
@@ -1699,6 +1706,9 @@ class GatewayKanbanWatchersMixin:
                     )
             out: list[tuple[str, "Optional[object]"]] = []
             for slug in _boards_in_turn(boards, "dispatch"):
+                # Asked again: a pause or hold can start while the work before runs.
+                if not _kanban_dispatch_allowed():
+                    break
                 out.append((slug, _tick_once_for_board(
                     slug, profile_running, profile_running_unknown,
                 )))
@@ -1814,6 +1824,9 @@ class GatewayKanbanWatchersMixin:
                     for tid in triage_ids:
                         if attempted >= auto_decompose_per_tick:
                             break
+                        # Asked again: a pause or hold can start while the job before runs.
+                        if not _kanban_dispatch_allowed():
+                            return successes
                         attempted += 1
                         try:
                             outcome = _decomp.decompose_task(
