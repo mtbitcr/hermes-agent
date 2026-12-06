@@ -35,8 +35,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import time
+import unicodedata
 from typing import Any
 
 from hermes_cli.owner_text import check_owner_text
@@ -73,6 +75,7 @@ FILES_CHOICES = (
 )
 FILES_NOT_ALLOWED_LINE = "The owner did not allow more files."
 FILES_PATHS_REFUSAL = "the stop files needs the paths of one or two different files"
+FILES_QUESTION_REFUSAL = "the question of the stop files must not name a requested path, a file name or the repository"
 # The sentence of the refusal ``review_run``, the one code of card F2 that card F1 does not give.
 REVIEW_RUN_SENTENCE = (
     "This work is in a review, so no check can be added to it and the work needs a replacement as before."
@@ -219,6 +222,31 @@ def _declaration(
     return declared
 
 
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _refuse_names(conn: sqlite3.Connection, task_id: str, question: Any, paths: list[str]) -> None:
+    """Refuse a question of the stop files that names a requested path, a file name or the card's repository.
+
+    A name counts as one whole token of the question after NFKC and case folding. The repository is read the way
+    the delivery reads it, from the card's own workspace; a read that raises ends the declaration, and a card with
+    no repository name is compared with its paths alone. A question that is no text is left to ``_plain_text``.
+    """
+    if not isinstance(question, str):
+        return
+    from hermes_cli import kanban_delivery
+
+    row = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    repository = kanban_delivery._origin_repository(kanban_delivery._repository(row[0] if row else None))
+    names = [*paths, *(path.rsplit("/", 1)[-1] for path in paths)]
+    if repository:
+        names.append(repository.rsplit("/", 1)[-1])
+    text = _fold(question)
+    if any(re.search(rf"(?<!\w){re.escape(_fold(name))}(?!\w)", text) for name in names):
+        raise ValueError(FILES_QUESTION_REFUSAL)
+
+
 def declare_owner_question(
     conn: sqlite3.Connection,
     task_id: str,
@@ -267,11 +295,15 @@ def declare_owner_question(
     reason and holds no path. A *path* with any other stop is refused.
 
     The stop "files" asks the owner to add one or two files to a card that a
-    delivery sent back: *paths* is a list or tuple of one or two different
+    delivery sent back: *paths* is a list of one or two different
     strings, the exact files, and the question says in plain words what the
     fix needs. It ignores *choices* and *words* and goes through the same steps
     as "test_file" with ``kanban_added_files`` as the check, which reads git
-    for every path before the write transaction. The transaction records the
+    for every path before the write transaction. The question must not name a
+    requested path, the name of a requested file or the card's repository
+    (:func:`_refuse_names`, before anything is written). The transaction checks
+    once more that no other open card of the project owns one of the paths
+    (``held_by_open_card``, the refusal of the early check), then records the
     card's ``base_commit`` with the paths and their blobs as ``paths``,
     ``blobs`` and ``base``, as data; the question holds no path. *paths* with
     any other stop is refused, and so is *path* with this one.
@@ -317,11 +349,14 @@ def declare_owner_question(
         if not checked_files.ok:
             raise ValueError(f"{checked_files.code}: {kanban_added_files.SENTENCES[checked_files.code]}")
         blobs = list(checked_files.blobs)
+        _refuse_names(conn, task_id, question, paths)
     with kanban_db.write_txn(conn):
         base = None
         if stop in ("test_file", "files"):
-            row = conn.execute("SELECT base_commit FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            row = conn.execute("SELECT base_commit, project_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
             base = row[0] if row is not None else None
+            if stop == "files" and kanban_added_files.held_by_open_card(conn, task_id, row[1] if row else None, paths):
+                raise ValueError(f"held_by_open_card: {kanban_added_files.SENTENCES['held_by_open_card']}")
         payload = _declaration(stop, question, choices, words, path, blob, base, paths, blobs)
         kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
         blocked = kanban_db._block_task_within_txn(
@@ -726,7 +761,8 @@ def accept_answer(
     base the declaration named (:func:`kanban_added_files.check_added_files`),
     ``add_owned_paths`` adds them and the comment ends with "Owner added these
     owned paths: ..."; choice 2 adds nothing, the comment ends with
-    :data:`FILES_NOT_ALLOWED_LINE` and the card is resumed.
+    :data:`FILES_NOT_ALLOWED_LINE` and the card is resumed. An answer with no
+    choice, or with words alone, matches neither: it returns "not_waiting".
     """
     from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
@@ -761,7 +797,8 @@ def accept_answer(
                 if live != recorded:
                     return "not_waiting"
             chosen = next((served for served in question["choices"] if served["n"] == choice), None)
-            if choice is not None and chosen is None:
+            # A files stop is answered by one of its two choices: the owner's words alone match none of them.
+            if (choice is not None or stop_name == "files") and chosen is None:
                 return "not_waiting"
             # The form of the answer: the owner's words when the question requires them, else a choice.
             if (words if question["words"] == "required" else choice) is None:

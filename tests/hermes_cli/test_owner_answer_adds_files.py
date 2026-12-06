@@ -20,6 +20,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import unicodedata
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ import pytest
 from hermes_cli import kanban_added_files as caf
 from hermes_cli import kanban_added_test_file as atf
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_delivery as kd
 from hermes_cli import kanban_owned_file_grant as grant
 from hermes_cli import kanban_owned_path_addition as addition
 from hermes_cli import owner_questions as oq
@@ -54,6 +56,12 @@ _FREEZE = "tests/fork_freeze/pin.py"
 _POLICY = "hermes_cli/kanban_delivery_policy.json"
 _SCRIPT = "scripts/run.sh"
 _LINK = "hermes_cli/link_to_form.py"
+_MAKEFILE = "Makefile"
+_DOTFILE = ".gitignore"
+_JAPANESE = "docs/日本語"
+_STRASSE = "docs/Straße"
+_LETTER = "a"
+_REMOTE = "https://github.com/acme-org/widget-shop.git"
 _QUESTION = (
     "The fix the review asked for needs more files of the platform that this work may not "
     "change. May it change them?"
@@ -69,6 +77,11 @@ _BASE_FILES = {
     _FREEZE: "pin = 1\n",
     _POLICY: "{}\n",
     _SCRIPT: "echo run\n",
+    _MAKEFILE: "all:\n",
+    _DOTFILE: "*.pyc\n",
+    _JAPANESE: "nihongo = 1\n",
+    _STRASSE: "street = 1\n",
+    _LETTER: "one letter\n",
 }
 _FULL = [f"docs/page_{number}.md" for number in range(kb._MAX_OWNED_PATHS)]
 _ADDED_KEYS = ["path", "blob", "stop_ref", "actor", "added_at"]
@@ -466,6 +479,26 @@ def test_three_paths_are_refused(scene):
     assert scene.everything() == before
 
 
+def test_a_tuple_of_one_allowed_path_is_refused_with_the_plain_refusal_of_the_stop(scene):
+    """Fix 4: the paths are a JSON list, so a tuple is refused for its form even when it holds one allowed file."""
+    card = scene.build()
+    reads = []
+    before = scene.everything()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(atf, "_git_read_base_entry", lambda *args: reads.append(args))
+        with pytest.raises(ValueError) as refused:
+            oq.declare_owner_question(
+                scene.conn, card.id, "files", _QUESTION, None, None, paths=(_OTHER,),
+                board=scene.project["board"], expected_run_id=card.run,
+            )
+    assert str(refused.value) == oq.FILES_PATHS_REFUSAL
+    assert scene.everything() == before
+    assert reads == []
+    # The refusal is the form's alone: the same file in a list is declared.
+    scene.ask(card, [_OTHER])
+    assert scene.state(card)["status"] == "blocked"
+
+
 def test_a_card_that_holds_too_many_files_cannot_take_two_more(scene):
     card = scene.build(owned=[_CODE] + _FULL[:62])
     _refused(scene, card, "too_many_owned_paths", (_OTHER, _TEST))
@@ -512,6 +545,255 @@ def test_a_question_that_names_a_file_is_refused(scene, question):
     with pytest.raises(ValueError):
         scene.ask(card, (_OTHER,), question)
     assert scene.everything() == before
+
+
+# ---------------------------------------------------------------------------
+# The question of a files stop names no requested path, no file name and no repository
+# ---------------------------------------------------------------------------
+
+_CAFE_NAME = _CAFE.rsplit("/", 1)[-1]
+
+
+def _full_width(text: str) -> str:
+    return "".join(chr(ord(char) + 0xFEE0) if "!" <= char <= "~" else char for char in text)
+
+
+def _names_something(scene: Scene, card: Card, paths, question) -> None:
+    """The declaration is refused for naming a file or the repository, and nothing is written."""
+    before = scene.everything()
+    with pytest.raises(ValueError) as refused:
+        scene.ask(card, paths, question)
+    assert str(refused.value) == oq.FILES_QUESTION_REFUSAL
+    assert scene.everything() == before
+    assert scene.state(card)["status"] == "running"
+
+
+def _the_tool(scene: Scene, card: Card, paths, question=_QUESTION) -> dict:
+    """What the real worker tool answers when the worker of *card* asks on the board of the scene."""
+    import tools.kanban_ask_owner  # noqa: F401  (registers the tool)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv("HERMES_KANBAN_DB", raising=False)
+        patch.setenv("HERMES_KANBAN_BOARD", scene.project["board"])
+        patch.setenv("HERMES_KANBAN_TASK", card.id)
+        patch.setenv("HERMES_KANBAN_RUN_ID", str(card.run))
+        return _dispatch(TOOL, {
+            "stop": "files", "question": question, "choices": CHOICES, "words": "optional", "paths": list(paths),
+        })
+
+
+def _with_origin(scene: Scene, url: str = _REMOTE) -> None:
+    _git(scene.repo, "remote", "add", "origin", url)
+
+
+_NAMING = {
+    "an extensionless file": ((_MAKEFILE,), "May it change Makefile?"),
+    "the same file in other letter case": ((_MAKEFILE,), "May it change the MAKEFILE?"),
+    "the same file in full-width letters": ((_MAKEFILE,), f"May it change {_full_width(_MAKEFILE)} now?"),
+    "the same file with a ligature": ((_MAKEFILE,), "May it change Makeﬁle now?"),
+    "a file name that case folding spells another way": ((_STRASSE,), "May it change STRASSE?"),
+    "a file name that starts with a dot": ((_DOTFILE,), "May it change .gitignore too?"),
+    "a file name with an extension": ((_OTHER,), "May it change sign_up_mail.py?"),
+    "the whole path": ((_OTHER,), f"May it change {_OTHER}?"),
+    "the name of the second of two files": ((_OTHER, _TEST), "May it change test_sign_up_mail.py?"),
+    "the path of the first of two files": ((_OTHER, _TEST), f"May it change {_OTHER}?"),
+    "a multibyte file name": ((_JAPANESE,), "May it change 日本語 as well?"),
+    "a multibyte file name with an extension": ((_CAFE,), f"May it change {_CAFE_NAME}?"),
+    "the same multibyte name in decomposed form": ((_CAFE,), f"May it change {unicodedata.normalize('NFD', _CAFE_NAME)}?"),
+    "a one-letter file name on its own": ((_LETTER,), "May it change a?"),
+}
+_NOT_NAMING = {
+    "the letter of a one-letter file inside other words": ((_LETTER,), _QUESTION),
+    "a longer word that holds the file name": ((_MAKEFILE,), "May it change the Makefiles?"),
+    "a longer word that begins with the file name": ((_MAKEFILE,), "May it change Makefile2?"),
+    "a word that ends with the file name": ((_MAKEFILE,), "May it change themakefile?"),
+    "a longer word that begins with a name that case folding spells another way": ((_STRASSE,), "May it change STRASSENBAHN?"),
+}
+_REPOSITORY_NAMING = {
+    "the name": "May it change widget-shop?",
+    "the name in other letter case": "May it change WIDGET-SHOP?",
+    "the name in full-width letters": f"May it change {_full_width('widget-shop')}?",
+    "the owner and the name": "May it change acme-org/widget-shop?",
+    "the name in a sentence": "The widget-shop repository needs more files of the platform. May it change them?",
+}
+_REPOSITORY_NOT_NAMING = {
+    "a longer word that begins with the name": "May it change widget-shopping?",
+    "the first word of the name": "May it change the widget?",
+}
+
+
+def test_the_multibyte_name_of_the_tests_has_a_decomposed_form_that_differs_in_bytes():
+    assert unicodedata.normalize("NFC", _CAFE_NAME) == _CAFE_NAME != unicodedata.normalize("NFD", _CAFE_NAME)
+
+
+@pytest.mark.parametrize(("paths", "question"), list(_NAMING.values()), ids=list(_NAMING))
+def test_a_question_that_names_a_requested_path_or_file_name_is_refused_and_nothing_is_written(scene, paths, question):
+    card = scene.build()
+    _names_something(scene, card, paths, question)
+    scene.ask(card, paths)
+    assert scene.state(card)["status"] == "blocked"
+
+
+@pytest.mark.parametrize(("paths", "question"), list(_NOT_NAMING.values()), ids=list(_NOT_NAMING))
+def test_a_word_that_only_holds_a_file_name_does_not_name_it(scene, paths, question):
+    card = scene.ask(scene.build(), paths, question)
+    assert scene.state(card)["status"] == "blocked"
+    assert scene.declared(card)[1]["question"] == question
+
+
+@pytest.mark.parametrize("question", list(_REPOSITORY_NAMING.values()), ids=list(_REPOSITORY_NAMING))
+def test_a_question_that_names_the_repository_is_refused_and_nothing_is_written(scene, question):
+    _with_origin(scene)
+    card = scene.build()
+    _names_something(scene, card, (_OTHER, _TEST), question)
+    scene.ask(card, (_OTHER, _TEST))
+    assert scene.state(card)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("question", list(_REPOSITORY_NOT_NAMING.values()), ids=list(_REPOSITORY_NOT_NAMING))
+def test_a_word_that_only_holds_the_repository_name_does_not_name_it(scene, question):
+    _with_origin(scene)
+    card = scene.ask(scene.build(), (_OTHER,), question)
+    assert scene.declared(card)[1]["question"] == question
+
+
+_NO_REPOSITORY_NAME = {
+    "no remote": None,
+    "a remote that is no GitHub repository": "https://example.org/acme-org/widget-shop.git",
+    "a remote that names no repository": "https://github.com/acme-org",
+}
+
+
+@pytest.mark.parametrize("remote", list(_NO_REPOSITORY_NAME.values()), ids=list(_NO_REPOSITORY_NAME))
+def test_with_no_repository_name_only_that_comparison_is_skipped(scene, remote):
+    if remote is not None:
+        _with_origin(scene, remote)
+    assert kd._origin_repository(scene.repo) is None
+    card = scene.build()
+    _names_something(scene, card, (_MAKEFILE,), "May it change Makefile?")
+    scene.ask(card, (_OTHER,), "May it change widget-shop?")
+    assert scene.declared(card)[1]["question"] == "May it change widget-shop?"
+
+
+def test_a_read_of_the_repository_name_that_raises_refuses_the_declaration_and_writes_nothing(scene):
+    card = scene.build()
+    before = scene.everything()
+
+    def broken(*_args):
+        raise OSError("git cannot run")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kd, "_origin_repository", broken)
+        with pytest.raises(OSError):
+            scene.ask(card)
+        assert scene.everything() == before
+        assert _the_tool(scene, card, (_OTHER,)) == {"error": f"{TOOL}: git cannot run"}
+        assert scene.everything() == before
+    scene.ask(card)
+    assert scene.state(card)["status"] == "blocked"
+
+
+def test_the_repository_is_read_once_from_the_cards_workspace_and_outside_the_transaction(scene):
+    card = scene.build()
+    calls = []
+    read = kd._origin_repository
+
+    def watching(workdir):
+        calls.append((workdir, scene.conn.in_transaction))
+        return read(workdir)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kd, "_origin_repository", watching)
+        scene.ask(card)
+    assert calls == [(card.workspace, False)]
+
+
+@pytest.mark.parametrize(
+    "question", [None, 5, [_MAKEFILE], "", "   ", "May it change\x00them?"],
+    ids=["none", "a number", "a list", "empty", "blank", "a NUL"],
+)
+def test_a_question_that_is_no_plain_text_is_left_to_the_generic_guard(scene, question):
+    card = scene.build()
+    before = scene.everything()
+    with pytest.raises(ValueError) as refused:
+        scene.ask(card, (_MAKEFILE,), question)
+    assert str(refused.value) != oq.FILES_QUESTION_REFUSAL
+    assert scene.everything() == before
+
+
+def test_the_check_of_the_question_is_for_the_stop_files_only(scene):
+    card = scene.build()
+    oq.declare_owner_question(
+        scene.conn, card.id, "question", "May the Makefile change?", [], "required",
+        board=scene.project["board"], expected_run_id=card.run,
+    )
+    assert scene.state(card)["status"] == "blocked"
+
+
+def test_the_decisions_feed_shows_no_name_of_an_extensionless_file_the_tool_refused_to_ask_about(scene):
+    card = scene.build()
+    before = scene.everything()
+    for question in (
+        "May it change Makefile?", "May it change the MAKEFILE?", f"May it change {_full_width(_MAKEFILE)} now?",
+    ):
+        assert _the_tool(scene, card, (_MAKEFILE,), question) == {"error": f"{TOOL}: {oq.FILES_QUESTION_REFUSAL}"}
+        assert scene.everything() == before
+    assert scene.state(card)["status"] == "running"
+    assert scene.item(card, owner_answer=True) is None
+    assert "makefile" not in json.dumps(scene.decisions(owner_answer=True), ensure_ascii=False).casefold()
+
+    assert _the_tool(scene, card, (_MAKEFILE,)) == {
+        "ok": True, "task_id": card.id, "status": "blocked", "block_kind": "needs_input",
+    }
+    assert scene.item(card, owner_answer=True)["question"]["text"] == _QUESTION
+    assert "makefile" not in json.dumps(scene.decisions(owner_answer=True), ensure_ascii=False).casefold()
+
+
+def test_a_clean_question_reaches_the_feed_with_no_path_no_file_name_and_no_repository_name(scene):
+    _with_origin(scene)
+    card = scene.build()
+    blobs = _blobs(scene, card, (_OTHER, _TEST))
+
+    assert _the_tool(scene, card, (_OTHER, _TEST)) == {
+        "ok": True, "task_id": card.id, "status": "blocked", "block_kind": "needs_input",
+    }
+
+    served = scene.item(card, owner_answer=True)["question"]
+    assert served["text"] == _QUESTION
+    shown = json.dumps(scene.decisions(owner_answer=True), ensure_ascii=False).casefold()
+    for hidden in (
+        _OTHER, _TEST, "sign_up_mail", "widget-shop", "acme-org", "github.com", str(scene.repo), *blobs, card.base,
+    ):
+        assert hidden.casefold() not in shown
+    assert card.id not in json.dumps(served)
+
+
+@pytest.mark.parametrize("choice", [1, 2])
+@pytest.mark.parametrize(
+    "question", [_QUESTION, "May it change Makefile?"], ids=["a clean question", "a question that names an extensionless file"],
+)
+def test_a_files_stop_recorded_by_the_parked_version_is_still_served_and_answered_as_before(scene, question, choice):
+    card = scene.stopped(paths=(_MAKEFILE,))
+    blob = _blobs(scene, card, (_MAKEFILE,))[0]
+    # The parked version let any plain question be declared: the check of this round is made at the declaration only.
+    _forge_declaration(scene, card, {**scene.declared(card)[1], "question": question})
+    before = scene.state(card)
+
+    served = scene.item(card, owner_answer=True)["question"]
+    assert [(entry["n"], entry["sentence"]) for entry in served["choices"]] == [
+        (1, oq.FILES_CHOICES[0]), (2, oq.FILES_CHOICES[1]),
+    ]
+    assert served["words"] == "optional"
+
+    assert scene.answer(card, choice) == "resumed"
+
+    after = scene.state(card)
+    last = caf.added_line([_MAKEFILE], [blob]) if choice == 1 else oq.FILES_NOT_ALLOWED_LINE
+    assert after["comments"][len(before["comments"]):] == [
+        (oq.ANSWER_AUTHOR, _comment(last, choice=choice).replace(_QUESTION, question, 1)),
+    ]
+    assert after["owned"] == (json.dumps([_CODE, _MAKEFILE]) if choice == 1 else before["owned"])
+    assert grant.granted_files(scene.conn, card.id) == (frozenset({_MAKEFILE}) if choice == 1 else frozenset())
 
 
 _FORMS = {
@@ -777,8 +1059,20 @@ def test_no_choice_is_not_allowed(scene):
     card = scene.stopped()
     before = scene.everything()
     for words in (None, "", "Please add them."):
-        assert scene.answer(card, None, words) == "not_allowed"
+        assert scene.answer(card, None, words) == "not_waiting"
     assert scene.everything() == before
+
+
+@pytest.mark.parametrize(
+    "words", ["Ajoutez-les, s'il vous plaît.", "日本語で答えます。", "a\x00b", "x" * 5000], ids=["accented", "multibyte", "NUL", "long"],
+)
+def test_a_words_only_answer_to_a_files_stop_is_not_waiting_whatever_the_words_hold(scene, words):
+    card = scene.stopped()
+    before = scene.everything()
+    assert scene.answer(card, None, words) == "not_waiting"
+    assert scene.everything() == before
+    assert scene.item(card, owner_answer=True)["question"]["text"] == _QUESTION
+    assert scene.answer(card, 1) == "resumed"
 
 
 def test_failure_7_a_scope_record_that_is_missing_is_not_waiting(scene):
@@ -847,6 +1141,258 @@ def test_a_read_of_git_that_raises_holds_nothing(scene, monkeypatch):
     with pytest.raises(OSError):
         scene.ask(card)
     assert scene.everything() == before
+
+
+# ---------------------------------------------------------------------------
+# A file another open card holds is refused in the declaration's own transaction
+# ---------------------------------------------------------------------------
+
+_HELD = f"held_by_open_card: {caf.SENTENCES['held_by_open_card']}"
+
+
+def _while_git_is_read(scene: Scene, patch, act, statements: list | None = None) -> dict:
+    """Hook the Git reader: on its first read *act* commits on a separate connection, as another card's flow would.
+
+    With *statements*, each read of git leaves the marker ``GIT READ`` in it, among the statements a traced connection ran.
+    """
+    real = atf._git_read_base_entry
+    seen = {"reads": 0, "in_transaction": []}
+
+    def read(worktree, base_commit, path):
+        seen["in_transaction"].append(scene.conn.in_transaction)
+        seen["reads"] += 1
+        if statements is not None:
+            statements.append("GIT READ")
+        entry = real(worktree, base_commit, path)
+        if seen["reads"] == 1:
+            with contextlib.closing(kb.connect(board=scene.project["board"])) as other:
+                act(other)
+            seen["after"] = scene.everything()
+        return entry
+
+    patch.setattr(atf, "_git_read_base_entry", read)
+    return seen
+
+
+def test_a_file_approved_for_another_card_while_git_is_read_is_refused_and_the_card_keeps_running(scene):
+    """Two ordinary card flows in one Project: the owner's approval for the other card commits during the Git read."""
+    taker = scene.stopped("Taker", paths=(_OTHER,))
+    card = scene.build("Asker")
+    before = scene.state(card)
+    with pytest.MonkeyPatch.context() as patch:
+        seen = _while_git_is_read(
+            scene, patch, lambda other: oq.accept_answer(other, taker.id, taker.stop_ref, 1, None, owner=scene.owner),
+        )
+        with pytest.raises(ValueError) as refused:
+            scene.ask(card, (_OTHER,))
+
+    assert str(refused.value) == _HELD
+    assert (seen["reads"], seen["in_transaction"]) == (1, [False])
+    # The approval committed first, on its own connection ...
+    assert json.loads(scene.state(taker)["owned"]) == [_CODE, _OTHER]
+    # ... and the declaration then recorded and changed nothing: the card runs on with its run.
+    assert scene.everything() == seen["after"]
+    assert scene.state(card) == before
+    assert (before["status"], kb.get_task(scene.conn, card.id).current_run_id) == ("running", card.run)
+    kinds = [kind for kind, _ in scene.state(card)["events"]]
+    assert oq.DECLARED_EVENT not in kinds and "blocked" not in kinds
+
+
+def test_the_second_file_of_two_approved_for_another_card_while_git_is_read_is_refused_too(scene):
+    taker = scene.stopped("Taker", paths=(_TEST,))
+    card = scene.build("Asker")
+    before = scene.state(card)
+    with pytest.MonkeyPatch.context() as patch:
+        seen = _while_git_is_read(
+            scene, patch, lambda other: oq.accept_answer(other, taker.id, taker.stop_ref, 1, None, owner=scene.owner),
+        )
+        with pytest.raises(ValueError) as refused:
+            scene.ask(card, (_OTHER, _TEST))
+    assert str(refused.value) == _HELD
+    assert seen["reads"] == 2  # the early check had found neither file held, so git was asked for both
+    assert scene.everything() == seen["after"]
+    assert scene.state(card) == before
+
+
+# What another open card of the Project holds: its scope as stored, whether that holds the requested file, and the file.
+_HOLDERS = {
+    "the same file": ([_OTHER], True, _OTHER),
+    "the same file in other letter case": ([_OTHER.upper()], True, _OTHER),
+    "the same multibyte file in decomposed form": ([unicodedata.normalize("NFD", _CAFE)], True, _CAFE),
+    "a folder above the file": (["hermes_cli"], True, _OTHER),
+    "the whole project": (["."], True, _OTHER),
+    "no scope, which is the whole project": (None, True, _OTHER),
+    "text that is not a list, which fails closed": ("not a list", True, _OTHER),
+    "a file beside it": ([_CODE], False, _OTHER),
+    "a folder with the same start": (["hermes_cli_extra"], False, _OTHER),
+    "another folder": (["docs"], False, _OTHER),
+    "read only": ([], False, _OTHER),
+}
+
+
+def _holding(scope) -> str | None:
+    return scope if scope is None or isinstance(scope, str) else json.dumps(scope)
+
+
+@pytest.mark.parametrize("when", ["at the start", "while git is read"])
+@pytest.mark.parametrize("name", list(_HOLDERS))
+def test_the_file_is_refused_when_another_open_card_holds_it_whenever_it_came_to_hold_it(scene, name, when):
+    scope, held, requested = _HOLDERS[name]
+    holder = scene.other([_PAGE])
+    card = scene.build()
+    before = scene.state(card)
+
+    def hold(conn) -> None:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET owned_paths = ? WHERE id = ?", (_holding(scope), holder))
+
+    reads = []
+    with pytest.MonkeyPatch.context() as patch:
+        if when == "at the start":
+            hold(scene.conn)
+            real = atf._git_read_base_entry
+            patch.setattr(atf, "_git_read_base_entry", lambda *args: (reads.append(args), real(*args))[1])
+        else:
+            seen = _while_git_is_read(scene, patch, hold)
+        if held:
+            with pytest.raises(ValueError) as refused:
+                scene.ask(card, (requested,))
+            assert str(refused.value) == _HELD
+        else:
+            scene.ask(card, (requested,))
+
+    if held:
+        assert scene.state(card) == before
+        if when == "at the start":
+            assert reads == []  # the early check refuses before git is asked
+        else:
+            assert seen["reads"] == 1  # only the recheck, which comes after git, could refuse
+    else:
+        assert scene.state(card)["status"] == "blocked"
+
+
+_OWNERSHIP_READ = "SELECT owned_paths FROM tasks WHERE project_id"
+
+
+def _traced(scene: Scene, run) -> list[str]:
+    """Every statement the declaring connection runs during *run*, in order."""
+    statements: list[str] = []
+    scene.conn.set_trace_callback(statements.append)
+    try:
+        run(statements)
+    finally:
+        scene.conn.set_trace_callback(None)
+    return statements
+
+
+def _writes(statements: list[str]) -> list[str]:
+    return [each for each in statements if each.split(None, 1)[0].upper() in ("INSERT", "UPDATE", "DELETE", "REPLACE")]
+
+
+def test_the_recheck_comes_after_git_inside_the_transaction_and_before_the_event_and_the_block(scene):
+    """The order, pinned by the statements the declaring connection runs: for a hit, and for a file that is free."""
+    taker = scene.stopped("Taker", paths=(_OTHER,))
+    asker = scene.build("Asker")
+
+    def approve(other) -> None:
+        assert oq.accept_answer(other, taker.id, taker.stop_ref, 1, None, owner=scene.owner) == "resumed"
+
+    def hit(statements) -> None:
+        with pytest.MonkeyPatch.context() as patch:
+            _while_git_is_read(scene, patch, approve, statements)
+            with pytest.raises(ValueError):
+                scene.ask(asker, (_OTHER,))
+
+    refused = _traced(scene, hit)
+    begin, end = refused.index("BEGIN IMMEDIATE"), refused.index("ROLLBACK")
+    recheck = next(at for at, each in enumerate(refused) if at > begin and _OWNERSHIP_READ in each)
+    assert refused.index("GIT READ") < begin < recheck < end
+    # Between the open of the transaction and the rollback nothing was written: no event, no block.
+    assert _writes(refused[begin:end]) == []
+    assert not any(each.startswith("COMMIT") for each in refused[begin:])
+
+    def free(statements) -> None:
+        with pytest.MonkeyPatch.context() as patch:
+            _while_git_is_read(scene, patch, lambda other: None, statements)
+            scene.ask(asker, (_TEST,))  # the refused card still runs, and may ask for a file that is free
+
+    accepted = _traced(scene, free)
+    begin, commit = accepted.index("BEGIN IMMEDIATE"), accepted.index("COMMIT")
+    recheck = next(at for at, each in enumerate(accepted) if at > begin and _OWNERSHIP_READ in each)
+    event = next(at for at, each in enumerate(accepted) if at > begin and "INSERT INTO task_events" in each)
+    block = next(
+        at for at, each in enumerate(accepted)
+        if at > begin and " ".join(each.split()).startswith("UPDATE tasks SET status = 'blocked'")
+    )
+    assert accepted.index("GIT READ") < begin < recheck < event < block < commit
+    assert oq.DECLARED_EVENT in accepted[event]
+    assert _writes(accepted[begin:recheck]) == []
+
+
+def test_a_read_that_fails_in_the_recheck_holds_nothing(scene):
+    card = scene.build()
+    before = scene.everything()
+    real = atf._held_by_open_card
+    calls = []
+
+    def failing_in_the_transaction(conn, *args):
+        calls.append(conn.in_transaction)
+        if conn.in_transaction:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(conn, *args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(atf, "_held_by_open_card", failing_in_the_transaction)
+        with pytest.raises(sqlite3.OperationalError):
+            scene.ask(card)
+    # The early check read outside the transaction; the recheck read inside it, and that read failed.
+    assert calls[-1] is True and set(calls[:-1]) == {False} and len(calls) >= 2
+    assert scene.everything() == before
+    assert scene.state(card)["status"] == "running"
+
+    scene.ask(card)
+    assert scene.state(card)["status"] == "blocked"
+
+
+@pytest.mark.parametrize("failing", ["the event", "the block"])
+def test_a_write_that_fails_after_the_recheck_passed_holds_nothing(scene, failing):
+    card = scene.build()
+    before = scene.everything()
+    target = {"the event": "_append_event", "the block": "_block_task_within_txn"}[failing]
+    real = getattr(kb, target)
+
+    def failing_write(*args, **kwargs):
+        if target == "_append_event" and args[2] != oq.DECLARED_EVENT:
+            return real(*args, **kwargs)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kb, target, failing_write)
+        with pytest.raises(sqlite3.OperationalError):
+            scene.ask(card)
+    assert scene.everything() == before
+
+    scene.ask(card)
+    assert scene.state(card)["status"] == "blocked"
+
+
+def test_a_card_with_no_project_has_no_other_card_to_compare_with_in_either_check(scene):
+    """Missing project id: the ownership read is by project, so a card with none reads nothing and nothing is refused for it."""
+    card = scene.build()
+    scene.write("UPDATE tasks SET project_id = NULL WHERE id = ?", card.id)
+    scene.other([_OTHER])
+    reads = []
+    real = atf._held_by_open_card
+
+    def counting(*args):
+        reads.append(args)
+        return real(*args)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(atf, "_held_by_open_card", counting)
+        scene.ask(card, (_OTHER,))
+    assert reads == []
+    assert scene.state(card)["status"] == "blocked"
 
 
 # ---------------------------------------------------------------------------
@@ -1196,6 +1742,140 @@ def test_under_the_dispatchers_env_the_tool_declares_the_files_stop_on_the_pinne
         "words": "optional", "paths": [_OTHER, _TEST], "blobs": [_AT_BASE[1], _AT_BASE[1]], "base": _BASE,
     }
     assert not (worker.profile_home / "kanban").exists()
+
+
+def _the_workers_return_card(worker, *, workspace: str = _WORKSPACE, rival_owns=(_PAGE,)) -> str:
+    """The worker's own card as the return card of a delivery in one project, and a second open card of the project."""
+    project = "prj_sign_up"
+    conn = kb.connect(board="own-board")
+    try:
+        source = kb.create_task(conn, title="delivered work", assignee="builder", board="own-board")
+        rival = kb.create_task(conn, title="rival work", assignee="builder", board="own-board")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'done', project_id = ? WHERE id = ?", (project, source))
+            conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (source, worker.mine.id))
+            conn.execute(
+                "INSERT INTO kanban_deliveries (source_task_id, source_head, created_at, pull_request_head)"
+                " VALUES (?, ?, 0, ?)", (source, _BASE, _BASE),
+            )
+            conn.execute(
+                "UPDATE tasks SET owned_paths = ?, base_commit = ?, workspace_path = ?, project_id = ? WHERE id = ?",
+                (json.dumps([_CODE]), _BASE, workspace, project, worker.mine.id),
+            )
+            conn.execute(
+                "UPDATE tasks SET owned_paths = ?, project_id = ? WHERE id = ?",
+                (json.dumps(list(rival_owns)), project, rival),
+            )
+            kb._append_event(conn, source, "review_followup_recorded", {
+                "followup_task_id": worker.mine.id, "implementer": "builder",
+                "identity": kb._review_followup_identity_key(reviewed_task_id=source, candidate=f"{_BASE} continuation"),
+            })
+    finally:
+        conn.close()
+    return rival
+
+
+def _the_registry(worker) -> list[str]:
+    return sorted(str(path.relative_to(worker.root)) for path in worker.root.rglob("*") if path.name != "kanban.db-wal")
+
+
+def _what_changed(before: dict, after: dict, slug: str = "own-board") -> list[str]:
+    """The tables of one board whose rows differ."""
+    return sorted(table for table, rows in after[slug].items() if rows != before[slug][table])
+
+
+_ASK = {"stop": "files", "question": _QUESTION, "choices": CHOICES, "words": "required", "paths": [_OTHER]}
+_ASKED = {"ok": True, "status": "blocked", "block_kind": "needs_input"}
+
+
+def test_under_the_dispatchers_env_a_file_another_card_came_to_hold_while_git_is_read_is_refused(worker, monkeypatch):
+    """The owner's approval of the same file for the other card commits on a separate connection while git is read."""
+    rival = _the_workers_return_card(worker)
+    reads = []
+
+    def read_base_entry(worktree, base_commit, path):
+        reads.append(path)
+        if len(reads) == 1:
+            conn = kb.connect(board="own-board")
+            try:
+                with kb.write_txn(conn):
+                    conn.execute("UPDATE tasks SET owned_paths = ? WHERE id = ?", (json.dumps([_PAGE, _OTHER]), rival))
+            finally:
+                conn.close()
+        return _AT_BASE
+
+    monkeypatch.setattr(atf, "_git_read_base_entry", read_base_entry)
+    own = worker.stores["own-board"]
+    registry = _the_registry(worker)
+    before = _every_row(worker.stores)
+
+    assert _dispatch(TOOL, _ASK) == {"error": f"{TOOL}: {_HELD}"}
+
+    assert reads == [_OTHER]
+    after = _every_row(worker.stores)
+    # Only the other card's own scope changed; every other board and the root registry are reached and left as they were.
+    assert _what_changed(before, after) == ["tasks"]
+    assert {slug: after[slug] for slug in ("default", "other-board")} == {slug: before[slug] for slug in ("default", "other-board")}
+    assert _the_registry(worker) == registry
+    # The proof is read again by separate connections, against an independent count.
+    assert _read(own, "SELECT COUNT(*) FROM task_events WHERE kind = ?", oq.DECLARED_EVENT) == [(0,)]
+    assert _read(own, "SELECT COUNT(*) FROM task_events WHERE kind = 'blocked'") == [(0,)]
+    assert _read(own, "SELECT status, block_kind, current_run_id FROM tasks WHERE id = ?", worker.mine.id) == [
+        ("running", None, worker.mine.current_run_id),
+    ]
+    assert [json.loads(raw) for (raw,) in _read(own, "SELECT owned_paths FROM tasks WHERE id = ?", rival)] == [[_PAGE, _OTHER]]
+    # The refusal left the card running with its own run: a file that nobody holds is declared next.
+    assert _dispatch(TOOL, {**_ASK, "paths": [_TEST]}) == {**_ASKED, "task_id": worker.mine.id}
+    assert reads == [_OTHER, _TEST]
+    assert _read(own, "SELECT COUNT(*) FROM task_events WHERE kind = ?", oq.DECLARED_EVENT) == [(1,)]
+    assert _read(own, "SELECT COUNT(*) FROM task_events WHERE kind = 'blocked'") == [(1,)]
+    assert _read(own, "SELECT status, block_kind FROM tasks WHERE id = ?", worker.mine.id) == [("blocked", "needs_input")]
+
+
+def test_under_the_dispatchers_env_a_file_another_card_already_holds_is_refused_before_git_is_read(worker, monkeypatch):
+    _the_workers_return_card(worker, rival_owns=(_PAGE, _OTHER))
+    reads = []
+    monkeypatch.setattr(atf, "_git_read_base_entry", lambda *args: reads.append(args))
+    before = _every_row(worker.stores)
+
+    assert _dispatch(TOOL, _ASK) == {"error": f"{TOOL}: {_HELD}"}
+
+    assert reads == []
+    assert _every_row(worker.stores) == before
+    assert _read(worker.stores["own-board"], "SELECT COUNT(*) FROM task_events WHERE kind = ?", oq.DECLARED_EVENT) == [(0,)]
+
+
+def test_under_the_dispatchers_env_the_tool_refuses_a_question_that_names_a_file_or_the_repository(
+    worker, monkeypatch, tmp_path, _hermetic_git,
+):
+    """The repository is the one the card's own workspace names as its origin."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    _git(tree, "init", "-q", "-b", "main")
+    _git(tree, "remote", "add", "origin", _REMOTE)
+    _the_workers_return_card(worker, workspace=str(tree))
+    monkeypatch.setattr(atf, "_git_read_base_entry", lambda *args: _AT_BASE)
+    own = worker.stores["own-board"]
+    registry = _the_registry(worker)
+    before = _every_row(worker.stores)
+    ask = {**_ASK, "paths": [_MAKEFILE]}
+
+    for question in (
+        "May it change Makefile?", "May it change the MAKEFILE?", "May it change widget-shop?",
+        "May it change acme-org/widget-shop?",
+    ):
+        assert _dispatch(TOOL, {**ask, "question": question}) == {"error": f"{TOOL}: {oq.FILES_QUESTION_REFUSAL}"}
+        assert _every_row(worker.stores) == before
+    assert _read(own, "SELECT COUNT(*) FROM task_events WHERE kind = ?", oq.DECLARED_EVENT) == [(0,)]
+
+    assert _dispatch(TOOL, ask) == {**_ASKED, "task_id": worker.mine.id}
+
+    after = _every_row(worker.stores)
+    assert {slug: after[slug] for slug in ("default", "other-board")} == {slug: before[slug] for slug in ("default", "other-board")}
+    assert _the_registry(worker) == registry
+    assert _read(own, "SELECT COUNT(*) FROM task_events WHERE kind = ?", oq.DECLARED_EVENT) == [(1,)]
+    ((declared_on, stored),) = _board_state(worker.stores)["own-board"][1]
+    assert (declared_on, json.loads(stored)["question"], json.loads(stored)["paths"]) == (worker.mine.id, _QUESTION, [_MAKEFILE])
 
 
 # ---------------------------------------------------------------------------

@@ -121,6 +121,11 @@ def _refused(code: str) -> AddedFilesCheck:
     return AddedFilesCheck(False, code)
 
 
+def held_by_open_card(conn: sqlite3.Connection, task_id: str, project_id: Optional[str], paths: list[str] | tuple[str, ...]) -> bool:
+    """Whether another open card of the project owns one of *paths* now; a card with no project has no other card."""
+    return bool(project_id) and any(single._held_by_open_card(conn, task_id, project_id, path) for path in paths)
+
+
 def check_added_files(
     conn: sqlite3.Connection,
     task_id: str,
@@ -162,7 +167,7 @@ def check_added_files(
         return _refused("earlier_no")
     if len(owned) + len(paths) > kb._MAX_OWNED_PATHS:
         return _refused("too_many_owned_paths")
-    if project_id and any(single._held_by_open_card(conn, task_id, project_id, path) for path in paths):
+    if held_by_open_card(conn, task_id, project_id, paths):
         return _refused("held_by_open_card")
     if not base_commit or not worktree:
         return _refused("not_at_base")
