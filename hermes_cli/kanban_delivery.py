@@ -124,6 +124,20 @@ def exact_base_settings() -> bool:
     return exact_base
 
 
+def outside_cause_settings() -> str:
+    """``kanban.delivery.outside_cause``: ``record`` or ``act`` (``act`` records as ``record`` does, in this
+    card) makes a red, missing or doubled required check's cause recorded; ``off`` unless exactly one of those
+    two words, and on any doubt."""
+    try:
+        from hermes_cli.config import load_config
+
+        section = (load_config() or {}).get("kanban", {}).get("delivery") or {}
+        mode = section.get("outside_cause")
+    except Exception:
+        return "off"
+    return mode if type(mode) is str and mode in ("record", "act") else "off"
+
+
 def _sha(value) -> Optional[str]:
     text = str(value or "").strip().lower()
     return text if _SHA.fullmatch(text) else None
@@ -1077,6 +1091,55 @@ def _waiting(conn: sqlite3.Connection, row: dict, code: str, **details) -> None:
         kb._append_event(conn, row["source_task_id"], "delivery_review_waiting", _outcome(row, code=code, **details))
 
 
+_CAUSE_WAIT = 1200  # seconds a published head may have no required check before its missing check is classified (D)
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+def _published_age(conn: sqlite3.Connection, source: str, head: str) -> Optional[int]:
+    """Seconds since the source card's latest ``delivery_published`` record of ``head``; None when it has none."""
+    found = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? AND kind = 'delivery_published' "
+        "AND json_extract(payload, '$.head') = ? ORDER BY id DESC LIMIT 1", (source, head)).fetchone()
+    return max(_now() - found[0], 0) if found is not None and type(found[0]) is int else None
+
+
+def _read_cause(db_path: Path, row: dict, github, repository: str, required, base, proven: bool, named: dict):
+    """With ``kanban.delivery.outside_cause`` record or act: the cause of H's red, missing or doubled required
+    checks (:func:`hermes_cli.kanban_delivery_ci_facts.read_cause`), read outside every transaction; None when
+    the setting is off, when a missing check is still within :data:`_CAUSE_WAIT` of its head's publication
+    (the current wait), or when nothing can be said. Never raises: the pass goes on as it does with the setting off."""
+    try:
+        if outside_cause_settings() == "off":
+            return None
+        from hermes_cli.kanban_delivery_ci_facts import read_cause
+
+        with kb.connect_closing(db_path=db_path) as conn:
+            if any(record.get("head") == row["pull_request_head"] for record in _recorded(conn, row["source_task_id"], "ci_cause")):
+                return None  # H's cause is recorded already: nothing more is read for it
+            age = _published_age(conn, row["source_task_id"], row["pull_request_head"])
+        if not all(named.values()) and age is not None and age < _CAUSE_WAIT:
+            return None
+        return read_cause(github, repository, head=row["pull_request_head"], names=list(required),
+                          number=row["pull_request_number"], base=base, proven=proven, elapsed=age,
+                          threshold=_CAUSE_WAIT)
+    except Exception:
+        logger.exception("kanban delivery: the cause of delivery %s's checks was not read", row["id"])
+        return None
+
+
+def _record_cause(conn: sqlite3.Connection, row: dict, cause) -> None:
+    """The one ``ci_cause`` record of the source card and H, in the caller's write transaction. A record that
+    cannot be written is rolled back alone (a savepoint) and the caller's own writes stand."""
+    try:
+        with kb.write_txn(conn, allow_nested=True):
+            _waiting(conn, row, "ci_cause", case=cause.case.value, ids=cause.ids)
+    except Exception:
+        logger.exception("kanban delivery: the cause of delivery %s was not recorded", row["id"])
+
+
 def _closed_outside(db_path: Path, row: dict, merged: bool) -> Optional[str]:
     """GitHub shows the row's pull request closed, merged or not, outside the delivery step. One write
     transaction marks the row closed outside only while it is still in the state it was read in (card C5: not
@@ -1191,12 +1254,13 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
         raise PublishRefused("policy_unreadable", "the delivery policy cannot be read") from None
     if repository not in policy.required_checks or _sha(head) != head:
         raise PublishRefused("repository_not_in_policy", f"{repository or 'no GitHub origin'} is not in the policy")
-    base = None
-    for event in bound:  # the base the publish bound H to
+    base, proven = None, False
+    for event in bound:  # the base the publish bound H to, and whether it recorded that base an ancestor of H
         with contextlib.suppress(ValueError, TypeError, KeyError):
             payload = json.loads(event)
             if payload["head"] == head:
                 base = payload["base_commit"]
+                proven = payload.get("base_is_ancestor") is True
                 break
     try:
         github = GitHubTransport("read_checks", repository)
@@ -1221,6 +1285,11 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
             if len(found) > 1 and all(type(suite) is int for suite in suites):  # a rerun keeps its run's older suite
                 named[name] = [run for run in found if run["check_suite"]["id"] == max(suites)]
         if not named or any(len(found) != 1 for found in named.values()):
+            cause = _read_cause(db_path, row, github, repository, required, base, proven, named) if named else None
+            if cause is not None:
+                with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
+                    if delivery_settings() and _unchanged(conn, row, read):
+                        _record_cause(conn, row, cause)
             return None  # a required check missing, or doubled in its newest suite or with no suite, decides nothing
         outcomes = {_required_check(name, head, {"check_runs": found, "statuses": []}) for name, found in named.items()}
         if outcomes & {"pending", "stale"}:
@@ -1235,11 +1304,14 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
             return _create_review_cards(db_path, row, read, repository, base, required, reviewer, route)
         failed = [{"id": run["id"], "conclusion": run.get("conclusion")} for (run,) in named.values()
                   if run.get("conclusion") != "success"]  # the red required checks, as the decision requests read them
+        cause = _read_cause(db_path, row, github, repository, required, base, proven, named)
         with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
             if not delivery_settings() or not _unchanged(conn, row, read):
                 return None
             _waiting(conn, row, "red_check_waiting", check_runs=failed)
-            read = _source_read(conn, source)  # the record just written moved the source card's revision
+            if cause is not None:
+                _record_cause(conn, row, cause)
+            read = _source_read(conn, source)  # the records just written moved the source card's revision
         return _return_red_check(db_path, row, read, github, repository, {
             run["id"]: (name, run.get("conclusion")) for name, (run,) in named.items()
             if run.get("conclusion") != "success"})

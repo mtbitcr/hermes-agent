@@ -544,7 +544,7 @@ def test_path_outside_the_allowlist_is_refused_before_any_socket(monkeypatch, tm
     outside = [
         *ADMIN_CALLS,
         ("GET", f"/repos/{SIBLING}/pulls/7"),
-        ("GET", f"/repos/{REPO}/pulls/7/files"),
+        ("GET", f"/repos/{REPO}/pulls/7/comments"),
         ("GET", f"/repos/{REPO}/pulls/07"),
         ("GET", f"/repos/{REPO}/pulls/7/"),
         ("GET", f"/repos/{REPO}//pulls/7"),
@@ -1094,7 +1094,7 @@ def test_the_annotations_read_is_the_one_new_call_and_the_unused_review_post_is_
     outside = [("POST", f"/repos/{REPO}/pulls/7/reviews"),
                ("GET", f"/repos/{SIBLING}/check-runs/9/annotations"), ("GET", f"/repos/{REPO}/check-runs/09/annotations"),
                ("GET", f"/repos/{REPO}/check-runs/x/annotations"), ("GET", f"{path}/1"), ("GET", f"{path}/"),
-               ("GET", f"/repos/{REPO}/check-runs/9"), ("GET", f"/repos/{REPO}/check-suites/9/annotations"),
+               ("GET", f"/repos/{REPO}/check-runs/9/"), ("GET", f"/repos/{REPO}/check-suites/9/annotations"),
                *((method, path) for method in ("POST", "PUT", "PATCH", "DELETE", "get"))]
     for step, permissions in mod.STEP_PERMISSIONS.items():
         transport = mod.GitHubTransport(step, REPO, key_path=github["key_file"])
@@ -1309,3 +1309,164 @@ def test_the_reviews_read_says_only_whether_github_names_a_next_page(github, mon
 
     assert answers == [{"status": 200, "data": [{"user": {"login": "b"}, "state": "APPROVED", "commit_id": HEAD,
                                                  "body": ""}], "next_page": more} for more in (True, False, False, None)]
+
+
+# ---- The two fact reads and the classification projection (outside-cause card) ----
+
+FILES = "/repos/{repo}/pulls/{number}/files"
+CHECK_RUN = "/repos/{repo}/check-runs/{id}"
+
+
+def _answering(monkeypatch, answers):
+    """The transport with its one network function replaced: ``answers`` maps a request target (path and query) to
+    ``(status, value, next_page)``; every request is kept. The token is the stand-in's, set where production sets it."""
+    mod = _module()
+    sent = []
+
+    def exchange(method, target, authorization, payload=None):
+        sent.append((method, target))
+        return answers[target] if target in answers else (404, None, False)
+
+    monkeypatch.setattr(mod, "_exchange", exchange)
+    monkeypatch.setattr(mod.GitHubTransport, "_installation_token", lambda self: setattr(self, "_token", TOKEN) or TOKEN)
+    return mod, sent
+
+
+def test_the_check_run_and_pull_files_reads_are_the_read_checks_step_alone(monkeypatch, tmp_path):
+    mod = _module()
+    entries = {(e.method, e.template): e for e in mod.REST_ALLOWLIST}
+    assert entries[("GET", CHECK_RUN)].steps == ("read_checks",) and entries[("GET", FILES)].steps == ("read_checks",)
+    assert [e.template for e in mod.REST_ALLOWLIST if e.steps is not None] == [CHECK_RUN, FILES]
+    opened = []
+    monkeypatch.setattr(socket, "socket", lambda *a, **k: opened.append(a) or pytest.fail("a socket was created"))
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: opened.append(a) or pytest.fail("a socket was created"))
+    missing_key = tmp_path / "no-such-key.pem"
+    for step in mod.STEP_PERMISSIONS:
+        if step == "read_checks":
+            continue
+        transport = mod.GitHubTransport(step, REPO, key_path=missing_key)
+        for path in (f"/repos/{REPO}/check-runs/9", f"/repos/{REPO}/pulls/7/files"):
+            with pytest.raises(mod.GitHubTransportError) as refused:
+                transport.request("GET", path)
+            assert refused.value.reason == "step_not_permitted", (step, path)
+    transport = mod.GitHubTransport("read_checks", REPO, key_path=missing_key)
+    for method, path in [("GET", f"/repos/{SIBLING}/check-runs/9"), ("GET", f"/repos/{SIBLING}/pulls/7/files"),
+                         ("GET", f"/repos/{REPO}/check-runs/09"), ("GET", f"/repos/{REPO}/pulls/0/files"),
+                         ("GET", f"/repos/{REPO}/pulls/7/files/"), ("POST", f"/repos/{REPO}/check-runs/9"),
+                         ("PATCH", f"/repos/{REPO}/check-runs/9"), ("PUT", f"/repos/{REPO}/pulls/7/files"),
+                         ("DELETE", f"/repos/{REPO}/pulls/7/files"), ("GET", f"/repos/{REPO}/check-runs/9/rerequest")]:
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request(method, path)
+        assert refused.value.reason == "endpoint_not_allowed", (method, path)
+    for query in ({"per_page": "101"}, {"filter": "latest"}, {"page": "0"}, {"per_page": "0"}):
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request("GET", f"/repos/{REPO}/pulls/7/files", query=query)
+        assert refused.value.reason == "query_not_allowed", query
+    assert opened == []
+
+
+def test_the_classification_projection_is_for_the_read_checks_step_and_its_fact_endpoints_only(monkeypatch):
+    mod, sent = _answering(monkeypatch, {})
+    for step in mod.STEP_PERMISSIONS:
+        if step == "read_checks":
+            continue
+        transport = mod.GitHubTransport(step, REPO)
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request("GET", f"/repos/{REPO}/pulls/7", facts=True)
+        assert refused.value.reason == "step_not_permitted", step
+    transport = mod.GitHubTransport("read_checks", REPO)
+    for method, path, body in [("GET", f"/repos/{REPO}/actions/jobs/9/logs", None),
+                               ("GET", f"/repos/{REPO}/pulls/7/reviews", None), ("GET", f"/repos/{REPO}/pulls", None),
+                               ("PATCH", f"/repos/{REPO}/pulls/7", {"state": "closed"})]:
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request(method, path, body=body, facts=True)
+        assert refused.value.reason == "step_not_permitted", path
+    assert sent == []
+
+
+def test_the_projection_for_classification_keeps_only_validated_fields_and_tells_the_next_page(monkeypatch):
+    run = {"id": 31, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "cancelled",
+           "check_suite": {"id": 7, "url": TOKEN, "app": {"slug": TOKEN}}, "output": {"annotations_count": 0, "title": TOKEN},
+           "html_url": TOKEN, "details_url": TOKEN}
+    path = f"/repos/{REPO}/commits/{HEAD}/check-runs"
+    target = f"{path}?filter=latest&check_name=quality&per_page=100"
+    mod, sent = _answering(monkeypatch, {target: (200, {"total_count": 1, "check_runs": [run, "x", None]}, True)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"filter": "latest", "check_name": "quality", "per_page": 100}, facts=True)
+    assert answer == {"status": 200, "next_page": True, "data": {"total_count": 1, "check_runs": [
+        {"id": 31, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "cancelled",
+         "check_suite": {"id": 7}, "output": {"annotations_count": 0}}, None, None]}}
+    assert TOKEN not in repr(answer) and sent == [("GET", target)]
+
+
+@pytest.mark.parametrize("value", [TOKEN, "ghs_Zq81Lw0Xp3Tn", "t" * 257, "t" * 5000])
+def test_a_string_the_standard_projection_would_change_is_unavailable_whole_and_never_passed_on(monkeypatch, value):
+    path = f"/repos/{REPO}/check-runs/9/annotations"
+    mod, _ = _answering(monkeypatch, {path: (200, [{"title": "Failed test", "message": value, "annotation_level": "failure"}], False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request("GET", path, facts=True)
+    assert answer["data"] == [{"title": "Failed test", "message": None, "level": "failure"}]
+    assert TOKEN not in repr(answer) and "ghs_" not in repr(answer) and "t" * 257 not in repr(answer)
+
+
+def test_a_string_at_the_size_limit_passes_whole_and_one_character_more_does_not(monkeypatch):
+    whole, longer = "tests/a.py::test_" + "t" * (256 - len("tests/a.py::test_")), "t" * 257
+    path = f"/repos/{REPO}/check-runs/9/annotations"
+    mod, _ = _answering(monkeypatch, {path: (200, [
+        {"title": "Failed test", "message": whole, "annotation_level": "failure"},
+        {"title": "Failed test", "message": longer, "annotation_level": "failure"}], False)})
+    messages = [n["message"] for n in mod.GitHubTransport("read_checks", REPO).request("GET", path, facts=True)["data"]]
+    assert len(whole) == 256 and messages == [whole, None]
+
+
+def test_a_field_of_the_wrong_type_or_absent_is_none_and_an_unreadable_answer_gives_no_data(monkeypatch):
+    path = f"/repos/{REPO}/pulls/7"
+    mod, _ = _answering(monkeypatch, {
+        path: (200, {"number": "7", "state": 5, "mergeable": "true", "changed_files": True, "head": [], "base": {"sha": 1}}, False),
+        f"/repos/{REPO}/pulls/8": (500, None, False), f"/repos/{REPO}/pulls/9": (200, [], False)})
+    transport = mod.GitHubTransport("read_checks", REPO)
+    assert transport.request("GET", path, facts=True)["data"] == {
+        "number": None, "state": None, "mergeable": None, "changed_files": None,
+        "head": {"sha": None}, "base": {"sha": None}}
+    assert transport.request("GET", f"/repos/{REPO}/pulls/8", facts=True) == {"status": 500, "data": None, "next_page": False}
+    assert transport.request("GET", f"/repos/{REPO}/pulls/9", facts=True)["data"] is None
+
+
+def test_a_job_row_whose_check_run_url_names_another_repository_or_thing_is_unavailable(monkeypatch):
+    path = f"/repos/{REPO}/actions/runs/5/jobs"
+    row = {"id": 31, "run_id": 5, "run_attempt": 1, "head_sha": HEAD, "name": "quality", "status": "completed",
+           "conclusion": "cancelled", "steps": [{"number": 1, "name": "Run npm ci", "status": "completed", "conclusion": "cancelled"}]}
+    ok = f"https://api.github.com/repos/{REPO}/check-runs/31"
+    rows = [dict(row, check_run_url=ok), dict(row, check_run_url=f"https://api.github.com/repos/{SIBLING}/check-runs/31"),
+            dict(row, check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/31/annotations"),
+            dict(row, check_run_url=f"https://evil.example/repos/{REPO}/check-runs/31"), dict(row, check_run_url=5), dict(row)]
+    mod, _ = _answering(monkeypatch, {path + "?filter=latest&per_page=100": (200, {"total_count": 6, "jobs": rows}, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"filter": "latest", "per_page": 100}, facts=True)
+    jobs = answer["data"]["jobs"]
+    assert [job["check_run_id"] if job else "unavailable" for job in jobs] == [31, "unavailable", "unavailable", "unavailable", "unavailable", None]
+    assert jobs[0]["steps"] == [{"number": 1, "name": "Run npm ci", "status": "completed", "conclusion": "cancelled"}]
+    assert jobs[0]["run_attempt"] == 1
+
+
+def test_the_pull_files_and_check_run_answers_carry_names_and_counts_only(monkeypatch):
+    files, run = f"/repos/{REPO}/pulls/7/files", f"/repos/{REPO}/check-runs/31"
+    mod, sent = _answering(monkeypatch, {
+        files + "?per_page=100&page=2": (200, [{"filename": "a/ü日本.py", "previous_filename": "b.py", "patch": TOKEN, "sha": TOKEN},
+                                              {"filename": "c.py", "status": "added", "blob_url": TOKEN}], True),
+        run: (200, {"id": 31, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "failure",
+                    "output": {"annotations_count": 0, "summary": TOKEN}, "check_suite": {"id": 1}}, False)})
+    transport = mod.GitHubTransport("read_checks", REPO)
+    listed = transport.request("GET", files, query={"per_page": 100, "page": 2}, facts=True)
+    assert listed == {"status": 200, "next_page": True, "data": [
+        {"filename": "a/ü日本.py", "previous_filename": "b.py"}, {"filename": "c.py"}]}
+    one = transport.request("GET", run, facts=True)["data"]
+    assert one["output"] == {"annotations_count": 0} and one["id"] == 31 and TOKEN not in repr((listed, one))
+
+
+def test_the_existing_projection_of_every_endpoint_is_what_it_was_without_the_option(github, monkeypatch):
+    mod = _transport_module(monkeypatch, github)
+    read = mod.GitHubTransport("read_checks", REPO, key_path=github["key_file"])
+    annotations = read.request("GET", f"/repos/{REPO}/check-runs/9/annotations")
+    assert [sorted(note) for note in annotations["data"]] == [["message", "title"]] * 2 and "next_page" not in annotations
+    pull = read.request("GET", f"/repos/{REPO}/pulls/7")
+    assert "next_page" not in pull and pull["data"]["head"] == {"sha": HEAD, "ref": "[redacted]"}

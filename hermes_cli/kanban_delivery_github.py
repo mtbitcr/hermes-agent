@@ -113,6 +113,7 @@ class Endpoint(NamedTuple):
     query: MappingProxyType = MappingProxyType({})  # allowed parameters, each with its value pattern
     required_query: tuple[str, ...] = ()
     body: object = None  # when set, the one test a body must pass: the call sends nothing else
+    steps: tuple[str, ...] | None = None  # when set, the only steps that may call it, whatever they hold
 
 
 _TOKEN_ENDPOINT = Endpoint("POST", "/app/installations/{installation}/access_tokens", None)
@@ -149,6 +150,11 @@ REST_ALLOWLIST = (
              MappingProxyType({"filter": "latest|all", "check_name": _CHECK_NAME, **_PAGE})),
     # The failed tests a red slice job names on its own check run (an Actions job's id is its check run's).
     Endpoint("GET", "/repos/{repo}/check-runs/{id}/annotations", ("checks", "read"), MappingProxyType(_PAGE)),
+    # The two reads of the outside-cause fact reader, and only its step's: the count of one check run's
+    # annotations, and the files of one pull request.
+    Endpoint("GET", "/repos/{repo}/check-runs/{id}", ("checks", "read"), steps=("read_checks",)),
+    Endpoint("GET", "/repos/{repo}/pulls/{number}/files", ("pull_requests", "read"), MappingProxyType(_PAGE),
+             steps=("read_checks",)),
     Endpoint("GET", "/repos/{repo}/actions/runs", ("actions", "read"),
              MappingProxyType({"head_sha": _SHA.pattern, **_PAGE}), ("head_sha",)),
     Endpoint("GET", "/repos/{repo}/actions/runs/{id}/jobs", ("actions", "read"),
@@ -167,6 +173,18 @@ _FIELDS = frozenset({
     "total_count", "check_runs", "workflow_runs", "jobs", "steps", "run_id", "run_attempt", "user", "login",
 })
 _MAX_TEXT = 256
+# The endpoints request(facts=True) answers: where the rows of the answer are (None: the answer is the
+# list) and the method that projects one row. A pull, a check run and a ref are one object each.
+_FACT_ROWS = MappingProxyType({
+    "/repos/{repo}/commits/{sha}/check-runs": ("check_runs", "_check_run"),
+    "/repos/{repo}/actions/runs": ("workflow_runs", "_workflow_run"),
+    "/repos/{repo}/actions/runs/{id}/jobs": ("jobs", "_job"),
+    "/repos/{repo}/check-runs/{id}/annotations": (None, "_annotation_fact"),
+    "/repos/{repo}/pulls/{number}/files": (None, "_file"),
+    "/repos/{repo}/check-runs/{id}": None,
+    "/repos/{repo}/pulls/{number}": None,
+    "/repos/{repo}/git/ref/heads/{branch}": None,
+})
 
 
 class GitHubTransportError(Exception):
@@ -347,11 +365,17 @@ class GitHubTransport:
         self._token: str | None = None
         self._commit: str | None = None  # the one commit fetch_commit serves, bound at its first call
 
-    def request(self, method: str, path: str, *, query=None, body=None) -> dict:
+    def request(self, method: str, path: str, *, query=None, body=None, facts: bool = False) -> dict:
         """Call one allowlisted endpoint. Returns {"status", "data"}, where data holds the fixed
         fields of a 2xx JSON answer and is None for anything else. A listed page of reviews also
         says whether GitHub names a next page: "next_page" is True, False, or None when unknown.
-        A merge's answer is its status alone: its body is never read."""
+        A merge's answer is its status alone: its body is never read.
+
+        With facts=True, only the read_checks step's GET of an endpoint of _FACT_ROWS, the answer is
+        projected for the outside-cause classifier instead: only the fields it reads, each validated
+        as it leaves, with None for a field that is absent, of the wrong type, or that the standard
+        projection would change (a masked credential, a string past _MAX_TEXT), and "next_page" on
+        every answer."""
         endpoint = next((e for e, pattern in self._routes if e.method == method
                          and isinstance(path, str) and pattern.fullmatch(path)), None)
         if endpoint is None:
@@ -360,13 +384,19 @@ class GitHubTransport:
         if not set(endpoint.required_query) <= values.keys() or not all(
                 key in endpoint.query and re.fullmatch(endpoint.query[key], value) for key, value in values.items()):
             raise GitHubTransportError("query_not_allowed")
-        if self.step == _COMMIT_STEP or not _holds(self._permissions, endpoint.permission):
+        if self.step == _COMMIT_STEP or not _holds(self._permissions, endpoint.permission) or (
+                endpoint.steps is not None and self.step not in endpoint.steps):
             raise GitHubTransportError("step_not_permitted")  # release_source's one operation is fetch_commit
+        if facts and (self.step != "read_checks" or method != "GET" or endpoint.template not in _FACT_ROWS):
+            raise GitHubTransportError("step_not_permitted")
         if endpoint.body is not None and not endpoint.body(body):
             raise GitHubTransportError("body_not_allowed")
         target = f"{path}?{urlencode(values)}" if values else path
         status, value, *paging = _exchange(method, target, f"Bearer {self._installation_token()}", body)
         value = value if 200 <= status < 300 else None  # no error's body is passed on
+        if facts:
+            return {"status": status, "data": None if value is None else self._facts(endpoint.template, value),
+                    "next_page": paging[0] if paging and isinstance(paging[0], bool) else None}
         if endpoint.template.endswith("/reviews") and method == "GET" and isinstance(value, list):
             return {"status": status, "data": [self._review(review) for review in value],
                     "next_page": paging[0] if paging and isinstance(paging[0], bool) else None}
@@ -635,6 +665,93 @@ class GitHubTransport:
         """A check run's annotation: its title and message only."""
         annotation = annotation if isinstance(annotation, dict) else {}
         return {"title": self._project(annotation.get("title")), "message": self._project(annotation.get("message"))}
+
+    def _text(self, value) -> str | None:
+        """A string as the classifier may read it: whole, or None when the standard projection would
+        redact or cut it. The changed text and the original are both withheld."""
+        if isinstance(value, str) and len(value) <= _MAX_TEXT and self._project(value) == value:
+            return value
+        return None
+
+    def _id(self, value) -> int | None:
+        return value if type(value) is int else None
+
+    def _nested(self, value, key):
+        inner = value.get(key) if isinstance(value, dict) else None
+        return inner if isinstance(inner, dict) else {}
+
+    def _check_run(self, row) -> dict | None:
+        if not isinstance(row, dict):
+            return None
+        return {"id": self._id(row.get("id")), "head_sha": self._text(row.get("head_sha")),
+                "name": self._text(row.get("name")), "status": self._text(row.get("status")),
+                "conclusion": self._text(row.get("conclusion")),
+                "check_suite": {"id": self._id(self._nested(row, "check_suite").get("id"))},
+                "output": {"annotations_count": self._id(self._nested(row, "output").get("annotations_count"))}}
+
+    def _workflow_run(self, row) -> dict | None:
+        if not isinstance(row, dict):
+            return None
+        return {"id": self._id(row.get("id")), "head_sha": self._text(row.get("head_sha")),
+                "status": self._text(row.get("status")), "conclusion": self._text(row.get("conclusion")),
+                "run_attempt": self._id(row.get("run_attempt"))}
+
+    def _job(self, row) -> dict | None:
+        if not isinstance(row, dict):
+            return None
+        steps = row.get("steps")
+        url = row.get("check_run_url")
+        prefix = f"https://{API_HOST}/repos/{self.repository}/check-runs/"
+        found = re.fullmatch(r"[1-9][0-9]{0,19}", url[len(prefix):]) if isinstance(url, str) and url.startswith(prefix) else None
+        if url is not None and not found:
+            return None  # a URL that names another repository or another thing than a check run
+        return {"id": self._id(row.get("id")), "run_id": self._id(row.get("run_id")),
+                "run_attempt": self._id(row.get("run_attempt")),
+                "head_sha": self._text(row.get("head_sha")), "name": self._text(row.get("name")),
+                "status": self._text(row.get("status")), "conclusion": self._text(row.get("conclusion")),
+                "check_run_id": int(found[0]) if found else None,
+                "steps": None if not isinstance(steps, list) else [
+                    None if not isinstance(step, dict) else {
+                        "number": self._id(step.get("number")), "name": self._text(step.get("name")),
+                        "status": self._text(step.get("status")), "conclusion": self._text(step.get("conclusion"))}
+                    for step in steps]}
+
+    def _annotation_fact(self, row) -> dict | None:
+        if not isinstance(row, dict):
+            return None
+        return {"title": self._text(row.get("title")), "message": self._text(row.get("message")),
+                "level": self._text(row.get("annotation_level"))}
+
+    def _file(self, row) -> dict | None:
+        if not isinstance(row, dict):
+            return None
+        out = {"filename": self._text(row.get("filename"))}
+        if "previous_filename" in row:
+            out["previous_filename"] = self._text(row.get("previous_filename"))
+        return out
+
+    def _facts(self, template: str, value):
+        """The answer of one endpoint for the classifier: see request(facts=True)."""
+        if template.endswith("/check-runs/{id}"):
+            return self._check_run(value)
+        if template.endswith("/pulls/{number}"):
+            if not isinstance(value, dict):
+                return None
+            return {"number": self._id(value.get("number")), "state": self._text(value.get("state")),
+                    "mergeable": value.get("mergeable") if isinstance(value.get("mergeable"), bool) else None,
+                    "changed_files": self._id(value.get("changed_files")),
+                    "head": {"sha": self._text(self._nested(value, "head").get("sha"))},
+                    "base": {"sha": self._text(self._nested(value, "base").get("sha"))}}
+        if template.endswith("/git/ref/heads/{branch}"):
+            return {"object": {"sha": self._text(self._nested(value, "object").get("sha"))}} if isinstance(value, dict) else None
+        key, row = _FACT_ROWS[template]
+        rows = value if key is None else value.get(key) if isinstance(value, dict) else None
+        if not isinstance(rows, list):
+            return None
+        shaped = [getattr(self, row)(item) for item in rows]
+        if key is None:
+            return shaped
+        return {"total_count": self._id(value.get("total_count")), key: shaped}
 
     def _project(self, value):
         if isinstance(value, dict):
