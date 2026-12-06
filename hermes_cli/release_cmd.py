@@ -16,9 +16,13 @@ such as the manual emergency release: every waiting change the checkout's head c
 recorded released at that head. ``run``, ``recover`` and ``settle`` share one host lock: while one
 of them is at work, another refuses at once and writes nothing.
 
+A batch whose changes include owner app changes has an owner app part (card 9): ``prepare``,
+``run`` and ``recover`` take it through the owner app modules of cards 2 to 8, with no pause of its
+own when the batch has no platform part, and after the platform part, under its pause, when it has.
+
 Design rule (K6), as in the runner: everything ``run`` and ``recover`` need, the host lock
-included, is imported when this module loads, so nothing is imported once the units stop and the
-checkout moves under the running process.
+included, is imported when this module loads, so nothing is imported once the units stop or the
+owner app container moves, and the checkout moves under the running process.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import fcntl
 import json
 import os
 import secrets
+import shutil
 import signal
 import sqlite3
 import stat
@@ -37,11 +42,13 @@ import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from agent import estop
 from hermes_cli import (
-    release_guards, release_host_actions, release_job_script, release_ledger, release_runner, release_unit,
+    release_guards, release_host_actions, release_job_script, release_ledger, release_owner_app_build,
+    release_owner_app_cleanup, release_owner_app_guards, release_owner_app_page_check,
+    release_owner_app_runner, release_owner_app_source, release_runner, release_unit,
 )
 from hermes_cli.config import (
     DEFAULT_CONFIG,
@@ -52,10 +59,14 @@ from hermes_cli.config import (
     get_project_root,
     read_raw_config,
 )
+from hermes_cli.kanban_delivery_github import GitHubTransportError
 from hermes_cli.profiles import seed_profile_skills
 from hermes_cli.release_guards import GATEWAY_UNIT, GUARDS, SERVE_UNIT, Pins, RecordedMerge
 from hermes_cli.release_host import LiveHostReader
 from hermes_cli.release_host_actions import SYNC_EXTRAS, ReleaseHostActions
+from hermes_cli.release_owner_app_build import BUILD_RESERVE_BYTES, REVISION_LABEL
+from hermes_cli.release_owner_app_host import OwnerAppHost
+from hermes_cli.release_owner_app_reader import LiveOwnerAppReader
 from hermes_cli.release_routes import RoutePlan
 from hermes_cli.release_runner import SANDBOX_TUNNEL_UNIT, run_release
 from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_deleted
@@ -116,6 +127,12 @@ _JOURNEYS_REASON_MAX = 200
 _JOURNEYS_REFUSED = "Refused: "
 _JOURNEYS_FAILED = "the start script failed"
 _JOURNEYS_NOT_VALID = "Journeys not started: the journeys settings file is not valid."
+# The owner app guards prepare does not ask: the run asks them after its fetch, which alone brings
+# APP_NEW into the owner app copy (card 9, decision N1).
+_AFTER_FETCH = ("G3", "G4", "G5")
+# A step of the owner app part before its cutover that raised, named by its type only: its text
+# could name a path or a key file.
+_APP_STEP_FAILED = "a step of the owner app part failed before its cutover ({})"
 
 
 class _UnreadableRecord(Exception):
@@ -139,16 +156,31 @@ def cmd_release(args) -> int:
 def prepare() -> int:
     """Ask the host every guard for the accepted batch and print each result; write nothing.
 
-    Returns 0 when every guard passed, 1 when one failed or the release was refused before them.
+    The platform guards are asked for a platform part only, and the owner app guards for an owner
+    app part, all but those the run asks after its fetch (card 9, point 41).
+
+    Returns 0 when every guard asked passed, 1 when one failed or the release was refused before
+    them.
     """
     inputs = _inputs()
     if isinstance(inputs, int):  # refused before the guards
         return inputs
-    batch, merges, pins, reader, _actions, _settings = inputs
-    failed = _preflight(batch, merges, pins, reader)
-    if failed:
-        return _refuse(f"{len(failed)} of {len(GUARDS)} release guards failed")
-    print(f"All {len(GUARDS)} release guards passed. Nothing in the release state was written.")
+    batch, merges, pins, reader, _actions, _settings, app = inputs
+    failed = _preflight(batch, merges, pins, reader) if merges else []
+    if app is None:
+        if failed:
+            return _refuse(f"{len(failed)} of {len(GUARDS)} release guards failed")
+        print(f"All {len(GUARDS)} release guards passed. Nothing in the release state was written.")
+        return 0
+    app_failed, app_asked = _app_preflight(batch, app)
+    asked = (len(GUARDS) if merges else 0) + app_asked
+    if failed or app_failed:
+        return _refuse(f"{len(failed) + len(app_failed)} of {asked} release guards failed")
+    print(
+        f"All {asked} release guards asked passed; the run asks owner app"
+        f" {', '.join(_AFTER_FETCH[:-1])} and {_AFTER_FETCH[-1]} after its fetch."
+        " Nothing in the release state was written."
+    )
     return 0
 
 
