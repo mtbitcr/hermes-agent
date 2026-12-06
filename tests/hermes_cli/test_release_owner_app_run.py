@@ -17,8 +17,11 @@ import itertools
 import json
 import os
 import signal
+import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,8 +45,8 @@ from hermes_cli.release_runner import Readback, ReleaseResult
 from tests.hermes_cli.test_release_recover import RESTORE, _command, _midway, _snapshots
 from tests.hermes_cli.test_release_recover import FakeHost as RecoverHost
 from tests.hermes_cli.test_release_run import (
-    BEFORE_PAUSE, FEATURE, NEW, OWNER, PREV, SETTINGS, TOKEN, TREE, FakeHost, _batches,
-    _platform_environment, _run, _sentinel, _stop_signal,
+    BEFORE_PAUSE, FEATURE, FORWARD_ONLY, NEW, OWNER, PREV, SETTINGS, TIER_2, TOKEN, TREE, FakeHost,
+    _batches, _platform_environment, _run, _sentinel, _stop_signal,
 )
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -124,6 +127,9 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    temp = tmp_path / "tmp"  # the system's temporary folder, where card 2 makes the build folder
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
     monkeypatch.setenv("HERMES_HOME", str(home))
     settings = {
         **SETTINGS, "venv_dir": str(_platform_environment(tmp_path, home)),
@@ -270,8 +276,10 @@ class App:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> App:
         from hermes_cli import release_cmd
 
-        monkeypatch.setattr(release_cmd, "LiveOwnerAppReader", self.reader)
-        monkeypatch.setattr(release_cmd, "OwnerAppHost", self.container)
+        # raising=False: on a release command without the owner app part (main before card 9) the
+        # tests fail on what the run does, not here.
+        monkeypatch.setattr(release_cmd, "LiveOwnerAppReader", self.reader, raising=False)
+        monkeypatch.setattr(release_cmd, "OwnerAppHost", self.container, raising=False)
         for module, name in (
             (release_owner_app_source, "fetch_source"), (release_owner_app_build, "build_image"),
             (release_owner_app_page_check, "move"), (release_owner_app_page_check, "move_back"),
@@ -318,8 +326,7 @@ class App:
         self._called("fetch", commit)
         if self.fetched is not None:
             raise self.fetched
-        folder = self.tmp / f"hermes-release-build-{len(self.folders) + 1}"
-        folder.mkdir(mode=0o700)
+        folder = Path(tempfile.mkdtemp(prefix="hermes-release-build-"))  # mode 0700, as card 2's
         self.folders.append(folder)
         archive = folder / f"{commit}.tar"
         archive.write_bytes(b"the archive")
@@ -379,10 +386,12 @@ class App:
         return tuple(GuardResult(guard, rule, True) for guard, rule, _check in release_owner_app_guards.GUARDS)
 
 
-def _accepted_parts(*kinds: str, app_new: str = APP_NEW) -> int:
+def _accepted_parts(*kinds: str, app_new: str = APP_NEW, tiers: tuple = ()) -> int:
     """Record one change of each kind, "platform" or "app", in this merge order, the last platform
-    change NEW and the last owner app change ``app_new``, and accept the batch they joined."""
+    change NEW and the last owner app change ``app_new``, each of tier 1 or of its tier in
+    ``tiers``, and accept the batch they joined."""
     last = {kind: max(index for index, other in enumerate(kinds) if other == kind) for kind in kinds}
+    tiers = tiers or (1,) * len(kinds)
     with contextlib.closing(ledger.connect()) as conn:
         for index, kind in enumerate(kinds):
             number = next(_NUMBERS)
@@ -394,7 +403,7 @@ def _accepted_parts(*kinds: str, app_new: str = APP_NEW) -> int:
                 pr_url, base, head, tree = APP_PR.format(number), APP_PREV, APP_FEATURE, APP_TREE
             batch = ledger.record_merge(
                 conn, merge_commit=commit, pr_url=pr_url, reviewed_base=base, reviewed_head=head,
-                reviewed_tree=tree, tier=1, card_id=f"t_{commit[:8]}", on_main=True,
+                reviewed_tree=tree, tier=tiers[index], card_id=f"t_{commit[:8]}", on_main=True,
             )["batch"]
         return ledger.decide_release(
             conn, batch["batch_id"], decision="accepted", shown_digest=batch["digest"],
@@ -585,7 +594,8 @@ def test_a_mixed_batch_runs_the_platform_part_first(root, monkeypatch, capsys, s
                             "app cleanup", "outcome released", "resume"]
     # The platform part went first, to its released result; the owner app part ran under its pause.
     assert [result.outcome for result in host.results] == ["released"]
-    assert host.stops == 1 and host.fetched == [NEW]
+    # The platform runner's own two unit stops, its stop step and its forward move, as today.
+    assert host.stops == 2 and host.fetched == [NEW]
     assert app.pauses[0] is None  # the label is read before anything is written
     assert {_reason(pause) for pause in app.pauses[1:]} == {f"release {batch_id}"}
     assert versions == [{"prev": PREV, "new": NEW, "app_prev": APP_PREV, "app_new": APP_NEW}]
@@ -636,6 +646,7 @@ def test_a_hard_kill_in_the_owner_app_part_is_recovered_by_the_next_start(
     assert code == EXIT[outcome]
     assert host.calls == calls  # the platform at NEW reads back with no step
     assert [pins for (_part, pins), _kw in app.calls["recover"]] == [Pins(new=APP_NEW, prev=APP_PREV)]
+    assert "cleanup" not in app.calls  # a recovery removes no old image (limit 47 d)
     batch = _batch(batch_id)
     assert (batch["outcome"], batch["recovery_attempts"]) == (outcome, 1)
     assert sent == [OWNER_LINES[outcome].format(batch_id) + (STAYS_PAUSED if mixed and outcome == "failed" else "")]
@@ -750,6 +761,26 @@ def test_no_running_label_refuses_before_any_write(root, monkeypatch, capsys, se
     assert _batch(batch_id)["state"] == "accepted"
     out = capsys.readouterr().out
     assert out.splitlines() == [line, NOTHING_WRITTEN] and SECRET not in out
+
+
+@pytest.mark.parametrize("kinds", [("app",), ("platform", "app")], ids=["app-only", "mixed"])
+def test_an_app_prev_record_read_that_raises_refuses_before_any_write(root, monkeypatch, capsys, sent, kinds):
+    """Point 29 c: a last_released_app that cannot be read refuses as an unreadable record does;
+    the running label is not read in its place."""
+    def unreadable(conn):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ledger, "last_released_app", unreadable)
+    batch_id, code, host, app = _app_run(monkeypatch, root, *kinds)
+
+    assert code == 1
+    assert host.journal == [] and not app.calls and sent == []
+    assert _batch(batch_id)["state"] == "accepted"
+    assert capsys.readouterr().out.splitlines() == [
+        f"Refused: the release record {ledger.ledger_path()} could not be read"
+        " (OperationalError: database is locked).",
+        NOTHING_WRITTEN,
+    ]
 
 
 @pytest.mark.parametrize("label", ["ä" * 40, APP_PREV[:39] + "\0", APP_PREV.upper()], ids=["multibyte", "nul", "upper"])
@@ -995,8 +1026,8 @@ def test_a_mixed_run_whose_platform_part_is_not_released_starts_no_owner_app_par
 
 @pytest.mark.parametrize(
     ("make_host", "platform", "platform_calls"),
-    [(RecoverHost, "released", []), (_midway, "restored", RESTORE)],
-    ids=["platform-released", "platform-restored"],
+    [(RecoverHost, "released", []), (_midway, "restored", RESTORE), (lambda: _midway(NEW, PREV), "failed", RESTORE)],
+    ids=["platform-released", "platform-restored", "platform-failed"],
 )
 @pytest.mark.parametrize(
     ("app_state", "part", "app_calls"),
@@ -1011,12 +1042,14 @@ def test_the_outcome_of_a_mixed_recovery(
     root, monkeypatch, sent, delivered, journeys, make_host, platform, platform_calls, app_state, part, app_calls
 ):
     """Point 40 (decision Q3): first the platform recovery of today, then the owner app part's,
-    whatever the platform's outcome."""
+    whatever the platform's outcome: a failed platform recovery is followed by the owner app
+    recovery too (limit 47 i)."""
     host = make_host()
     batch_id, code, app = _app_recovery(monkeypatch, root, host, "platform", "app", **app_state)
 
     outcome = platform if platform == part else "failed"
     assert host.calls == platform_calls + app_calls
+    assert [pins for (_part, pins), _kw in app.calls["recover"]] == [Pins(new=APP_NEW, prev=APP_PREV)]
     assert code == EXIT[outcome]
     assert _batch(batch_id)["outcome"] == outcome
     assert sent == [OWNER_LINES[outcome].format(batch_id) + (STAYS_PAUSED if outcome == "failed" else "")]
@@ -1148,13 +1181,13 @@ def test_the_owner_app_modules_load_with_the_release_command(tmp_path):
 def test_the_release_command_names_the_owner_app_adapters_and_functions_it_calls():
     from hermes_cli import release_cmd
 
-    assert release_cmd.OwnerAppHost is release_owner_app_host.OwnerAppHost
-    assert release_cmd.LiveOwnerAppReader is release_owner_app_reader.LiveOwnerAppReader
+    assert getattr(release_cmd, "OwnerAppHost", None) is release_owner_app_host.OwnerAppHost
+    assert getattr(release_cmd, "LiveOwnerAppReader", None) is release_owner_app_reader.LiveOwnerAppReader
     for module in (
         release_owner_app_build, release_owner_app_cleanup, release_owner_app_guards,
         release_owner_app_page_check, release_owner_app_runner, release_owner_app_source,
     ):
-        assert getattr(release_cmd, module.__name__.rpartition(".")[2]) is module
+        assert getattr(release_cmd, module.__name__.rpartition(".")[2], None) is module
 
 
 # --- the adapters (point 31) and the record (points 30 and 37) ----------------------------------
@@ -1173,6 +1206,33 @@ def test_the_owner_app_adapters_are_built_from_the_settings_and_the_record(root,
     assert part.workspace_reads_ok() is True and host.r6 == [None]
     part.forward(f"raphael-workspace:{APP_NEW}")
     assert app.running == APP_NEW and part.revision_is(APP_NEW)
+
+
+def test_the_platform_part_of_a_mixed_batch_gets_the_platform_merges_only(root, monkeypatch):
+    """Point 29 e: the platform guards and the platform runner of a mixed batch get the platform
+    members' merges, and the owner app part the owner app members'."""
+    from hermes_cli import release_cmd
+
+    given = []
+    preflight, runner = release_cmd._preflight, release_cmd.run_release
+
+    def asked(batch, merges, pins, reader):
+        given.append(("guards", list(merges)))
+        return preflight(batch, merges, pins, reader)
+
+    def ran(host, pins, tier, merges, **moved):
+        given.append(("runner", list(merges)))
+        return runner(host, pins, tier, merges, **moved)
+
+    monkeypatch.setattr(release_cmd, "_preflight", asked)
+    monkeypatch.setattr(release_cmd, "run_release", ran)
+    batch_id, code, host, app = _app_run(monkeypatch, root, "platform", "app", result=_result("released"))
+
+    assert code == 0
+    platform = _merges_of(batch_id, "platform")
+    assert given == [("guards", platform), ("runner", platform)]
+    [((_part, _reader, _pins, merges), _kw)] = app.calls["runner"]
+    assert merges == _merges_of(batch_id, "app")
 
 
 def test_record_keeps_its_three_values(root):
@@ -1215,6 +1275,23 @@ def test_the_cap_line_names_the_pause_only_with_a_platform_part(root, monkeypatc
     with contextlib.closing(ledger.connect()) as conn:
         for _attempt in range(3):
             ledger.begin_recovery(conn, batch_id)
+    host = RecoverHost()
+    app = App(root.parent, host.calls.append).install(monkeypatch)
+
+    assert _command(monkeypatch, host, "run", str(batch_id)) == 0
+    assert host.calls == [] and app.calls == {}
+    assert _batch(batch_id)["outcome"] == "failed"
+    assert sent == [FAILED.format(batch_id) + (STAYS_PAUSED if "platform" in kinds else "")]
+
+
+@pytest.mark.parametrize("kinds", [("app",), ("platform", "app")], ids=["app-only", "mixed"])
+def test_the_cap_line_of_a_count_past_the_cap_names_the_pause_only_with_a_platform_part(
+    root, monkeypatch, sent, kinds
+):
+    """Point 42, the second cap line: the count the attempt's own write returned is past the cap
+    (another recovery counted in between); the host is not asked."""
+    batch_id = _releasing(*kinds)
+    monkeypatch.setattr(ledger, "begin_recovery", lambda conn, batch_id: {"recovery_attempts": 4})
     host = RecoverHost()
     app = App(root.parent, host.calls.append).install(monkeypatch)
 
@@ -1290,3 +1367,139 @@ def test_prepare_of_a_platform_only_batch_prints_the_lines_of_today(root, monkey
         *[f"{guard} passed: {rule}" for guard, rule, _check in GUARDS],
         f"All {len(GUARDS)} release guards passed. Nothing in the release state was written.",
     ]
+
+
+# --- the rows of review round 1 (finding 6) -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kinds", "tiers", "steps"),
+    [
+        (("platform", "app"), (1, 2), TIER_2),
+        (("platform",), (1,), FORWARD_ONLY),
+        (("platform", "app"), (1, 1), FORWARD_ONLY),
+        (("app", "platform"), (2, 1), TIER_2),
+    ],
+    ids=["mixed-app-tier-2", "platform-only-tier-1", "mixed-tier-1", "app-first-tier-2"],
+)
+def test_the_platform_part_of_a_mixed_batch_runs_at_the_tier_of_all_its_members(root, monkeypatch, kinds, tiers, steps):
+    """Decision Q5 a (point 36 b): the tier is that of today's line, from all members, so an owner
+    app member of tier 2 makes the platform part of a mixed batch take the moves of tier 2, which
+    a tier from the platform members alone would not."""
+    batch_id = _accepted_parts(*kinds, tiers=tiers)
+    host = PlatformHost()
+    app = App(root.parent, host.note, result=_result("released")).install(monkeypatch)
+
+    assert _run(monkeypatch, host) == 0
+    assert [result.steps for result in host.results] == [steps]
+    assert _batch(batch_id)["outcome"] == "released"
+    assert len(app.calls.get("runner", [])) == ("app" in kinds)
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+@pytest.mark.parametrize("step", ["app fetch", "app build"], ids=["fetch", "build"])
+def test_a_stop_during_the_fetch_or_the_build_refuses_the_part_before_any_container_move(
+    root, monkeypatch, capsys, sent, journeys, signum, step
+):
+    """Point 44 h and limit 47 b: a SIGINT or SIGTERM in step b or c only sets the stop flag. The
+    step ends, the build folder goes (step e), and step f refuses before any container move; the
+    page check, moved in step d, moves back once."""
+    host = PlatformHost(at={(step, 1): lambda: _stop_signal(signum)})
+    batch_id, code, host, app = _app_run(monkeypatch, root, "app", host=host, result=_result("released"))
+
+    assert code == 1
+    assert host.journal == ["app label", "begin", *APP_STEPS[:3], "app move back", "outcome refused"]
+    assert not CONTAINER_MOVES & set(app.calls) and not {"runner", "cleanup"} & set(app.calls)
+    assert [folder.exists() for folder in app.folders] == [False]
+    assert not list(Path(tempfile.gettempdir()).glob("hermes-release-build-*"))
+    assert _batch(batch_id)["outcome"] == "refused"
+    assert sent == [REFUSED.format(batch_id)] and journeys == []
+    assert STOPPED in capsys.readouterr().out.splitlines()
+
+
+@pytest.mark.parametrize("kinds", [("app",), ("platform", "app")], ids=["app-only", "mixed"])
+@pytest.mark.parametrize(
+    ("module", "name"),
+    [(release_owner_app_source, "fetch_source"), (release_owner_app_build, "build_image")],
+    ids=["fetch", "build"],
+)
+def test_a_hard_kill_in_the_fetch_or_the_build_leaves_the_private_build_folder(
+    root, monkeypatch, sent, delivered, journeys, kinds, module, name
+):
+    """Limits 47 b and f: the service manager's kill in step b or c ends the run before its stop
+    flag is read. The build folder stays in the system's temporary folder, mode 0700; the record
+    keeps the batch releasing with both pairs stored; the next start finds the owner app at
+    APP_PREV, keeps it with no container move, and leaves the folder."""
+    batch_id = _accepted_parts(*kinds)
+    host = PlatformHost()
+    App(root.parent, host.note).install(monkeypatch)
+    stubbed = getattr(module, name)
+
+    def killed(*args, **kwargs):
+        stubbed(*args, **kwargs)  # the folder with the archive, or the log in it, is written
+        os.kill(os.getpid(), signal.SIGKILL)
+
+    monkeypatch.setattr(module, name, killed)
+    pid = os.fork()
+    if pid == 0:  # the run, killed in the step
+        try:
+            _run(monkeypatch, host)
+        finally:
+            os._exit(70)
+    _pid, status = os.waitpid(pid, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL, status
+
+    [folder] = Path(tempfile.gettempdir()).glob("hermes-release-build-*")
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert (folder / f"{APP_NEW}.tar").is_file()
+    batch = _batch(batch_id)
+    assert (batch["state"], batch["app_prev"], batch["app_new"]) == ("releasing", APP_PREV, APP_NEW)
+
+    # NEW's configuration snapshot is the one the killed run's platform part saved, if it had one.
+    recovering = RecoverHost()  # the platform at NEW, released before the kill
+    app = App(root.parent, recovering.calls.append).install(monkeypatch)
+    code = _command(monkeypatch, recovering, "run", str(batch_id))
+
+    mixed = "platform" in kinds
+    outcome = "failed" if mixed else "restored"  # decision Q3 for a mixed batch
+    assert code == EXIT[outcome]
+    assert recovering.calls == ["app recover", "app move back"]
+    assert [pins for (_part, pins), _kw in app.calls["recover"]] == [Pins(new=APP_NEW, prev=APP_PREV)]
+    assert "cleanup" not in app.calls
+    assert _batch(batch_id)["outcome"] == outcome
+    assert sent == [OWNER_LINES[outcome].format(batch_id) + (STAYS_PAUSED if mixed else "")]
+    assert delivered == [] and journeys == []
+    assert folder.is_dir()  # the recovery removes no build folder
+
+
+def test_prepare_splits_the_batch_with_the_rule_of_the_ledger(root, monkeypatch, capsys):
+    """Point 27 (defect 48 h): the parts are release_ledger._parts', with no second copy of its rule."""
+    split, real = [], ledger._parts
+    monkeypatch.setattr(ledger, "_parts", lambda members: split.append(members) or real(members))
+    batch_id, code, host, app = _prepared(monkeypatch, root, "app", "platform")
+
+    assert code == 0
+    assert split == [_batch(batch_id)["members"]]
+
+
+def test_a_platform_only_recovery_takes_the_steps_of_today_with_no_owner_app_adapter(
+    root, monkeypatch, capsys, sent, delivered
+):
+    """Points 31 and 38 (defect 48 a)."""
+    from hermes_cli import release_cmd
+
+    batch_id = _accepted_parts("platform")
+    with contextlib.closing(ledger.connect()) as conn:
+        ledger.begin_release(conn, batch_id, prev=PREV, new=NEW)
+    assert release_cmd._pause(f"release {batch_id}", TOKEN)
+    _snapshots(root, f"config/{NEW}")
+    host = _midway()
+    app = App(root.parent, host.calls.append).install(monkeypatch)
+
+    assert _command(monkeypatch, host, "recover", str(batch_id)) == release_unit.RESTORED_EXIT_STATUS
+    assert host.calls == RESTORE
+    assert app.readers == [] and app.containers == [] and app.calls == {}
+    assert _batch(batch_id)["outcome"] == "restored" and _sentinel() is None
+    assert sent == [RESTORED.format(batch_id)] and delivered == []
+    out = capsys.readouterr().out
+    assert "APP_" not in out and "owner app" not in out.lower()

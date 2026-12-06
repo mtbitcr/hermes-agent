@@ -172,7 +172,7 @@ def prepare() -> int:
             return _refuse(f"{len(failed)} of {len(GUARDS)} release guards failed")
         print(f"All {len(GUARDS)} release guards passed. Nothing in the release state was written.")
         return 0
-    app_failed, app_asked = _app_preflight(batch, app)
+    app_failed, app_asked = _app_preflight(batch["batch_id"], app)
     asked = (len(GUARDS) if merges else 0) + app_asked
     if failed or app_failed:
         return _refuse(f"{len(failed) + len(app_failed)} of {asked} release guards failed")
@@ -207,11 +207,17 @@ def _root_settings() -> int | tuple[Path, dict[str, Any]]:
 
 
 def _inputs(batch_id: int | None = None) -> int | tuple[
-    dict[str, Any], list[RecordedMerge], Pins, LiveHostReader, ReleaseHostActions, dict[str, Any]
+    dict[str, Any], list[RecordedMerge], Pins, LiveHostReader, ReleaseHostActions, dict[str, Any],
+    _OwnerApp | None,
 ]:
-    """What prepare and run work on: the accepted batch, its changes, both versions, the live
-    reader and actions, and the release settings; or, once a refusal is printed, its exit code.
-    Given ``batch_id``, a batch that is not the accepted batch taken first refuses."""
+    """What prepare and run work on: the accepted batch, the changes of its platform part, both
+    versions, the live reader and actions, the release settings, and its owner app part, None for
+    a platform-only batch; or, once a refusal is printed, its exit code. Given ``batch_id``, a
+    batch that is not the accepted batch taken first refuses.
+
+    The parts are the record's own (card 9, point 27). NEW is the merge commit of the last
+    platform change, or PREV for a batch with no platform change, so NEW is never an owner app
+    commit (point 29)."""
     found = _root_settings()
     if isinstance(found, int):
         return found
@@ -237,11 +243,15 @@ def _inputs(batch_id: int | None = None) -> int | tuple[
         merges = _merges(batch)
         if any(other["state"] == "released" for other in batches):
             live = _text(live, "the last released batch has no NEW")
+        platform, app = _batch_parts(batch)
+        if app:
+            app_merges = _merges({**batch, "members": app})
+            merges = _merges({**batch, "members": platform}) if platform else []
     except _UnreadableRecord as error:
         return _refuse(str(error))
-    new = merges[-1].commit
+    new = merges[-1].commit if merges else live
     # The guards only read; the actions are built from the same settings, as the release will.
-    reader, actions = _adapters(root, settings, new)
+    reader, actions = _adapters(root, settings, new or "")
     try:
         prev = live or reader.checkout_head()
     except Exception as error:
@@ -249,8 +259,116 @@ def _inputs(batch_id: int | None = None) -> int | tuple[
             f"the checkout's head could not be read, so PREV is unknown"
             f" ({type(error).__name__}: {error})"
         )
+    if new is None:  # no platform change, and no batch released yet: NEW is the head just read
+        new = prev
+        reader, actions = _adapters(root, settings, new)
     pins = Pins(new=new, prev=prev)
-    return batch, merges, pins, reader, actions, settings
+    if not app:  # platform-only: no owner app adapter (point 31)
+        return batch, merges, pins, reader, actions, settings, None
+    container = settings["workspace_container"]
+    app_reader = LiveOwnerAppReader(
+        container=container, label=REVISION_LABEL, platform=reader,
+        recorded=[merge.commit for merge in app_merges],
+    )
+    # APP_PREV: the APP_NEW of the owner app part released last, read only, or while none was,
+    # the running container's revision label. Neither is guessed: nothing is written yet.
+    try:
+        app_prev = _last_released_app()
+    except _UnreadableRecord as error:
+        return _refuse(str(error))
+    if app_prev is None:
+        try:
+            app_prev = app_reader.running_revision_label()
+        except Exception as error:  # its text could name a path: its type only
+            return _refuse(
+                "the owner app container's revision label could not be read, so APP_PREV is"
+                f" unknown ({type(error).__name__})"
+            )
+        if not app_prev:
+            return _refuse("the owner app container shows no revision label, so APP_PREV is unknown")
+    part = _OwnerAppPart(OwnerAppHost(container=container, label=REVISION_LABEL), actions)
+    owner_app = _OwnerApp(Pins(new=app_merges[-1].commit, prev=app_prev), app_merges, app_reader, part)
+    return batch, merges, pins, reader, actions, settings, owner_app
+
+
+def _batch_parts(batch: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The batch's platform part and owner app part, by the record's own rule (card 9, point 27).
+    A record whose changes name no PR has no owner app change: each is a platform change, as
+    every change was before card 9, which read no PR here."""
+    members = batch["members"]
+    if all("pr_url" in member for member in members):
+        return release_ledger._parts(members)
+    return members, []
+
+
+def _last_released_app() -> str | None:
+    """The APP_NEW of the batch whose owner app part was released last, read from the release
+    record read-only, as _record reads it; None while none was. An error raises _UnreadableRecord."""
+    path = release_ledger.ledger_path()
+    try:
+        conn = sqlite3.connect(
+            f"{path.absolute().as_uri()}?mode=ro",
+            uri=True,
+            isolation_level=None,
+            timeout=_BUSY_TIMEOUT_MS / 1000,
+        )
+        conn.row_factory = sqlite3.Row
+        try:
+            with release_ledger._read_txn(conn):
+                return release_ledger.last_released_app(conn)
+        finally:
+            conn.close()
+    except (OSError, sqlite3.Error) as error:
+        raise _unreadable(f"{type(error).__name__}: {error}") from error
+
+
+class _OwnerAppPart:
+    """The owner app part as the owner app runner drives it (point 31 a): the moves and readbacks
+    of the owner app container, and R6, ``workspace_reads_ok``, of the actions themselves. R6 is
+    never read through _Host, which refuses each action until the release's own pause is in
+    place, and an owner-app-only release has no pause."""
+
+    def __init__(self, container: OwnerAppHost, actions: ReleaseHostActions) -> None:
+        self._container, self._actions = container, actions
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._container, name)
+
+    def workspace_reads_ok(self) -> bool:
+        return self._actions.workspace_reads_ok()
+
+
+class _OwnerApp(NamedTuple):
+    """A batch's owner app part: the app pins, the recorded merges of its changes, the live owner
+    app reader and the part."""
+
+    pins: Pins
+    merges: list[RecordedMerge]
+    reader: LiveOwnerAppReader
+    part: _OwnerAppPart
+
+
+def _app_preflight(batch_id: int, app: _OwnerApp) -> tuple[list[str], int]:
+    """The owner app guards of prepare (point 41): print both owner app versions, then each owner
+    app guard with its rule and result, but for G3, G4 and G5 that the run asks them after its
+    fetch (decision N1). Returns the guards asked that failed, and how many were asked."""
+    print(f"Batch {batch_id}: APP_PREV {app.pins.prev}, APP_NEW {app.pins.new}")
+    failed, asked = [], 0
+    checks = release_owner_app_guards.prepare(
+        app.reader, app.pins, app.merges, build_reserve_bytes=BUILD_RESERVE_BYTES
+    )
+    for check in checks:
+        if check.guard in _AFTER_FETCH:
+            print(
+                f"Owner app {check.guard} is asked by the run after its fetch, which brings APP_NEW"
+                f" into the owner app copy: {check.rule}"
+            )
+            continue
+        asked += 1
+        print(f"Owner app {check.guard} {'passed' if check.ok else 'failed'}: {check.rule}")
+        if not check.ok:
+            failed.append(check.guard)
+    return failed, asked
 
 
 def _preflight(
@@ -339,10 +457,11 @@ def _run(batch_id: int | None) -> int:
     inputs = _inputs(batch_id)
     if isinstance(inputs, int):  # refused before anything was written
         return inputs
-    _batch, merges, pins, reader, actions, _settings = inputs
-    # G12 only reads: an environment not as locked is refused before anything is written.
+    _batch, merges, pins, reader, actions, _settings, _app = inputs
+    # G12 only reads: an environment not as locked is refused before anything is written. A batch
+    # with no platform part asks no platform guard (card 9, point 35 g).
     [(guard, rule, check)] = [entry for entry in GUARDS if entry[0] == "G12"]
-    if not check(reader, pins, merges):
+    if merges and not check(reader, pins, merges):
         print(f"{guard} failed: {rule}")
         print(f"    {_not_as_locked(reader)}")
         return _refuse(_guards_failed([guard]))
@@ -362,74 +481,38 @@ def _run(batch_id: int | None) -> int:
 
 def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
     """``run`` from the begin commit to the readback of the pause's removal, under its handlers,
-    and then, for a released batch that returns 0, the start of the owner journeys."""
-    batch, merges, pins, reader, actions, settings = inputs
+    and then, for a released batch that returns 0, the start of the owner journeys.
+
+    A batch with an owner app part runs it after its platform part released, under the same
+    pause; with no platform part, after the begin commit and with no pause (card 9, points 35 and
+    36). Only a batch with a platform part fetches NEW, pauses, sends a route line or delivers
+    skills."""
+    batch, merges, pins, _reader, actions, _settings, app = inputs
     batch_id, reason = batch["batch_id"], f"release {batch['batch_id']}"
     try:
         conn = release_ledger.connect()
     except (OSError, sqlite3.Error) as error:
         return _refuse(f"the release record could not be opened ({type(error).__name__}: {error})")
     with contextlib.closing(conn):
+        versions = {} if app is None else {"app_prev": app.pins.prev, "app_new": app.pins.new}
         try:
-            release_ledger.begin_release(conn, batch_id, prev=pins.prev, new=pins.new)
+            release_ledger.begin_release(conn, batch_id, prev=pins.prev, new=pins.new, **versions)
         except (ValueError, sqlite3.Error) as error:
             return _refuse(f"batch {batch_id} could not begin its release ({error})")
-        refusals, result, job_script = [], None, None
-        try:
-            actions.fetch(pins.new)
-            actions.save_config_snapshot(pins.new)
-            failed = [guard for guard in _preflight(batch, merges, pins, reader) if guard != "G10"]
+        if not merges:  # owner-app-only: a pause in place refuses it (decision Q5 b)
             if estop.is_engaged():
-                refusals.append("the platform is already paused")
-            if failed:
-                refusals.append(_guards_failed(failed))
-            if not refusals:  # from the snapshot saved above: the bytes the write reads
-                actions.planned_routes = _snapshot_plan(
-                    get_default_hermes_root(), settings, reader, pins
-                )
-                # The batch's job script move, bound to NEW and checked before any pause: an
-                # invalid or mismatched one refuses here, with nothing changed.
-                job_script = _job_script(get_default_hermes_root(), settings, reader, pins)
-            # The publication refuses an owner's pause written since that read, too.
-            if not refusals and not _pause(reason, token):
-                refusals.append("the platform is already paused")
-            if not refusals:
-                _hold(token, host.stopped)
-                _drain(reader, pins, merges, settings["drain_poll_seconds"], host)
-                tier = max(m["tier"] if m["tier_recorded"] else 2 for m in batch["members"])
-                _hold(token, host.stopped)
-                moved = {} if job_script is None else {"job_script": job_script}
-                result = run_release(host, pins, tier, merges, **moved)
-                if result.outcome != "refused" and not host.cut_over:
-                    # At its first unit stop the pause was not the release's own: nothing moved.
-                    result = None
-                    raise _Stopped("stopped before cutover")
-        except _Stopped as stop:
-            refusals.append(str(stop))
-        except Exception as error:  # an action, or a read in the drain or the fresh guards (F5)
-            refusals.append(f"a step before the cutover failed ({type(error).__name__}: {error})")
-        if host.cut_over and result is None:
-            # From the first unit stop on, a runner result that never came back is never a
-            # refusal: the release failed midway and stays paused for its recovery (card 7).
-            outcome = "failed"
-            print("The release failed after the cutover (stopped midway).")
+                print("Refused: the platform is already paused.")
+                outcome = "refused"
+            else:
+                outcome = _app_part(batch_id, app, host)
         else:
-            if result is not None and result.outcome == "refused":
-                fresh = [check.guard for check in result.guards if not check.ok]
-                refusals.append(f"{_guards_failed(fresh)} when asked again before the stop")
-            outcome = "refused" if result is None else result.outcome
-            for refusal in refusals:
-                print(f"Refused: {refusal}.")
-            if result is not None:
-                _print_readbacks(result.readbacks)  # none when the fresh guards refused
-            if result is not None and result.error:
-                print(f"The release failed after the cutover ({result.error}).")
-                for error in result.restore_errors:
-                    print(f"    Going back, a step failed too: {error}")
+            outcome = _platform_part(inputs, host, token)
+            if outcome == "released" and app is not None:  # under the platform part's pause
+                outcome = "released" if _app_part(batch_id, app, host) == "released" else "failed"
         release_ledger.finish_release(conn, batch_id, outcome=outcome)
-        paused = " The platform stays paused." if outcome == "failed" else ""
+        paused = " The platform stays paused." if outcome == "failed" and merges else ""
         _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused}")
-        if outcome == "released" and (line := _route_line(batch_id, actions.planned_routes)):
+        if merges and outcome == "released" and (line := _route_line(batch_id, actions.planned_routes)):
             _tell_owner(line)
     # S-A: lift only the release's own pause, the one with its token, unless the outcome failed;
     # an owner's pause stays. One written between the token's read and the removal goes with it,
@@ -459,9 +542,161 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
         return release_unit.RESTORED_EXIT_STATUS
     if outcome != "released":
         return 1
-    _deliver_skills(batch_id, actions)
+    if merges:
+        _deliver_skills(batch_id, actions)
     _start_journeys()
     return 0
+
+
+def _platform_part(inputs: tuple[Any, ...], host: _Host, token: str) -> str:
+    """The platform part of a run, the steps of before card 9: from the fetch of NEW to the
+    platform runner's result, under the release's own pause once published; returns its outcome."""
+    batch, merges, pins, reader, actions, settings, _app = inputs
+    reason = f"release {batch['batch_id']}"
+    refusals, result, job_script = [], None, None
+    try:
+        actions.fetch(pins.new)
+        actions.save_config_snapshot(pins.new)
+        failed = [guard for guard in _preflight(batch, merges, pins, reader) if guard != "G10"]
+        if estop.is_engaged():
+            refusals.append("the platform is already paused")
+        if failed:
+            refusals.append(_guards_failed(failed))
+        if not refusals:  # from the snapshot saved above: the bytes the write reads
+            actions.planned_routes = _snapshot_plan(
+                get_default_hermes_root(), settings, reader, pins
+            )
+            # The batch's job script move, bound to NEW and checked before any pause: an
+            # invalid or mismatched one refuses here, with nothing changed.
+            job_script = _job_script(get_default_hermes_root(), settings, reader, pins)
+        # The publication refuses an owner's pause written since that read, too.
+        if not refusals and not _pause(reason, token):
+            refusals.append("the platform is already paused")
+        if not refusals:
+            _hold(token, host.stopped)
+            _drain(reader, pins, merges, settings["drain_poll_seconds"], host)
+            # Every member's tier, an owner app member's too (decision Q5 a).
+            tier = max(m["tier"] if m["tier_recorded"] else 2 for m in batch["members"])
+            _hold(token, host.stopped)
+            moved = {} if job_script is None else {"job_script": job_script}
+            result = run_release(host, pins, tier, merges, **moved)
+            if result.outcome != "refused" and not host.cut_over:
+                # At its first unit stop the pause was not the release's own: nothing moved.
+                result = None
+                raise _Stopped("stopped before cutover")
+    except _Stopped as stop:
+        refusals.append(str(stop))
+    except Exception as error:  # an action, or a read in the drain or the fresh guards (F5)
+        refusals.append(f"a step before the cutover failed ({type(error).__name__}: {error})")
+    if host.cut_over and result is None:
+        # From the first unit stop on, a runner result that never came back is never a
+        # refusal: the release failed midway and stays paused for its recovery (card 7).
+        outcome = "failed"
+        print("The release failed after the cutover (stopped midway).")
+    else:
+        if result is not None and result.outcome == "refused":
+            fresh = [check.guard for check in result.guards if not check.ok]
+            refusals.append(f"{_guards_failed(fresh)} when asked again before the stop")
+        outcome = "refused" if result is None else result.outcome
+        for refusal in refusals:
+            print(f"Refused: {refusal}.")
+        if result is not None:
+            _print_readbacks(result.readbacks)  # none when the fresh guards refused
+        if result is not None and result.error:
+            print(f"The release failed after the cutover ({result.error}).")
+            for error in result.restore_errors:
+                print(f"    Going back, a step failed too: {error}")
+    return outcome
+
+
+def _app_part(batch_id: int, app: _OwnerApp, host: _Host) -> str:
+    """The owner app part (card 9, point 32): the fetch of APP_NEW, the build of its image, the
+    move of the hourly page check, then the owner app runner; returns its outcome.
+
+    A refusal before the runner, the stop flag's included, moves no container. The build folder
+    goes, with the archive and the build log, whatever the fetch, the build and the move gave. A
+    refused or restored part puts back the page check its move moved, once; a released part
+    removes the old images; a failed part keeps both for its recovery."""
+    pins = app.pins
+    print(f"Batch {batch_id}: APP_PREV {pins.prev}, APP_NEW {pins.new}")
+    refusal, archive, moved = None, None, False
+    try:
+        archive = release_owner_app_source.fetch_source(pins.new)
+        built = release_owner_app_build.build_image(
+            archive, pins.new, app.reader, pins, app.merges, log=archive.parent / "build.log"
+        )
+        print(
+            f"Owner app image {built.image} built: Docker's free space was"
+            f" {_bytes(built.free_before)} before the build and is {_bytes(built.free_after)} after it."
+        )
+        release_owner_app_page_check.move(pins.new, archive)
+        moved = True
+    except GitHubTransportError as error:
+        refusal = f"the owner app source could not be fetched ({error.reason})"
+    except release_owner_app_build.BuildRefused as error:  # its reason and its detail
+        refusal = f"the owner app image could not be built ({error})"
+    except release_owner_app_page_check.PageCheckRefused as error:
+        refusal = f"the hourly page check could not be moved ({error.reason})"
+    except Exception as error:  # its text could name a path or a key file: its type only
+        refusal = _APP_STEP_FAILED.format(type(error).__name__)
+    finally:
+        if archive is not None:
+            shutil.rmtree(archive.parent, ignore_errors=True)
+    if refusal is None and host.stopped:  # a stop signal in those steps takes effect here
+        refusal = "stopped before cutover"
+    if refusal is not None:
+        print(f"Refused: {refusal}.")
+        outcome = "refused"
+    else:
+        try:
+            result = release_owner_app_runner.run_owner_app(app.part, app.reader, pins, app.merges)
+        except Exception:
+            # A result that never came back is failed, as the platform runner's is: the recovery
+            # reads which version the container runs.
+            outcome = "failed"
+            print("The release failed after the cutover (stopped midway).")
+        else:
+            outcome = result.outcome
+            if outcome == "refused":
+                fresh = [check.guard for check in result.guards if not check.ok]
+                print(f"Refused: owner app {_guards_failed(fresh)}.")
+            _print_readbacks(result.readbacks)
+            if result.error:
+                print(f"The release failed after the cutover ({result.error}).")
+                for error in result.restore_errors:
+                    print(f"    Going back, a step failed too: {error}")
+    if outcome == "released":
+        try:
+            cleaned = release_owner_app_cleanup.remove_old_images(pins.prev, pins.new, app.reader)
+        except release_owner_app_cleanup.CleanupRefused as error:
+            print(f"Old owner app images were not removed ({error.reason}).")
+        except Exception as error:  # its text could name a path: its type only
+            print(f"Old owner app images were not removed ({type(error).__name__}).")
+        else:
+            print(
+                f"Old owner app images: {len(cleaned.removed)} removed, {len(cleaned.failed)} failed;"
+                f" the prune {'went through' if cleaned.pruned else 'failed'};"
+                f" Docker's free space is {_bytes(cleaned.free_after)} after it."
+            )
+    elif outcome in ("refused", "restored") and moved:
+        _move_back(pins.new)
+    return outcome
+
+
+def _move_back(commit: str) -> None:
+    """Put back the hourly page check of before ``commit``, once. A refusal or an error prints one
+    line and changes no outcome (card 9, point 44 k)."""
+    try:
+        release_owner_app_page_check.move_back(commit)
+    except release_owner_app_page_check.PageCheckRefused as error:
+        print(f"The hourly page check was not moved back ({error.reason}).")
+    except Exception as error:  # its text could name a path: its type only
+        print(f"The hourly page check was not moved back ({type(error).__name__}).")
+
+
+def _bytes(value: int | None) -> str:
+    """A free space Docker reported, or "unknown" when it was not read."""
+    return "unknown" if value is None else f"{value} bytes"
 
 
 def _tell_owner(line: str) -> None:
@@ -861,7 +1096,11 @@ def recover(batch_id: int) -> int:
 
 
 def _recover(batch_id: int) -> int:
-    """``recover`` under the host lock, which ``run`` holds too when it recovers a batch."""
+    """``recover`` under the host lock, which ``run`` holds too when it recovers a batch.
+
+    A batch with an owner app part recovers it with its stored pair: alone, or after the platform
+    part's recovery, whatever that gave (card 9, points 39 and 40). Only a batch with a platform
+    part keeps the platform paused when it fails, or delivers skills."""
     found = _root_settings()
     if isinstance(found, int):
         return found
@@ -877,8 +1116,16 @@ def _recover(batch_id: int) -> int:
             new=_text(batch.get("new"), f"batch {batch_id} has no stored NEW"),
             prev=_text(batch.get("prev"), f"batch {batch_id} has no stored PREV"),
         )
+        platform_part, owner_app = _batch_parts(batch)
+        platform = bool(platform_part) or not owner_app  # no owner app part: today's recovery
+        # The owner app pair is checked before an attempt is counted, as PREV and NEW are.
+        app_pins = None if not owner_app else Pins(
+            new=_text(batch.get("app_new"), f"batch {batch_id} has no stored APP_NEW"),
+            prev=_text(batch.get("app_prev"), f"batch {batch_id} has no stored APP_PREV"),
+        )
     except _UnreadableRecord as error:
         return _refuse(str(error))
+    paused = " The platform stays paused." if platform else ""  # after a failed outcome only
     try:
         conn = release_ledger.connect()
     except (OSError, sqlite3.Error) as error:
@@ -887,7 +1134,7 @@ def _recover(batch_id: int) -> int:
         if batch["recovery_attempts"] >= _RECOVERY_ATTEMPTS:  # the host is not asked again
             if batch["state"] == "releasing":  # the last attempt ended before its outcome
                 release_ledger.finish_release(conn, batch_id, outcome="failed")
-                _tell_owner(f"Release {batch_id} {_OUTCOMES['failed']}. The platform stays paused.")
+                _tell_owner(f"Release {batch_id} {_OUTCOMES['failed']}.{paused}")
             print(_CAPPED.format(batch_id, _RECOVERY_ATTEMPTS))
             return 0
         try:
@@ -896,7 +1143,7 @@ def _recover(batch_id: int) -> int:
             return _refuse(f"batch {batch_id} could not begin its recovery ({error})")
         if attempt > _RECOVERY_ATTEMPTS:  # the count its own write returned: the host is not asked
             release_ledger.finish_release(conn, batch_id, outcome="failed")
-            _tell_owner(f"Release {batch_id} {_OUTCOMES['failed']}. The platform stays paused.")
+            _tell_owner(f"Release {batch_id} {_OUTCOMES['failed']}.{paused}")
             print(_CAPPED.format(batch_id, _RECOVERY_ATTEMPTS))
             return 0
         print(
@@ -904,44 +1151,17 @@ def _recover(batch_id: int) -> int:
             f" {_RECOVERY_ATTEMPTS}, PREV {pins.prev}, NEW {pins.new}"
         )
         reader, actions = _adapters(root, settings, pins.new)
-        actions.config_snapshot = pins.new  # the configuration snapshot the release saved (S-C)
-        actions.environment_snapshot = pins.new  # and the environment snapshot it took
-        host = _Host(reader, actions, "")
-        host.cut_over = True  # the release cut over before it stopped: every action goes through
-        saved = _saved(root, settings, pins.new)
-        try:
-            if saved:  # without its snapshot the release wrote no entry: the plan stays empty
-                actions.planned_routes = _snapshot_plan(root, settings, reader, pins)
-        except (Exception, KeyboardInterrupt) as error:
-            # the entries are not guessed: no host step, a person decides
-            print(
-                "The route plan could not be read from the snapshot"
-                f" ({type(error).__name__}: {error})."
-            )
-            outcome = "failed"
-        else:
-            # The trees decide the batch's job script move. A move needs the default snapshot root,
-            # as its release did, and its own record, where it stopped.
-            try:
-                job_script = release_job_script.recovery(
-                    root, pins.new, _job_script_plan(reader, pins), _snapshot_root(root, settings)
-                )
-            except (Exception, KeyboardInterrupt) as error:
-                # its prior or published file is not identified: it is kept, a person decides
-                print(f"The job script record could not be read ({type(error).__name__}: {error}).")
+        outcome = _platform_recovery(root, settings, reader, actions, pins) if platform else None
+        if app_pins is not None:
+            container = OwnerAppHost(container=settings["workspace_container"], label=REVISION_LABEL)
+            app_outcome = _app_recovery(batch_id, _OwnerAppPart(container, actions), app_pins)
+            # Both parts released or both restored; each other pair fails (decision Q3).
+            if outcome is None:
+                outcome = app_outcome
+            elif outcome != app_outcome or outcome not in ("released", "restored"):
                 outcome = "failed"
-            else:
-                moved = {} if job_script is None else {"job_script": job_script}
-                result = release_runner.recover(host, pins, saved=saved, **moved)
-                _print_readbacks(result.readbacks)
-                if result.error:
-                    print(f"The checked-out version did not read back ({result.error}).")
-                    for error in result.restore_errors:
-                        print(f"    Going back, a step failed too: {error}")
-                outcome = result.outcome
         release_ledger.finish_release(conn, batch_id, outcome=outcome)
-        paused = " The platform stays paused." if outcome == "failed" else ""
-        _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused}")
+        _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused if outcome == 'failed' else ''}")
     # S-A, as in the run: lift only the release's own pause unless the outcome failed. The removal
     # is read back, and never tried again.
     reason = f"release {batch_id}"
@@ -969,9 +1189,64 @@ def _recover(batch_id: int) -> int:
         return 0
     if outcome == "restored":
         return release_unit.RESTORED_EXIT_STATUS
-    if outcome == "released":
+    if outcome == "released" and platform:
         _deliver_skills(batch_id, actions)
     return 0 if outcome == "released" else 1
+
+
+def _platform_recovery(
+    root: Path, settings: dict[str, Any], reader: LiveHostReader, actions: ReleaseHostActions, pins: Pins
+) -> str:
+    """The platform part of a recovery, the steps of before card 9; returns its outcome."""
+    actions.config_snapshot = pins.new  # the configuration snapshot the release saved (S-C)
+    actions.environment_snapshot = pins.new  # and the environment snapshot it took
+    host = _Host(reader, actions, "")
+    host.cut_over = True  # the release cut over before it stopped: every action goes through
+    saved = _saved(root, settings, pins.new)
+    try:
+        if saved:  # without its snapshot the release wrote no entry: the plan stays empty
+            actions.planned_routes = _snapshot_plan(root, settings, reader, pins)
+    except (Exception, KeyboardInterrupt) as error:
+        # the entries are not guessed: no host step, a person decides
+        print(
+            "The route plan could not be read from the snapshot"
+            f" ({type(error).__name__}: {error})."
+        )
+        return "failed"
+    # The trees decide the batch's job script move. A move needs the default snapshot root, as its
+    # release did, and its own record, where it stopped.
+    try:
+        job_script = release_job_script.recovery(
+            root, pins.new, _job_script_plan(reader, pins), _snapshot_root(root, settings)
+        )
+    except (Exception, KeyboardInterrupt) as error:
+        # its prior or published file is not identified: it is kept, a person decides
+        print(f"The job script record could not be read ({type(error).__name__}: {error}).")
+        return "failed"
+    moved = {} if job_script is None else {"job_script": job_script}
+    result = release_runner.recover(host, pins, saved=saved, **moved)
+    _print_readbacks(result.readbacks)
+    if result.error:
+        print(f"The checked-out version did not read back ({result.error}).")
+        for error in result.restore_errors:
+            print(f"    Going back, a step failed too: {error}")
+    return result.outcome
+
+
+def _app_recovery(batch_id: int, part: _OwnerAppPart, pins: Pins) -> str:
+    """The owner app part of a recovery (card 9, points 39 and 40): the version a stopped run left
+    stays, or APP_PREV is restored; after restored, the hourly page check moves back, once. No
+    image is removed. Returns its outcome."""
+    print(f"Batch {batch_id}: APP_PREV {pins.prev}, APP_NEW {pins.new}")
+    result = release_owner_app_runner.recover_owner_app(part, pins)
+    _print_readbacks(result.readbacks)
+    if result.error:
+        print(f"The owner app version did not read back ({result.error}).")
+        for error in result.restore_errors:
+            print(f"    Going back, a step failed too: {error}")
+    if result.outcome == "restored":
+        _move_back(pins.new)
+    return result.outcome
 
 
 def settle() -> int:
