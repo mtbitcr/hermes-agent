@@ -506,6 +506,12 @@ def test_a_card_that_holds_too_many_files_cannot_take_two_more(scene):
     _refused(scene, card, "too_many_owned_paths", (_OTHER, _TEST))
 
 
+def test_a_card_that_holds_64_files_cannot_take_one_more(scene):
+    card = scene.build(owned=[_CODE] + _FULL[:63])
+    assert len(json.loads(scene.state(card)["owned"])) == kb._MAX_OWNED_PATHS
+    _refused(scene, card, "too_many_owned_paths", (_OTHER,))
+
+
 @pytest.mark.parametrize(
     "path",
     ["hermes_cli/missing.py", _SCRIPT, _LINK, "hermes_cli", "hermes_cli/new_after_the_base.py"],
@@ -1432,22 +1438,73 @@ def test_failure_4_a_check_that_fails_again_is_recorded_with_its_sentence_and_ad
     assert scene.answer(card) == "not_waiting"
 
 
-def test_failure_5_a_writer_that_refuses_rolls_the_answer_back_and_it_is_not_waiting(scene):
-    """63 files and one more is 64, which the check allows, but the writer of two paths takes at most 62 before."""
-    card = scene.stopped(owned=[_CODE] + _FULL[:62], paths=(_OTHER,))
-    assert len(json.loads(scene.state(card)["owned"])) == kb._MAX_OWNED_PATHS - 1
+_ROUTES = {
+    "one file": ((_OTHER,), "add_owned_path"),
+    "two files": ((_OTHER, _TEST), "add_owned_paths"),
+}
+
+
+@pytest.mark.parametrize("writes_first", [False, True], ids=["refuses", "refuses after it wrote"])
+@pytest.mark.parametrize(("paths", "writer"), list(_ROUTES.values()), ids=list(_ROUTES))
+def test_failure_5_a_writer_that_refuses_rolls_the_answer_back_and_it_is_not_waiting(scene, paths, writer, writes_first):
+    """The one writer of the route returns False: nothing stays written, not even what it wrote itself, and the stop stands."""
+    card = scene.stopped(paths=paths)
     before = scene.everything()
+    called = []
 
-    assert scene.answer(card) == "not_waiting"
+    def refusing(name):
+        real = getattr(addition, name)
 
+        def returns_false(*args, **kwargs):
+            called.append(name)
+            if writes_first:
+                assert real(*args, **kwargs) is True
+            return False
+
+        return returns_false
+
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ("add_owned_path", "add_owned_paths"):
+            patch.setattr(addition, name, refusing(name))
+        assert scene.answer(card) == "not_waiting"
+
+    assert called == [writer]
     assert scene.everything() == before
     assert scene.state(card)["status"] == "blocked"
+    # The answer was not used up: with the writer back, the same Yes is taken.
+    assert scene.answer(card) == "resumed"
+    assert json.loads(scene.state(card)["owned"]) == [_CODE, *paths]
 
 
 def test_a_card_that_ends_at_the_limit_is_added(scene):
     card = scene.stopped(owned=[_CODE] + _FULL[:61], paths=(_OTHER, _TEST))
     assert scene.answer(card) == "resumed"
     assert len(json.loads(scene.state(card)["owned"])) == kb._MAX_OWNED_PATHS
+
+
+def test_one_file_is_added_to_a_card_that_holds_63_owned_paths(scene):
+    """The check lets a card end at 64 paths, so a card of 63 takes one file; the writer of one file adds it."""
+    card = scene.stopped(owned=[_CODE] + _FULL[:62], paths=(_OTHER,))
+    blob = _blobs(scene, card, (_OTHER,))[0]
+    before = scene.state(card)
+    assert len(json.loads(before["owned"])) == kb._MAX_OWNED_PATHS - 1
+
+    assert scene.answer(card) == "resumed"
+
+    after = scene.state(card)
+    owned = json.loads(after["owned"])
+    assert (after["status"], len(owned), owned[-1]) == ("ready", kb._MAX_OWNED_PATHS, _OTHER)
+    assert owned[:-1] == json.loads(before["owned"])
+    new = after["events"][len(before["events"]):]
+    assert sorted(kind for kind, _ in new) == sorted(["owned_path_added", oq.ANSWERED_EVENT, "commented", "unblocked"])
+    answer = next(payload for kind, payload in new if kind == oq.ANSWERED_EVENT)
+    added = [payload for kind, payload in new if kind == "owned_path_added"]
+    assert [list(event) for event in added] == [_ADDED_KEYS]
+    assert "addition_size" not in added[0]
+    assert added == [{
+        "path": _OTHER, "blob": blob, "stop_ref": card.stop_ref, "actor": scene.owner.actor, "added_at": answer["answered_at"],
+    }]
+    assert after["comments"][len(before["comments"]):] == [(oq.ANSWER_AUTHOR, _comment(caf.added_line([_OTHER], [blob])))]
 
 
 @pytest.mark.parametrize(("choice", "words"), [(3, None), (0, None), (-1, None), (99, "words"), (1000000, None)])
@@ -1498,9 +1555,10 @@ def test_failure_8_after_no_nothing_is_added_and_a_later_files_stop_is_refused(s
 
 
 @pytest.mark.parametrize("failing", ["the comment", "the resume", "the answer event"])
-def test_failure_9_a_store_that_raises_leaves_the_card_as_it_was(scene, failing):
+@pytest.mark.parametrize("paths", [paths for paths, _ in _ROUTES.values()], ids=list(_ROUTES))
+def test_failure_9_a_store_that_raises_leaves_the_card_as_it_was(scene, paths, failing):
     """A write that fails after the transaction opened, and after the files were written, leaves nothing."""
-    card = scene.stopped()
+    card = scene.stopped(paths=paths)
     before = scene.everything()
     target = {"the comment": "add_comment", "the resume": "_unblock_task_within_txn", "the answer event": "_append_event"}[failing]
     real = getattr(kb, target)
@@ -1517,7 +1575,37 @@ def test_failure_9_a_store_that_raises_leaves_the_card_as_it_was(scene, failing)
     assert scene.everything() == before
 
     assert scene.answer(card) == "resumed"
-    assert json.loads(scene.state(card)["owned"]) == [_CODE, _OTHER, _TEST]
+    assert json.loads(scene.state(card)["owned"]) == [_CODE, *paths]
+
+
+@pytest.mark.parametrize(
+    ("paths", "failing_event"),
+    [((_OTHER,), 1), ((_OTHER, _TEST), 1), ((_OTHER, _TEST), 2)],
+    ids=["one file", "two files, the first event", "two files, the second event"],
+)
+def test_a_store_that_raises_inside_the_writer_leaves_the_card_as_it_was(scene, paths, failing_event):
+    """The list is widened and the events before the failing one are written: the rollback takes all of it back."""
+    card = scene.stopped(paths=paths)
+    before = scene.everything()
+    real = kb._append_event
+    written: list[str] = []
+
+    def failing_append(conn, task_id, kind, *args, **kwargs):
+        if kind == atf.OWNED_PATH_ADDED_EVENT_KIND:
+            written.append(kind)
+            if len(written) == failing_event:
+                raise sqlite3.OperationalError("disk I/O error")
+        return real(conn, task_id, kind, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(kb, "_append_event", failing_append)
+        with pytest.raises(sqlite3.OperationalError):
+            scene.answer(card)
+    assert len(written) == failing_event
+    assert scene.everything() == before
+
+    assert scene.answer(card) == "resumed"
+    assert json.loads(scene.state(card)["owned"]) == [_CODE, *paths]
 
 
 def test_a_declaration_whose_write_fails_holds_nothing(scene, monkeypatch):
@@ -2044,6 +2132,64 @@ def test_the_writer_of_the_pair_and_the_reader_of_the_grant_agree_on_the_files(s
     stored = json.loads(scene.state(card)["owned"])
     assert grant.outside_paths([_OTHER, _TEST, _PAGE], stored[:1], grant.granted_files(scene.conn, card.id)) == [_PAGE]
     assert addition.add_owned_paths(scene.conn, card.id, [_CAFE], blobs=["a" * 40], stop_ref="s", actor="owner", added_at="x") is False
+
+
+def test_the_writer_of_one_file_and_the_reader_of_the_grant_agree_on_the_file(scene):
+    """The one event of one file grants that file alone: on the card the one-file writer fills to 64 paths, and on a
+    card whose event the batch writer of the previous version stored for one file."""
+    card = scene.stopped(owned=[_CODE] + _FULL[:62], paths=(_OTHER,))
+    previous = scene.stopped("Builder of the previous version", paths=(_OTHER,))
+    assert scene.answer(card) == "resumed"
+
+    stored = json.loads(scene.state(card)["owned"])
+    granted = grant.granted_files(scene.conn, card.id)
+    assert (len(stored), stored[-1], granted) == (kb._MAX_OWNED_PATHS, _OTHER, frozenset({_OTHER}))
+    assert grant.outside_paths([_OTHER, _TEST, _PAGE], stored[:-1], granted) == [_TEST, _PAGE]
+    assert grant.outside_paths([_OTHER, _TEST, _PAGE], stored[:-1], frozenset()) == [_OTHER, _TEST, _PAGE]
+    written = [payload for kind, payload in scene.state(card)["events"] if kind == "owned_path_added"]
+    assert [list(event) for event in written] == [_ADDED_KEYS]
+
+    blob = _blobs(scene, previous, (_OTHER,))[0]
+    with kb.write_txn(scene.conn):
+        assert addition.add_owned_paths(
+            scene.conn, previous.id, [_OTHER], blobs=[blob], stop_ref=previous.stop_ref,
+            actor=scene.owner.actor, added_at=written[0]["added_at"],
+        ) is True
+    earlier = [payload for kind, payload in scene.state(previous)["events"] if kind == "owned_path_added"]
+    assert earlier == [{**written[0], "blob": blob, "stop_ref": previous.stop_ref}]
+    assert [list(event) for event in earlier] == [list(written[0])]
+    kept = json.loads(scene.state(previous)["owned"])
+    assert grant.granted_files(scene.conn, previous.id) == granted
+    assert grant.outside_paths([_OTHER, _TEST, _PAGE], kept[:-1], granted) == [_TEST, _PAGE]
+
+
+@pytest.mark.parametrize("name", [*_NOT_CANONICAL, "multibyte letters"])
+def test_the_two_writers_take_or_refuse_one_name_alike(scene, name):
+    """The writer of one file and the writer of paths differ in the length of the list they take and in nothing else:
+    with one path, each takes, refuses or fails on a name as the other does, and a card it did not take is left as it was."""
+    path = _CAFE if name == "multibyte letters" else _NOT_CANONICAL[name]
+    given = {"stop_ref": "stop_" + "1" * 32, "actor": scene.owner.actor, "added_at": "2026-01-01 00:00:00"}
+    writers = (
+        lambda card: addition.add_owned_path(scene.conn, card.id, path, blob="a" * 40, **given),
+        lambda card: addition.add_owned_paths(scene.conn, card.id, [path], blobs=["a" * 40], **given),
+    )
+    cards = [scene.stopped("Builder 0"), scene.stopped("Builder 1")]
+    results = []
+    for card, write in zip(cards, writers):
+        try:
+            with kb.write_txn(scene.conn):
+                taken = write(card)
+        except UnicodeEncodeError:
+            taken = UnicodeEncodeError
+        state = scene.state(card)
+        results.append((taken, json.loads(state["owned"]), [event for kind, event in state["events"] if kind == "owned_path_added"]))
+    assert results[0] == results[1]
+    taken, owned, events = results[0]
+    if name == "multibyte letters":
+        assert (taken, owned, [event["path"] for event in events]) == (True, [_CODE, _CAFE], [_CAFE])
+    else:
+        assert taken is not True
+        assert (owned, events) == ([_CODE], [])
 
 
 # ---------------------------------------------------------------------------

@@ -796,10 +796,13 @@ def accept_answer(
     The stop ``files`` is answered the same way, with the same scope check for
     both of its choices: choice 1 checks the files again with the blobs and the
     base the declaration named (:func:`kanban_added_files.check_added_files`),
-    ``add_owned_paths`` adds them and the comment ends with "Owner added these
-    owned paths: ..."; choice 2 adds nothing, the comment ends with
-    :data:`FILES_NOT_ALLOWED_LINE` and the card is resumed. An answer with no
-    choice, or with words alone, matches neither: it returns "not_waiting".
+    ``add_owned_path`` adds one file (the card may hold 63 paths before it) and
+    ``add_owned_paths`` adds two (62 before them), and the comment ends with
+    "Owner added these owned paths: ..."; when the writer adds nothing the call
+    returns "not_waiting" and nothing was written. Choice 2 adds nothing, the
+    comment ends with :data:`FILES_NOT_ALLOWED_LINE` and the card is resumed.
+    An answer with no choice, or with words alone, matches neither: it returns
+    "not_waiting".
     """
     from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
@@ -856,9 +859,17 @@ def accept_answer(
                 )
                 if not checked_files.ok:
                     last, refused = kanban_added_files.SENTENCES[checked_files.code], True
-                elif kanban_owned_path_addition.add_owned_paths(
-                    conn, task_id, paths, blobs=list(checked_files.blobs), stop_ref=stop_ref,
-                    actor=owner.actor, added_at=_owner_timestamp(now),
+                elif (
+                    # The check lets a card end at 64 paths: only the writer of one file takes a card that holds 63.
+                    kanban_owned_path_addition.add_owned_path(
+                        conn, task_id, paths[0], blob=checked_files.blobs[0], stop_ref=stop_ref,
+                        actor=owner.actor, added_at=_owner_timestamp(now),
+                    )
+                    if len(paths) == 1
+                    else kanban_owned_path_addition.add_owned_paths(
+                        conn, task_id, paths, blobs=list(checked_files.blobs), stop_ref=stop_ref,
+                        actor=owner.actor, added_at=_owner_timestamp(now),
+                    )
                 ):
                     last = kanban_added_files.added_line(paths, checked_files.blobs)
                 else:
