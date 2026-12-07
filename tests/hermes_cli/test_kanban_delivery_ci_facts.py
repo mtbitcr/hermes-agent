@@ -1049,21 +1049,24 @@ def test_a_workflow_list_that_differs_only_in_its_members_between_reads_gives_f(
     assert cause is not None and cause.case is Case.F and hub.paths()[-2:] == [RUNS, PULL]
 
 
-@pytest.mark.parametrize("first, again", [
-    ([run_row()], [run_row(attempt=2), run_row(701, conclusion="success")]),
-    ([run_row()], [run_row(status="in_progress", conclusion=None)]),
-    ([run_row()], [run_row(conclusion="failure")]),
-    ([run_row()], [run_row(), run_row(701, "in_progress", None)]),
-    ([run_row()], [run_row(), run_row(701, "queued", None)]),
+@pytest.mark.parametrize("first, again, case", [
+    ([run_row()], [run_row(attempt=2), run_row(701, conclusion="success")], None),
+    ([run_row()], [run_row(status="in_progress", conclusion=None)], None),
+    ([run_row()], [run_row(conclusion="failure")], Case.F),
+    ([run_row()], [run_row(), run_row(701, "in_progress", None)], None),
+    ([run_row()], [run_row(), run_row(701, "queued", None)], None),
 ], ids=["attempt_moved_and_a_run_added", "status_moved", "conclusion_moved", "an_active_run_added",
         "a_queued_run_added"])
-def test_a_workflow_that_moved_or_became_active_while_the_jobs_were_read_gives_no_cause(first, again):
-    """A confirmed move of a run, or a run that became active beside the cancellation (the wait), writes nothing."""
+def test_a_workflow_that_moved_or_became_active_while_the_jobs_were_read_gives_no_cause(first, again, case):
+    """A confirmed move of a run (its attempt), or a run that became active beside the cancellation (the wait), writes
+    nothing. Round 4 finding 4 changed one expectation: a conclusion that differs between the two lists, with the run's
+    id, head and attempt as they were and no run active, is a disagreement of the evidence, not a move: F."""
     table = cancelled_gate()
     table[RUNS] = pages(listed(*first), listed(*again))
     table[RERUN] = {"total_count": 0, "jobs": []}
+    cause = read(table)[0]
 
-    assert read(table)[0] is None
+    assert (cause is None) if case is None else (cause is not None and cause.case is case)
 
 
 def test_a_job_id_that_two_completed_runs_both_list_is_a_conflict_not_c():
@@ -1880,3 +1883,448 @@ def test_a_cause_insert_fault_does_not_fail_the_pass_of_a_doubled_check(causes, 
     _raw(db, "DROP TRIGGER no_cause")
     _tick(kb)
     assert [(p["code"], p.get("case")) for p in waits(kb, tid)] == [("ci_cause", "E")]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Round 4: defects 1 to 4 through the real transport, the reader and the delivery pass, in a worker's environment
+
+
+def as_a_worker(kb, root, monkeypatch, tid, value="record"):
+    """The environment of the first acceptance test: a profile home of its own with the setting on, and the board,
+    its file and the task pinned as the dispatcher pins them for a worker."""
+    profile = root / "profiles" / IMPLEMENTER
+    profile.mkdir(parents=True)
+    mode(root, value, home=profile)
+    for name, setting in (("HERMES_KANBAN_DB", str(kb.kanban_db_path())), ("HERMES_KANBAN_BOARD", "default"),
+                          ("HERMES_KANBAN_TASK", tid), ("HERMES_HOME", str(profile))):
+        monkeypatch.setenv(name, setting)
+
+
+def runs_read_after_the_jobs(gh, rows):
+    """From the reader's read of a run's jobs on, every read of H's workflow runs lists ``rows``: its re-read."""
+    def moved():
+        if gh["calls"][-1] == ("GET", RUNS) and any(call[1].endswith("/jobs") for call in gh["calls"]):
+            gh["runs"] = rows
+    gh["each"] = moved
+
+
+def annotation_reads(gh):
+    return [call for call in gh["calls"] if call[1].endswith("/annotations")]
+
+
+NOT_SENT = object()
+ACTIVE, DONE = "in_progress", "completed"
+
+
+@pytest.mark.parametrize("at", [2, 3], ids=["first list", "re-read only"])
+@pytest.mark.parametrize("status, conclusion, cases", [
+    (ACTIVE, NOT_SENT, ["F"]), (ACTIVE, 5, ["F"]), (ACTIVE, 0, ["F"]), (ACTIVE, -1, ["F"]),
+    (ACTIVE, "c" * 257, ["F"]), (ACTIVE, True, ["F"]), (ACTIVE, "cancel\x00led", ["F"]), (ACTIVE, "é" * 10, ["F"]),
+    (ACTIVE, "", ["F"]), (ACTIVE, None, []), (DONE, "cancelled", ["C"]),
+], ids=["omitted", "integer", "zero", "negative", "over_limit", "bool", "nul", "multibyte", "empty", "explicit_null",
+        "all_completed"])
+def test_a_workflow_conclusion_that_is_no_explicit_null_never_stands_for_an_active_workflow_through_the_delivery(
+        causes, monkeypatch, at, status, conclusion, cases):
+    """Defect 1: the delivery's own guard read every workflow of H completed, then the reader's lists show one run
+    ``status`` with a conclusion the projection could not pass on whole (omitted, an integer, over 256 characters,
+    a Boolean, text with a NUL, text that is not a conclusion). Only an explicit null is an active workflow's: the
+    wait stands for it and nothing is recorded; the others are refused, F with the pull request still open at H. All
+    completed is C. ``at`` is the read of the list from which the row is shown: the reader's first, or only its
+    re-read."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    as_a_worker(kb, root, monkeypatch, tid)
+    row = {"status": status, "run_attempt": 1, **({} if conclusion is NOT_SENT else {"conclusion": conclusion})}
+    reads = []
+
+    def shown():
+        if gh["calls"][-1] == ("GET", RUNS):
+            reads.append(1)
+            if len(reads) >= at:
+                gh["runs"] = [row]
+
+    gh["each"] = shown
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == cases
+    assert [p["code"] for p in waits(kb, tid) if p["code"] != "ci_cause"] == ["red_check_waiting"]
+    assert _state(kb, head) == "open" and _cards(kb) == []
+    assert {call[0] for call in gh["calls"]} == {"GET"} and set(gh["steps"]) == {"read_checks"}
+
+
+def beside_a_cancelled_sibling(gh, head, *, name=GATE, conclusion="failure"):
+    """The required gate failed on H in completed run 700, beside a cancelled job of the same run that is no
+    required check and no test slice (the return step reads a failed slice's annotations itself), while run 701 of H
+    is still active. The job the gate's check joins is ``name`` and ``conclusion``."""
+    gh["copies"] = [("completed", "failure", OLDER)]
+    gh["runs"] = [{"status": DONE, "conclusion": "failure", "run_attempt": 1},
+                  {"status": ACTIVE, "conclusion": None, "run_attempt": 1}]
+    gh["jobs"] = {700: [job(900, name, conclusion, [SETUP, (VERDICT, conclusion)], head=head),
+                        job(901, "docs / lint", "cancelled", [SETUP], head=head)]}
+
+
+@pytest.mark.parametrize("joined_job, cases", [
+    ({}, []),
+    ({"name": "Renamed gate"}, ["F"]),
+    ({"name": ""}, ["F"]),
+    ({"name": "Ünï gate"}, ["F"]),
+    ({"name": GATE + "\x00"}, ["F"]),
+    ({"name": None}, ["F"]),
+    ({"conclusion": "success"}, ["F"]),
+    ({"conclusion": "cancelled"}, ["F"]),
+    ({"conclusion": "timed_out"}, ["F"]),
+    ({"conclusion": None}, ["F"]),
+], ids=["matched", "name", "empty_name", "multibyte_name", "nul_name", "missing_name", "conclusion_success",
+        "conclusion_cancelled", "conclusion_timed_out", "missing_conclusion"])
+def test_a_cancelled_sibling_proves_a_wait_only_through_a_job_joined_to_the_failed_check_by_name_and_conclusion(
+        causes, monkeypatch, joined_job, cases):
+    """Defect 2: the failed gate and a cancelled sibling job sit in completed run 700 and run 701 is active. When the
+    job the gate's check joins is that check's exact name and conclusion, the cancelled sibling proves the wait: no
+    record, and no annotation read. A job of another name or conclusion is a join that does not hold: it proves
+    nothing, and the failed gate is F on the open pull request."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    beside_a_cancelled_sibling(gh, head, **joined_job)
+    as_a_worker(kb, root, monkeypatch, tid)
+
+    for _ in range(2):
+        _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == cases
+    assert [p["code"] for p in waits(kb, tid) if p["code"] != "ci_cause"] == ["red_check_waiting"]
+    assert annotation_reads(gh) == []
+    assert _state(kb, head) == "open" and _cards(kb) == []
+
+
+@pytest.mark.parametrize("claimed, case", [(951, "F"), (962, "C")], ids=["duplicate", "distinct"])
+def test_a_check_run_that_two_completed_runs_job_lists_both_claim_is_f_though_no_required_check_is_it(
+        causes, monkeypatch, claimed, case):
+    """Defect 3: the cancelled gate sits beside a green job whose check run is 951, in completed run 700; completed
+    run 701 lists a job (a different Actions job) that names check run ``claimed``. A check run that two lists claim has
+    an ambiguous source, whoever the check is: F. A distinct one leaves the sole cancelled required job: C."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    gh["runs"] = [{"status": DONE, "conclusion": "cancelled", "run_attempt": 1},
+                  {"status": DONE, "conclusion": "success", "run_attempt": 1}]
+    gh["jobs"] = {700: [job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], head=head),
+                        job(951, "docs / lint", "success", [SETUP], head=head)],
+                  701: [job(961, "docs / spelling", "success", [SETUP], run=701, head=head, check=claimed)]}
+    as_a_worker(kb, root, monkeypatch, tid)
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == [case]
+    assert _state(kb, head) == "open" and _cards(kb) == []
+
+
+@pytest.mark.parametrize("own, case", [(True, "F"), (False, "C")], ids=["own id", "its own check run"])
+def test_a_job_with_no_check_run_url_claims_its_own_id_across_lists_whatever_its_actions_job_id(
+        causes, monkeypatch, own, case):
+    """Defect 3, the Actions job ids kept apart from the claims: the green job of run 700 names check run 951 and has
+    Actions job id 952; run 701's job has Actions job id 951 and no check run URL, so it claims check run 951 by its
+    own id. The job ids are distinct and the claim is doubled: F. With its own check run (and URL) it claims none: C."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    gh["runs"] = [{"status": DONE, "conclusion": "cancelled", "run_attempt": 1},
+                  {"status": DONE, "conclusion": "success", "run_attempt": 1}]
+    gh["jobs"] = {700: [job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], head=head),
+                        job(952, "docs / lint", "success", [SETUP], head=head, check=951)],
+                  701: [job(951, "docs / spelling", "success", [SETUP], run=701, head=head, check=None if own else 953)]}
+    as_a_worker(kb, root, monkeypatch, tid)
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == [case]
+
+
+def unstarted_gate(gh, head):
+    """The required gate failed on H with no step: the host did not start it and said so in a note (B)."""
+    gh["copies"] = [("completed", "failure", OLDER)]
+    gh["runs"] = [{"status": DONE, "conclusion": "failure", "run_attempt": 1}]
+    gh["jobs"] = {700: [job(900, GATE, "failure", [], head=head)]}
+    gh["notes"] = {900: [note("Payment required", "the job was not started", "failure")]}
+
+
+FAILED_RUN = {"status": DONE, "conclusion": "failure", "run_attempt": 1}
+ANOTHER_RUN = {"status": DONE, "conclusion": "success", "run_attempt": 1}
+
+
+@pytest.mark.parametrize("again, cases", [
+    ([FAILED_RUN], ["B"]),
+    ([{**FAILED_RUN, "run_attempt": 2}], []),
+    ([{**FAILED_RUN, "conclusion": "cancelled"}], ["F"]),
+    ([{**FAILED_RUN, "conclusion": "success"}], ["F"]),
+    ([{"status": ACTIVE, "conclusion": None, "run_attempt": 1}], ["F"]),
+    ([FAILED_RUN, ANOTHER_RUN], ["F"]),
+    ([], ["F"]),
+], ids=["unchanged", "attempt_moved", "conclusion_cancelled", "conclusion_success", "status_active", "run_added",
+        "run_removed"])
+def test_a_workflow_list_read_again_after_the_jobs_is_a_change_only_when_a_runs_attempt_moves(
+        causes, monkeypatch, again, cases):
+    """Defect 4: a failed gate the host did not start is B when the workflow list read again after its jobs is the
+    first read's. A run whose attempt moved is a confirmed change: nothing is recorded. A run whose status or
+    conclusion differs, or a run added or removed, is a conflict of two readings, not a change: the jobs and notes are
+    dropped, the open pull request at H is confirmed and the failed gate is F."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    unstarted_gate(gh, head)
+    as_a_worker(kb, root, monkeypatch, tid)
+    runs_read_after_the_jobs(gh, again)
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == cases
+    assert [p["code"] for p in waits(kb, tid) if p["code"] != "ci_cause"] == ["red_check_waiting"]
+    assert _state(kb, head) == "open" and _cards(kb) == []
+
+
+@pytest.mark.parametrize("again, cases", [
+    ([{"status": DONE, "conclusion": "cancelled", "run_attempt": 1}], ["C"]),
+    ([{"status": ACTIVE, "conclusion": None, "run_attempt": 1}], []),
+    ([{"status": DONE, "conclusion": "cancelled", "run_attempt": 2}], []),
+    ([{"status": DONE, "conclusion": "failure", "run_attempt": 1}], ["F"]),
+    ([{"status": DONE, "conclusion": "cancelled", "run_attempt": 1}, ANOTHER_RUN], ["F"]),
+    ([{"status": DONE, "conclusion": "cancelled", "run_attempt": 1},
+      {"status": ACTIVE, "conclusion": None, "run_attempt": 1}], []),
+], ids=["unchanged", "turned_active", "attempt_moved", "conclusion_moved", "run_added", "run_added_active"])
+def test_a_cancelled_gate_stands_unchanged_waits_for_an_active_workflow_or_is_f_when_the_lists_conflict(
+        causes, monkeypatch, again, cases):
+    """Defect 4, the cancelled gate: the same lists give C; a workflow active in the re-read is the proven wait
+    beside the cancellation, and a moved attempt a confirmed change: nothing is recorded for either. A conclusion that
+    differs, or a completed run that appears, is a conflict: F. A run added that is active is the wait."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    as_a_worker(kb, root, monkeypatch, tid)
+    runs_read_after_the_jobs(gh, again)
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == cases
+    assert _state(kb, head) == "open" and _cards(kb) == []
+
+
+@pytest.mark.parametrize("tests, case", [
+    (("tests/test_x.py::[parameter-only]",), "F"),
+    (("tests/test_x.py:::",), "F"),
+    (("tests/test_x.py::test_a", "tests/test_x.py:::"), "F"),
+    (("tests/test_x.py::test_a[a::b]",), "A"),
+    (("tests/test_x.py::test_a[::]",), "A"),
+    (("tests/test_x.py::test_ä[é::ü]",), "A"),
+    (("tests/test_x.py::test_a",), "A"),
+], ids=["parameter_only", "separators_only", "one_of_two_incomplete", "separator_in_a_parameter",
+        "separators_alone_in_a_parameter", "multibyte_parameter", "plain"])
+def test_a_failed_test_id_with_no_node_name_outside_its_parameters_is_f_through_the_delivery(
+        causes, monkeypatch, tests, case):
+    """Defect 5, through the transport, the reader and the pass: the failed slice's complete list names ids whose node
+    is only a parameter suffix, or is a separator left by a cut: F, not a failure A could name. A full id keeps its
+    node name, and a separator inside its parameter: A."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    gh["copies"] = [("completed", "failure", OLDER)]
+    gh["runs"] = [{"status": DONE, "conclusion": "failure", "run_attempt": 1}]
+    gh["jobs"] = {700: [job(900, GATE, "failure", [SETUP, (VERDICT, "failure")], head=head),
+                        job(901, SLICE, "failure", [SETUP, ("Run tests (slice 3/12)", "failure")], head=head)]}
+    gh["notes"] = {901: [note("Failed test", f"count {len(tests)}", "notice")]
+                   + [note("Failed test", ident, "failure") for ident in tests]}
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "delivery_bound", {"source_task_id": tid, "head": head, "base_commit": BASE,
+                                                           "base_is_ancestor": True})
+    finally:
+        conn.close()
+    as_a_worker(kb, root, monkeypatch, tid)
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == [case]
+    if case == "A":
+        assert causes_of(kb, tid)[0]["ids"]["tests"] == sorted(tests)
+    assert _state(kb, head) == "open" and _cards(kb) == []
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Round 4: the same defects through the reader's own seam, each beside the control that differs in one thing
+
+
+def unsent(row):
+    """The row as the projection sends a run whose conclusion it could not pass on whole: no conclusion key at all."""
+    return {key: value for key, value in row.items() if key != "conclusion"}
+
+
+@pytest.mark.parametrize("where", ["first", "again"])
+@pytest.mark.parametrize("status", ["in_progress", "queued", "waiting"])
+@pytest.mark.parametrize("row, waits", [
+    (lambda status: run_row(701, status, None), True),
+    (lambda status: unsent(run_row(701, status, None)), False),
+    (lambda status: run_row(701, status, 5), False),
+    (lambda status: run_row(701, status, "c" * 257), False),
+], ids=["explicit_null", "omitted", "integer", "over_limit"])
+def test_only_an_explicit_null_conclusion_is_an_active_workflows_and_any_other_is_f_not_the_wait(
+        row, waits, status, where):
+    """Defect 1, the reader's seam: the cancelled gate's run 700 is completed and run 701 is ``status`` with a
+    conclusion that is an explicit null (the wait: no cause, no pull request read), or one that is not (omitted, not
+    text, over the limit: the list is refused and the gate is F with the pull request confirmed). The row is in the
+    reader's first list or only in its re-read."""
+    table = cancelled_gate()
+    shown = listed(run_row(), row(status))
+    table[RUNS] = shown if where == "first" else pages(listed(run_row()), shown)
+    table[RERUN] = {"total_count": 0, "jobs": []}
+    cause, hub = read(table)
+
+    assert (cause is None) if waits else (cause is not None and cause.case is Case.F and PULL in hub.paths())
+
+
+def test_a_completed_workflow_whose_conclusion_is_omitted_is_f_and_one_with_it_is_c():
+    """Defect 1, the control: a completed run is C with its conclusion and F without it; none reads as active."""
+    table = cancelled_gate()
+    table[RUNS] = listed(run_row(), unsent(run_row(701, "completed", "success")))
+    table[RERUN] = {"total_count": 0, "jobs": []}
+    cause, hub = read(table)
+
+    assert cause is not None and cause.case is Case.F and PULL in hub.paths()
+    table[RUNS] = listed(run_row(), run_row(701, "completed", "success"))
+    assert case_of(table) is Case.C
+
+
+def waiting_beside_a_sibling(*, gate=None, lint=None, active="queued"):
+    """The failed gate and a completed cancelled job that no required check names, in run 700, with run 701 active:
+    the wait of a cancelled job beside an active workflow. ``gate`` changes the job the gate's check joins; ``lint``
+    adds a second required check that passed, with the job ``lint`` changes."""
+    jobs = [{**job(900, GATE, "failure", [SETUP, (VERDICT, "failure")]), **(gate or {})},
+            job(901, "docs", "cancelled", [SETUP, ("Run docs", "cancelled")])]
+    checks = [check(900, GATE, "failure")]
+    if lint is not None:
+        jobs.append({**job(902, "lint", "success", [SETUP, ("Run lint", "success")]), **lint})
+        checks.append(check(902, "lint", "success"))
+    table = scene(jobs, checks=checks, runs=[run_row(), run_row(701, active, None)])
+    if lint is not None:
+        table[CHECKS] = pages(*({"total_count": 1, "check_runs": [row]} for row in checks))
+    return table
+
+
+@pytest.mark.parametrize("gate, lint, waits", [
+    (None, None, True),
+    ({"id": 1900, "check_run_id": 900}, None, True),
+    ({"name": "Renamed gate"}, None, False),
+    ({"name": ""}, None, False),
+    ({"name": "Gäte"}, None, False),
+    ({"name": GATE + "\x00"}, None, False),
+    ({"conclusion": "success"}, None, False),
+    ({"conclusion": "cancelled"}, None, False),
+    ({"id": 1900, "check_run_id": 900, "name": "Renamed gate"}, None, False),
+    ({"id": 1900, "check_run_id": 900, "conclusion": "success"}, None, False),
+    (None, {}, True),
+    (None, {"name": "other lint"}, False),
+    (None, {"conclusion": "failure"}, False),
+    (None, {"conclusion": "cancelled"}, False),
+], ids=["matched", "matched_by_url", "name", "empty_name", "multibyte_name", "nul_name", "conclusion_success",
+        "conclusion_cancelled", "name_by_url", "conclusion_by_url", "passing_matched", "passing_name",
+        "passing_conclusion_failure", "passing_conclusion_cancelled"])
+def test_a_cancelled_sibling_beside_an_active_workflow_proves_a_wait_only_with_every_required_check_joined_exactly(
+        gate, lint, waits):
+    """Defect 2, the reader's seam: the wait is decided from the jobs alone, with no annotation or check run asked
+    for, so each required check, failed or passed, must be joined to a job of its exact name and conclusion first. A
+    join that does not hold proves nothing: the workflow list is read again, the pull request confirmed, and F."""
+    names = (GATE,) if lint is None else (GATE, "lint")
+    cause, hub = read(waiting_beside_a_sibling(gate=gate, lint=lint), names=names)
+
+    if waits:
+        assert cause is None and PULL not in hub.paths()
+    else:
+        assert cause is not None and cause.case is Case.F and hub.paths()[-2:] == [RUNS, PULL]
+    assert not [seen for seen in hub.paths() if seen.endswith("/annotations") or seen.startswith(f"{P}/check-runs/")]
+
+
+def two_lists(first, second, *, checks=None, names=(GATE,)):
+    """Run 700's list ``first`` and completed run 701's ``second``, the gate cancelled in the first."""
+    table = scene(first, checks=checks, runs=[run_row(), run_row(701, conclusion="success")])
+    table[RERUN] = {"total_count": len(second), "jobs": second}
+    if checks is not None and len(checks) > 1:
+        table[CHECKS] = pages(*({"total_count": 1, "check_runs": [row]} for row in checks))
+    return table
+
+
+def cancelled(ident=900, **options):
+    return job(ident, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], **options)
+
+
+def green(ident, name="docs", run=700, **options):
+    return job(ident, name, "success", [SETUP, (f"Run {name}", "success")], run=run, **options)
+
+
+@pytest.mark.parametrize("first, second, case", [
+    ([cancelled(), green(952, check=951)], [green(961, run=701, check=951)], Case.F),
+    ([cancelled(), green(952, check=951)], [green(961, run=701, check=962)], Case.C),
+    ([cancelled(), green(952, check=951)], [green(951, run=701, check=None)], Case.F),
+    ([cancelled(), green(952, check=951)], [green(951, run=701, check=953)], Case.C),
+    ([cancelled(), green(951)], [green(961, run=701, check=951)], Case.F),
+    ([cancelled(), green(951)], [green(961, run=701, check=962), green(963, run=701, check=962)], Case.F),
+    ([cancelled(), green(951)], [green(961, run=701, check=962), green(963, run=701, check=964)], Case.C),
+    ([cancelled(1900, check=900), green(951)], [green(961, run=701, check=900)], Case.F),
+    ([cancelled(1900, check=900), green(951)], [green(961, run=701, check=901)], Case.C),
+], ids=["sibling_claim_doubled", "sibling_claim_distinct", "own_id_claim_doubled", "own_id_claim_distinct",
+        "sibling_own_claim_doubled", "second_list_repeats_itself", "second_list_distinct",
+        "gate_claim_doubled_by_url", "gate_claim_distinct"])
+def test_a_check_run_claimed_by_jobs_of_two_completed_lists_is_f_whoever_the_check_is_and_a_distinct_one_is_c(
+        first, second, case):
+    """Defect 3, the reader's seam: every validated join (a job's check run URL, else its own id) of every completed
+    run's list is a claim, kept apart from the Actions job ids; one check run claimed twice, or a list that repeats
+    its own claim, is an ambiguous source: F. The control beside each has the same lists with distinct claims: C."""
+    cause, hub = read(two_lists(first, second))
+
+    assert cause is not None and cause.case is case
+    if case is Case.F:
+        assert hub.paths()[-2:] == [RUNS, PULL]
+
+
+@pytest.mark.parametrize("claimed, case", [(902, Case.F), (903, Case.C)], ids=["doubled", "distinct"])
+def test_the_check_run_of_a_passed_required_check_claimed_by_a_job_of_another_completed_list_is_f(claimed, case):
+    """Defect 3, a passed required check: lint's job and check run are 902 in run 700; run 701's job claims
+    ``claimed``. The claim is doubled for one, whichever check it is: F; the distinct one is C."""
+    checks = [check(900, GATE, "cancelled"), check(902, "lint", "success")]
+    first = [cancelled(), green(902, "lint")]
+    cause, _ = read(two_lists(first, [green(961, run=701, check=claimed)], checks=checks), names=(GATE, "lint"))
+
+    assert cause is not None and cause.case is case
+
+
+def unstarted_failure(again, *, base=None):
+    """The failed gate the host did not start (B), run 700 read first, then ``again``."""
+    table = scene([job(900, GATE, "failure", [])], checks=[check(900, GATE, "failure")],
+                  notes={900: [note("Payment required", "the job was not started", "failure")]},
+                  runs=[run_row(conclusion="failure")])
+    table[RUNS] = pages(listed(run_row(conclusion="failure")), listed(*again))
+    table[RERUN] = {"total_count": 0, "jobs": []}
+    return table
+
+
+@pytest.mark.parametrize("again, case", [
+    ([run_row(conclusion="failure")], Case.B),
+    ([run_row(conclusion="failure", attempt=2)], None),
+    ([run_row(conclusion="failure", attempt=2), run_row(701, conclusion="success")], None),
+    ([run_row(conclusion="cancelled")], Case.F),
+    ([run_row(conclusion="success")], Case.F),
+    ([run_row(status="in_progress", conclusion=None)], Case.F),
+    ([run_row(status="queued", conclusion=None)], Case.F),
+    ([run_row(conclusion="failure"), run_row(701, "in_progress", None)], Case.F),
+    ([run_row(conclusion="failure"), run_row(701, conclusion="success")], Case.F),
+    ([run_row(701, conclusion="failure")], Case.F),
+    ([], Case.F),
+], ids=["unchanged", "attempt_moved", "attempt_moved_and_a_run_added", "conclusion_cancelled", "conclusion_success",
+        "status_active", "status_queued", "active_run_added", "run_added", "run_replaced", "run_gone"])
+def test_a_failed_gate_the_host_did_not_start_is_b_or_f_by_what_the_second_workflow_list_agrees_on(again, case):
+    """Defect 4, the reader's seam, with no cancelled check to wait for: an unchanged second list is B; a moved attempt
+    is a confirmed change (no cause); a status, conclusion or member that differs is a conflict, so the job facts are
+    out, the workflow list was read twice, the pull request confirmed, and F."""
+    cause, hub = read(unstarted_failure(again), names=(GATE,))
+
+    assert (cause is None) if case is None else (cause is not None and cause.case is case)
+    if case is Case.F:
+        assert hub.paths()[-2:] == [RUNS, PULL]
+    if case is not None:
+        assert hub.paths().count(RUNS) == 2

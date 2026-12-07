@@ -10,9 +10,11 @@ request are read only when a failed test slice could make case A.
 A read that fails (an error status, a transport error, a missing or invalid field, a list that is short,
 long, repeated, ended early or in conflict with its count, a count that differs between two reads) leaves
 the facts that depend on it out, so the classifier gives F. Nothing is returned for a confirmed change:
-a workflow run whose attempt, status or conclusion moved, a pull request that is no longer open at the head,
-or whose number, head or base changed; nor while a workflow is active beside a cancellation, whose wait stands
-(decided from exactly validated runs and jobs before any annotation is read). Every F or class is written only
+a workflow run whose attempt moved, a pull request that is no longer open at the head, or whose number,
+head or base changed; nor while a workflow is active beside a cancellation, whose wait stands (decided from
+exactly validated runs, jobs and joins before any annotation is read). Two workflow lists that differ in a
+status, a conclusion or the runs they hold, the attempts as they were, are a conflict of the evidence, not a
+change: the job facts are left out. Every F or class is written only
 if the last two reads, the workflow list again after any job work and then the pull request, still confirm
 the pull request open at the head; a final base that is missing or invalid is F, a different valid one is a
 change. Nothing here reads the database, the clock or the configuration.
@@ -137,7 +139,9 @@ def _runs(github, repository: str, head: str) -> list:
         total = count
         for row in rows:
             run = {"id": row.get("id"), "head_sha": head, "status": row.get("status"),
-                   "conclusion": row.get("conclusion"), "run_attempt": row.get("run_attempt")}
+                   "run_attempt": row.get("run_attempt")}
+            if "conclusion" in row:  # the projection leaves out one it cannot pass on whole: no explicit null
+                run["conclusion"] = row["conclusion"]
             if (not _ident(run["id"]) or run["id"] in seen or row.get("head_sha") != head
                     or not _ident(run["run_attempt"]) or not _pair_ok(run)):
                 raise _Unavailable
@@ -227,13 +231,15 @@ def _notes(github, repository: str, head: str, job: dict, named: dict) -> list:
     raise _Unavailable
 
 
-def _job_lists(github, repository: str, head: str, runs: list, red: list) -> list:
-    """The latest jobs of the one completed run whose jobs hold every red required check. A red check held by
-    no run, by two, or the red checks split over runs, is unavailable, and so is one Actions job id listed by
-    two runs: every completed run's jobs are read. No annotation is read here: the wait beside a cancelled
-    job is decided from these jobs alone."""
-    wanted = {check["id"] for check in red}
-    holding, listed = [], set()
+def _job_lists(github, repository: str, head: str, runs: list, required: list) -> list:
+    """The latest jobs of the one completed run whose jobs hold every red required check, each joined to a job
+    of its exact name and conclusion (as the classifier joins every required check). A red check held by no
+    run, by two, or the red checks split over runs, is unavailable, so is a broken join, and so is one Actions
+    job id listed by two runs or one check run claimed by jobs of two lists, whoever the job is: every completed
+    run's jobs are read. No annotation is read here: the wait beside a cancelled job is decided from these
+    jobs alone, which a join that does not hold cannot prove."""
+    wanted = {check["id"] for check in required if check["conclusion"] not in _PASSING}
+    holding, listed, claimed = [], set(), set()
     for run in runs:
         if run["status"] == "completed":
             jobs = _jobs_of(github, repository, head, run)
@@ -242,11 +248,23 @@ def _job_lists(github, repository: str, head: str, runs: list, red: list) -> lis
                 raise _Unavailable  # the listings conflict on this job's identity and run
             listed |= mine
             joined = {_join(job) for job in jobs}
+            if claimed & joined:
+                raise _Unavailable  # the source of that check run's annotations is ambiguous
+            claimed |= joined
             if wanted & joined:
                 holding.append((jobs, wanted - joined))
     if len(holding) != 1 or holding[0][1]:
         raise _Unavailable
-    return holding[0][0]
+    jobs = holding[0][0]
+    by_join = {_join(job): job for job in jobs}
+    for check in required:
+        job = by_join.get(check["id"])
+        if job is None:
+            if check["conclusion"] not in _PASSING:
+                raise _Unavailable
+        elif job["name"] != check["name"] or job["conclusion"] != check["conclusion"]:
+            raise _Unavailable
+    return jobs
 
 
 def _job_notes(github, repository: str, head: str, jobs: list, named: dict) -> dict:
@@ -366,7 +384,7 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
         if red:
             first_runs = runs  # whatever the jobs and notes give, the workflow list is read again after them
             try:
-                jobs = _job_lists(github, repository, head, runs, red)
+                jobs = _job_lists(github, repository, head, runs, [rows[0] for rows in newest.values()])
             except _Unavailable:
                 jobs = None
             if jobs is not None and any(job["conclusion"] == "cancelled" for job in jobs):
@@ -415,12 +433,11 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
         agreed = again is not None
         if agreed:
             now, then = _by_id(again), _by_id(first_runs)
-            if any(ident in now and now[ident] != run for ident, run in then.items()):
-                return None  # a run's attempt, status or conclusion changed while its jobs and notes were read
-            if set(now) != set(then):
-                if cancelled and any(run["status"] != "completed" for run in again):
-                    return None  # a workflow became active beside the cancellation: the existing wait stands
-                agreed = False  # the two lists disagree on which runs the head has
+            if any(ident in now and now[ident]["run_attempt"] != run["run_attempt"] for ident, run in then.items()):
+                return None  # a run's attempt moved while its jobs and notes were read: a confirmed change
+            if cancelled and any(run["status"] != "completed" for run in again):
+                return None  # a workflow is active beside the cancellation: the existing wait stands
+            agreed = now == then  # a status, conclusion or run that differs is a conflict of the lists, not a change
         if not agreed:
             for key in ("jobs", "jobs_total", "annotations", "touched"):
                 facts.pop(key, None)

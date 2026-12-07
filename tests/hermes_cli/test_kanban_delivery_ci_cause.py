@@ -314,6 +314,82 @@ def test_a_complete_failed_test_id_keeps_its_separators_inside_a_parameter_and_i
     assert classify(_a_with(tests=(ident,))) is Case.A
 
 
+@pytest.mark.parametrize(
+    "ident",
+    [
+        "tests/test_other.py::[parameter-only]",
+        "tests/test_other.py:::",
+        f"{TEST_FILE}::[]",
+        f"{TEST_FILE}::[:]",
+        f"{TEST_FILE}::[::]",
+        f"{TEST_FILE}:: [p]",
+        f"{TEST_FILE}:: ",
+        f"{TEST_FILE}:::test_a",
+        f"{TEST_FILE}::test_a:",
+        f"{TEST_FILE}::test_a:::",
+        f"{TEST_FILE}::TestClass:::test_a",
+        f"{TEST_FILE}::TestClass:::",
+        f"{TEST_FILE}::::",
+        f"{TEST_FILE}::::::",
+        f"{TEST_FILE}:::::",
+        f"{TEST_FILE}:::::test_a",
+        f"{TEST_FILE}::TestClass::[p]",
+        f"{TEST_FILE}::[p]::test_a",
+        f"{TEST_FILE}::TestClass::[p]::test_a",
+        f"{TEST_FILE}::TestClass::[p]::test_a[1]",
+        f"{TEST_FILE}::[1]test_a",
+        f"{TEST_FILE}::test_a[1]b",
+        f"{TEST_FILE}::test_[1]a",
+        f"{TEST_FILE}::TestClass[1]x::test_a",
+        "tests/a.py::Cls::",
+        "tests/a.py::::test_x",
+        "tests/a.py::Cls::::test_x",
+        "tests/a.py::Cls:: ::test_x",
+    ],
+    ids=["reported-bracket-only-node", "reported-colon-only-residue", "empty-parameter-only", "colon-parameter-only",
+         "separator-parameter-only", "blank-then-parameter", "blank-node", "colon-led-node", "colon-after-node",
+         "colon-residue-after-separator", "colon-residue-between-nodes", "colon-residue-after-class", "only-separators",
+         "six-colons", "five-colons", "five-colons-then-node", "bracket-only-last-after-class", "bracket-only-first",
+         "bracket-only-middle", "bracket-only-middle-before-parameterized-node", "bracket-only-then-text",
+         "text-after-the-suffix", "suffix-inside-the-name", "text-after-a-class-suffix", "empty-last-component",
+         "empty-first-component", "empty-middle-component", "blank-middle-component"],
+)
+def test_a_failed_test_id_with_no_node_name_outside_its_parameters_or_a_leftover_separator_is_f(ident):
+    """Round 4 finding 5 (points 16, 20, 24 and 30): every component of the node chain after the path names a node, a
+    nonempty text outside the parameter suffix with no ':' left in it from a cut or doubled separator, and a
+    parameter suffix runs from the node's first '[' to its end: such an id is incomplete evidence, F."""
+    assert classify(_a_with(tests=(ident,))) is Case.F
+
+
+@pytest.mark.parametrize(
+    "ident",
+    [
+        "tests/test_other.py::test_a[control]",
+        "tests/test_other.py::test_a[a::b]",
+        "tests/test_other.py::Cls::test_a[x-y]",
+        "tests/test_other.py::test_a[]",
+        "tests/test_other.py::test_a[:]",
+        "tests/test_other.py::test_a[a:b]",
+        "tests/test_other.py::test_a[::]",
+        "tests/test_other.py::test_a[[1]]",
+        "tests/test_other.py::test_a[[::]-x]",
+        "tests/test_other.py::Outer::Inner::test_a[a::b::c]",
+        "tests/test_other.py::Tést::test_ü[ß-日本語::x]",
+        "tests/test_other.py::test_日本語",
+        "tests/test_other.py::test_a_1",
+        "tests/test_other.py::Test_A::test_b",
+    ],
+    ids=["reported-control", "reported-separators-in-a-parameter", "reported-chain-with-a-parameter", "empty-parameter",
+         "colon-parameter", "colon-inside-a-parameter", "separator-parameter", "nested-brackets-in-a-parameter",
+         "separator-in-nested-brackets", "separators-inside-a-parameter-of-a-chain", "multibyte-node-and-parameter",
+         "multibyte-node", "digits-in-a-node", "mixed-case-chain"],
+)
+def test_a_full_failed_test_id_keeps_its_node_names_and_parameters_and_is_a(ident):
+    """Round 4 finding 5, the controls: a node name outside the parameter suffix, whatever the suffix holds
+    (separators, colons, brackets, multibyte text), is a complete id."""
+    assert classify(_a_with(tests=(ident,))) is Case.A
+
+
 def test_a_failed_slice_with_a_failed_test_but_empty_steps_is_f():
     jobs = [_job(1, SLICE3, steps=[]), _job(3, GATE)]
     assert classify(_red(jobs, {1: _failed(f"{TEST_FILE}::t"), 3: []})) is Case.F

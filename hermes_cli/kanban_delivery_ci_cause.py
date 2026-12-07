@@ -586,9 +586,17 @@ def _failed_test_ids(notes: list[dict]) -> list[str] | None:
         path, separator, name = ident.partition("::")
         if not separator or not _clean_path(path) or not name.strip() or _CONTROL.search(ident):
             return None
-        if not _brackets_close(name) or not all(part.strip() for part in _components(name)):
+        if not _brackets_close(name) or not all(_names_a_node(part) for part in _components(name)):
             return None
     return ids
+
+
+def _names_a_node(component: str) -> bool:
+    """One part of a test id after its path names a node: a nonempty name before its parameter suffix, which has
+    no ':' left in it by a cut or doubled separator, and a suffix, if any, that runs from the first '[' to the
+    part's end (pytest appends nothing after the bracket it closes). The brackets are known to close."""
+    node, bracket, rest = component.partition("[")
+    return bool(node.strip()) and ":" not in node and (not bracket or rest.endswith("]"))
 
 
 def _components(name: str) -> list[str]:

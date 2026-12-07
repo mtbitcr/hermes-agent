@@ -1468,6 +1468,84 @@ def test_a_job_row_that_supplies_a_run_attempt_that_is_not_an_integer_is_unavail
     assert [job["run_attempt"] if job else "unavailable" for job in jobs] == ["unavailable", None, None, 2, 0]
 
 
+def _run_listing(monkeypatch, rows, **option):
+    """The workflow runs listing of ``rows`` as the transport answers it: ``option`` is ``facts=True`` for the
+    classification projection and nothing for the standard one."""
+    path = f"/repos/{REPO}/actions/runs"
+    target = f"{path}?head_sha={HEAD}&per_page=100&page=1"
+    mod, sent = _answering(monkeypatch, {target: (200, {"total_count": len(rows), "workflow_runs": rows}, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"head_sha": HEAD, "per_page": 100, "page": 1}, **option)
+    assert answer["status"] == 200 and sent == [("GET", target)]
+    return answer
+
+
+ACTIVE_RUN = {"id": 9, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1}
+UNUSABLE_CONCLUSIONS = [5, 0, -1, True, False, 1.5, ["success"], {"v": "success"}, "c" * 257, "c" * 5000, TOKEN,
+                        "ghs_Zq81Lw0Xp3Tn"]
+
+
+@pytest.mark.parametrize("conclusion", UNUSABLE_CONCLUSIONS,
+                         ids=["int", "zero", "negative", "true", "false", "float", "list", "dict", "text_257", "text_5000",
+                              "credential", "credential_shaped"])
+def test_a_workflow_run_conclusion_the_projection_cannot_pass_on_whole_is_left_out_not_made_the_null_of_an_active_run(
+        monkeypatch, conclusion):
+    """Round 4 finding 1 (points 12, 14 and 27(b,d)): an explicit JSON null is the one value that says a run has no
+    conclusion yet; a conclusion that is of the wrong type, past the size limit or one the standard projection
+    would change is unavailable evidence, and the row says so by carrying no conclusion at all."""
+    (row,) = _run_listing(monkeypatch, [dict(ACTIVE_RUN, conclusion=conclusion)], facts=True)["data"]["workflow_runs"]
+    assert row == {"id": 9, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1}
+
+
+def test_a_workflow_run_row_without_a_conclusion_key_carries_none_and_an_explicit_null_carries_it_as_none(monkeypatch):
+    rows = _run_listing(monkeypatch, [dict(ACTIVE_RUN), dict(ACTIVE_RUN, id=10, conclusion=None)],
+                        facts=True)["data"]["workflow_runs"]
+    assert rows == [{"id": 9, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1},
+                    {"id": 10, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1, "conclusion": None}]
+    assert "conclusion" not in rows[0] and "conclusion" in rows[1]
+
+
+@pytest.mark.parametrize("conclusion", ["success", "cancelled", "failure", "", "concluded_" + "x" * 246, "ü日本"],
+                         ids=["success", "cancelled", "failure", "empty", "text_256", "multibyte"])
+def test_a_workflow_run_conclusion_that_is_text_the_projection_keeps_whole_stays_exactly_as_sent(monkeypatch, conclusion):
+    assert len(conclusion) <= 256
+    (row,) = _run_listing(monkeypatch, [dict(ACTIVE_RUN, status="completed", conclusion=conclusion)],
+                          facts=True)["data"]["workflow_runs"]
+    assert row == {"id": 9, "head_sha": HEAD, "status": "completed", "run_attempt": 1, "conclusion": conclusion}
+
+
+def test_a_workflow_run_conclusion_with_a_nul_is_never_an_explicit_null(monkeypatch):
+    (row,) = _run_listing(monkeypatch, [dict(ACTIVE_RUN, conclusion="suc\x00cess")], facts=True)["data"]["workflow_runs"]
+    assert row.get("conclusion", "left out") == "suc\x00cess" or "conclusion" not in row
+
+
+def test_each_workflow_run_row_of_a_listing_is_projected_on_its_own_conclusion(monkeypatch):
+    rows = [dict(ACTIVE_RUN, id=1, conclusion=None), dict(ACTIVE_RUN, id=2), dict(ACTIVE_RUN, id=3, conclusion=7), "x",
+            dict(ACTIVE_RUN, id=4, status="completed", conclusion="cancelled"), None,
+            dict(ACTIVE_RUN, id=5, conclusion="c" * 300), dict(ACTIVE_RUN, id=6, conclusion=None)]
+    shaped = _run_listing(monkeypatch, rows, facts=True)["data"]["workflow_runs"]
+    assert [None if row is None else (row["id"], row.get("conclusion", "left out")) for row in shaped] == [
+        (1, None), (2, "left out"), (3, "left out"), None, (4, "cancelled"), None, (5, "left out"), (6, None)]
+
+
+def test_the_standard_projection_of_a_workflow_runs_listing_is_what_it_was_without_the_option(monkeypatch):
+    """The option changes nothing for a caller that does not give it: a missing conclusion stays missing, an integer
+    one stays an integer, a long one is cut and a credential is redacted, byte for byte as before round 4."""
+    base = {"head_sha": HEAD, "run_attempt": 1, "html_url": TOKEN}
+    rows = [dict(base, id=1, status="completed", conclusion="cancelled"), dict(base, id=2, status="in_progress", conclusion=None),
+            dict(base, id=3, status="in_progress"), dict(base, id=4, status="in_progress", conclusion=5),
+            dict(base, id=5, status="in_progress", conclusion="c" * 300), dict(base, id=6, status="in_progress", conclusion=TOKEN)]
+    answer = _run_listing(monkeypatch, rows)
+    assert answer == {"status": 200, "data": {"total_count": 6, "workflow_runs": [
+        {"id": 1, "head_sha": HEAD, "status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+        {"id": 2, "head_sha": HEAD, "status": "in_progress", "conclusion": None, "run_attempt": 1},
+        {"id": 3, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1},
+        {"id": 4, "head_sha": HEAD, "status": "in_progress", "conclusion": 5, "run_attempt": 1},
+        {"id": 5, "head_sha": HEAD, "status": "in_progress", "conclusion": "c" * 256, "run_attempt": 1},
+        {"id": 6, "head_sha": HEAD, "status": "in_progress", "conclusion": "[redacted]", "run_attempt": 1}]}}
+    assert "next_page" not in answer and TOKEN not in repr(answer)
+
+
 def test_the_pull_files_and_check_run_answers_carry_names_and_counts_only(monkeypatch):
     files, run = f"/repos/{REPO}/pulls/7/files", f"/repos/{REPO}/check-runs/31"
     mod, sent = _answering(monkeypatch, {

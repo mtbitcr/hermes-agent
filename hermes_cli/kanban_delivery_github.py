@@ -692,9 +692,13 @@ class GitHubTransport:
     def _workflow_run(self, row) -> dict | None:
         if not isinstance(row, dict):
             return None
-        return {"id": self._id(row.get("id")), "head_sha": self._text(row.get("head_sha")),
-                "status": self._text(row.get("status")), "conclusion": self._text(row.get("conclusion")),
-                "run_attempt": self._id(row.get("run_attempt"))}
+        run = {"id": self._id(row.get("id")), "head_sha": self._text(row.get("head_sha")),
+               "status": self._text(row.get("status")), "run_attempt": self._id(row.get("run_attempt"))}
+        # Only an explicit null says a run has no conclusion yet. A conclusion that is missing, of the wrong type
+        # or that the standard projection would change is left out, so that it cannot read as that null.
+        if "conclusion" in row and (row["conclusion"] is None or self._text(row["conclusion"]) is not None):
+            run["conclusion"] = row["conclusion"]
+        return run
 
     def _job(self, row) -> dict | None:
         if not isinstance(row, dict):
