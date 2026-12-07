@@ -5450,8 +5450,55 @@ def _broken_after(body):
     return Broken()
 
 
+_GONE = object()  # in ``_completed``: leave this key out of the response
+
+
+def _completed(**changes):
+    """The builder of a ``response.completed`` frame whose response is the clean reply with ``changes``."""
+
+    def build(reply):
+        response = {key: value for key, value in {**reply, **changes}.items() if value is not _GONE}
+        return {"type": "response.completed", "response": response}
+
+    return build
+
+
+# A response.completed frame is no confirmed completion without a Response object that has an id, and with any
+# error or incomplete-details value that is not null (a false value, zero, "", {} and [] included).
+_MALFORMED = {
+    "response-missing": lambda reply: {"type": "response.completed"},
+    "response-null": lambda reply: {"type": "response.completed", "response": None},
+    "response-a-string": lambda reply: {"type": "response.completed", "response": reply["id"]},
+    "response-a-number": lambda reply: {"type": "response.completed", "response": 7},
+    "response-a-list": lambda reply: {"type": "response.completed", "response": [reply]},
+    "response-an-empty-object": lambda reply: {"type": "response.completed", "response": {}},
+    "id-missing": _completed(id=_GONE),
+    "id-null": _completed(id=None),
+    "id-empty": _completed(id=""),
+    "id-whitespace-only": _completed(id=" \t\n\u00a0\u3000"),
+    "id-a-number": _completed(id=7),
+    **{f"{field}-{name}": _completed(**{field: value})
+       for field in ("error", "incomplete_details")
+       for name, value in (("false", False), ("zero", 0), ("empty-string", ""), ("empty-object", {}),
+                           ("empty-list", []))},
+    "incomplete_details-an-object": _completed(incomplete_details={"reason": "max_output_tokens"}),
+}
+# A response.completed frame that still confirms: what the service may omit or send as null stays supported.
+_SUPPORTED = {
+    "completed-frame-without-status": _completed(status=_GONE),
+    "completed-frame-with-a-null-output": _completed(output=None),
+    "completed-frame-without-output": _completed(output=_GONE),
+    "completed-frame-with-a-null-error-and-null-incomplete-details": _completed(error=None, incomplete_details=None),
+    "completed-frame-with-a-multibyte-id": _completed(id="resp_café_日本語_\U0001f600"),
+    "completed-frame-with-a-nul-in-its-id": _completed(id="resp\x00_id"),
+}
+_FRAMES = {**_MALFORMED, **_SUPPORTED}
+
+
 def _ending(how, item, reply, text):
     """The body of the one /responses answer that follows the output ``item`` (the text 45) the way ``how`` says."""
+    if how in _FRAMES:
+        return _sse(item, _FRAMES[how](reply))
     error = {"code": "server_error", "message": text}
     completed = {"type": "response.completed", "response": reply}
     failed = _terminal("response.failed", reply, status="failed", error=error)
@@ -5471,9 +5518,6 @@ def _ending(how, item, reply, text):
         "h-read-error-after-the-item": lambda: _broken_after(_sse(item, done=False)),
         "i-no-event": lambda: "",
         "completed": lambda: _sse(item, completed),
-        "completed-frame-without-status": lambda: _sse(item, _terminal(
-            "response.completed", {key: value for key, value in reply.items() if key != "status"})),
-        "completed-frame-without-response": lambda: _sse(item, {"type": "response.completed"}),
     }[how]()
 
 
@@ -5482,9 +5526,9 @@ def _ending(how, item, reply, text):
 _FAULTS = ["a-failed-frame", "b-incomplete-frame", "c-stream-ends-after-the-item", "d-done-right-after-the-item",
            "e-completed-frame-with-status-failed", "e-completed-frame-with-status-incomplete",
            "e-completed-frame-with-an-error", "f-error-frame", "g-failed-frame-then-completed-frame",
-           "h-read-error-after-the-item", "i-no-event"]
+           "h-read-error-after-the-item", "i-no-event", *_MALFORMED]
 _ALREADY_RAISING = {"f-error-frame", "h-read-error-after-the-item", "i-no-event"}
-_CONFIRMING = ["completed", "completed-frame-without-status", "completed-frame-without-response"]
+_CONFIRMING = ["completed", *_SUPPORTED]
 _FAILED_FRAME = "a-failed-frame"
 
 
@@ -5572,10 +5616,24 @@ def test_a_probe_of_an_agreed_candidate_that_ends_in_a_confirmed_completed_reply
     assert _learned(world)["models"] == {"openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}
 
 
-def test_a_failed_frames_error_text_reaches_neither_the_receipt_nor_a_log_when_a_completed_reply_is_required(
-        world, monkeypatch, caplog):
+def test_a_malformed_completed_frame_leaves_a_record_stored_by_the_previous_version_as_it_was(world, monkeypatch):
+    _wire_ending(monkeypatch, "response-null")
+    kept = _bytes(EARLIER)
+    (world.root / RECORD).write_bytes(kept)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "probe_failed")] and receipt["result"] == "nothing_filed"
+    assert (world.root / RECORD).read_bytes() == kept
+    assert list(world.root.glob(RECORD + "*")) == [world.root / RECORD]  # no staged file, no record lock
+    assert _suggestions(world) == []
+
+
+@pytest.mark.parametrize("how", [_FAILED_FRAME, "e-completed-frame-with-an-error"])
+def test_a_frames_error_text_reaches_neither_the_receipt_nor_a_log_when_a_completed_reply_is_required(
+        world, monkeypatch, caplog, how):
     text = f"{LEAK} error-text-marker café 日本語 \U0001f600 \x00 end"
-    _wire_ending(monkeypatch, _FAILED_FRAME, message=text)
+    _wire_ending(monkeypatch, how, message=text)
     caplog.set_level(logging.DEBUG)
 
     receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
@@ -5609,7 +5667,8 @@ def test_two_proven_accounts_whose_second_probe_does_not_end_in_a_completed_repl
     assert not list(world.root.glob(RECORD + "*"))
 
 
-@pytest.mark.parametrize("how", ["completed", "a-failed-frame", "b-incomplete-frame", "c-stream-ends-after-the-item"])
+@pytest.mark.parametrize("how", ["completed", "a-failed-frame", "b-incomplete-frame", "c-stream-ends-after-the-item",
+                                 "response-null"])
 @pytest.mark.parametrize("path", ["a-practice-run", "a-candidate-without-level-data"])
 def test_a_practice_run_and_a_candidate_without_level_data_need_no_completed_reply_and_end_as_before(
         world, monkeypatch, path, how):
@@ -5694,28 +5753,40 @@ def _watched(reply):
 
 
 _ITEM = {"type": "response.output_item.done", "output_index": 0, "item": {"type": "message"}}
-_DONE = {"type": "response.completed", "response": {"status": "completed"}}
+_REPLY = {"id": "resp", "status": "completed", "output": []}
+_DONE = {"type": "response.completed", "response": _REPLY}
 _FAILED = {"type": "response.failed", "response": {"status": "failed", "error": {"message": "the service failed"}}}
+# What the id of a response must not be (no string with a character that is no whitespace), and what its error
+# and incomplete details must not hold (anything but null).
+_NOT_AN_ID = (("missing", _GONE), ("null", None), ("empty", ""), ("spaces", "  \t"), ("a-number", 7), ("zero", 0),
+              ("negative", -1), ("true", True), ("false", False), ("a-list", ["resp"]),
+              ("an-object", {"id": "resp"}))
+_NOT_NULL = (("false", False), ("zero", 0), ("empty-string", ""), ("empty-object", {}), ("empty-list", []),
+             ("true", True), ("negative", -1), ("text", "failed"), ("a-list", ["x"]))
 # After the output item: the frames the stream delivers, and whether the watcher confirms the reply.
 _WATCHED = {
     "completed": ([_DONE], True),
-    "completed-without-status": ([{"type": "response.completed", "response": {"id": "resp"}}], True),
-    "completed-without-response": ([{"type": "response.completed"}], True),
-    "completed-with-no-error-and-no-details": ([{"type": "response.completed", "response": {
-        "status": "completed", "error": None, "incomplete_details": None}}], True),
     "completed-then-failed": ([_DONE, _FAILED], True),
     "failed": ([_FAILED], False),
     "failed-without-response": ([{"type": "response.failed"}], False),
     "incomplete": ([{"type": "response.incomplete", "response": {
         "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}}], False),
-    "completed-with-status-failed": ([{"type": "response.completed", "response": {"status": "failed"}}], False),
-    "completed-with-status-incomplete": ([{"type": "response.completed", "response": {"status": "incomplete"}}], False),
-    "completed-with-an-error": ([{"type": "response.completed", "response": {
-        "status": "completed", "error": {"message": "the service failed"}}}], False),
-    "completed-with-incomplete-details": ([{"type": "response.completed", "response": {
-        "status": "completed", "incomplete_details": {"reason": "max_output_tokens"}}}], False),
+    "completed-with-status-failed": ([_completed(status="failed")(_REPLY)], False),
+    "completed-with-status-incomplete": ([_completed(status="incomplete")(_REPLY)], False),
+    "completed-with-status-empty": ([_completed(status="")(_REPLY)], False),
+    "completed-with-an-error": ([_completed(error={"message": "the service failed"})(_REPLY)], False),
+    "completed-with-incomplete-details": ([_completed(
+        incomplete_details={"reason": "max_output_tokens"})(_REPLY)], False),
     "failed-then-completed": ([_FAILED, _DONE], False),
     "no-terminal-frame": ([], False),
+    **{name: ([build(_REPLY)], True) for name, build in _SUPPORTED.items()},
+    **{name: ([build(_REPLY)], False) for name, build in _MALFORMED.items()},
+    **{f"response-{name}": ([{"type": "response.completed", "response": value}], False)
+       for name, value in (("false", False), ("true", True), ("zero", 0), ("negative", -1), ("empty-string", ""),
+                           ("empty-list", []))},
+    **{f"id-{name}": ([_completed(id=value)(_REPLY)], False) for name, value in _NOT_AN_ID},
+    **{f"{field}-{name}": ([_completed(**{field: value})(_REPLY)], False)
+       for field in ("error", "incomplete_details") for name, value in _NOT_NULL},
 }
 
 
@@ -5736,15 +5807,104 @@ def test_the_completion_watcher_confirms_only_a_stream_whose_first_terminal_fram
     assert len(seen) == len(events) and all(one is other for one, other in zip(seen, events))
 
 
-@pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "Completed", "", None])
-def test_the_completion_watcher_confirms_an_already_completed_object_only_when_its_status_is_exactly_completed(
-        status):
-    reply = SimpleNamespace(output=[], status=status)
+def _response(**changes):
+    """An already completed response object (it has ``output``) with ``changes``; ``_GONE`` leaves an attribute out."""
+    fields = {**_REPLY, "error": None, "incomplete_details": None, **changes}
+    return SimpleNamespace(**{key: value for key, value in fields.items() if value is not _GONE})
+
+
+# An object that has ``output`` is the completed response itself: its status must be exactly 'completed', and it
+# needs an id and no error and no incomplete details, the same as the response of a terminal frame.
+_RESPONSES = {
+    "completed": ({}, True),
+    "with-a-null-output": ({"output": None}, True),
+    "with-a-multibyte-id": ({"id": "resp_café_日本語_\U0001f600"}, True),
+    "with-a-nul-in-its-id": ({"id": "resp\x00"}, True),
+    **{f"with-status-{name}": ({"status": status}, False)
+       for name, status in (("incomplete", "incomplete"), ("failed", "failed"), ("capitalized", "Completed"),
+                            ("empty", ""), ("null", None), ("missing", _GONE), ("a-number", 1))},
+    **{f"with-id-{name}": ({"id": value}, False) for name, value in _NOT_AN_ID},
+    **{f"with-{field}-{name}": ({field: value}, False)
+       for field in ("error", "incomplete_details") for name, value in _NOT_NULL},
+}
+
+
+@pytest.mark.parametrize("name", list(_RESPONSES))
+def test_the_completion_watcher_confirms_an_already_completed_object_only_when_it_is_a_clean_response(name):
+    changes, confirmed = _RESPONSES[name]
+    reply = _response(**changes)
 
     watch, returned, calls = _watched(reply)
 
     assert returned is reply  # the adapter takes an object with output as the completed response it is
-    assert watch.confirmed is (status == "completed")
+    assert watch.confirmed is confirmed
+
+
+def _unreadable(field, **values):
+    """An object that holds ``values`` and whose ``field`` raises, with LEAK in its text, when it is read."""
+
+    def fail(self):
+        raise RuntimeError(LEAK)
+
+    return type("Unreadable", (), {**values, field: property(fail)})()
+
+
+def _clean_fields(**changes):
+    return {**_REPLY, "error": None, "incomplete_details": None, **changes}
+
+
+def _unreadable_frame(field):
+    """A response.completed frame that would confirm, but for the one ``field`` whose read raises."""
+    if field == "type":
+        return _unreadable("type", response=SimpleNamespace(**_clean_fields()))
+    if field == "response":
+        return _unreadable("response", type="response.completed")
+    return SimpleNamespace(type="response.completed", response=_unreadable(field, **_clean_fields()))
+
+
+def _keeps_only_primitives(watch):
+    kept = vars(watch)
+    assert kept and all(isinstance(value, (bool, int, str, type(None))) for value in kept.values())
+    assert LEAK not in repr(kept)
+
+
+@pytest.mark.parametrize("field", ["type", "response", "id", "status", "error", "incomplete_details"])
+def test_a_read_that_raises_while_a_frame_is_checked_leaves_the_watch_unconfirmed_for_good(field):
+    events = [_ITEM, _unreadable_frame(field), _DONE]
+    watch, wrapped, calls = _watched(_FakeStream(events))
+
+    seen = list(wrapped)  # the error does not escape into the adapter's reading of the stream
+
+    assert watch.confirmed is False  # and the clean frame that follows cannot confirm what could not be checked
+    assert len(seen) == len(events) and all(one is other for one, other in zip(seen, events))
+    _keeps_only_primitives(watch)
+
+
+def test_a_frame_after_the_first_terminal_frame_is_not_read_at_all():
+    events = [_ITEM, _DONE, _unreadable("type"), _unreadable("response", type="response.failed")]
+    watch, wrapped, calls = _watched(_FakeStream(events))
+
+    assert len(list(wrapped)) == len(events) and watch.confirmed is True
+
+
+@pytest.mark.parametrize("field", ["status", "id", "error", "incomplete_details"])
+def test_a_read_that_raises_while_an_already_completed_object_is_checked_leaves_the_watch_unconfirmed(field):
+    reply = _unreadable(field, **_clean_fields())
+
+    watch, returned, calls = _watched(reply)  # the error does not escape into the adapter's call
+
+    assert returned is reply and watch.confirmed is False
+    _keeps_only_primitives(watch)
+
+
+def test_a_reply_whose_output_cannot_be_read_fails_the_call_and_confirms_nothing():
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda *args, **kwargs: _unreadable("output")))
+    watch = _muc()._CompletionWatch(client)
+
+    with pytest.raises(RuntimeError):
+        client.responses.create("positional", model="m", stream=True)
+
+    assert watch.confirmed is False
 
 
 def test_the_completion_watcher_passes_its_call_and_its_stream_on_forwards_close_and_has_no_output_attribute():
@@ -5759,15 +5919,19 @@ def test_the_completion_watcher_passes_its_call_and_its_stream_on_forwards_close
     assert stream.closed is True
 
 
-def test_the_completion_watcher_keeps_only_primitives_of_the_first_terminal_frame():
-    frame = {"type": "response.failed", "response": {"status": "failed", "error": {"message": LEAK}}}
+@pytest.mark.parametrize("frame", [
+    {"type": "response.failed", "response": {"status": "failed", "error": {"message": LEAK}}},
+    _completed(error={"message": LEAK}, incomplete_details={"reason": LEAK})(_REPLY),
+    _completed(id=LEAK, status=LEAK)(_REPLY),
+    {"type": "response.completed", "response": [LEAK]},
+], ids=["a-failed-frame", "a-completed-frame-with-an-error", "a-completed-frame-with-text-for-id-and-status",
+        "a-completed-frame-with-a-list-for-its-response"])
+def test_the_completion_watcher_keeps_only_primitives_of_the_first_terminal_frame(frame):
     watch, wrapped, calls = _watched(_FakeStream([_ITEM, frame, _DONE]))
 
     list(wrapped)
 
-    kept = vars(watch)
-    assert kept and all(isinstance(value, (bool, int, str, type(None))) for value in kept.values())
-    assert LEAK not in repr(kept)
+    _keeps_only_primitives(watch)
 
 
 class _Stop(BaseException):

@@ -20,9 +20,10 @@ runs three checks on it, cheapest first:
    disabled. On Codex the final request of a real run must carry the selected
    effort; a practice run's probe is as it was. A probe of a candidate that
    rests on an agreed set must also end in a confirmed completed response (the
-   stream's first terminal frame is a clean ``response.completed``), so that
-   what is written as learned rests on a finished answer; the probe of a
-   practice, of a name-rule candidate and of an Anthropic one is as it was.
+   stream's first terminal frame is a ``response.completed`` whose response has
+   an id and no error or incomplete details), so that what is written as
+   learned rests on a finished answer; the probe of a practice, of a name-rule
+   candidate and of an Anthropic one is as it was.
 
 The first ranked candidate that passes all three is filed as one suggestion
 through Decisions (a ``provider_model_policy`` recommendation on the board of
@@ -636,10 +637,11 @@ class _CompletionWatch:
     just stops after some output, reads as a good answer. This sets ``create``
     on the probe client's own ``responses`` resource (the one the adapter calls),
     passes the SDK's stream on as it is and keeps only the verdict on its first
-    terminal frame: a clean ``response.completed`` (status absent or exactly
-    'completed', no error, no incomplete details). A reply that already is a
-    completed response counts only with the status 'completed'. Nothing of a
-    frame is kept, so no frame, status or error text can reach a receipt or log.
+    terminal frame: a ``response.completed`` whose response is a clean
+    envelope (``_completed``). A reply that already is a completed response must
+    be one too, with the status exactly 'completed'. A read that raises while
+    one is checked leaves the watch unconfirmed for good. Nothing of a frame is
+    kept, so no frame, status or error text can reach a receipt or log.
     """
 
     _TERMINAL = ("response.completed", "response.incomplete", "response.failed")
@@ -653,7 +655,10 @@ class _CompletionWatch:
         def watched(*args: Any, **kwargs: Any) -> Any:
             reply = create(*args, **kwargs)
             if hasattr(reply, "output"):
-                self._settle(self._field(reply, "status") == "completed")
+                try:
+                    self._settle(self._completed(reply, exact=True))
+                except Exception:
+                    self._settle(False)
                 return reply
             return _WatchedStream(reply, self)
 
@@ -666,6 +671,26 @@ class _CompletionWatch:
 
         return _event_field(event, name)
 
+    @classmethod
+    def _completed(cls, response: Any, *, exact: bool = False) -> bool:
+        """Whether ``response`` is a response object that shows a completed reply and no contradiction.
+
+        It needs an id (a string with a character that is no whitespace), a status that is absent or
+        'completed' (only 'completed' when ``exact``), and an error and incomplete details that are absent
+        or null: a false value, 0, "", {} or [] contradicts as an error object does. The adapter takes no
+        notice of any of it, so this is the one place that does.
+        """
+        if response is None or isinstance(response, (str, bytes, int, float, list, tuple)):
+            return False
+        identifier, status = cls._field(response, "id"), cls._field(response, "status")
+        return (
+            isinstance(identifier, str)
+            and bool(identifier.strip())
+            and (status == "completed" if exact else status in (None, "completed"))
+            and cls._field(response, "error") is None
+            and cls._field(response, "incomplete_details") is None
+        )
+
     def _settle(self, confirmed: bool) -> None:
         if not self._settled:
             self._settled, self.confirmed = True, confirmed
@@ -674,16 +699,13 @@ class _CompletionWatch:
         """Note ``event``; only the first terminal frame decides, as it does for the assembler."""
         if self._settled:
             return
-        kind = self._field(event, "type")
-        if kind not in self._TERMINAL:
-            return
-        response = self._field(event, "response")
-        self._settle(
-            kind == "response.completed"
-            and self._field(response, "status") in (None, "completed")
-            and not self._field(response, "error")
-            and not self._field(response, "incomplete_details")
-        )
+        try:
+            kind = self._field(event, "type")
+            if kind not in self._TERMINAL:
+                return
+            self._settle(kind == "response.completed" and self._completed(self._field(event, "response")))
+        except Exception:
+            self._settle(False)
 
 
 class _WatchedStream:
