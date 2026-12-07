@@ -184,3 +184,97 @@ class TestCreateMode:
         atomic_yaml_write(target, {"name": "new"}, create_mode=0o644)
 
         assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+class TestExact:
+    """The opt-in exact write (findings 2 and 3 of the strict option's first
+    review): text read back with ``read_bytes().decode()`` goes back byte for
+    byte, through the same temp file + fsync + replace."""
+
+    @staticmethod
+    def _spy_fdopen(monkeypatch: pytest.MonkeyPatch) -> list:
+        import utils as utils_mod
+
+        real_fdopen, seen = utils_mod.os.fdopen, []
+
+        def fdopen(fd, *args, **kwargs):
+            seen.append(kwargs.get("newline", "<not passed>"))
+            return real_fdopen(fd, *args, **kwargs)
+
+        monkeypatch.setattr(utils_mod.os, "fdopen", fdopen)
+        return seen
+
+    @pytest.mark.parametrize(
+        "content",
+        ["a: 1\r\nb: 2\r\n", "a: 1\rb: 2\r", "a: 1\r\nb: 2\n\rc", "é: 日本 ✓\r\n", "a\x00b\r\n", ""],
+        ids=["CRLF", "lone CR", "mixed", "multibyte", "NUL", "empty"],
+    )
+    def test_exact_writes_the_text_byte_for_byte(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str
+    ) -> None:
+        target = tmp_path / "config.yaml"
+        target.write_bytes(b"old: true\n")
+        os.chmod(target, 0o640)
+        seen = self._spy_fdopen(monkeypatch)
+
+        atomic_write_text(target, content, preserve_mode=True, create_mode=0o600, exact=True)
+
+        assert seen == [""]
+        assert target.read_bytes() == content.encode("utf-8")
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+    def test_exact_creates_a_missing_target_with_its_create_mode(self, tmp_path: Path) -> None:
+        target = tmp_path / "config.yaml"
+
+        atomic_write_text(target, "a: 1\r\n", preserve_mode=True, create_mode=0o640, exact=True)
+
+        assert target.read_bytes() == b"a: 1\r\n"
+        assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+    def test_the_shared_writer_passes_its_newline_to_the_handle(self, tmp_path: Path) -> None:
+        from utils import _atomic_write
+
+        target = tmp_path / "notes.md"
+
+        _atomic_write(target, lambda f: f.write("a\nb\n"), prefix=".tmp_", newline="\r\n")
+
+        assert target.read_bytes() == b"a\r\nb\r\n"
+
+    def test_a_write_that_fails_after_the_open_leaves_the_target(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import utils as utils_mod
+
+        target = tmp_path / "config.yaml"
+        target.write_bytes(b"old: true\r\n")
+        failed = []
+
+        def fsync(fd):
+            failed.append(fd)
+            raise OSError(5, "synthetic input-output error")
+
+        monkeypatch.setattr(utils_mod.os, "fsync", fsync)
+        with pytest.raises(OSError):
+            atomic_write_text(target, "new: true\r\n", preserve_mode=True, exact=True)
+
+        assert len(failed) == 1
+        assert target.read_bytes() == b"old: true\r\n"
+        assert not list(tmp_path.glob(".tmp_*"))
+
+    def test_the_default_path_is_unchanged(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without the opt-in every caller opens its handle as before (no newline argument
+        changes it) and gets the bytes a plain text-mode write gives."""
+        from utils import atomic_json_write
+
+        content = "a: 1\r\nb: 2\rc\n"
+        plain = tmp_path / "plain.md"
+        with open(plain, "w", encoding="utf-8") as f:
+            f.write(content)
+        seen = self._spy_fdopen(monkeypatch)
+
+        atomic_write_text(tmp_path / "notes.md", content)
+        atomic_json_write(tmp_path / "data.json", {"a": "b\r\n"})
+
+        assert seen == [None, None]
+        assert (tmp_path / "notes.md").read_bytes() == plain.read_bytes()
+        assert (tmp_path / "data.json").read_bytes() == b'{\n  "a": "b\\r\\n"\n}'
