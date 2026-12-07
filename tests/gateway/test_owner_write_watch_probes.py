@@ -1843,29 +1843,32 @@ def model_server():
 
 
 def _resolved_natively(worker: Path) -> bool:
-    """Whether the worker's real runtime resolver, asked for anthropic in the worker's scope with each
-    other setting that is not global blank (as the check reads it), signs in with SIGN_IN on the native
-    Messages endpoint. It runs on a copy of the worker's home, so whatever it sets up, seeds or asks
-    for leaves the worker's own home as the check left it; a resolver that raises routes nowhere."""
-    from agent.secret_scope import _is_global_env, current_secret_scope, reset_secret_scope, set_secret_scope
+    """Whether the worker's real runtime resolver, asked for anthropic in the worker's scope as the
+    multiplexing gateway runs it (multiplexing on: a name the scope lacks is missing), signs in with
+    SIGN_IN on the native Messages endpoint. It runs on a copy of the worker's home, so whatever it
+    sets up, seeds or asks for leaves the worker's own home as the check left it; a resolver that
+    raises routes nowhere. The switch is set back and the copy removed after."""
+    from agent.secret_scope import is_multiplex_active, set_multiplex_active
     from hermes_cli.runtime_provider import resolve_runtime_provider
 
     copy = shutil.copytree(worker, worker.with_name(f"{worker.name}-resolved"))
 
     def resolve() -> str:
-        token = set_secret_scope({**{name: "" for name in os.environ if not _is_global_env(name)},
-                                  **(current_secret_scope() or {})})
         try:
             runtime = resolve_runtime_provider(requested="anthropic")
             endpoint = anthropic_adapter._base_client_kwargs(runtime["base_url"], None)[0]
             return repr((runtime["provider"], runtime["api_mode"], endpoint, runtime["api_key"]))
         except Exception:
             return "nowhere"
-        finally:
-            reset_secret_scope(token)
 
-    return _profile_scope(copy, resolve) == repr(("anthropic", "anthropic_messages", "https://api.anthropic.com",
-                                                  SIGN_IN))
+    multiplexed = is_multiplex_active()
+    set_multiplex_active(True)
+    try:
+        return _profile_scope(copy, resolve) == repr(("anthropic", "anthropic_messages", "https://api.anthropic.com",
+                                                      SIGN_IN))
+    finally:
+        set_multiplex_active(multiplexed)
+        shutil.rmtree(copy)
 
 
 ROUTES = {
@@ -2037,3 +2040,268 @@ async def test_claude_probe_a_local_automatic_route_keeps_a_saved_refusal_silent
 
     assert runs[1:] == [(REFUSED_TEXT, watch.REFUSED, 1), ("", watch.REFUSED, 0), (RECOVERED_TEXT, watch.OK, 1)]
     assert model_server.connections == []
+
+
+# Round 5: a name the worker's own scope lacks is missing for the worker, as the multiplexing gateway
+# reads it (``get_secret`` gives the default and config expansion keeps the reference): never this
+# process's environment value and never a blank. An endpoint interpolated from such a name is the
+# worker's automatic route, taken before its credential pool.
+
+ENDPOINT = "SYNTHETIC_WORKER_ENDPOINT"
+REFERENCES = {"name": "${%s}", "env-name": "${env:%s}"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", list(REFERENCES.values()), ids=list(REFERENCES))
+async def test_claude_probe_an_endpoint_named_only_in_the_schedulers_environment_keeps_a_saved_refusal(
+        home, provider, model_server, monkeypatch, reference):
+    """Round 5 (points 8, 9, 13 and 31), through the hourly job: the worker's automatic endpoint is
+    interpolated from a name this process's environment sets and the worker's scope lacks. The
+    multiplexed worker reads it as missing, keeps the reference and takes its automatic route before
+    its credential pool, so with the refusal saved the run is unknown: no request, the refusal kept
+    and no sentence. Set to an empty value in the worker's own .env, the name leaves no endpoint: the
+    native route, one request and, on a valid reply, the recovery sentence. The worker's real
+    resolver, asked for anthropic in its scope with multiplexing on, agrees each hour; the local
+    server the scheduler's value names is never asked by the check."""
+    worker = home.root / "profiles" / WORKER
+    _worker(_grant())
+    monkeypatch.setenv(ENDPOINT, LOCAL.replace("PORT", str(model_server.port)))
+    native = "model: {provider: auto, base_url: 'https://api.anthropic.com'}\n"
+    named = "model: {provider: auto, base_url: '%s'}\n" % (reference % ENDPOINT)
+    runs = []
+
+    def hourly(answer, config, env):
+        (worker / "config.yaml").write_text(config, encoding="utf-8")
+        (worker / ".env").write_text(env, encoding="utf-8")
+        provider.answer_with, sent, asked = answer, len(provider.requests), len(model_server.connections)
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=REAL_LOGIN)
+        saved = json.loads((home.root / watch.STATE_FILE).read_text())[watch.CLAUDE_LOGIN]
+        runs.append((outcome.text, saved["state"], len(provider.requests) - sent,
+                     len(model_server.connections) - asked, _resolved_natively(worker)))
+
+    async with listening(home):
+        for answer, config, env in [(_answer(200, MESSAGE), native, ""), (_answer(403, REFUSAL), native, ""),
+                                    (_answer(200, MESSAGE), named, ""),
+                                    (_answer(200, MESSAGE), named, f"{ENDPOINT}=\n")]:
+            await asyncio.to_thread(hourly, answer, config, env)
+
+    assert runs[1:] == [(REFUSED_TEXT, watch.REFUSED, 1, 0, True), ("", watch.REFUSED, 0, 0, False),
+                        (RECOVERED_TEXT, watch.OK, 1, 0, True)]
+
+
+@pytest.fixture
+def builder(monkeypatch):
+    """Where no SDK is needed: the check's client builder replaced by one that keeps the sign-in each
+    client would be built on and builds none (it raises, so nothing is sent); the SDK counts as
+    installed. The sign-ins it keeps show where the check took the worker's route as proven."""
+    from tools import lazy_deps
+
+    built = []
+    available = lazy_deps.is_available
+
+    def build(api_key, base_url=None, timeout=None, **kwargs):
+        built.append(api_key)
+        raise ConnectionError("synthetic: no client is built here")
+
+    monkeypatch.setattr(anthropic_adapter, "build_anthropic_client", build)
+    monkeypatch.setattr(lazy_deps, "is_available",
+                        lambda feature, *args, **kwargs: feature == "provider.anthropic" or available(feature, *args, **kwargs))
+    return built
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reference", list(REFERENCES.values()), ids=list(REFERENCES))
+async def test_claude_probe_a_name_only_the_scheduler_sets_builds_no_client_in_the_hourly_job(
+        home, builder, model_server, monkeypatch, reference):
+    """Round 5, the same hourly runs where no SDK is needed: with the refusal saved, the check builds
+    no client for an endpoint named by a name only this process's environment sets (unknown, the
+    refusal kept, no sentence), and exactly one, on the worker's grant, once the worker's own .env
+    sets the name empty. The worker's real resolver agrees each hour."""
+    worker = home.root / "profiles" / WORKER
+    _worker(_grant())
+    monkeypatch.setenv(ENDPOINT, LOCAL.replace("PORT", str(model_server.port)))
+    (worker / "config.yaml").write_text("model: {provider: auto, base_url: '%s'}\n" % (reference % ENDPOINT),
+                                        encoding="utf-8")
+    runs = []
+
+    def hourly(check, env):
+        (worker / ".env").write_text(env, encoding="utf-8")
+        built, asked = len(builder), len(model_server.connections)
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=check)
+        saved = json.loads((home.root / watch.STATE_FILE).read_text())[watch.CLAUDE_LOGIN]
+        runs.append((outcome.text, saved["state"], builder[built:], len(model_server.connections) - asked,
+                     _resolved_natively(worker)))
+
+    async with listening(home):
+        for check, env in [(lambda: watch.OK, ""), (lambda: watch.REFUSED, ""), (REAL_LOGIN, ""),
+                           (REAL_LOGIN, f"{ENDPOINT}=\n")]:
+            await asyncio.to_thread(hourly, check, env)
+
+    assert runs[1:] == [(REFUSED_TEXT, watch.REFUSED, [], 0, False), ("", watch.REFUSED, [], 0, False),
+                        ("", watch.REFUSED, [SIGN_IN], 0, True)]
+
+
+GLOBAL_ENDPOINT = "TERMINAL_SYNTHETIC_ENDPOINT"
+MULTIBYTE_ENDPOINT = "合成_ENDPOINT"
+NAMED_ENDPOINTS = {
+    # (the name, this process's environment, the worker's own .env, whether the route is native);
+    # None is unset, LOCAL a local model server.
+    "scheduler-local": (ENDPOINT, "LOCAL", None, False),
+    "scheduler-native-host": (ENDPOINT, "https://api.anthropic.com", None, False),
+    "scheduler-empty": (ENDPOINT, "", None, False),
+    "scheduler-zero": (ENDPOINT, "0", None, False),
+    "scheduler-negative": (ENDPOINT, "-1", None, False),
+    "scheduler-multibyte": (ENDPOINT, "https://ローカル.example.invalid/v1", None, False),
+    "scheduler-multibyte-name": (MULTIBYTE_ENDPOINT, "https://api.anthropic.com", None, False),
+    "missing": (ENDPOINT, None, None, False),
+    "worker-empty": (ENDPOINT, "LOCAL", "", True),
+    "worker-empty-quoted": (ENDPOINT, "LOCAL", "''", True),
+    "worker-multibyte-name-empty": (MULTIBYTE_ENDPOINT, "LOCAL", "", True),
+    "worker-native-host": (ENDPOINT, "LOCAL", "https://api.anthropic.com", True),
+    "worker-local": (ENDPOINT, None, "LOCAL", False),
+    "worker-zero": (ENDPOINT, None, "0", False),
+    "worker-negative": (ENDPOINT, None, "-1", False),
+    "worker-multibyte": (ENDPOINT, None, "https://ローカル.example.invalid/v1", False),
+    "worker-nul": (ENDPOINT, None, "LOCAL\0", False),
+    # A global name reads as the worker reads it: this process's environment, never the scope.
+    "global-local": (GLOBAL_ENDPOINT, "LOCAL", None, False),
+    "global-native-host": (GLOBAL_ENDPOINT, "https://api.anthropic.com", None, True),
+    "global-empty": (GLOBAL_ENDPOINT, "", "LOCAL", True),
+    "global-only-in-worker-env": (GLOBAL_ENDPOINT, None, "https://api.anthropic.com", False),
+}
+
+
+@pytest.mark.parametrize("reference", list(REFERENCES.values()), ids=list(REFERENCES))
+@pytest.mark.parametrize("name, environ, dotenv, native", list(NAMED_ENDPOINTS.values()), ids=list(NAMED_ENDPOINTS))
+def test_claude_probe_reads_a_named_endpoint_as_the_multiplexed_worker_does(builder, model_server, monkeypatch,
+                                                                            tmp_path, capfd, reference, name,
+                                                                            environ, dotenv, native):
+    """Round 5 (points 8, 9 and 31): the worker's automatic endpoint named by a ``${NAME}`` or
+    ``${env:NAME}`` reference. A name the worker's scope lacks is missing whatever this process's
+    environment holds for it (empty, zero, negative, multibyte, a native host), so the reference stays
+    and is the automatic route: no client is built. A value the worker's own .env sets, empty
+    included, is read as set; a global name is read from this process's environment, as the worker
+    reads it. A client is built on the worker's grant exactly where the worker's real resolver signs
+    in with it natively; nothing is printed, no local server asked and the environment is as it was."""
+    from agent.secret_scope import is_multiplex_active
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    local = LOCAL.replace("PORT", str(model_server.port))
+    if environ is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, environ.replace("LOCAL", local))
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    (worker / "config.yaml").write_text("model: {provider: auto, base_url: '%s'}\n" % (reference % name),
+                                        encoding="utf-8")
+    if dotenv is not None:
+        (worker / ".env").write_text(f"{name}={dotenv.replace('LOCAL', local)}\n", encoding="utf-8")
+    before = dict(os.environ)
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (builder, model_server.connections) == ([SIGN_IN] if native else [], [])
+    assert (dict(os.environ), is_multiplex_active()) == (before, False)
+    assert capfd.readouterr() == ("", "")
+    assert _resolved_natively(worker) is native
+
+
+def _attempts(before):
+    return [thread for thread in threading.enumerate() if thread.name == "claude-org-login" and thread not in before]
+
+
+@pytest.mark.parametrize("multiplexed", [False, True], ids=["off", "already-on"])
+def test_claude_probe_reads_with_multiplexing_on_and_sets_it_back(builder, monkeypatch, tmp_path, multiplexed):
+    """Round 5 (point 31): each read of the worker's selection runs with the gateway's multiplexing
+    switch on; when the check returns the switch is as it was before, so the watch's main thread and
+    its other checks read as before. The environment is never changed."""
+    from agent.secret_scope import is_multiplex_active, set_multiplex_active
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    _worker(_grant())
+    sources_read, seen = watch._claude_sources_read, []
+    monkeypatch.setattr(watch, "_claude_sources_read", lambda: seen.append(is_multiplex_active()) or sources_read())
+    environ = dict(os.environ)
+    set_multiplex_active(multiplexed)
+    try:
+        verdict, after = REAL_LOGIN(), is_multiplex_active()
+    finally:
+        set_multiplex_active(False)
+
+    assert (verdict, seen, after, dict(os.environ)) == (watch.UNKNOWN, [True, True], multiplexed, environ)
+    if not multiplexed:
+        assert builder == [SIGN_IN]
+
+
+def test_claude_probe_a_read_that_raises_sets_multiplexing_back(builder, monkeypatch, tmp_path, capfd):
+    """Round 5 (point 31): a read that raises while the switch is on: unknown, no client, nothing
+    printed, and the switch set back."""
+    from agent.secret_scope import is_multiplex_active
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    _worker(_grant())
+    seen = []
+
+    def raises(model_cfg):
+        seen.append(is_multiplex_active())
+        raise OSError(f"synthetic read fault {RAW_ERROR}")
+
+    monkeypatch.setattr(watch, "_claude_rungs_decline", raises)
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (seen, is_multiplex_active(), builder) == ([True], False, [])
+    assert capfd.readouterr() == ("", "")
+
+
+def test_claude_probe_at_the_deadline_the_main_thread_sets_multiplexing_back_first(builder, monkeypatch, tmp_path):
+    """Round 5 (point 31): a read still running at the check's deadline. The main thread sets the
+    switch back before it goes on, and the attempt never sets it on again: while the attempt lives the
+    main thread never sees it on, the selection's second read does not start and no client is built."""
+    from agent.secret_scope import is_multiplex_active
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    _worker(_grant())
+    monkeypatch.setattr(watch, "CLAUDE_LOGIN_SECONDS", 2.0)
+    sources_read, seen, release = watch._claude_sources_read, [], threading.Event()
+
+    def held_up():
+        seen.append(is_multiplex_active())
+        release.wait(10)
+        return sources_read()
+
+    monkeypatch.setattr(watch, "_claude_sources_read", held_up)
+    before = set(threading.enumerate())
+
+    verdict, after = REAL_LOGIN(), is_multiplex_active()
+    [attempt] = _attempts(before)
+    release.set()
+    while attempt.is_alive():
+        assert not is_multiplex_active()
+        attempt.join(0.001)
+
+    assert (verdict, after, is_multiplex_active(), seen, builder) == (watch.UNKNOWN, False, False, [True], [])
+
+
+@pytest.mark.parametrize("seconds", [0, -1], ids=["zero", "negative"])
+def test_claude_probe_with_no_time_left_builds_no_client_and_leaves_multiplexing_off(builder, monkeypatch, tmp_path,
+                                                                                   seconds):
+    """Round 5 (point 31): no time left for the check: unknown at once, and the switch off for the
+    main thread then and for as long as the attempt lives; no client is built."""
+    from agent.secret_scope import is_multiplex_active
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    _worker(_grant())
+    monkeypatch.setattr(watch, "CLAUDE_LOGIN_SECONDS", seconds)
+    before = set(threading.enumerate())
+
+    verdict, after = REAL_LOGIN(), is_multiplex_active()
+    for attempt in _attempts(before):
+        while attempt.is_alive():
+            assert not is_multiplex_active()
+            attempt.join(0.001)
+
+    assert (verdict, after, is_multiplex_active(), builder) == (watch.UNKNOWN, False, False, [])

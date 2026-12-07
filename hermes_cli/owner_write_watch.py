@@ -759,7 +759,9 @@ def _claude_login() -> str:
     """The Claude sign-in check: ``refused``, ``ok`` or ``unknown``. The attempt runs on its own thread,
     in this context (the profile home override is a context variable), so the wait ends at the
     deadline whatever the attempt is doing; a client still open then is closed, and a late answer
-    changes nothing."""
+    changes nothing. The multiplexing switch the attempt's read turns on (``_claude_multiplexed``) is
+    off again before this thread goes on: the attempt sets it back when its read ends, and at the
+    deadline this thread does, after which the attempt cannot turn it on."""
     deadline = time.monotonic() + CLAUDE_LOGIN_SECONDS
     held: Dict[str, Any] = {}
     done = threading.Event()
@@ -776,6 +778,8 @@ def _claude_login() -> str:
     threading.Thread(target=context.run, args=(attempt,), name="claude-org-login", daemon=True).start()
     if done.wait(max(0.0, deadline - time.monotonic())):
         return held.get("verdict", UNKNOWN)
+    held["over"] = True
+    _claude_multiplexed(held, False)
     try:
         if held.get("client") is not None:
             held["client"].close()
@@ -784,12 +788,38 @@ def _claude_login() -> str:
     return UNKNOWN
 
 
-def _claude_grant() -> str:
+# Held while the multiplexing switch is turned on for a read of the sign-in check, or set back.
+_CLAUDE_SWITCH = threading.Lock()
+
+
+def _claude_multiplexed(held: Dict[str, Any], on: bool) -> bool:
+    """The gateway's multiplexing switch (``agent.secret_scope``) around one read of the sign-in
+    check's attempt ``held``. ``on`` turns it on, keeping what it was, unless the check's main thread
+    has gone on (``held["over"]``), and says whether it did; otherwise it is set back to what it was
+    if this attempt turned it on. A process-wide switch: the main thread waits while it is on."""
+    from agent.secret_scope import is_multiplex_active, set_multiplex_active
+
+    with _CLAUDE_SWITCH:
+        if on:
+            if held.get("over"):
+                return False
+            held["prior"] = is_multiplex_active()
+            set_multiplex_active(True)
+            return True
+        if "prior" in held:
+            set_multiplex_active(held.pop("prior"))
+        return False
+
+
+def _claude_grant(held: Dict[str, Any]) -> str:
     """The OAuth grant raphael-claude-worker's runtime would use now, or "" when that is not proven.
 
-    Run in the role's scope by ``model_update_check._role_value``. As in the multiplexing gateway, a
-    secret the role's scope lacks is no secret: every value of this process's environment that is
-    not a global setting is blanked first. The preview copies a malformed store aside, and the config
+    Run in the role's scope by ``model_update_check._role_value``, for the attempt ``held``. It reads
+    as the multiplexing gateway reads for the role: with the multiplexing switch on
+    (``_claude_multiplexed``) a name the role's scope lacks is missing, never this process's value or
+    a blank (a secret read gives its default, and a config reference stays as written), and a global
+    setting reads this process's environment; once the check's main thread has gone on nothing is
+    read. The preview copies a malformed store aside, and the config
     loader a malformed config, so it reads nothing until both stores and the role's config read
     cleanly (the role's runtime refuses a config that is no mapping). The config must then load and
     normalize as the runtime loads it, with no fallback, the machine's managed overlay apply in full
@@ -806,7 +836,7 @@ def _claude_grant() -> str:
     from agent import anthropic_adapter
     from agent.anthropic_credentials import claude_code_credentials_path
     from agent.credential_pool import AUTH_TYPE_OAUTH, preview_runtime_selection
-    from agent.secret_scope import _is_global_env, current_secret_scope, reset_secret_scope, set_secret_scope
+    from agent.secret_scope import current_secret_scope, reset_secret_scope, set_secret_scope
     from hermes_cli import managed_scope, runtime_provider
     from hermes_cli.config import (_CONFIG_PARSE_WARNED, _HERMES_HOME_ENSURED, get_active_config_parse_failure,
                                    get_config_path, load_config)
@@ -826,9 +856,10 @@ def _claude_grant() -> str:
         version = (str(path), 0, 0)
     reported = version in _CONFIG_PARSE_WARNED
     _CONFIG_PARSE_WARNED.add(version)
-    blank = {name: "" for name in os.environ if not _is_global_env(name)}
-    token = set_secret_scope({**blank, **(current_secret_scope() or {})})
+    token = set_secret_scope(current_secret_scope() or {})
     try:
+        if not _claude_multiplexed(held, True):
+            return ""
         if not all(not _writer_holds(store) and _store_is_well_formed(store) for store in _auth_stores()):
             return ""
         try:
@@ -886,6 +917,7 @@ def _claude_grant() -> str:
             return ""
         return str(runtime["api_key"] or "").strip()
     finally:
+        _claude_multiplexed(held, False)
         reset_secret_scope(token)
         if adopted:
             _HERMES_HOME_ENSURED.discard(home)
@@ -921,7 +953,7 @@ def _claude_sources_read() -> bool:
 def _claude_nothing_filled(written: Optional[Dict[str, Any]], loaded: Dict[str, Any]) -> bool:
     """Nothing from outside fills the role's environment before its runtime selects a sign-in: its
     config, as written and as loaded, enables no external secret source, and the machine's managed
-    .env assigns no name this check blanks. The runtime fills both first; filling them here is no read
+    .env assigns no name but global settings. The runtime fills both first; filling them here is no read
     (it contacts the source), so either leaves the selection unproven. A ``secrets`` value that is no
     mapping counts; a registered source counts as its own rule decides, one whose rule raises
     included; an entry no source registers in this process counts unless it disables itself; and a
@@ -1143,13 +1175,14 @@ def _claude_attempt(deadline: float, held: Dict[str, Any]) -> str:
     from tools import lazy_deps
 
     with model_update_check._no_log_records():
-        value = model_update_check._role_value(CLAUDE_ROLE, _claude_grant)
+        value = model_update_check._role_value(CLAUDE_ROLE, lambda: _claude_grant(held))
         from agent import anthropic_adapter
         from agent.anthropic_credentials import _is_oauth_token
         from agent.auxiliary_client import _ANTHROPIC_DEFAULT_BASE_URL
 
-        # No proven OAuth selection, or no SDK already installed: nothing is sent and nothing installed.
-        if not _is_oauth_token(value) or not lazy_deps.is_available("provider.anthropic"):
+        # No proven OAuth selection, a read the deadline cut short, or no SDK already installed:
+        # nothing is sent and nothing installed.
+        if held.get("over") or not _is_oauth_token(value) or not lazy_deps.is_available("provider.anthropic"):
             return UNKNOWN
         kwargs = anthropic_adapter.build_anthropic_kwargs(
             model=CLAUDE_MODEL,
