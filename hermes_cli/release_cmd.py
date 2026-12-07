@@ -71,6 +71,17 @@ from hermes_cli.release_routes import RoutePlan
 from hermes_cli.release_runner import SANDBOX_TUNNEL_UNIT, run_release
 from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_deleted
 
+# The archive check of the owner app fetch (card 2), after the first platform unit stop, opens the
+# archive with tarfile, which tries each compression format in turn and imports its module on first
+# use, even for a plain tar: they are imported here (K6, card 9 point 43). A format this Python
+# lacks is left out, and tarfile refuses it there as it would anyway.
+with contextlib.suppress(ImportError):
+    import gzip  # noqa: F401
+with contextlib.suppress(ImportError):
+    import bz2  # noqa: F401
+with contextlib.suppress(ImportError):
+    import lzma  # noqa: F401
+
 # The host's unit names and readback address are not in the repository, so an empty one refuses
 # here, before anything runs, instead of failing a readback after the cutover.
 _REQUIRED = {
@@ -351,23 +362,25 @@ class _OwnerApp(NamedTuple):
 def _app_preflight(batch_id: int, app: _OwnerApp) -> tuple[list[str], int]:
     """The owner app guards of prepare (point 41): print both owner app versions, then each owner
     app guard with its rule and result, but for G3, G4 and G5 that the run asks them after its
-    fetch (decision N1). Returns the guards asked that failed, and how many were asked."""
+    fetch, without asking them (decision N1). Returns the guards asked that failed, and how many
+    were asked."""
     print(f"Batch {batch_id}: APP_PREV {app.pins.prev}, APP_NEW {app.pins.new}")
     failed, asked = [], 0
-    checks = release_owner_app_guards.prepare(
-        app.reader, app.pins, app.merges, build_reserve_bytes=BUILD_RESERVE_BYTES
-    )
-    for check in checks:
-        if check.guard in _AFTER_FETCH:
+    # The merged registry, in its order, and its fail-closed evaluator, as the merged pass asks
+    # each guard; G3 to G5 are chosen out before any is asked, so no read of the owner app copy's
+    # history is made before the run's fetch.
+    for guard, rule, check in release_owner_app_guards.GUARDS:
+        if guard in _AFTER_FETCH:
             print(
-                f"Owner app {check.guard} is asked by the run after its fetch, which brings APP_NEW"
-                f" into the owner app copy: {check.rule}"
+                f"Owner app {guard} is asked by the run after its fetch, which brings APP_NEW"
+                f" into the owner app copy: {rule}"
             )
             continue
         asked += 1
-        print(f"Owner app {check.guard} {'passed' if check.ok else 'failed'}: {check.rule}")
-        if not check.ok:
-            failed.append(check.guard)
+        ok = release_owner_app_guards._holds(check, app.reader, app.pins, app.merges, BUILD_RESERVE_BYTES)
+        print(f"Owner app {guard} {'passed' if ok else 'failed'}: {rule}")
+        if not ok:
+            failed.append(guard)
     return failed, asked
 
 

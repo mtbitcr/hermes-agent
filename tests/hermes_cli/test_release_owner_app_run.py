@@ -37,7 +37,7 @@ from hermes_cli import (
 )
 from hermes_cli import release_ledger as ledger
 from hermes_cli.kanban_delivery_github import GitHubTransportError
-from hermes_cli.release_guards import GUARDS, GuardResult, Pins, RecordedMerge
+from hermes_cli.release_guards import GUARDS, MIN_FREE_DISK_BYTES, GuardResult, Pins, RecordedMerge
 from hermes_cli.release_owner_app_build import BUILD_RESERVE_BYTES, REVISION_LABEL, BuildRefused, BuildResult
 from hermes_cli.release_owner_app_cleanup import CleanupRefused, CleanupResult
 from hermes_cli.release_owner_app_page_check import PageCheckRefused
@@ -245,10 +245,10 @@ class App:
     The live owner app reader answers the running revision label ``label`` (an exception is
     raised); the container runs ``running``. fetch_source makes a fresh build folder with the
     archive in it, unless ``fetched`` is raised; build_image writes the log, then raises ``built``
-    or gives the image; move gives ``moved``, move_back raises ``moved_back``, remove_old_images
-    gives ``cleaned`` (None: the merged function) and the owner app guards of prepare
-    ``guards`` (missing: passed). Each exception is raised. ``result`` and ``recovered`` are the
-    runner's (None: the merged runner drives the container, its own guards all passing)."""
+    or gives the image; move gives ``moved``, move_back raises ``moved_back`` and
+    remove_old_images gives ``cleaned`` (None: the merged function). Each exception is raised.
+    ``result`` and ``recovered`` are the runner's (None: the merged runner drives the container,
+    its own guards all passing). prepare asks the merged owner app guards of GuardReader."""
 
     tmp: Path
     note: Callable[[str], None]
@@ -263,7 +263,6 @@ class App:
     cleaned: BaseException | CleanupResult | None = CLEANED
     result: BaseException | ReleaseResult | None = None
     recovered: BaseException | ReleaseResult | None = None
-    guards: dict = field(default_factory=dict)
     readers: list = field(default_factory=list)
     containers: list = field(default_factory=list)
     calls: dict = field(default_factory=dict)
@@ -284,7 +283,7 @@ class App:
             (release_owner_app_source, "fetch_source"), (release_owner_app_build, "build_image"),
             (release_owner_app_page_check, "move"), (release_owner_app_page_check, "move_back"),
             (release_owner_app_runner, "run_owner_app"), (release_owner_app_runner, "recover_owner_app"),
-            (release_owner_app_cleanup, "remove_old_images"), (release_owner_app_guards, "prepare"),
+            (release_owner_app_cleanup, "remove_old_images"),
         ):
             monkeypatch.setattr(module, name, getattr(self, name))
         # The merged runner asks the owner app guards through its own name: here they all pass.
@@ -373,13 +372,6 @@ class App:
         if isinstance(self.cleaned, BaseException):
             raise self.cleaned
         return self.cleaned
-
-    def prepare(self, reader, pins, merges, *, build_reserve_bytes):
-        self._called("guards", reader, pins, merges, build_reserve_bytes=build_reserve_bytes)
-        return tuple(
-            GuardResult(guard, rule, self.guards.get(guard, True))
-            for guard, rule, _check in release_owner_app_guards.GUARDS
-        )
 
     @staticmethod
     def passing(reader, pins, merges, *, build_reserve_bytes):
@@ -1178,6 +1170,112 @@ def test_the_owner_app_modules_load_with_the_release_command(tmp_path):
     assert (done.returncode, done.stdout.strip()) == (0, "[]"), done.stderr[-2000:]
 
 
+# The child of the fresh-process test of K6 (point 43): a fresh interpreter loads release_cmd and
+# nothing else of the release, takes its modules where a mixed run stops its first platform unit,
+# then runs what follows there: the real fetch_source and its real archive check on a plain tar, as
+# git archive writes it, the real move of the hourly page check to the fetched copy and back, and
+# an owner line. Only git, git's lookup on PATH, the transport and the send are stood in. It prints
+# the modules loaded since, and imports no test module and no pytest. Its arguments are APP_NEW,
+# APP_PREV, then each module this Python build lacks: none of those can be imported.
+_FRESH_FETCH = r"""
+import sys
+
+for name in sys.argv[3:]:
+    sys.modules[name] = None
+
+import hashlib, io, json, os, shutil, subprocess, tarfile
+from pathlib import Path
+
+from hermes_cli import release_cmd, release_owner_app_page_check, release_owner_app_source
+from hermes_constants import get_default_hermes_root
+
+commit, prev = sys.argv[1:3]
+copies = Path.home() / "page-check"  # the hourly page check runs from the copy of APP_PREV
+(copies / prev / "tools" / "page-check" / "node_modules").mkdir(parents=True)
+(copies / prev / "tools" / "page-check" / "package-lock.json").write_bytes(b"{}\n")
+(get_default_hermes_root() / "scripts").mkdir(parents=True)
+hourly = get_default_hermes_root() / "scripts" / release_owner_app_page_check.HOURLY
+hourly.write_bytes(b"cd " + os.fsencode(copies / prev / "tools" / "page-check") + b" && node check.js\n")
+blobs = [
+    (b"100644", "tools/page-check/package-lock.json", b"{}\n"), (b"100755", "run.sh", b"#!/bin/sh\n"),
+    (b"120000", "current", b"run.sh"),
+]
+ids = {path: hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() for _, path, data in blobs}
+listing = b"".join(b"%s blob %s\t%s\0" % (mode, ids[path].encode(), path.encode()) for mode, path, _ in blobs)
+tree = release_owner_app_source._tree_id([(path.encode(), mode, bytes.fromhex(ids[path])) for mode, path, _ in blobs])
+written = io.BytesIO()
+with tarfile.open(fileobj=written, mode="w", format=tarfile.PAX_FORMAT, pax_headers={"comment": commit}) as tar:
+    for name in ("tools", "tools/page-check"):
+        member = tarfile.TarInfo(name)
+        member.type, member.mode = tarfile.DIRTYPE, 0o775
+        tar.addfile(member)
+    for mode, path, data in blobs:
+        member = tarfile.TarInfo(path)
+        if mode == b"120000":
+            member.type, member.linkname = tarfile.SYMTYPE, data.decode()
+            tar.addfile(member)
+        else:
+            member.size, member.mode = len(data), int(mode[-3:], 8)
+            tar.addfile(member, io.BytesIO(data))
+
+
+def run(argv, **options):
+    words, out = argv[1:], b""
+    if words[:2] == ["init", "--bare"]:
+        Path(words[-1]).mkdir(parents=True, exist_ok=True)
+    elif "archive" in words:
+        Path(next(word for word in words if word.startswith("--output="))[9:]).write_bytes(written.getvalue())
+    elif "ls-tree" in words:
+        out = listing
+    elif "rev-parse" in words:
+        out = tree + b"\n"
+    return subprocess.CompletedProcess(argv, 0, out, b"")
+
+
+class Transport:
+    def __init__(self, step, repository):
+        pass
+
+    def fetch_commit(self, copy, sha):
+        return sha
+
+
+subprocess.run, shutil.which = run, lambda name, mode=None, path=None: "/usr/bin/" + name
+release_owner_app_source.GitHubTransport = Transport
+loaded = set(sys.modules)  # where the run stops its first platform unit
+archive = release_owner_app_source.fetch_source(commit)
+moved = release_owner_app_page_check.move(commit, archive)
+release_owner_app_page_check.move_back(commit)
+release_cmd._tell_owner("Release 1 was released.")
+print(json.dumps({"archive": archive.name, "moved": moved, "late": sorted(set(sys.modules) - loaded)}))
+"""
+
+
+@pytest.mark.parametrize(
+    "missing", [(), ("lzma",), ("bz2", "gzip", "lzma")], ids=["every-format", "no-lzma", "no-compression"]
+)
+def test_a_fresh_release_process_loads_no_module_in_the_owner_app_fetch(tmp_path, missing):
+    """K6 (point 43), in a fresh interpreter: the owner app fetch after the first platform unit stop
+    of a mixed run, the real fetch_source and its archive check, loads no module (finding 1 of
+    round 2: tarfile's own import of gzip). A compression module the Python build lacks stops
+    neither the load of release_cmd nor the check of a plain tar."""
+    temp = tmp_path / "tmp"
+    temp.mkdir()
+    env = {
+        **os.environ, "HERMES_HOME": str(tmp_path / ".hermes"), "HOME": str(tmp_path), "TMPDIR": str(temp),
+        "PYTHONPATH": str(_REPO), "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", _FRESH_FETCH, APP_NEW, APP_PREV, *missing], cwd=_REPO, env=env,
+        capture_output=True, text=True, timeout=120,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert json.loads(done.stdout) == {"archive": f"{APP_NEW}.tar", "moved": "moved", "late": []}
+    hourly = tmp_path / ".hermes" / "scripts" / release_owner_app_page_check.HOURLY
+    assert hourly.read_bytes() == f"cd {tmp_path}/page-check/{APP_PREV}/tools/page-check && node check.js\n".encode()
+    assert (tmp_path / "page-check" / APP_NEW / "tools" / "page-check" / "node_modules").is_dir()
+
+
 def test_the_release_command_names_the_owner_app_adapters_and_functions_it_calls():
     from hermes_cli import release_cmd
 
@@ -1304,11 +1402,104 @@ def test_the_cap_line_of_a_count_past_the_cap_names_the_pause_only_with_a_platfo
 # --- prepare (point 41, decisions Q5 c and N1) -------------------------------------------------
 
 
-def _prepared(monkeypatch, root, *kinds, **app) -> tuple[int, int, PlatformHost, App]:
+# G8's own need with no state snapshot is the platform environment's full size and its margin; the
+# room here is exactly that need and the build reserve, so a reserve of 0 would pass one byte less.
+ENVIRONMENT_BYTES = 3 * 1024**3
+ROOM = ENVIRONMENT_BYTES + MIN_FREE_DISK_BYTES + BUILD_RESERVE_BYTES
+# The reads of G1, G2 and G8 as GuardReader notes them, in the registry's order: G1 reads the label
+# again, then the image.
+APP_GUARD_READS = [
+    "app label", "app read running_image", "app read on_main", "app read environment_snapshot_bytes",
+    "app read snapshots", "app read docker_free_bytes",
+]
+
+
+@dataclass(eq=False)
+class GuardReader:
+    """The live owner app reader as prepare asks it: the label is App's, and G1's image, G2's main
+    and G8's room answer from ``reads``, each read noted in the journal (an exception is raised).
+    Each read of the owner app copy's history, which G3, G4 and G5 make, is noted in ``history``
+    and answers so that each of them would fail: prepare makes none, since the copy may not hold
+    APP_NEW before the run's fetch (decision N1)."""
+
+    app: App
+    reads: dict = field(default_factory=dict)
+    history: list = field(default_factory=list)
+
+    def made(self, **kwargs):  # release_cmd.LiveOwnerAppReader
+        self.app.reader(**kwargs)
+        return self
+
+    def running_revision_label(self):
+        return self.app.running_revision_label()
+
+    def _read(self, name, value):
+        self.app.note(f"app read {name}")
+        value = self.reads.get(name, value)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def running_image(self):
+        return self._read("running_image", f"{release_owner_app_guards.IMAGE}:{APP_PREV}")
+
+    def on_main(self, commit):
+        return self._read("on_main", commit == APP_NEW)
+
+    def environment_snapshot_bytes(self):
+        return self._read("environment_snapshot_bytes", ENVIRONMENT_BYTES)
+
+    def snapshots(self):
+        return self._read("snapshots", [])
+
+    def snapshot_bytes(self, name):
+        return self._read("snapshot_bytes", 0)
+
+    def docker_free_bytes(self):
+        return self._read("docker_free_bytes", ROOM)
+
+    def _history(self, name, value):
+        self.history.append(name)
+        return value
+
+    def first_parent_chain(self, prev, new):
+        return self._history("first_parent_chain", [APP_OTHER])
+
+    def commit_parents(self, commit):
+        return self._history("commit_parents", ())
+
+    def commit_tree(self, commit):
+        return self._history("commit_tree", APP_TREE)
+
+    def is_ancestor(self, ancestor, descendant):
+        return self._history("is_ancestor", False)
+
+    def changed_paths(self, prev, new):
+        return self._history("changed_paths", [release_owner_app_guards.PAGE_CHECK_LOCK])
+
+
+def _prepared(monkeypatch, root, *kinds, reads=None, **app) -> tuple[int, int, PlatformHost, GuardReader]:
+    """``hermes release prepare`` of a batch of ``kinds``, its owner app reader GuardReader."""
+    from hermes_cli import release_cmd
+
     batch_id = _accepted_parts(*kinds)
     host = PlatformHost()
-    stub = App(root.parent, host.note, **app).install(monkeypatch)
-    return batch_id, _command(monkeypatch, host, "prepare"), host, stub
+    reader = GuardReader(App(root.parent, host.note, **app).install(monkeypatch), reads or {})
+    monkeypatch.setattr(release_cmd, "LiveOwnerAppReader", reader.made)
+    return batch_id, _command(monkeypatch, host, "prepare"), host, reader
+
+
+def _asked(monkeypatch) -> list[tuple]:
+    """Each owner app guard the merged fail-closed evaluator is asked, with what it is given."""
+    asked, real = [], release_owner_app_guards._holds
+    names = {check: guard for guard, _rule, check in release_owner_app_guards.GUARDS}
+
+    def holds(check, reader, pins, merges, build_reserve_bytes):
+        asked.append((names[check], reader, pins, list(merges), build_reserve_bytes))
+        return real(check, reader, pins, merges, build_reserve_bytes)
+
+    monkeypatch.setattr(release_owner_app_guards, "_holds", holds)
+    return asked
 
 
 def _app_guard_lines(failed: tuple[str, ...] = ()) -> list[str]:
@@ -1320,14 +1511,12 @@ def _app_guard_lines(failed: tuple[str, ...] = ()) -> list[str]:
 
 
 def test_prepare_of_an_owner_app_only_batch_asks_no_platform_guard(root, monkeypatch, capsys):
-    """G3 failing before the run's fetch shows no result (decision N1)."""
-    batch_id, code, host, app = _prepared(monkeypatch, root, "app", guards={"G3": False})
+    """G3 to G5, which would fail here, are not asked before the run's fetch (decision N1)."""
+    batch_id, code, host, reader = _prepared(monkeypatch, root, "app")
 
     assert code == 0
-    assert host.journal == ["app label", "app guards"]  # no platform guard, nothing written
-    [((reader, pins, merges), kwargs)] = app.calls["guards"]
-    assert (reader, pins, merges) == (app, Pins(new=APP_NEW, prev=APP_PREV), _merges_of(batch_id, "app"))
-    assert kwargs == {"build_reserve_bytes": BUILD_RESERVE_BYTES}
+    assert host.journal == ["app label", *APP_GUARD_READS]  # no platform guard, nothing written
+    assert reader.history == []
     assert capsys.readouterr().out.splitlines() == [
         APP_VERSIONS.format(batch_id, APP_PREV, APP_NEW), *_app_guard_lines(), ALL_ASKED.format(3),
     ]
@@ -1335,10 +1524,11 @@ def test_prepare_of_an_owner_app_only_batch_asks_no_platform_guard(root, monkeyp
 
 
 def test_prepare_of_a_mixed_batch_asks_both_parts(root, monkeypatch, capsys):
-    batch_id, code, host, app = _prepared(monkeypatch, root, "platform", "app")
+    batch_id, code, host, reader = _prepared(monkeypatch, root, "platform", "app")
 
     assert code == 0
-    assert host.journal == ["app label", "preflight", "G10", "G12", "app guards"]
+    assert host.journal == ["app label", "preflight", "G10", "G12", *APP_GUARD_READS]
+    assert reader.history == []
     out = capsys.readouterr().out.splitlines()
     assert out[0] == f"Batch {batch_id}: PREV {PREV}, NEW {NEW}"
     assert out[1 : 1 + len(GUARDS)] == [f"{guard} passed: {rule}" for guard, rule, _check in GUARDS]
@@ -1347,21 +1537,94 @@ def test_prepare_of_a_mixed_batch_asks_both_parts(root, monkeypatch, capsys):
     ]
 
 
+@pytest.mark.parametrize("kinds", [("app",), ("platform", "app")], ids=["app-only", "mixed"])
+def test_prepare_asks_g1_g2_and_g8_only_and_reads_no_history_of_the_owner_app_copy(
+    root, monkeypatch, capsys, kinds
+):
+    """Decision N1 (points 41 and 47 j): prepare asks G1, G2 and G8 through the merged registry and
+    its fail-closed evaluator, in the registry's order and with the build reserve, and prints G3,
+    G4 and G5 as asked by the run after its fetch, with no read of the owner app copy's history."""
+    asked = _asked(monkeypatch)
+    batch_id, code, host, reader = _prepared(monkeypatch, root, *kinds)
+
+    assert code == 0
+    assert reader.history == []
+    given = (reader, Pins(new=APP_NEW, prev=APP_PREV), _merges_of(batch_id, "app"), BUILD_RESERVE_BYTES)
+    assert asked == [(guard, *given) for guard in ("G1", "G2", "G8")]
+    asked_count = 3 + (len(GUARDS) if "platform" in kinds else 0)
+    assert capsys.readouterr().out.splitlines()[-len(release_owner_app_guards.GUARDS) - 2 :] == [
+        APP_VERSIONS.format(batch_id, APP_PREV, APP_NEW), *_app_guard_lines(), ALL_ASKED.format(asked_count),
+    ]
+
+
 def test_prepare_refuses_when_an_owner_app_guard_fails(root, monkeypatch, capsys):
-    batch_id, code, host, app = _prepared(monkeypatch, root, "app", guards={"G2": False, "G8": False})
+    """G8 fails one byte below its own need and the build reserve."""
+    reads = {"on_main": False, "docker_free_bytes": ROOM - 1}
+    batch_id, code, host, reader = _prepared(monkeypatch, root, "app", reads=reads)
 
     assert code == 1
     assert capsys.readouterr().out.splitlines() == [
         APP_VERSIONS.format(batch_id, APP_PREV, APP_NEW), *_app_guard_lines(("G2", "G8")),
         "Refused: 2 of 3 release guards failed.", NOTHING_WRITTEN,
     ]
+    assert reader.history == []
+
+
+@pytest.mark.parametrize("kinds", [("app",), ("platform", "app")], ids=["app-only", "mixed"])
+@pytest.mark.parametrize(
+    ("read", "guard"),
+    [("running_image", "G1"), ("on_main", "G2"), ("docker_free_bytes", "G8")],
+    ids=["G1", "G2", "G8"],
+)
+def test_prepare_refuses_when_an_owner_app_guard_read_raises(root, monkeypatch, capsys, kinds, read, guard):
+    """A read that raises fails its guard, with nothing of its error kept, and prepare refuses with
+    exit 1, writing nothing."""
+    batch_id, code, host, reader = _prepared(monkeypatch, root, *kinds, reads={read: OSError(SECRET)})
+
+    assert code == 1
+    out = capsys.readouterr().out
+    asked_count = 3 + (len(GUARDS) if "platform" in kinds else 0)
+    assert out.splitlines()[-len(release_owner_app_guards.GUARDS) - 3 :] == [
+        APP_VERSIONS.format(batch_id, APP_PREV, APP_NEW), *_app_guard_lines((guard,)),
+        f"Refused: 1 of {asked_count} release guards failed.", NOTHING_WRITTEN,
+    ]
+    assert SECRET not in out
+    assert reader.history == []
+    assert _batch(batch_id)["state"] == "accepted" and _sentinel() is None
+
+
+@pytest.mark.parametrize(
+    ("reads", "guard"),
+    [
+        ({"docker_free_bytes": -1}, "G8"),
+        ({"docker_free_bytes": 0}, "G8"),
+        ({"environment_snapshot_bytes": None}, "G8"),
+        ({"running_image": ""}, "G1"),
+        ({"running_image": f"{release_owner_app_guards.IMAGE}:{'ä' * 40}"}, "G1"),
+        ({"running_image": f"{release_owner_app_guards.IMAGE}:{APP_PREV[:39]}\0"}, "G1"),
+    ],
+    ids=["negative-room", "zero-room", "missing-snapshot-size", "empty-image", "multibyte-image", "nul-image"],
+)
+def test_prepare_refuses_on_an_edge_value_of_an_owner_app_guard_read(root, monkeypatch, capsys, reads, guard):
+    """Each value goes to the merged registry's own check: its guard fails, and prepare refuses with
+    exit 1, writing nothing."""
+    batch_id, code, host, reader = _prepared(monkeypatch, root, "app", reads=reads)
+
+    assert code == 1
+    assert capsys.readouterr().out.splitlines() == [
+        APP_VERSIONS.format(batch_id, APP_PREV, APP_NEW), *_app_guard_lines((guard,)),
+        "Refused: 1 of 3 release guards failed.", NOTHING_WRITTEN,
+    ]
+    assert reader.history == []
+    assert _batch(batch_id)["state"] == "accepted" and _sentinel() is None
 
 
 def test_prepare_of_a_platform_only_batch_prints_the_lines_of_today(root, monkeypatch, capsys):
-    batch_id, code, host, app = _prepared(monkeypatch, root, "platform")
+    batch_id, code, host, reader = _prepared(monkeypatch, root, "platform")
 
     assert code == 0
-    assert host.journal == ["preflight", "G10", "G12"] and app.calls == {} and app.readers == []
+    assert host.journal == ["preflight", "G10", "G12"] and reader.app.calls == {} and reader.app.readers == []
+    assert reader.history == []
     assert capsys.readouterr().out.splitlines() == [
         f"Batch {batch_id}: PREV {PREV}, NEW {NEW}",
         *[f"{guard} passed: {rule}" for guard, rule, _check in GUARDS],
