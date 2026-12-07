@@ -2022,7 +2022,11 @@ def claude_failed(announced):
 
 
 def provider_error(status=403, body=None, response=None):
-    """An error as the SDK raises it for an answer that is no success: its status and parsed body."""
+    """An error as the SDK raises it for an answer that is no success: its status, the body it parsed
+    and the response it read, whose bytes are by default that body as JSON (text as itself)."""
+    if response is None:
+        raw = body if isinstance(body, str) else "" if body is None else json.dumps(body)
+        response = SimpleNamespace(content=raw.encode())
     return SimpleNamespace(status_code=status, body=body, response=response)
 
 
@@ -2061,9 +2065,57 @@ def test_claude_the_exact_structured_403_is_a_refusal_whatever_its_message(messa
 
 
 def test_claude_the_envelope_is_read_from_the_response_when_the_error_holds_no_parsed_body():
-    """Point 12: the existing body reader also reads the structured envelope off the response."""
-    response = SimpleNamespace(json=lambda: oauth_refusal())
+    """Point 12: the structured envelope is read off the response's own bytes, whatever the SDK parsed."""
+    response = SimpleNamespace(content=json.dumps(oauth_refusal()).encode())
     assert watch._claude_refused(provider_error(403, "unparsed", response)) is True
+
+
+@pytest.mark.parametrize("raw", [
+    json.dumps(oauth_refusal(message="請確認付款 \x00"), ensure_ascii=False).encode(),
+    b"\n " + json.dumps(oauth_refusal()).encode() + b" \n",
+])
+def test_claude_the_exact_refusal_in_raw_multibyte_text_or_with_blank_space_is_a_refusal(raw):
+    """Round 3, finding 2 (point 12): valid JSON in UTF-8, with multibyte and NUL text in the unread
+    message or blank space around it, still refuses."""
+    assert watch._claude_refused(provider_error(403, None, SimpleNamespace(content=raw))) is True
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("where", ["beside the envelope", "in error", "in error.details"])
+def test_claude_a_refusal_body_holding_a_non_json_constant_is_no_refusal(constant, where):
+    """Round 3, finding 2 (points 12, 13 and 31): the SDK's decoder reads NaN and the infinities, which
+    are no JSON; the exact fields beside one of them, wherever it stands, are no refusal, even with the
+    SDK's own parse of the body naming them exactly."""
+    body = oauth_refusal()
+    spot = {"beside the envelope": body, "in error": body["error"],
+            "in error.details": body["error"]["details"]}[where]
+    spot["seconds"] = float(constant.replace("Infinity", "inf"))
+    raw = json.dumps(body).encode()
+    assert constant.encode() in raw
+    assert watch._claude_refused(provider_error(403, oauth_refusal(), SimpleNamespace(content=raw))) is False
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b" ", b"\x00", b"null", b"\xff\xfe" + json.dumps(oauth_refusal()).encode("utf-16-le"),
+    b"\xef\xbb\xbf" + json.dumps(oauth_refusal()).encode(), json.dumps(oauth_refusal()).encode()[:-1],
+    json.dumps(oauth_refusal()).encode() + b"{}", json.dumps(oauth_refusal()).encode().replace(b'"', b"'"),
+    b'{"error": {"type": "authentication_error"}, ' + json.dumps(oauth_refusal()).encode()[1:],
+    json.dumps(oauth_refusal()).encode()[:-1] + b', "error": {"type": "authentication_error"}}',
+])
+def test_claude_a_refusal_whose_raw_body_is_no_unambiguous_json_object_is_no_refusal(raw):
+    """Round 3, finding 2 (points 12, 13 and 31): the error's parsed body is not what is read. Raw bytes
+    that are empty, blank, NUL, not UTF-8, behind a byte order mark, cut short, followed by more,
+    single-quoted, or naming ``error`` twice give no refusal, though the SDK parsed the exact envelope."""
+    assert watch._claude_refused(provider_error(403, oauth_refusal(), SimpleNamespace(content=raw))) is False
+
+
+@pytest.mark.parametrize("response", [None, SimpleNamespace(), SimpleNamespace(content=None),
+                                      SimpleNamespace(content=json.dumps(oauth_refusal()))])
+def test_claude_a_refusal_without_raw_response_bytes_is_no_refusal(response):
+    """Round 3, finding 2: an error with no response, or one whose content is no bytes, gives no refusal."""
+    error = provider_error(403, oauth_refusal())
+    error.response = response
+    assert watch._claude_refused(error) is False
 
 
 @pytest.mark.parametrize("status", [200, 400, 401, 404, 429, 500, 503, 529, 0, -403, "403", None])

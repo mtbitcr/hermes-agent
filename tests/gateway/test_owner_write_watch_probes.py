@@ -105,6 +105,24 @@ MALFORMED = {"usage-empty": (200, {**MESSAGE, "usage": {}}),
              "block-unknown": (200, {**MESSAGE, "content": [{"type": "speech", "text": "OK"}]}),
              "stop-reason-invalid": (200, {**MESSAGE, "stop_reason": "finished"}),
              "206": (206, MESSAGE)}
+# HTTP 200 answers the Message schema accepts only by coercing a field's type, ones holding a NaN or
+# an infinity, which is no JSON though Python's decoder (and so the SDK's) reads it, and one naming a
+# field twice, whose reading depends on the decoder.
+COERCED = {"usage-tokens-text": (200, {**MESSAGE, "usage": {"input_tokens": "21", "output_tokens": 2}}),
+           "usage-tokens-true": (200, {**MESSAGE, "usage": {"input_tokens": 21, "output_tokens": True}}),
+           "usage-tokens-float": (200, {**MESSAGE, "usage": {"input_tokens": 21.0, "output_tokens": 2}}),
+           "nan-beside-the-message": (200, {**MESSAGE, "seconds": float("nan")}),
+           "infinity-in-the-usage": (200, {**MESSAGE, "usage": {**MESSAGE["usage"], "seconds": float("inf")}}),
+           "type-named-twice": (200, '{"type": "error", ' + json.dumps(MESSAGE)[1:])}
+# The exact refusal envelope with a NaN or an infinity beside its fields (no JSON), or after another
+# ``error`` of the same name.
+NON_JSON_REFUSAL = {
+    "nan": {**REFUSAL, "seconds": float("nan")},
+    "infinity": {**REFUSAL, "error": {**REFUSAL["error"], "seconds": float("inf")}},
+    "-infinity": {**REFUSAL, "error": {**REFUSAL["error"],
+                                       "details": {**REFUSAL["error"]["details"], "seconds": float("-inf")}}},
+    "error-named-twice": '{"error": {"type": "authentication_error"}, ' + json.dumps(REFUSAL)[1:],
+}
 REAL_LOGIN = watch._claude_login
 
 
@@ -971,6 +989,79 @@ async def test_claude_probe_a_malformed_success_keeps_a_saved_refusal_and_sends_
     assert len(provider.requests) == len(runs)
 
 
+async def _hourly_claude(home, provider, answers) -> list:
+    """One hourly run of the default watch per ``(status, body)`` answer, on the worker's own grant:
+    each run's printed text, the verdict in its report and the Claude state it saved."""
+    _worker(_grant())
+    runs = []
+
+    def hourly(status, body):
+        provider.answer_with = _answer(status, body)
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=REAL_LOGIN)
+        saved = json.loads((home.root / watch.STATE_FILE).read_text())[watch.CLAUDE_LOGIN]
+        report = json.loads((home.root / watch.REPORT_FILE).read_text())[watch.CLAUDE_LOGIN]
+        runs.append((outcome.text, report, saved["state"]))
+
+    async with listening(home):
+        for status, body in answers:
+            await asyncio.to_thread(hourly, status, body)
+    assert len(provider.requests) == len(runs)
+    return runs
+
+
+@pytest.mark.parametrize("status, body", list(COERCED.values()), ids=list(COERCED))
+def test_claude_probe_a_success_valid_only_by_coercion_or_with_no_json_is_unknown(provider, status, body):
+    """Round 3, finding 1 (points 13 and 31): an HTTP 200 whose payload passes the Message schema only
+    when a field's type is coerced (a token count as text, true or 21.0), or whose body holds a NaN or
+    an infinity, is no valid Messages success: unknown, after its one request."""
+    _worker(_grant())
+    provider.answer_with = _answer(status, body)
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_claude_probe_a_coerced_or_non_json_success_keeps_a_saved_refusal_and_sends_nothing(home, provider):
+    """Round 3, finding 1 (points 13, 16, 17 and 31), through the hourly job on the pinned SDK: with the
+    refusal saved, each of those HTTP 200 answers is unknown, keeps the refusal and prints nothing; a
+    valid reply then prints the recovery sentence, once."""
+    runs = await _hourly_claude(home, provider, [(200, MESSAGE), (403, REFUSAL), *COERCED.values(),
+                                                 (200, MESSAGE), (200, MESSAGE)])
+
+    assert runs[1] == (REFUSED_TEXT, watch.REFUSED, watch.REFUSED)
+    assert runs[2:-2] == [("", watch.UNKNOWN, watch.REFUSED)] * len(COERCED)
+    assert runs[-2:] == [(RECOVERED_TEXT, watch.OK, watch.OK), ("", watch.OK, watch.OK)]
+
+
+@pytest.mark.parametrize("body", list(NON_JSON_REFUSAL.values()), ids=list(NON_JSON_REFUSAL))
+def test_claude_probe_a_refusal_body_that_is_no_valid_json_is_unknown(provider, body):
+    """Round 3, finding 2 (points 12, 13 and 31): the exact 403 envelope with a NaN or an infinity beside
+    its fields is no valid JSON, though the SDK's decoder reads it: unknown. The exact refusal on the same
+    transport still refuses."""
+    _worker(_grant())
+    provider.answer_with = _answer(403, body)
+    assert REAL_LOGIN() == watch.UNKNOWN
+
+    provider.answer_with = _answer(403, REFUSAL)
+    assert REAL_LOGIN() == watch.REFUSED
+    assert len(provider.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_claude_probe_a_refusal_body_that_is_no_valid_json_keeps_the_state_and_sends_nothing(home, provider):
+    """Round 3, finding 2, through the hourly job: from a confirmed sign-in, each 403 whose exact envelope
+    holds a non-JSON constant is unknown, keeps ok and prints nothing; the exact refusal on the same
+    transport then prints the payment sentence, once."""
+    runs = await _hourly_claude(home, provider, [(200, MESSAGE), *[(403, body) for body in NON_JSON_REFUSAL.values()],
+                                                 (403, REFUSAL), (403, REFUSAL)])
+
+    assert runs[0][1:] == (watch.OK, watch.OK)
+    assert runs[1:-2] == [("", watch.UNKNOWN, watch.OK)] * len(NON_JSON_REFUSAL)
+    assert runs[-2:] == [(REFUSED_TEXT, watch.REFUSED, watch.REFUSED), ("", watch.REFUSED, watch.REFUSED)]
+
+
 @pytest.mark.parametrize("phase", ["connecting", "handshaking"])
 def test_claude_probe_a_connection_made_after_the_deadline_writes_nothing(provider, monkeypatch, phase):
     """Finding 2 (points 9 and 31): a connection, or its TLS, still being made at the deadline. The
@@ -1088,6 +1179,307 @@ def test_claude_probe_a_malformed_worker_config_is_unknown_and_copies_nothing(pr
     assert REAL_LOGIN() == verdict
     assert _changed(before, _stores(root)) == [] and sorted(worker.rglob("*")) == made
     assert len(provider.requests) == (verdict == watch.OK) and len(provider.clients) == (verdict == watch.OK)
+
+
+@pytest.mark.parametrize("config, verdict", [
+    ("max_turns: 50\nagent: fast\n", watch.UNKNOWN),
+    ("max_turns: 50\nagent: [fast]\n", watch.UNKNOWN),
+    ("agent: fast\n", watch.UNKNOWN),
+    ("model: {provider: anthropic}\nnote: x\x00\n", watch.UNKNOWN),
+    ("max_turns: 50\nagent: {}\n", watch.OK),
+    ("model: {provider: anthropic}\nnote: \"Ŕaphaël 請 \\0\"\n", watch.OK),
+], ids=["fails-while-loading", "fails-while-loading-list", "fails-while-normalizing", "nul-byte",
+        "legacy-turns-load", "multibyte-and-escaped-nul"])
+def test_claude_probe_a_worker_config_mapping_its_loader_rejects_is_unknown_silent_and_writes_nothing(
+        provider, capfd, config, verdict):
+    """Round 3, finding 3 (points 8, 13 and 31): a valid YAML mapping that the config loader rejects (a
+    legacy turn limit beside an agent setting that is no mapping) or that normalization rejects leaves
+    the route unproven: unknown, no client, no request, nothing on stdout or stderr, and no backup or
+    other file written in the worker's home or anywhere else. The legacy turn limit beside a mapping
+    still loads and signs in."""
+    root, worker = get_hermes_home(), get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    (worker / "config.yaml").write_text(config, encoding="utf-8")
+    before, made, everything = _stores(root), sorted(worker.rglob("*")), sorted(root.rglob("*"))
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == verdict
+    assert capfd.readouterr() == ("", "")
+    assert _changed(before, _stores(root)) == [] and sorted(worker.rglob("*")) == made
+    assert sorted(root.rglob("*")) == everything
+    assert len(provider.requests) == len(provider.clients) == (verdict == watch.OK)
+
+
+@pytest.mark.parametrize("managed, verdict", [
+    (b"model: {provider: anthropic\n", watch.UNKNOWN),
+    (b"- anthropic\n", watch.UNKNOWN),
+    (b"model: {provider: anthropic}\x00\n", watch.UNKNOWN),
+    (b"model: {provider: \xff}\n", watch.UNKNOWN),
+    (None, watch.UNKNOWN),
+    (b"model: {provider: anthropic}\n", watch.OK),
+    (b"", watch.OK),
+    ("# 管理者の設定\nmodel: {provider: anthropic}\n".encode(), watch.OK),
+], ids=["unparseable", "not-a-mapping", "nul", "undecodable", "unreadable", "mapping", "empty", "multibyte"])
+def test_claude_probe_a_managed_config_the_loader_would_skip_is_unknown(provider, tmp_path, monkeypatch, capfd,
+                                                                          managed, verdict):
+    """Round 3, finding 3, sibling input: the loader overlays the machine's managed config and skips a
+    malformed one with a warning, as it skips one it cannot read (a directory in its place, bytes that
+    are no UTF-8), so the worker's effective route is unproven: unknown, no client, no request, nothing
+    printed. A managed mapping, an empty file and multibyte text still sign in."""
+    (tmp_path / "managed").mkdir()
+    if managed is None:
+        (tmp_path / "managed" / "config.yaml").mkdir()
+    else:
+        (tmp_path / "managed" / "config.yaml").write_bytes(managed)
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
+    _worker(_grant())
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == verdict
+    assert capfd.readouterr() == ("", "")
+    assert len(provider.requests) == len(provider.clients) == (verdict == watch.OK)
+
+
+@pytest.mark.asyncio
+async def test_claude_probe_a_worker_config_failing_to_load_keeps_a_saved_refusal_silently(home, provider, capfd):
+    """Round 3, finding 3, through the hourly job: with the refusal saved, a worker config the loader
+    rejects gives unknown, keeps the refusal, prints nothing, sends no request, writes no stderr
+    warning and leaves no backup in the worker's home; fixed, the next run prints the recovery."""
+    worker = home.root / "profiles" / WORKER
+    _worker(_grant())
+    runs = []
+
+    def hourly(answer, config):
+        (worker / "config.yaml").write_text(config, encoding="utf-8")
+        provider.answer_with = answer
+        made, sent = sorted(worker.rglob("*")), len(provider.requests)
+        capfd.readouterr()
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=REAL_LOGIN)
+        printed = capfd.readouterr()
+        saved = json.loads((home.root / watch.STATE_FILE).read_text())[watch.CLAUDE_LOGIN]
+        runs.append((outcome.text, saved["state"], len(provider.requests) - sent,
+                     "hermes config" in printed.out + printed.err, sorted(worker.rglob("*")) == made))
+
+    async with listening(home):
+        for answer, config in [(_answer(200, MESSAGE), "model: {provider: anthropic}\n"),
+                               (_answer(403, REFUSAL), "model: {provider: anthropic}\n"),
+                               (_answer(200, MESSAGE), "max_turns: 50\nagent: fast\n"),
+                               (_answer(200, MESSAGE), "agent: fast\n"),
+                               (_answer(200, MESSAGE), "model: {provider: anthropic}\n")]:
+            await asyncio.to_thread(hourly, answer, config)
+
+    assert runs[0][1:] == (watch.OK, 1, False, True)
+    assert runs[1:] == [(REFUSED_TEXT, watch.REFUSED, 1, False, True),
+                        ("", watch.REFUSED, 0, False, True), ("", watch.REFUSED, 0, False, True),
+                        (RECOVERED_TEXT, watch.OK, 1, False, True)]
+
+
+OTHER_SIGN_IN = "sk-ant-oat01-SYNTHETIC-OTHER-SECRET-" + "a9d3e71c" * 5
+
+
+def _seeded_sign_ins(monkeypatch, tmp_path, *, hermes=True) -> Path:
+    """The worker configures anthropic, so its runtime seeds its file-backed sign-ins: its own
+    Hermes-managed OAuth file holding SIGN_IN (unless ``hermes`` is False) and Claude Code's credentials
+    file, under this test's own user home, holding OTHER_SIGN_IN; both unexpired. Its .env holds a
+    synthetic marker only."""
+    worker = get_hermes_home() / "profiles" / WORKER
+    worker.mkdir(parents=True, exist_ok=True)
+    (worker / "config.yaml").write_text("model: {provider: anthropic}\n", encoding="utf-8")
+    (worker / ".env").write_text("SYNTHETIC_WORKER_MARKER=7c1e\n", encoding="utf-8")
+    later = int(time.time() * 1000) + 6 * 3600 * 1000
+    if hermes:
+        (worker / ".anthropic_oauth.json").write_text(json.dumps(
+            {"accessToken": SIGN_IN, "refreshToken": "synthetic-refresh-hermes", "expiresAt": later}))
+    user = tmp_path / "user"
+    (user / ".claude").mkdir(parents=True)
+    (user / ".claude" / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": OTHER_SIGN_IN, "refreshToken": "synthetic-refresh-claude", "expiresAt": later}}))
+    monkeypatch.setenv("HOME", str(user))
+    return worker
+
+
+def _read_raises(monkeypatch, name, error):
+    """Reading the file called ``name`` raises ``error``; every other read is real."""
+    real = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == name:
+            raise error
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+@pytest.mark.parametrize("hermes, sign_in", [(True, SIGN_IN), (False, OTHER_SIGN_IN)], ids=["readable", "absent"])
+def test_claude_probe_a_seeded_file_sign_in_is_used_as_the_runtime_selects_it(provider, monkeypatch, tmp_path,
+                                                                              hermes, sign_in):
+    """Round 3, finding 4, controls: with both file-backed sign-ins readable the worker's Hermes-managed
+    grant is used; with that file genuinely absent the normal fallback to Claude Code's grant stands."""
+    _seeded_sign_ins(monkeypatch, tmp_path, hermes=hermes)
+
+    assert REAL_LOGIN() == watch.OK
+    assert [request.headers["authorization"] for request in provider.requests] == [f"Bearer {sign_in}"]
+
+
+@pytest.mark.parametrize("name", [".anthropic_oauth.json", ".credentials.json", ".env"])
+@pytest.mark.parametrize("error", [PermissionError(13, "Permission denied"), OSError(5, "Input/output error"),
+                                   UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")],
+                         ids=["permission", "io", "undecodable"])
+def test_claude_probe_a_sign_in_input_whose_read_raises_is_unknown_before_any_request(
+        provider, monkeypatch, tmp_path, name, error):
+    """Round 3, finding 4 (points 8, 9, 13 and 31): the preview's loaders take a failed read of the
+    Hermes-managed OAuth file, Claude Code's credentials file or the role's .env for absence, so another
+    sign-in would stand in. A read of any of them that raises gives unknown: no client, no request."""
+    _seeded_sign_ins(monkeypatch, tmp_path)
+    _read_raises(monkeypatch, name, error)
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (provider.addresses, provider.requests, provider.clients) == ([], [], [])
+
+
+@pytest.mark.parametrize("where", ["hermes", "claude_code"])
+@pytest.mark.parametrize("damage", ["directory", "empty", "cut-short", "not-an-object", "nul", "multibyte-invalid"])
+def test_claude_probe_a_sign_in_file_its_loader_cannot_read_is_unknown(provider, monkeypatch, tmp_path, where, damage):
+    """Round 3, finding 4, on the real file system: a sign-in file that is a folder, empty, cut-short
+    JSON, JSON that is no object, NUL bytes or bytes that are no UTF-8 is read as absent (or raises) in
+    its loader: unknown, no client and no request."""
+    worker = _seeded_sign_ins(monkeypatch, tmp_path)
+    path = worker / ".anthropic_oauth.json" if where == "hermes" else tmp_path / "user" / ".claude" / ".credentials.json"
+    whole = path.read_bytes()
+    path.unlink()
+    if damage == "directory":
+        path.mkdir()
+    else:
+        path.write_bytes({"empty": b"", "cut-short": whole[:-1], "not-an-object": b"[" + whole + b"]", "nul": b"\x00" * 8,
+                          "multibyte-invalid": whole.replace(b"synthetic", "sÿnthetic".encode("latin-1"))}[damage])
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (provider.addresses, provider.requests, provider.clients) == ([], [], [])
+
+
+@pytest.mark.parametrize("env", [b"", "SYNTHETIC_WORKER_LABEL=Ŕaphaël 請\x00\n".encode(),
+                                 b"\xef\xbb\xbfSYNTHETIC_WORKER_MARKER=7c1e\n"], ids=["empty", "multibyte-and-nul", "bom"])
+def test_claude_probe_a_readable_worker_env_keeps_the_selected_sign_in(provider, monkeypatch, tmp_path, env):
+    """Round 3, finding 4, controls for the .env read: an empty .env, one holding multibyte and NUL
+    text, or one behind a byte order mark reads cleanly; the Hermes-managed grant signs in."""
+    worker = _seeded_sign_ins(monkeypatch, tmp_path)
+    (worker / ".env").write_bytes(env)
+
+    assert REAL_LOGIN() == watch.OK
+    assert [request.headers["authorization"] for request in provider.requests] == [f"Bearer {SIGN_IN}"]
+
+
+def test_claude_probe_on_macos_the_keychain_sign_in_is_unproven(provider, monkeypatch, tmp_path):
+    """Round 3, finding 4, sibling input: on macOS the preview first reads Claude Code's keychain entry,
+    whose reader takes a failed read for absence: unknown, no client and no request, and no keychain
+    command runs."""
+    import platform
+    import subprocess
+
+    _seeded_sign_ins(monkeypatch, tmp_path)
+    monkeypatch.setattr(platform, "system", lambda: "Darwin")
+    ran = []
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: ran.append(args) or SimpleNamespace(
+        returncode=36, stdout="", stderr=""))
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (provider.requests, provider.clients, ran) == ([], [], [])
+
+
+@pytest.mark.parametrize("providers, verdict", [
+    ("providers: {anthropic: {enabled: false}}\n", watch.UNKNOWN),
+    ("providers: {anthropic: {enabled: 'false'}}\n", watch.UNKNOWN),
+    ("providers: {anthropic: {enabled: 0}}\n", watch.UNKNOWN),
+    ("providers: {anthropic: {enabled: true}}\n", watch.OK),
+    ("providers: {anthropic: {}}\n", watch.OK),
+    ("providers: {openrouter: {enabled: false}}\n", watch.OK),
+], ids=["disabled", "disabled-as-text", "disabled-as-zero", "enabled", "empty-block", "another-disabled"])
+def test_claude_probe_a_provider_the_worker_disables_sends_nothing(provider, providers, verdict):
+    """Round 3, finding 5 (points 8, 9 and 31): with its OAuth grant retained, a worker whose config
+    disables anthropic has no route its runtime would resolve: unknown, no client and no request.
+    Enabled, or another provider disabled, the grant still signs in."""
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    (worker / "config.yaml").write_text("model: {provider: anthropic}\n" + providers, encoding="utf-8")
+
+    assert REAL_LOGIN() == verdict
+    assert len(provider.requests) == len(provider.clients) == (verdict == watch.OK)
+
+
+@pytest.mark.asyncio
+async def test_claude_probe_a_disabled_provider_keeps_a_saved_refusal_silently(home, provider):
+    """Round 3, finding 5, through the hourly job: with the refusal saved and the grant retained,
+    disabling anthropic gives unknown, keeps the refusal and prints nothing, with no request; enabled
+    again, the next valid reply prints the recovery."""
+    worker = home.root / "profiles" / WORKER
+    _worker(_grant())
+    runs = []
+
+    def hourly(answer, enabled):
+        (worker / "config.yaml").write_text(f"providers: {{anthropic: {{enabled: {enabled}}}}}\n", encoding="utf-8")
+        provider.answer_with, sent = answer, len(provider.requests)
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=REAL_LOGIN)
+        saved = json.loads((home.root / watch.STATE_FILE).read_text())[watch.CLAUDE_LOGIN]
+        runs.append((outcome.text, saved["state"], len(provider.requests) - sent))
+
+    async with listening(home):
+        for answer, enabled in [(_answer(200, MESSAGE), "true"), (_answer(403, REFUSAL), "true"),
+                                (_answer(200, MESSAGE), "false"), (_answer(200, MESSAGE), "true")]:
+            await asyncio.to_thread(hourly, answer, enabled)
+
+    assert runs[1:] == [(REFUSED_TEXT, watch.REFUSED, 1), ("", watch.REFUSED, 0), (RECOVERED_TEXT, watch.OK, 1)]
+
+
+@pytest.mark.parametrize("base_url", ["https://api.anthropic.com/v1", "https://api.anthropic.com/v1/",
+                                      "https://api.anthropic.com/"])
+def test_claude_probe_a_native_base_url_in_the_adapters_v1_form_signs_in(provider, base_url):
+    """Round 3, finding 6 (points 7 to 9 and 31): the adapter strips a trailing /v1 before building its
+    client, so the native endpoint written with it is the native route: one request, to the exact
+    native Messages URL."""
+    _worker({**_grant(), "base_url": base_url})
+
+    assert REAL_LOGIN() == watch.OK
+    assert [(request.method, str(request.url)) for request in provider.requests] == [
+        ("POST", "https://api.anthropic.com/v1/messages")]
+
+
+@pytest.mark.parametrize("base_url", [
+    "https://api.anthropic.com/v2", "https://api.anthropic.com/v1/v1", "https://api.anthropic.com/v1/messages",
+    "http://api.anthropic.com/v1", "https://api.anthropic.com.example.invalid/v1",
+    "https://claude-relay.example.invalid/v1", "https://api.anthropic.com:8443/v1",
+    "https://api.anthropic.com/v1\x00", "https://api.anthröpic.com/v1",
+])
+def test_claude_probe_a_base_url_that_normalizes_to_another_endpoint_sends_nothing(provider, base_url):
+    """Round 3, finding 6, the rejection kept: a base URL that is still another endpoint once the
+    adapter's normalization has run gives unknown, with no client and no request to either endpoint."""
+    _worker({**_grant(), "base_url": base_url})
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (provider.addresses, provider.requests, provider.clients) == ([], [], [])
+
+
+@pytest.mark.parametrize("base_url, verdict", [
+    ("https://api.anthropic.com/v1", watch.OK), ("https://api.anthropic.com/v1/", watch.OK),
+    ("https://claude-relay.example.invalid/v1", watch.OK),
+    ("https://eu.api.anthropic.com/v1", watch.UNKNOWN), ("https://api.anthropic.com/v2", watch.UNKNOWN),
+], ids=["native-v1", "native-v1-slash", "untrusted-ignored", "other-anthropic-host-v1", "native-v2"])
+def test_claude_probe_the_configured_model_base_url_is_compared_as_the_adapter_normalizes_it(provider, base_url,
+                                                                                             verdict):
+    """Round 3, finding 6, sibling route input: the worker's model.base_url, which its runtime prefers
+    for anthropic over the grant's own when it trusts the host, is normalized as the adapter normalizes
+    it before the native-endpoint check. The native /v1 form signs in with one request to the native
+    Messages URL; a host the runtime does not trust is ignored as the runtime ignores it (the grant's
+    native route stands); another trusted endpoint gives unknown with no client and no request."""
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    (worker / "config.yaml").write_text(f"model: {{provider: anthropic, base_url: '{base_url}'}}\n", encoding="utf-8")
+
+    assert REAL_LOGIN() == verdict
+    assert [str(request.url) for request in provider.requests] == \
+        ["https://api.anthropic.com/v1/messages"] * (verdict == watch.OK)
+    assert len(provider.clients) == (verdict == watch.OK)
 
 
 def test_claude_probe_a_grant_routed_elsewhere_sends_nothing(provider):

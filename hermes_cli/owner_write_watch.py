@@ -30,8 +30,10 @@ logged or written.
 from __future__ import annotations
 
 import contextvars
+import copy
 import json
 import os
+import platform
 import re
 import selectors
 import sqlite3
@@ -789,17 +791,23 @@ def _claude_grant() -> str:
     secret the role's scope lacks is no secret: every value of this process's environment that is
     not a global setting is blanked first. The preview copies a malformed store aside, and the config
     loader a malformed config, so it reads nothing until both stores and the role's config read
-    cleanly (the role's runtime refuses a config that is no mapping). The grant must be OAuth, its
-    recorded expiry (if any) outside the runtime's refresh margin, and the role's runtime must route
-    it to the native endpoint. Nothing is healed, stored, refreshed or written: every config read
-    would first set up the home it reads (its folders, a default SOUL.md), so the role's own home is
-    taken as set up while this runs.
+    cleanly (the role's runtime refuses a config that is no mapping). The config must then load and
+    normalize as the runtime loads it, with no fallback, the machine's managed overlay apply in full
+    and anthropic be enabled, and each other file a sign-in is read from be absent or read cleanly
+    (``_claude_sources_read``). The grant must be OAuth, its recorded expiry (if any) outside the
+    runtime's refresh margin, and the role's runtime must route it to the native endpoint, compared as
+    the adapter normalizes a base URL. Nothing is healed, stored, refreshed, written or printed: every
+    config read would first set up the home it reads (its folders, a default SOUL.md), so the role's
+    own home is taken as set up while this runs, and a config version the loader cannot load is taken
+    as already reported, so it copies nothing aside and warns nowhere.
     """
+    from agent import anthropic_adapter
     from agent.anthropic_credentials import claude_code_credentials_path
     from agent.credential_pool import AUTH_TYPE_OAUTH, preview_runtime_selection
     from agent.secret_scope import _is_global_env, current_secret_scope, reset_secret_scope, set_secret_scope
-    from hermes_cli import runtime_provider
-    from hermes_cli.config import _HERMES_HOME_ENSURED, get_config_path, load_config
+    from hermes_cli import managed_scope, runtime_provider
+    from hermes_cli.config import (_CONFIG_PARSE_WARNED, _HERMES_HOME_ENSURED, get_active_config_parse_failure,
+                                   get_config_path, load_config)
     from hermes_cli.owner_retry_route import _auth_stores, _store_is_well_formed, _writer_holds
     from hermes_constants import get_hermes_home
     from utils import fast_safe_load
@@ -807,19 +815,42 @@ def _claude_grant() -> str:
     home = str(get_hermes_home())
     adopted = home not in _HERMES_HOME_ENSURED
     _HERMES_HOME_ENSURED.add(home)
+    # The key the loader reports a failed config version under (config._warn_config_parse_failure).
+    path = get_config_path()
+    try:
+        status = path.stat()
+        version = (str(path), status.st_mtime_ns, status.st_size)
+    except OSError:
+        version = (str(path), 0, 0)
+    reported = version in _CONFIG_PARSE_WARNED
+    _CONFIG_PARSE_WARNED.add(version)
     blank = {name: "" for name in os.environ if not _is_global_env(name)}
     token = set_secret_scope({**blank, **(current_secret_scope() or {})})
     try:
         if not all(not _writer_holds(store) and _store_is_well_formed(store) for store in _auth_stores()):
             return ""
         try:
-            with open(get_config_path(), encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 config = fast_safe_load(f)
         except FileNotFoundError:
             config = None
         except Exception:
             return ""
         if config is not None and not isinstance(config, dict):
+            return ""
+        # A failure inside the loader leaves the defaults or the last good config in place and is
+        # recorded as this version's parse failure. One in normalization raises, as do the managed
+        # overlay the loader skips with a warning, applied strictly, and the runtime's refusal of a
+        # provider its config disables.
+        try:
+            loaded = load_config()
+            managed_scope.apply_managed_overlay(copy.deepcopy(loaded), strict=True)
+            runtime_provider._raise_if_provider_disabled("anthropic")
+        except Exception:
+            return ""
+        if get_active_config_parse_failure() is not None:
+            return ""
+        if not _claude_sources_read():
             return ""
         if _writer_holds(claude_code_credentials_path()):
             return ""
@@ -835,16 +866,44 @@ def _claude_grant() -> str:
         base_url = runtime_provider._pool_entry_base_url(entry)
         if not isinstance(base_url, str):
             return ""
-        model = load_config().get("model")
+        model = loaded.get("model")
         _mode, endpoint = runtime_provider._pool_entry_mode_and_url(
             "anthropic", entry, model if isinstance(model, dict) else {}, None, base_url.rstrip("/"))
-        if endpoint != runtime_provider._ANTHROPIC_DEFAULT_BASE_URL:
+        # Compared as the adapter builds its client on it: blanks, a trailing slash and /v1 go.
+        if anthropic_adapter._base_client_kwargs(endpoint, None)[0] != runtime_provider._ANTHROPIC_DEFAULT_BASE_URL:
             return ""
         return str(runtime_provider._pool_entry_api_key(entry) or "").strip()
     finally:
         reset_secret_scope(token)
         if adopted:
             _HERMES_HOME_ENSURED.discard(home)
+        if not reported:
+            _CONFIG_PARSE_WARNED.discard(version)
+
+
+def _claude_sources_read() -> bool:
+    """Each file the anthropic preview reads a sign-in from, beside the stores and the config, is absent
+    or reads cleanly: the role's .env as UTF-8 text, the Hermes-managed OAuth file and Claude Code's
+    credentials file as JSON objects. Their loaders take a failed read for absence (or drop it), so
+    another sign-in would stand in; a file that is not there, or under a path that cannot hold it, is
+    absent. On macOS the preview first reads Claude Code's keychain entry, whose reader cannot tell a
+    failed read from none: not proven there."""
+    from agent.anthropic_credentials import _get_hermes_oauth_file, claude_code_credentials_path
+    from hermes_cli.config import get_env_path
+
+    if platform.system() == "Darwin":
+        return False
+    for path, as_json in ((get_env_path(), False), (_get_hermes_oauth_file(), True),
+                          (claude_code_credentials_path(), True)):
+        try:
+            text = path.read_text(encoding="utf-8" if as_json else "utf-8-sig")
+            if as_json and not isinstance(json.loads(text), dict):
+                return False
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except Exception:
+            return False
+    return True
 
 
 class _DeadlineStream:
@@ -936,14 +995,33 @@ def _claude_bound(http: Any, deadline: float) -> None:
         pool._network_backend = _DeadlineBackend(pool._network_backend, deadline)
 
 
+def _claude_json(raw: Any) -> Any:
+    """An answer's own bytes read as JSON, strictly: UTF-8, no NaN or infinity (no JSON, though
+    Python's decoder, and so the SDK's, reads them) and no name twice in one object, whose reading
+    would depend on the decoder. Anything else raises."""
+    def constant(name: str) -> Any:
+        raise ValueError(f"{name} is no JSON value")
+
+    def unique(pairs: List[Any]) -> Dict[str, Any]:
+        if len({name for name, _ in pairs}) != len(pairs):
+            raise ValueError("a name stands twice in one object")
+        return dict(pairs)
+
+    if not isinstance(raw, bytes):
+        raise TypeError("no answer bytes")
+    return json.loads(raw.decode("utf-8"), parse_constant=constant, object_pairs_hook=unique)
+
+
 def _claude_complete(answers: List[Any]) -> bool:
-    """The one answer is HTTP 200 and its payload passes the pinned SDK's Message schema, which the
-    SDK itself does not check, and reads as signed in."""
+    """The one answer is HTTP 200, its bytes are strict JSON (``_claude_json``) and pass the pinned
+    SDK's Message schema in strict mode, with no field's type coerced (the SDK itself checks nothing),
+    and it reads as signed in."""
     from anthropic.types import Message
 
     if len(answers) != 1 or answers[0].status_code != 200:
         return False
-    return _claude_signed_in(Message.model_validate_json(answers[0].content))
+    _claude_json(answers[0].content)
+    return _claude_signed_in(Message.model_validate_json(answers[0].content, strict=True))
 
 
 def _claude_attempt(deadline: float, held: Dict[str, Any]) -> str:
@@ -1009,15 +1087,17 @@ def _claude_attempt(deadline: float, held: Dict[str, Any]) -> str:
 
 
 def _claude_refused(exc: BaseException) -> bool:
-    """The organization's exact refusal of the sign-in, read only from the structured error envelope
-    as error_classifier reads a body: HTTP 403, ``error.type`` permission_error and
-    ``error.details.error_code`` oauth_not_allowed_for_organization. No message text is read."""
-    from agent.error_classifier import _body_of
-
+    """The organization's exact refusal of the sign-in, read only from the structured error envelope:
+    HTTP 403, ``error.type`` permission_error and ``error.details.error_code``
+    oauth_not_allowed_for_organization. The envelope is the response's own bytes as strict JSON
+    (``_claude_json``), never the body the SDK's permissive decoder parsed. No message text is read."""
     status = getattr(exc, "status_code", None)
     if type(status) is not int or status != 403:
         return False
-    body = _body_of(exc)
+    try:
+        body = _claude_json(getattr(getattr(exc, "response", None), "content", None))
+    except Exception:
+        return False
     error = body.get("error") if isinstance(body, dict) else None
     details = error.get("details") if isinstance(error, dict) else None
     return isinstance(details, dict) and error.get("type") == "permission_error" \
