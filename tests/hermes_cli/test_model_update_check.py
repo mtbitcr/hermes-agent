@@ -5423,6 +5423,392 @@ def test_a_run_whose_sample_request_would_not_carry_the_selected_effort_fails_it
     assert not list(world.root.glob(RECORD + "*"))
 
 
+# ---------------------------------------------------------------------------
+# A probe of a candidate that rests on agreed effort levels must end in a confirmed completed reply: the first
+# terminal frame of the stream is a response.completed that shows no contradiction. Everything else fails it.
+# ---------------------------------------------------------------------------
+
+
+def _sse(*frames, done=True):
+    """One /responses stream body of ``frames``; ``done`` closes it with the ``data: [DONE]`` line."""
+    return "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + ("data: [DONE]\n\n" if done else "")
+
+
+def _terminal(kind, reply, **changes):
+    return {"type": kind, "response": {**reply, **changes}}
+
+
+def _broken_after(body):
+    """A stream that yields ``body`` and then raises the read error of a connection that broke."""
+    import httpx
+
+    class Broken(httpx.SyncByteStream):
+        def __iter__(self):
+            yield body.encode()
+            raise httpx.ReadError("the connection broke while the reply was read")
+
+    return Broken()
+
+
+def _ending(how, item, reply, text):
+    """The body of the one /responses answer that follows the output ``item`` (the text 45) the way ``how`` says."""
+    error = {"code": "server_error", "message": text}
+    completed = {"type": "response.completed", "response": reply}
+    failed = _terminal("response.failed", reply, status="failed", error=error)
+    return {
+        "a-failed-frame": lambda: _sse(item, failed),
+        "b-incomplete-frame": lambda: _sse(item, _terminal(
+            "response.incomplete", reply, status="incomplete", incomplete_details={"reason": "max_output_tokens"})),
+        "c-stream-ends-after-the-item": lambda: _sse(item, done=False),
+        "d-done-right-after-the-item": lambda: _sse(item),
+        "e-completed-frame-with-status-failed": lambda: _sse(item, _terminal(
+            "response.completed", reply, status="failed")),
+        "e-completed-frame-with-status-incomplete": lambda: _sse(item, _terminal(
+            "response.completed", reply, status="incomplete")),
+        "e-completed-frame-with-an-error": lambda: _sse(item, _terminal("response.completed", reply, error=error)),
+        "f-error-frame": lambda: _sse(item, {"type": "error", **error}),
+        "g-failed-frame-then-completed-frame": lambda: _sse(item, failed, completed),
+        "h-read-error-after-the-item": lambda: _broken_after(_sse(item, done=False)),
+        "i-no-event": lambda: "",
+        "completed": lambda: _sse(item, completed),
+        "completed-frame-without-status": lambda: _sse(item, _terminal(
+            "response.completed", {key: value for key, value in reply.items() if key != "status"})),
+        "completed-frame-without-response": lambda: _sse(item, {"type": "response.completed"}),
+    }[how]()
+
+
+# The answers that do not end in a confirmed completed reply; the three whose stream raises while it is read
+# (or delivers an error frame, or nothing) fail the probe already without this requirement.
+_FAULTS = ["a-failed-frame", "b-incomplete-frame", "c-stream-ends-after-the-item", "d-done-right-after-the-item",
+           "e-completed-frame-with-status-failed", "e-completed-frame-with-status-incomplete",
+           "e-completed-frame-with-an-error", "f-error-frame", "g-failed-frame-then-completed-frame",
+           "h-read-error-after-the-item", "i-no-event"]
+_ALREADY_RAISING = {"f-error-frame", "h-read-error-after-the-item", "i-no-event"}
+_CONFIRMING = ["completed", "completed-frame-without-status", "completed-frame-without-response"]
+_FAILED_FRAME = "a-failed-frame"
+
+
+def _wire_ending(monkeypatch, *hows, message="the service failed"):
+    """``_fake_wire`` whose /responses stream ends as each of ``hows`` says, one per request (the last one repeats).
+
+    Each answer is built from ``_Http.answer``'s own output item and reply.
+    """
+    import httpx
+
+    wire = _fake_wire(monkeypatch)
+    queue = list(hows)
+
+    def respond(request):
+        answered = wire.answer(request)
+        if not request.url.path.endswith("/responses"):
+            return answered
+        item, completed = [json.loads(part.removeprefix("data: ")) for part in answered.text.split("\n\n")
+                           if part.startswith("data: {")]
+        how = queue.pop(0) if len(queue) > 1 else queue[0]
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=_ending(how, item, completed["response"], message), request=request)
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.Client, "_transport_for_url", lambda _client, _url: transport)
+    return wire
+
+
+def _spy_required(monkeypatch, raises=None):
+    """Each value of ``_COMPLETION_REQUIRED`` a Codex probe sees; the probe is then the real one, or raises ``raises``."""
+    muc = _muc()
+    seen = []
+    real = muc._probe_call
+
+    def probe(*args):
+        seen.append(muc._COMPLETION_REQUIRED.get())
+        if raises is not None:
+            raise raises
+        return real(*args)
+
+    monkeypatch.setattr(muc, "_probe_call", probe)
+    return seen
+
+
+def _retained_run(world, monkeypatch, path):
+    """One real Codex run with the real sample request that is not a candidate resting on agreed effort levels."""
+    x = _bearer("acct-placeholder-x")
+    if path == "a-practice-run":
+        return _codex_run(
+            world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, "high", "routine")], accounts={DEFAULT: x},
+            catalogs={x: [_row(SOL, *ALL_LEVELS)]}, argv=("--practice", DEFAULT), real_probe=True)
+    _catalog(monkeypatch, {SOL, SOL_NEW}, {SOL: 272_000, SOL_NEW: 272_000})
+    return _codex_run(
+        world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, "max", "routine")], accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL), _row(SOL_NEW)]}, capability_row=_muc()._capability_row, real_probe=True)
+
+
+@pytest.mark.parametrize("how", _FAULTS)
+def test_a_probe_of_an_agreed_candidate_that_does_not_end_in_a_completed_reply_fails_it_and_files_nothing(
+        world, monkeypatch, how):
+    wire = _wire_ending(monkeypatch, how)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "probe_failed")]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    [probe] = receipt["candidates"][0]["probe"]
+    assert probe["passed"] is False and probe.get("error")
+    # The confirmation refuses it, or the stream's own reading failed it already; the type name is all that is kept.
+    assert (probe["error"] == "LookupError") is (how not in _ALREADY_RAISING)
+    assert _suggestions(world) == []
+    assert not list(world.root.glob(RECORD + "*"))  # no entry, no staged file, no record lock
+    assert len(wire.requests) == 1
+
+
+@pytest.mark.parametrize("how", _CONFIRMING)
+def test_a_probe_of_an_agreed_candidate_that_ends_in_a_confirmed_completed_reply_offers_and_writes_the_entry(
+        world, monkeypatch, how):
+    wire = _wire_ending(monkeypatch, how)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "passed")] and receipt["result"] == "filed"
+    assert len(_suggestions(world)) == 1 and len(wire.requests) == 1
+    assert _learned(world)["models"] == {"openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}
+
+
+def test_a_failed_frames_error_text_reaches_neither_the_receipt_nor_a_log_when_a_completed_reply_is_required(
+        world, monkeypatch, caplog):
+    text = f"{LEAK} error-text-marker café 日本語 \U0001f600 \x00 end"
+    _wire_ending(monkeypatch, _FAILED_FRAME, message=text)
+    caplog.set_level(logging.DEBUG)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "probe_failed")]
+    assert receipt["candidates"][0]["probe"][0]["error"] == "LookupError"
+    logged = [record.getMessage() for record in caplog.records]
+    assert any("a probe failed (LookupError)" in line for line in logged)  # the capture works; the type name only
+    written = [json.dumps(receipt, ensure_ascii=False), json.dumps(receipt), _dump(world), *logged]
+    for part in (LEAK, "error-text-marker", "café", "日本語", "\U0001f600", "\x00", "\\u0000", "\\u65e5", "\\u00e9"):
+        assert not any(part in written_text for written_text in written), part
+
+
+@pytest.mark.parametrize("fault", [_FAILED_FRAME, "c-stream-ends-after-the-item"])
+def test_two_proven_accounts_whose_second_probe_does_not_end_in_a_completed_reply_fail_the_candidate_and_write_nothing(
+        world, monkeypatch, fault):
+    wire = _wire_ending(monkeypatch, "completed", fault)
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch,
+        routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"), (BUSINESS, "openai-codex", SOL, "high", "routine")],
+        accounts={DEFAULT: x, BUSINESS: y},
+        catalogs={x: [_row(SOL), _row(SOL_NEW, *ALL_LEVELS)], y: [_row(SOL), _row(SOL_NEW, *ALL_LEVELS)]},
+        real_probe=True)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "probe_failed")]
+    assert [probe["passed"] for probe in receipt["candidates"][0]["probe"]] == [True, False]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert len(wire.requests) == 2 and _suggestions(world) == []
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+@pytest.mark.parametrize("how", ["completed", "a-failed-frame", "b-incomplete-frame", "c-stream-ends-after-the-item"])
+@pytest.mark.parametrize("path", ["a-practice-run", "a-candidate-without-level-data"])
+def test_a_practice_run_and_a_candidate_without_level_data_need_no_completed_reply_and_end_as_before(
+        world, monkeypatch, path, how):
+    wire = _wire_ending(monkeypatch, how)
+    pair = (SOL, SOL) if path == "a-practice-run" else (SOL, SOL_NEW)
+
+    receipt, fake, timeline = _retained_run(world, monkeypatch, path)
+
+    assert _results(receipt) == [(*pair, "passed")] and receipt["result"] == "filed"
+    assert len(_suggestions(world)) == 1 and len(wire.requests) == 1
+    assert not list(world.root.glob(RECORD + "*"))  # no entry, no staged file, no record lock
+
+
+@pytest.mark.parametrize("how", ["an-agreed-candidate", "an-agreed-candidate-whose-probe-raises", "a-practice-run",
+                                 "a-candidate-without-level-data"])
+def test_the_completion_requirement_is_on_only_for_the_probe_of_an_agreed_candidate_and_off_again_after_it(
+        world, monkeypatch, how):
+    muc = _muc()
+    _wire_ending(monkeypatch, "completed")
+    agreed, raises = how.startswith("an-agreed"), how.endswith("raises")
+    seen = _spy_required(monkeypatch, raises=RuntimeError("a seam failed") if raises else None)
+    assert muc._COMPLETION_REQUIRED.get() is False
+
+    if agreed:
+        receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
+    else:
+        receipt, fake, timeline = _retained_run(world, monkeypatch, how)
+
+    assert seen == [agreed]
+    assert [result for _old, _new, result in _results(receipt)] == ["probe_failed" if raises else "passed"]
+    assert muc._COMPLETION_REQUIRED.get() is False
+
+
+def test_the_completion_requirement_is_off_for_the_probe_of_an_anthropic_candidate(world):
+    muc = _muc()
+    seen = []
+
+    class Spy(Fake):
+        def seams(self, muc):
+            seams = super().seams(muc)
+            inner = seams.probe
+
+            def probe(*args):
+                seen.append(muc._COMPLETION_REQUIRED.get())
+                return inner(*args)
+
+            return replace(seams, probe=probe)
+
+    receipt = _run(world, Spy(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                              lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}))
+
+    assert _results(receipt) == [(OPUS, OPUS_NEW, "passed")]
+    assert seen == [False] and muc._COMPLETION_REQUIRED.get() is False
+
+
+class _FakeStream:
+    """The SDK's event stream as the watcher sees it: iterable and closable, with no ``output``."""
+
+    def __init__(self, events):
+        self.events, self.closed = list(events), False
+
+    def __iter__(self):
+        return iter(self.events)
+
+    def close(self):
+        self.closed = True
+
+
+def _as_objects(value):
+    """A dict event as an attribute-style (SDK typed) event."""
+    if isinstance(value, dict):
+        return SimpleNamespace(**{key: _as_objects(item) for key, item in value.items()})
+    return value
+
+
+def _watched(reply):
+    """A client whose one ``responses.create`` answers ``reply``, the watcher on it and the call's own result."""
+    calls = []
+    client = SimpleNamespace(responses=SimpleNamespace(create=lambda *args, **kwargs: calls.append((args, kwargs)) or reply))
+    watch = _muc()._CompletionWatch(client)
+    return watch, client.responses.create("positional", model="m", stream=True), calls
+
+
+_ITEM = {"type": "response.output_item.done", "output_index": 0, "item": {"type": "message"}}
+_DONE = {"type": "response.completed", "response": {"status": "completed"}}
+_FAILED = {"type": "response.failed", "response": {"status": "failed", "error": {"message": "the service failed"}}}
+# After the output item: the frames the stream delivers, and whether the watcher confirms the reply.
+_WATCHED = {
+    "completed": ([_DONE], True),
+    "completed-without-status": ([{"type": "response.completed", "response": {"id": "resp"}}], True),
+    "completed-without-response": ([{"type": "response.completed"}], True),
+    "completed-with-no-error-and-no-details": ([{"type": "response.completed", "response": {
+        "status": "completed", "error": None, "incomplete_details": None}}], True),
+    "completed-then-failed": ([_DONE, _FAILED], True),
+    "failed": ([_FAILED], False),
+    "failed-without-response": ([{"type": "response.failed"}], False),
+    "incomplete": ([{"type": "response.incomplete", "response": {
+        "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}}], False),
+    "completed-with-status-failed": ([{"type": "response.completed", "response": {"status": "failed"}}], False),
+    "completed-with-status-incomplete": ([{"type": "response.completed", "response": {"status": "incomplete"}}], False),
+    "completed-with-an-error": ([{"type": "response.completed", "response": {
+        "status": "completed", "error": {"message": "the service failed"}}}], False),
+    "completed-with-incomplete-details": ([{"type": "response.completed", "response": {
+        "status": "completed", "incomplete_details": {"reason": "max_output_tokens"}}}], False),
+    "failed-then-completed": ([_FAILED, _DONE], False),
+    "no-terminal-frame": ([], False),
+}
+
+
+@pytest.mark.parametrize("shape", ["dict-events", "attribute-events"])
+@pytest.mark.parametrize("name", list(_WATCHED))
+def test_the_completion_watcher_confirms_only_a_stream_whose_first_terminal_frame_is_a_clean_completed_frame(
+        name, shape):
+    frames, confirmed = _WATCHED[name]
+    events = [_ITEM, *frames]
+    if shape == "attribute-events":
+        events = [_as_objects(event) for event in events]
+    watch, wrapped, calls = _watched(_FakeStream(events))
+
+    assert watch.confirmed is False  # nothing has been read yet
+    seen = list(wrapped)
+
+    assert watch.confirmed is confirmed
+    assert len(seen) == len(events) and all(one is other for one, other in zip(seen, events))
+
+
+@pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "Completed", "", None])
+def test_the_completion_watcher_confirms_an_already_completed_object_only_when_its_status_is_exactly_completed(
+        status):
+    reply = SimpleNamespace(output=[], status=status)
+
+    watch, returned, calls = _watched(reply)
+
+    assert returned is reply  # the adapter takes an object with output as the completed response it is
+    assert watch.confirmed is (status == "completed")
+
+
+def test_the_completion_watcher_passes_its_call_and_its_stream_on_forwards_close_and_has_no_output_attribute():
+    stream = _FakeStream([_ITEM, _DONE])
+
+    watch, wrapped, calls = _watched(stream)
+
+    assert calls == [(("positional",), {"model": "m", "stream": True})]
+    assert not hasattr(wrapped, "output")  # an object with output counts as an already completed response
+    assert list(wrapped) == stream.events and stream.closed is False
+    wrapped.close()
+    assert stream.closed is True
+
+
+def test_the_completion_watcher_keeps_only_primitives_of_the_first_terminal_frame():
+    frame = {"type": "response.failed", "response": {"status": "failed", "error": {"message": LEAK}}}
+    watch, wrapped, calls = _watched(_FakeStream([_ITEM, frame, _DONE]))
+
+    list(wrapped)
+
+    kept = vars(watch)
+    assert kept and all(isinstance(value, (bool, int, str, type(None))) for value in kept.values())
+    assert LEAK not in repr(kept)
+
+
+class _Stop(BaseException):
+    """What a probe raises that ``_probe`` does not turn into a failed probe."""
+
+
+def _probe_seams(muc, seen, raises=None):
+    def probe(provider, model, sign_in, effort, question):
+        seen.append(muc._COMPLETION_REQUIRED.get())
+        if raises is not None:
+            raise raises("a seam failed")
+        return muc.ProbeReply(text="45", input_tokens=7, output_tokens=1, seconds=1.0)
+
+    return replace(Fake(routes=[], lists={}).seams(muc), probe=probe)
+
+
+def test_a_probe_called_without_the_completion_requirement_behaves_as_before():
+    muc, seen = _muc(), []
+
+    result = muc._probe(_probe_seams(muc, seen), "openai-codex", SOL_NEW, "a-sign-in", "max", "label")
+
+    assert result == {"sign_in": "label", "passed": True, "input_tokens": 7, "output_tokens": 1, "seconds": 1.0}
+    assert seen == [False] and muc._COMPLETION_REQUIRED.get() is False
+
+
+@pytest.mark.parametrize("raises", [None, RuntimeError, _Stop], ids=["a-reply", "an-error", "a-base-exception"])
+def test_the_completion_requirement_is_on_inside_the_probe_that_asks_for_it_and_off_again_after_it_also_when_it_raises(
+        raises):
+    muc, seen = _muc(), []
+    seams = _probe_seams(muc, seen, raises)
+
+    if raises is _Stop:
+        with pytest.raises(_Stop):
+            muc._probe(seams, "openai-codex", SOL_NEW, "a-sign-in", "max", "label", require_completion=True)
+    else:
+        result = muc._probe(seams, "openai-codex", SOL_NEW, "a-sign-in", "max", "label", require_completion=True)
+        assert (result["passed"], result.get("error")) == ((True, None) if raises is None else (False, "RuntimeError"))
+
+    assert seen == [True] and muc._COMPLETION_REQUIRED.get() is False
+
+
 def _final_effort(model, ask):
     """The effort in the regular Codex transport's final serialized request of a role on ``model`` asking ``ask``."""
     import httpx

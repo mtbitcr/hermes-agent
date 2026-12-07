@@ -18,16 +18,21 @@ runs three checks on it, cheapest first:
    role's effort; with no advertised level the route's name rule decides.
 3. Probe: one short coding question per distinct sign-in, with fallbacks
    disabled. On Codex the final request of a real run must carry the selected
-   effort; a practice run's probe is as it was.
+   effort; a practice run's probe is as it was. A probe of a candidate that
+   rests on an agreed set must also end in a confirmed completed response (the
+   stream's first terminal frame is a clean ``response.completed``), so that
+   what is written as learned rests on a finished answer; the probe of a
+   practice, of a name-rule candidate and of an Anthropic one is as it was.
 
 The first ranked candidate that passes all three is filed as one suggestion
 through Decisions (a ``provider_model_policy`` recommendation on the board of
 the planning card's project) and the run writes one receipt, the task event
 ``model_update_checked``, on that card. One suggestion covers one new version
 of one model for every role that uses it. A candidate that rests on an agreed
-set first writes it to the learned effort record (``model_efforts.json`` at
-the shared root), inside the filing step and before the board insert; when
-that write fails the run stops and files nothing.
+set, and so passed its probes with a confirmed completed response, first writes
+it to the learned effort record (``model_efforts.json`` at the shared root),
+inside the filing step and before the board insert; when that write fails the
+run stops and files nothing.
 
 Proposal-only on purpose: the check never calls the route batch, never writes
 configuration and never writes the approved update record. Only the Update
@@ -580,6 +585,9 @@ def _probe_call(provider: str, model: str, sign_in, effort: str, question: str) 
 
 # A real run's Codex probe must send its selected effort exactly; a practice run's probe is as it was.
 _EXACT_EFFORT: ContextVar = ContextVar("model_update_check_exact_effort", default=True)
+# The probe of a real run's candidate that rests on agreed effort levels must end in a confirmed completed
+# response (``_CompletionWatch``); any other probe is as it was.
+_COMPLETION_REQUIRED: ContextVar = ContextVar("model_update_check_completion_required", default=False)
 
 
 def _wire_effort(request: Any) -> Optional[str]:
@@ -618,6 +626,84 @@ def _one_request(client: Any, effort: Optional[str] = None) -> None:
 
     http.follow_redirects = False
     http.event_hooks = {**http.event_hooks, "request": [*http.event_hooks["request"], once]}
+
+
+class _CompletionWatch:
+    """Whether the probe's one Responses call ended in a confirmed completed response.
+
+    The Codex adapter builds its reply from the event stream and never looks at
+    how the stream ended, so a failed or incomplete response, or a stream that
+    just stops after some output, reads as a good answer. This sets ``create``
+    on the probe client's own ``responses`` resource (the one the adapter calls),
+    passes the SDK's stream on as it is and keeps only the verdict on its first
+    terminal frame: a clean ``response.completed`` (status absent or exactly
+    'completed', no error, no incomplete details). A reply that already is a
+    completed response counts only with the status 'completed'. Nothing of a
+    frame is kept, so no frame, status or error text can reach a receipt or log.
+    """
+
+    _TERMINAL = ("response.completed", "response.incomplete", "response.failed")
+
+    def __init__(self, client: Any) -> None:
+        self.confirmed = False
+        self._settled = False
+        responses = client.responses
+        create = responses.create
+
+        def watched(*args: Any, **kwargs: Any) -> Any:
+            reply = create(*args, **kwargs)
+            if hasattr(reply, "output"):
+                self._settle(self._field(reply, "status") == "completed")
+                return reply
+            return _WatchedStream(reply, self)
+
+        responses.create = watched
+
+    @staticmethod
+    def _field(event: Any, name: str) -> Any:
+        # As the adapter's own assembler reads an event: attribute first, then dict key.
+        from agent.codex_runtime import _event_field
+
+        return _event_field(event, name)
+
+    def _settle(self, confirmed: bool) -> None:
+        if not self._settled:
+            self._settled, self.confirmed = True, confirmed
+
+    def see(self, event: Any) -> None:
+        """Note ``event``; only the first terminal frame decides, as it does for the assembler."""
+        if self._settled:
+            return
+        kind = self._field(event, "type")
+        if kind not in self._TERMINAL:
+            return
+        response = self._field(event, "response")
+        self._settle(
+            kind == "response.completed"
+            and self._field(response, "status") in (None, "completed")
+            and not self._field(response, "error")
+            and not self._field(response, "incomplete_details")
+        )
+
+
+class _WatchedStream:
+    """The SDK's event stream, passed on as it is while the watch sees each frame.
+
+    It has no ``output``: the adapter takes an object that has one for an
+    already completed response and would not read the stream.
+    """
+
+    def __init__(self, stream: Any, watch: _CompletionWatch) -> None:
+        self._stream = stream
+        self._watch = watch
+
+    def __iter__(self):
+        for event in self._stream:
+            self._watch.see(event)
+            yield event
+
+    def close(self) -> None:
+        self._stream.close()
 
 
 def _anthropic_probe(model: str, value: str, messages: list, reasoning: Optional[dict]) -> ProbeReply:
@@ -665,7 +751,12 @@ def _codex_probe(model: str, value: str, messages: list, reasoning: Optional[dic
     """One streamed Responses request through the Codex client: no retry, no redirect, 120 s in total.
 
     The service refuses an output cap field, so the bound is the client's
-    total timeout and the check's own clock (``_probe``).
+    total timeout and the check's own clock (``_probe``). Where the check
+    requires it (``_COMPLETION_REQUIRED``: the candidate rests on agreed effort
+    levels) the reply must also have ended in a confirmed completed response
+    (``_CompletionWatch``), or the probe fails: the adapter never looks at how
+    the stream ended, and a failed or cut-off answer must not become what is
+    learned.
     """
     from agent import auxiliary_client as aux
 
@@ -677,6 +768,7 @@ def _codex_probe(model: str, value: str, messages: list, reasoning: Optional[dic
     )
     try:
         _one_request(client, reasoning["effort"] if reasoning is not None and _EXACT_EFFORT.get() else None)
+        watch = _CompletionWatch(client) if _COMPLETION_REQUIRED.get() else None
         kwargs = aux._build_call_kwargs(
             "openai-codex",
             model,
@@ -692,6 +784,8 @@ def _codex_probe(model: str, value: str, messages: list, reasoning: Optional[dic
         sent = _clock()
         response = completions.create(**kwargs)
         seconds = _clock() - sent
+        if watch is not None and not watch.confirmed:
+            raise LookupError("the reply did not end in a confirmed completed response")
     finally:
         client.close()
     usage = getattr(response, "usage", None)
@@ -1067,16 +1161,23 @@ def _answered(text: Optional[str]) -> bool:
     return _ANSWER_RE.fullmatch(text or "") is not None
 
 
-def _probe(seams: Seams, provider: str, model: str, sign_in, effort: str, label: str) -> dict:
+def _probe(seams: Seams, provider: str, model: str, sign_in, effort: str, label: str,
+           require_completion: bool = False) -> dict:
     """One probe's result; a reply after ``_PROBE_TIMEOUT_SECONDS`` by the check's clock fails.
 
     The clock runs from the send to the reply when the probe times its own
     send (``ProbeReply.seconds``), so a slow first build of a client is no
     late reply; otherwise it runs over the whole call.
+
+    With ``require_completion`` a Codex probe fails unless its reply ended in a
+    confirmed completed response (``_codex_probe``). It reaches the probe through
+    ``_COMPLETION_REQUIRED``, set only around ``seams.probe``, so that the
+    ``Seams.probe`` signature stays as it is.
     """
     started = _clock()
     result = {"sign_in": label, "passed": False, "input_tokens": 0, "output_tokens": 0}
     reply = None
+    token = _COMPLETION_REQUIRED.set(require_completion)
     try:
         with _fallbacks_disabled():
             reply = seams.probe(provider, model, sign_in, effort, PROBE_QUESTION)
@@ -1090,6 +1191,8 @@ def _probe(seams: Seams, provider: str, model: str, sign_in, effort: str, label:
             input_tokens=int(reply.input_tokens),
             output_tokens=int(reply.output_tokens),
         )
+    finally:
+        _COMPLETION_REQUIRED.reset(token)
     seconds = _clock() - started
     if reply is not None and reply.seconds is not None:
         seconds = reply.seconds
@@ -1246,6 +1349,11 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
     never lets it skip the capability row's check. None when the run's one
     catalog refresh, made before its first capability read, failed: no
     candidate is judged from an old copy of the catalog.
+
+    A candidate that rests on an agreed set (``_projection`` not empty: the case
+    where the run writes the learned record) has each account's probe also
+    required to end in a confirmed completed response, so that nothing is
+    learned from an answer that failed or was cut off.
     """
     provider = model.provider
     checked = {
@@ -1275,8 +1383,9 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
         catalog["refreshed"] = seams.refresh_catalog() is True
     if not catalog["refreshed"]:
         return None
+    projection = _projection(agreement)
     compatibility = _compatibility(model, seams.capabilities(provider, to_model),
-                                   seams.capabilities(provider, model.model), _projection(agreement))
+                                   seams.capabilities(provider, model.model), projection)
     checked["compatibility"] = compatibility
     if compatibility["result"] != "compatible":
         # Unknown is not a pass: every property must be proven before the probe.
@@ -1284,7 +1393,8 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
         return checked
     compatibility.pop("result")
     for label, sign_in, roles in accounts:
-        probed = _probe(seams, provider, to_model, sign_in, model.efforts[roles[0]][0], label)
+        probed = _probe(seams, provider, to_model, sign_in, model.efforts[roles[0]][0], label,
+                        require_completion=bool(projection))
         checked["probe"].append(probed)
         if not probed["passed"]:
             checked["result"] = "probe_failed"
