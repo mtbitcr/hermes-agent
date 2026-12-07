@@ -47,15 +47,21 @@ from hermes_constants import get_default_hermes_root, get_hermes_home
 from plugins.dashboard_auth.raphael_workspace import model_policy
 from tests.gateway.test_api_server_owner_model_updates import (  # noqa: F401  (fixtures)
     _CURRENT as A,
+    _DONE,
     _NEWER as B,
     _PROVIDER,
+    _REFERENCES,
+    _REFERRING,
     _SUBJECT,
     _app,
     _events,
     _project,
+    _receipts,
     _record_graph_receipt,
+    _refer_to_the_environment,
     _suggestion,
     _update,
+    _update_with,
     _write_route,
     live_models,
     owner,
@@ -1914,10 +1920,14 @@ class _Calls:
     and its commit (the sync) count the same way. At call ``fault`` an
     ``"error"`` raises a real ``OSError(EIO)`` instead of the call; an
     ``"exit"`` ends the process right after the ``fault``-th call that writes.
+    With ``boards`` a board connection whose caller supplies its own
+    connection class (the native board's tracked one) is counted too, by a
+    subclass of that class, so its guards still run.
     """
 
-    def __init__(self, fault=0, mode="error"):
+    def __init__(self, fault=0, mode="error", boards=False):
         self.fault, self.mode, self.calls, self.paths = fault, mode, [], []
+        self.boards = boards
         self.root = os.path.realpath(get_default_hermes_root())
         self._lock, self._fds = threading.Lock(), {}
 
@@ -1953,18 +1963,18 @@ class _Calls:
             os._exit(77)
         return result
 
-    def _counted_connection(self, database):
+    def _counted_connection(self, database, factory=sqlite3.Connection):
         calls = self
 
-        class Counted(sqlite3.Connection):
+        class Counted(factory):
             def execute(self, sql, *args, **kwargs):
-                run = functools.partial(sqlite3.Connection.execute, self, sql, *args, **kwargs)
+                run = functools.partial(factory.execute, self, sql, *args, **kwargs)
                 if str(sql).lstrip().upper().startswith(("COMMIT", "END")):
                     return calls.call("commit", database, True, run)
                 return run()
 
             def commit(self):
-                return calls.call("commit", database, True, functools.partial(sqlite3.Connection.commit, self))
+                return calls.call("commit", database, True, functools.partial(factory.commit, self))
 
         return Counted
 
@@ -1992,8 +2002,12 @@ class _Calls:
             return run
 
         def counted_connect(database, *args, **kwargs):
-            if "factory" not in kwargs and not args and self._inside(database):
-                kwargs["factory"] = self._counted_connection(database)
+            if not args and self._inside(database):
+                factory = kwargs.get("factory")
+                if "factory" not in kwargs:
+                    kwargs["factory"] = self._counted_connection(database)
+                elif self.boards and isinstance(factory, type) and issubclass(factory, sqlite3.Connection):
+                    kwargs["factory"] = self._counted_connection(database, factory)
             return self.call("connect", database, False, lambda: real_connect(database, *args, **kwargs))
 
         self._patch = pytest.MonkeyPatch()
@@ -2092,7 +2106,7 @@ def _restore_home(saved):
 
 def _counted_undo(team, fault=0):
     """One undo through the signed-in route with an EIO at call ``fault``."""
-    with _Calls(fault) as calls:
+    with _Calls(fault, boards=True) as calls:
         try:
             resp = _undo(team)
         except Exception as exc:  # what escaped the app, as the test client raises it
@@ -2150,7 +2164,7 @@ def test_rule2_a_real_exit_right_after_each_counted_write_then_one_more_undo_end
         if child == 0:
             try:
                 signal.alarm(60)
-                with _Calls(k, "exit") as calls:
+                with _Calls(k, "exit", boards=True) as calls:
                     _undo(team)
                 seen.write_text(json.dumps(calls.calls))
             finally:
@@ -2507,3 +2521,59 @@ def test_empty_affected_role_set_does_not_leave_undo_and_practice_stuck(team, st
     assert len(_rolled_back(team, suggestion)) == 1
     if not expected_roles:
         assert _configs() == before
+
+
+# Owner decision 3 of review round one: the review's undo cases. A route whose
+# provider or effort the role's file names by an environment reference is
+# undone, and the reference stays as text.
+@pytest.mark.parametrize("field", sorted(_REFERENCES))
+def test_an_undo_keeps_a_route_that_names_its_provider_or_effort_by_reference(team, monkeypatch, field):
+    _apply(team)
+    before = _refer_to_the_environment(monkeypatch, _REFERRING, field)
+
+    response = _undo(team)
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["state"] == "undone"
+    after = yaml.safe_load((get_profile_dir(_REFERRING) / "config.yaml").read_bytes())
+    assert after == {**before, "model": {**before["model"], "default": A}}
+
+
+# Round-five sheet, point 7: the review's cases. A valid empty document written
+# with YAML markers in the planner's file, a role that neither route moves,
+# leaves the Update and the undo of the two roles on A as on the base, and the
+# planner's file as it was.
+_MARKED_EMPTY = {
+    "start marker": "---\n",
+    "start and end with comments": "---\n# a comment\n...\n",
+    "directive and empty document": "%YAML 1.2\n---\n",
+}
+
+
+@pytest.mark.parametrize("given", sorted(_MARKED_EMPTY))
+def test_a_marked_empty_document_of_another_role_leaves_the_update_as_on_the_base(team, given):
+    suggestion_id = _suggestion(team.project)
+    path = get_profile_dir(PLANNER) / "config.yaml"
+    path.write_bytes(_MARKED_EMPTY[given].encode())
+
+    status, body, _offered = asyncio.run(_update_with(lambda patch: None))
+
+    assert (status, (body.get("data") or {}).get("message")) == (200, _DONE), body
+    [receipt] = _receipts(team.project, suggestion_id)
+    assert sorted(receipt["roles"]) == MOVED
+    assert [_model(role) for role in MOVED] == [B, B]
+    assert path.read_bytes() == _MARKED_EMPTY[given].encode()
+
+
+@pytest.mark.parametrize("given", sorted(_MARKED_EMPTY))
+def test_a_marked_empty_document_of_another_role_leaves_the_undo_as_on_the_base(team, given):
+    _apply(team)
+    path = get_profile_dir(PLANNER) / "config.yaml"
+    path.write_bytes(_MARKED_EMPTY[given].encode())
+
+    response = _undo(team)
+
+    assert response.status_code == 200, response.json()
+    assert response.json() == {"state": "undone", "roles": MOVED, "from_model": A, "to_model": B}
+    assert [_model(role) for role in MOVED] == [A, A]
+    assert path.read_bytes() == _MARKED_EMPTY[given].encode()

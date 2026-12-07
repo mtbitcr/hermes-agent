@@ -13,8 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import errno
 import json
 import logging
+import os
+import sys
 import threading
 import time
 import urllib.error
@@ -128,11 +132,35 @@ def live_models(monkeypatch) -> dict[str, list[str] | None]:
     return listed
 
 
+# One bootstrap per starting home: when the files it writes name no test folder, a later
+# home that starts with the same files gets a copy of them instead of a second bootstrap.
+_BOOTSTRAPPED: dict[tuple, tuple[dict, dict[str, bytes]]] = {}
+
+
+def _home_files() -> dict[str, bytes]:
+    home = get_hermes_home()
+    return {path.relative_to(home).as_posix(): path.read_bytes() for path in home.rglob("*") if path.is_file()}
+
+
 def _project(owner: ow.OwnerContext, name: str = "Team settings") -> dict:
     """Commit one owner Project; its bootstrap confirmation is not under test."""
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(ow, "_confirm", lambda *_args, **_kwargs: {"approved": True})
-        project = ow.bootstrap(owner, idempotency_key=f"setup-{name}", name=name)
+    before = _home_files()
+    key = (repr(owner), name, tuple(sorted(before.items())))
+    if key in _BOOTSTRAPPED:
+        project, written = copy.deepcopy(_BOOTSTRAPPED[key][0]), _BOOTSTRAPPED[key][1]
+        for relative, data in written.items():
+            (get_hermes_home() / relative).parent.mkdir(parents=True, exist_ok=True)
+            (get_hermes_home() / relative).write_bytes(data)
+    else:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(ow, "_confirm", lambda *_args, **_kwargs: {"approved": True})
+            project = ow.bootstrap(owner, idempotency_key=f"setup-{name}", name=name)
+        after, folder = _home_files(), os.path.dirname(get_hermes_home())
+        written = {relative: data for relative, data in after.items() if before.get(relative) != data}
+        if before.keys() <= after.keys() and folder not in repr(project) and not any(
+            folder.encode() in data for data in written.values()
+        ):
+            _BOOTSTRAPPED[key] = (copy.deepcopy(project), written)
     assert project["ok"] is True
     return project
 
@@ -519,8 +547,8 @@ async def test_failed_update_cannot_erase_another_updates_record(
     real_record = model_policy.apply_model_update_record
     real_lock = hermes_config._route_batch_journal_lock
 
-    def record(update):
-        snapshot = real_record(update)
+    def record(update, **kwargs):
+        snapshot = real_record(update, **kwargs)
         if update["from_model"] == _CURRENT:
             a_thread.append(threading.get_ident())
             a_recorded.set()
@@ -867,3 +895,375 @@ def test_every_owner_text_is_fixed_and_names_no_model():
         assert check_owner_text(text, "stop_reason_decision") == text
         for name in ("claude", "sonnet", "opus", "gpt", "anthropic", "openai"):
             assert name not in text.lower()
+
+
+# ---------------------------------------------------------------------------
+# The strict reads of the Update (card "Add a strict option to the native
+# configuration loader and saver"): the role read and the write read each
+# role's own file strictly. The comparison with the released write and the
+# fault sweeps by call count run in tests/hermes_cli/test_config_strict_option.py,
+# so that this file keeps the owner's time rule.
+# ---------------------------------------------------------------------------
+
+_CACHES = (
+    hermes_config._LOAD_CONFIG_CACHE,
+    hermes_config._LAST_EXPANDED_CONFIG_BY_PATH,
+    hermes_config._RAW_CONFIG_CACHE,
+)
+_EIO = "synthetic input-output error"
+
+
+def _clear() -> None:
+    for cache in _CACHES:
+        cache.clear()
+
+
+def _code(body: dict) -> str | None:
+    return (body.get("error") or {}).get("code")
+
+
+def _event_kinds(project: dict, suggestion_id: str) -> list[str]:
+    with contextlib.closing(kanban_db.connect(board=project["board"])) as conn:
+        return [row[0] for row in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (suggestion_id,)
+        )]
+
+
+async def _update_with(fault) -> tuple[int, dict, list[dict]]:
+    """One click on Update with ``fault(patch)`` in place: the answer, then the feed's items."""
+    async with TestClient(TestServer(_app())) as client:
+        ref = (await _model_update(client))["decision_ref"]
+        with pytest.MonkeyPatch.context() as patch:
+            fault(patch)
+            resp = await _update(client, ref)
+            body = await resp.json()
+        offered = [item for item in await _feed(client) if item["kind"] == "model_update"]
+    return resp.status, body, offered
+
+
+def _batch_not_applied(answer, project, suggestion_id, configs, record) -> None:
+    """Facts point 12: the batch failed after the decision; every file and the record as before."""
+    status, body, offered = answer
+    assert (status, _code(body)) == (409, "model_update_not_applied"), body
+    assert _config_bytes() == configs and _record_bytes() == record
+    assert _decision(project, suggestion_id)["decision"] == "accepted" and not offered
+    assert _events(project, suggestion_id, "model_update_applied") == []
+    assert len(_events(project, suggestion_id, "model_update_not_applied")) == 1
+
+
+def _failing_open(patch, reader: str, path=None) -> None:
+    """An EIO at the next open of ``path`` (raphael-business's file) that ``reader`` of the loader file makes."""
+    path = os.fspath(path or get_profile_dir("raphael-business") / "config.yaml")
+    left = [1]
+
+    def failing(file, *args, **kwargs):
+        if left[0] and isinstance(file, (str, os.PathLike)) and os.fspath(file) == path and (
+            sys._getframe(1).f_code.co_name == reader
+        ):
+            left[0] -= 1
+            raise OSError(errno.EIO, _EIO)
+        return open(file, *args, **kwargs)
+
+    patch.setattr(hermes_config, "open", failing, raising=False)
+
+
+@pytest.mark.parametrize("read", ["configuration", "authority"])
+@pytest.mark.asyncio
+async def test_a_role_that_cannot_be_read_stops_the_update_before_its_decision(
+    owner, roles, live_models, read
+):
+    """Facts points 5 and 10, tests 1 and 2: an unread role is unknown, not absent."""
+    from hermes_cli import owner_model_updates as updates
+
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    configs, record = _config_bytes(), _record_bytes()
+    kinds, pending = _event_kinds(project, suggestion_id), _decision(project, suggestion_id)
+    real_roles_on, real_authority = updates.roles_on, model_policy.configured_assignment_for
+
+    def fault(patch):
+        def roles_on(*args, **kwargs):
+            with pytest.MonkeyPatch.context() as inner:
+                if read == "configuration":
+                    _clear()
+                    _failing_open(inner, "_load_config_impl")
+                else:
+                    def authority(profile, *a, **kw):
+                        if profile == "raphael-business":
+                            raise OSError(errno.EIO, _EIO)
+                        return real_authority(profile, *a, **kw)
+
+                    inner.setattr(model_policy, "configured_assignment_for", authority)
+                return real_roles_on(*args, **kwargs)
+
+        patch.setattr(updates, "roles_on", roles_on)
+
+    status, body, offered = await _update_with(fault)
+
+    assert (status, _code(body)) == (503, "owner_workspace_unavailable"), body
+    assert _config_bytes() == configs and _record_bytes() == record
+    assert _event_kinds(project, suggestion_id) == kinds
+    assert _decision(project, suggestion_id) == pending and len(offered) == 1
+
+
+# The released route guard of save_config refuses the defaults' empty route, so
+# with "defaults" the batch can only fail by point 12. The loader's last good
+# copy keeps the route and can lose an owner-set value set after it.
+@pytest.mark.parametrize("served", ["defaults", "last good copy"])
+@pytest.mark.asyncio
+async def test_the_write_saves_only_the_model_change_when_the_loader_serves_defaults(
+    owner, roles, live_models, served
+):
+    """Facts point 6, test 3: what the loader serves after a read error never becomes a role's file."""
+    from hermes_cli import owner_model_updates as updates
+
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    last_good = {}
+    for profile in _ON_CURRENT:
+        token = set_hermes_home_override(str(get_profile_dir(profile)))
+        try:
+            last_good[profile] = hermes_config.load_config()
+        finally:
+            reset_hermes_home_override(token)
+        path = get_profile_dir(profile) / "config.yaml"
+        owner_set = yaml.safe_load(path.read_bytes())
+        owner_set.setdefault("_config_version", hermes_config.DEFAULT_CONFIG["_config_version"])
+        owner_set["display"] = {"compact": True}
+        path.write_text(yaml.safe_dump(owner_set), encoding="utf-8")
+    configs, record = _config_bytes(), _record_bytes()
+    real_load, real_write = hermes_config.load_config, updates._write_model
+
+    def fault(patch):
+        def write(model, profile, expected_revision):
+            def load(*args, **kwargs):
+                if kwargs.get("strict"):
+                    return real_load(*args, **kwargs)
+                if served == "defaults":
+                    return copy.deepcopy(hermes_config.DEFAULT_CONFIG)
+                return copy.deepcopy(last_good[profile])
+
+            with pytest.MonkeyPatch.context() as inner:
+                inner.setattr(hermes_config, "load_config", load)
+                return real_write(model, profile, expected_revision)
+
+        patch.setattr(updates, "_write_model", write)
+
+    answer = await _update_with(fault)
+
+    if answer[0] != 200:
+        _batch_not_applied(answer, project, suggestion_id, configs, record)
+        return
+    assert answer[1]["data"]["message"] == _DONE
+    saved = _config_bytes()
+    for profile in configs:
+        if profile in _ON_CURRENT:
+            before = yaml.safe_load(configs[profile])
+            after = yaml.safe_load(saved[profile])
+            assert after == {**before, "model": {**before["model"], "default": _NEWER}}
+        else:
+            assert saved[profile] == configs[profile]
+
+
+@pytest.mark.parametrize(
+    "reader", ["_load_config_impl", "_read_raw_config_impl"], ids=["load", "re-read"]
+)
+@pytest.mark.asyncio
+async def test_a_file_that_cannot_be_read_at_the_write_fails_the_batch(
+    owner, roles, live_models, reader
+):
+    """Facts points 6 and 12, test 4: a read error at the write saves nothing and fails the batch."""
+    from hermes_cli import owner_model_updates as updates
+
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    configs, record = _config_bytes(), _record_bytes()
+    real_write = updates._write_model
+    path = str(get_profile_dir("raphael-business") / "config.yaml")
+
+    def fault(patch):
+        def write(model, profile, expected_revision):
+            if profile != "raphael-business":
+                return real_write(model, profile, expected_revision)
+            hermes_config._LOAD_CONFIG_CACHE.pop(path, None)
+            hermes_config._RAW_CONFIG_CACHE.pop(path, None)
+            with pytest.MonkeyPatch.context() as inner:
+                _failing_open(inner, reader)
+                return real_write(model, profile, expected_revision)
+
+        patch.setattr(updates, "_write_model", write)
+
+    _batch_not_applied(await _update_with(fault), project, suggestion_id, configs, record)
+
+
+# Findings 2 and 3 of the first review (facts points 12 and 24 b, c): the same
+# single EIO at the second role's saver re-read, with files whose bytes a
+# newline translation would change. The rollback restores them byte for byte.
+def _failing_saver_reread(patch, reached: list) -> None:
+    """One EIO at raphael-business's re-read in its saver; ``reached`` gets the functions it was opened in."""
+    from hermes_cli import owner_model_updates as updates
+
+    real_write = updates._write_model
+    path = str(get_profile_dir("raphael-business") / "config.yaml")
+
+    def failing(file, *args, **kwargs):
+        if not reached and isinstance(file, (str, os.PathLike)) and os.fspath(file) == path and (
+            sys._getframe(1).f_code.co_name == "_read_raw_config_impl"
+        ):
+            frame, names = sys._getframe(1), []
+            while frame is not None:
+                names.append(frame.f_code.co_name)
+                frame = frame.f_back
+            reached.append(names)
+            raise OSError(errno.EIO, _EIO)
+        return open(file, *args, **kwargs)
+
+    def write(model, profile, expected_revision):
+        if profile != "raphael-business":
+            return real_write(model, profile, expected_revision)
+        hermes_config._LOAD_CONFIG_CACHE.pop(path, None)
+        hermes_config._RAW_CONFIG_CACHE.pop(path, None)
+        with pytest.MonkeyPatch.context() as inner:
+            inner.setattr(hermes_config, "open", failing, raising=False)
+            return real_write(model, profile, expected_revision)
+
+    patch.setattr(updates, "_write_model", write)
+
+
+def _reached_in_the_saver(reached: list) -> None:
+    assert len(reached) == 1, reached
+    assert {"_read_raw_config_impl", "save_config", "apply_profile_route_batch"} <= set(reached[0]), reached[0]
+
+
+@pytest.mark.parametrize("extra", ["", "# Équipe — 日本語 ✓\n"], ids=["CRLF", "CRLF, multibyte"])
+@pytest.mark.asyncio
+async def test_a_failed_batch_restores_crlf_role_files_byte_for_byte(owner, roles, live_models, extra):
+    """Finding 2: the batch snapshot and its restore keep CRLF (and the rest of the text) exactly."""
+    for profile in _ROUTES:
+        path = get_profile_dir(profile) / "config.yaml"
+        path.write_bytes((path.read_bytes() + extra.encode("utf-8")).replace(b"\n", b"\r\n"))
+    _clear()
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    configs, record = _config_bytes(), _record_bytes()
+    assert all(b"\r\n" in data and b"\r\n" == data[-2:] for data in configs.values())
+    reached: list = []
+    answer = await _update_with(lambda patch: _failing_saver_reread(patch, reached))
+    _reached_in_the_saver(reached)
+    _batch_not_applied(answer, project, suggestion_id, configs, record)
+
+
+@pytest.mark.parametrize("ending", ["LF", "CRLF"])
+@pytest.mark.asyncio
+async def test_a_failed_batch_restores_an_existing_record_byte_for_byte(owner, roles, live_models, ending):
+    """Finding 3: the rollback restores the prior record's exact bytes; LF is a record as the native writer stores it."""
+    from utils import atomic_json_write
+
+    path = model_policy._model_updates_path()
+    atomic_json_write(path, {
+        "version": model_policy._MODEL_UPDATES_SCHEMA_VERSION,
+        "updates": [{
+            "provider": _PROVIDER, "from_model": _CURRENT, "to_model": _NEWER,
+            "decision_ref": "an-earlier-decision", "approved_at": 1, "state": "rolled_back",
+        }],
+    })
+    if ending == "CRLF":
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    configs, record = _config_bytes(), _record_bytes()
+    assert record is not None and (b"\r\n" in record) == (ending == "CRLF")
+    reached: list = []
+    answer = await _update_with(lambda patch: _failing_saver_reread(patch, reached))
+    _reached_in_the_saver(reached)
+    _batch_not_applied(answer, project, suggestion_id, configs, record)
+
+
+@pytest.mark.asyncio
+async def test_a_role_file_that_cannot_be_read_at_the_batch_snapshot_fails_the_batch(owner, roles, live_models):
+    """The exact snapshot read of finding 2 that raises: the batch fails before any file is touched."""
+    import io
+
+    for profile in _ROUTES:
+        path = get_profile_dir(profile) / "config.yaml"
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    _clear()
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    configs, record = _config_bytes(), _record_bytes()
+    business, real_open, reached = os.fspath(get_profile_dir("raphael-business") / "config.yaml"), io.open, []
+
+    def failing(file, *args, **kwargs):
+        if not reached and isinstance(file, (str, os.PathLike)) and os.fspath(file) == business:
+            frame, names = sys._getframe(1), []
+            while frame is not None:
+                names.append(frame.f_code.co_name)
+                frame = frame.f_back
+            if "apply_profile_route_batch" in names[:3]:  # Path.open <- read_bytes <- the snapshot
+                reached.append(names)
+                raise OSError(errno.EIO, _EIO)
+        return real_open(file, *args, **kwargs)
+
+    answer = await _update_with(lambda patch: patch.setattr(io, "open", failing))
+    assert len(reached) == 1 and "save_config" not in reached[0], reached
+    _batch_not_applied(answer, project, suggestion_id, configs, record)
+
+
+# Owner decision 3 of review round one: a route whose provider or effort the
+# role's file names by an environment reference. The write keeps the reference
+# as text and checks the value it resolves to, as the native loader and saver
+# do together. The review's cases, for the Update here and for the undo in the
+# web router's tests.
+_REFERENCES = {
+    "provider": ("model", "provider", "REVIEW_MODEL_PROVIDER"),
+    "effort": ("agent", "reasoning_effort", "REVIEW_MODEL_EFFORT"),
+}
+_REFERRING = "raphael-business"
+
+
+def _refer_to_the_environment(monkeypatch, profile: str, field: str) -> dict:
+    """Name the ``field`` of the role's route by an environment reference; the file it saves."""
+    path = get_profile_dir(profile) / "config.yaml"
+    before = yaml.safe_load(path.read_bytes())
+    before.setdefault("_config_version", hermes_config.DEFAULT_CONFIG["_config_version"])
+    section, key, variable = _REFERENCES[field]
+    monkeypatch.setenv(variable, before[section][key])
+    before[section][key] = "${" + variable + "}"
+    path.write_text(yaml.safe_dump(before), encoding="utf-8")
+    _clear()
+    approved = model_policy.configured_assignment_for(profile)
+    assert (approved.provider, approved.reasoning_effort) == (_PROVIDER, "high")
+    return before
+
+
+@pytest.mark.parametrize("field", sorted(_REFERENCES))
+@pytest.mark.asyncio
+async def test_an_update_keeps_a_route_that_names_its_provider_or_effort_by_reference(
+    owner, roles, live_models, monkeypatch, field
+):
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    ref = ow._owner_decision_ref(owner, authority="recommendation", native_id=suggestion_id)
+    before = _refer_to_the_environment(monkeypatch, _REFERRING, field)
+    async with TestClient(TestServer(_app())) as client:
+        resp = await _update(client, ref)
+        body = await resp.json()
+
+    assert (resp.status, _code(body) or body["data"]["message"]) == (200, _DONE)
+    after = yaml.safe_load((get_profile_dir(_REFERRING) / "config.yaml").read_bytes())
+    assert after == {**before, "model": {**before["model"], "default": _NEWER}}
+
+
+def _released_write(model: str, profile: str, expected_revision: str) -> str:
+    """The released write's steps: the native load, the model changed, the native save by CAS."""
+    token = set_hermes_home_override(str(get_profile_dir(profile)))
+    try:
+        cfg = hermes_config.load_config()
+        route = cfg.get("model")
+        route = dict(route) if isinstance(route, dict) else {}
+        route["default"] = model
+        route.pop("context_length", None)
+        cfg["model"] = route
+        return hermes_config.save_config(cfg, expected_revision=expected_revision)
+    finally:
+        reset_hermes_home_override(token)

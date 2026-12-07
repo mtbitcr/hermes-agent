@@ -9,6 +9,7 @@ machine credential and validates the admitted profile assignments.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -1093,7 +1094,7 @@ def _refuse_while_undo_pending(entry: dict) -> None:
         raise EnrollmentUnavailable("an unfinished model update undo is not settled yet")
 
 
-def _load_model_updates(path) -> tuple:
+def _load_model_updates(path, *, exact: bool = False) -> tuple:
     """Return ``(exact prior file text or None, validated document)``.
 
     Only a missing record reads as empty. Anything else at the path that is not
@@ -1106,7 +1107,7 @@ def _load_model_updates(path) -> tuple:
             raise EnrollmentUnavailable(
                 "the Raphael model update record is not a file"
             )
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8") if exact else path.read_text(encoding="utf-8")
         raw = json.loads(text)
     except (OSError, ValueError) as exc:
         raise EnrollmentUnavailable(
@@ -1187,7 +1188,21 @@ def _model_updates() -> tuple[dict, ...]:
     try:
         return read_model_updates()
     except EnrollmentUnavailable:
+        if _STRICT_MODEL_UPDATES.get():
+            raise
         return ()
+
+
+_STRICT_MODEL_UPDATES = contextvars.ContextVar("raphael_strict_model_updates", default=False)
+
+
+def strict_configured_assignment_for(profile: str) -> ModelAssignment:
+    """:func:`configured_assignment_for`, but a record that cannot be read raises, not reads as no updates."""
+    token = _STRICT_MODEL_UPDATES.set(True)
+    try:
+        return configured_assignment_for(profile)
+    finally:
+        _STRICT_MODEL_UPDATES.reset(token)
 
 
 def _apply_model_updates(
@@ -1225,12 +1240,12 @@ def _matrix_routes():
         yield _assignment(profile, provider, *deep)
 
 
-def apply_model_update_record(update: Mapping[str, Any]) -> Optional[str]:
+def apply_model_update_record(update: Mapping[str, Any], *, exact: bool = False) -> Optional[str]:
     """Record one owner Decision's model update, or mark it rolled back.
 
     Returns the record's EXACT prior file text (``None`` when there was no
     file), so a caller whose later step fails can put it back — see
-    :func:`restore_model_update_record`.
+    :func:`restore_model_update_record`. *exact* (opt-in) keeps its newlines untranslated.
 
     One Decision is one entry. A new entry is active and starts from a model
     some role runs now; the only later change is that same entry going from
@@ -1247,7 +1262,7 @@ def apply_model_update_record(update: Mapping[str, Any]) -> Optional[str]:
     with _enrollment_registry_lock():
         _refuse_while_undo_pending(entry)
         path = _model_updates_path()
-        prior_text, document = _load_model_updates(path)
+        prior_text, document = _load_model_updates(path, exact=exact)
         updates = document["updates"]
         current = [existing for existing in updates if _is_model_update(existing)]
         runs_now, ran = set(), set()
@@ -1293,12 +1308,13 @@ def apply_model_update_record(update: Mapping[str, Any]) -> Optional[str]:
         return prior_text
 
 
-def restore_model_update_record(snapshot: Optional[str]) -> None:
+def restore_model_update_record(snapshot: Optional[str], *, exact: bool = False) -> None:
     """Put the record back to the exact text :func:`apply_model_update_record` saw.
 
     ``None`` means the record did not exist and is removed again. Restoring
     goes through the same lock as the write, and through the same atomic
-    replace, so permissions, ownership and symlinks survive.
+    replace, so permissions, ownership and symlinks survive. *exact* (opt-in)
+    writes an ``exact=True`` snapshot back byte for byte.
     """
     from utils import atomic_write_text
 
@@ -1308,7 +1324,7 @@ def restore_model_update_record(snapshot: Optional[str]) -> None:
             if snapshot is None:
                 path.unlink(missing_ok=True)
             else:
-                atomic_write_text(path, snapshot, preserve_mode=True)
+                atomic_write_text(path, snapshot, preserve_mode=True, exact=exact)
         except OSError as exc:
             raise EnrollmentUnavailable(
                 "the Raphael model update record could not be restored"

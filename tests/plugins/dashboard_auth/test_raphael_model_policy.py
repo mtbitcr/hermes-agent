@@ -1,7 +1,11 @@
 """Item 32Q: Raphael may manage only its admitted native model lanes."""
 
+import contextlib
+import errno
 import hashlib
+import io
 import json
+import os
 import stat
 from types import SimpleNamespace
 from pathlib import Path
@@ -2663,3 +2667,105 @@ def test_oauth_projection_keeps_anthropic_disconnected_without_any_login():
     })
     rows = {row["id"]: row for row in projected["providers"]}
     assert rows["anthropic"]["status"] == {"logged_in": False}
+
+
+# Finding 1 of the first review: the strict read of the model authority, which
+# the shared role selection uses, raises when the policy record cannot be read;
+# the ordinary read keeps its fallback to the hard-coded matrix. Finding 3: the
+# opt-in exact capture and restore of the prior record keeps its bytes.
+_UPDATE = {
+    "provider": "anthropic", "from_model": "claude-sonnet-5-5", "to_model": "claude-sonnet-5-6",
+    "decision_ref": "decision-1", "approved_at": 1, "state": "active",
+}
+_UNREADABLE_RECORDS = {
+    "empty": b"",
+    "NUL": b"\x00",
+    "not UTF-8": b'{"version": 1, "updates": []}\xff',
+    "malformed": b'{"version": 1, "updates": [',
+    "version zero": b'{"version": 0, "updates": []}',
+    "negative version": b'{"version": -1, "updates": []}',
+}
+
+
+@contextlib.contextmanager
+def _record_open_fails():
+    """Every open of the record raises EIO inside the block; yields the list of refused opens."""
+    real_open, record, refused = io.open, os.fspath(model_policy._model_updates_path()), []
+
+    def failing(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == record:
+            refused.append(file)
+            raise OSError(errno.EIO, "synthetic input-output error")
+        return real_open(file, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(io, "open", failing)
+        yield refused
+
+
+@pytest.mark.parametrize("kind", [*_UNREADABLE_RECORDS, "a directory", "a read that raises"])
+def test_the_strict_authority_read_refuses_a_record_that_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, kind
+):
+    _on_disk_route(monkeypatch, tmp_path, "anthropic", "claude-sonnet-5-5", "max")
+    path = model_policy._model_updates_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "a directory":
+        path.mkdir()
+    elif kind in _UNREADABLE_RECORDS:
+        path.write_bytes(_UNREADABLE_RECORDS[kind])
+    else:  # A readable record that moves the role's route, so only the fault explains the answers below.
+        model_policy.apply_model_update_record(_UPDATE)
+        assert assignment_for("raphael-builder", "anthropic").model == "claude-sonnet-5-6"
+    faulted = _record_open_fails if kind == "a read that raises" else contextlib.nullcontext
+
+    with faulted() as refused, pytest.raises(model_policy.EnrollmentUnavailable):
+        model_policy.strict_configured_assignment_for("raphael-builder")
+    assert refused is None or len(refused) == 1
+    with faulted() as refused, pytest.raises(model_policy.EnrollmentUnavailable):
+        model_policy._load_model_updates(path, exact=True)
+    assert refused is None or len(refused) == 1
+
+    # The ordinary read keeps its fallback (and the strict read left no strictness behind).
+    with faulted() as refused:
+        route = configured_assignment_for("raphael-builder")
+    assert refused is None or refused
+    assert (route.provider, route.model, route.reasoning_effort) == ("anthropic", "claude-sonnet-5-5", "max")
+
+
+@pytest.mark.parametrize("stored", ["missing", "previous version", "CRLF", "multibyte"])
+def test_the_strict_authority_read_answers_as_the_ordinary_read_when_the_record_reads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored
+):
+    model = "claude-sonnet-5-5" if stored == "missing" else "claude-sonnet-5-6"
+    _on_disk_route(monkeypatch, tmp_path, "anthropic", model, "max")
+    path = model_policy._model_updates_path()
+    if stored != "missing":  # Stored by the native writer, as the previous version stores it.
+        model_policy.apply_model_update_record(
+            {**_UPDATE, "decision_ref": "décision-日本 ✓"} if stored == "multibyte" else _UPDATE
+        )
+    if stored == "CRLF":
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+
+    route = model_policy.strict_configured_assignment_for("raphael-builder")
+    assert route == configured_assignment_for("raphael-builder")
+    assert (route.provider, route.model, route.reasoning_effort) == ("anthropic", model, "max")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"], ids=["LF previous version", "CRLF", "lone CR"])
+def test_an_exact_prior_record_goes_back_byte_for_byte(newline):
+    from utils import atomic_json_write
+
+    path = model_policy._model_updates_path()
+    atomic_json_write(path, {"version": 1, "updates": [
+        {**_UPDATE, "decision_ref": "décision-0 ✓", "state": "rolled_back"},
+    ]})
+    original = path.read_bytes().replace(b"\n", newline.encode())
+    path.write_bytes(original)
+    # The default read keeps its newline translation, so every ordinary caller is unchanged.
+    assert model_policy._load_model_updates(path)[0] == original.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+    prior = model_policy.apply_model_update_record(_UPDATE, exact=True)
+    assert prior is not None and prior.encode("utf-8") == original and path.read_bytes() != original
+    model_policy.restore_model_update_record(prior, exact=True)
+    assert path.read_bytes() == original
