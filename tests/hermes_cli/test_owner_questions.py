@@ -1085,7 +1085,7 @@ def test_a_test_file_stop_that_is_refused_writes_nothing(board, monkeypatch, fir
         return f"{code}: {atf.SENTENCES[code]}"
 
     # Refused before git is asked.
-    refused('stop must be "question", "review_limit" or "test_file"', stop="plan")
+    refused('stop must be "question", "review_limit", "test_file" or "files"', stop="plan")
     refused(
         "the worker's run id is required: the whole number of at least 1 its dispatcher gave it",
         expected_run_id=None, path=7,

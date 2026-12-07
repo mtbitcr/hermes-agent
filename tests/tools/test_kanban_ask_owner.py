@@ -692,7 +692,7 @@ def test_the_schema_names_the_five_parameters_and_no_other():
     assert schema["name"] == TOOL
     parameters = schema["parameters"]
     properties = parameters["properties"]
-    assert set(properties) == {"question", "choices", "words", "stop", "path"}
+    assert set(properties) == {"question", "choices", "words", "stop", "path", "paths"}
     assert "task_id" not in properties and "board" not in properties
     assert set(parameters["required"]) == {"question", "choices", "words"}
     assert properties["question"]["type"] == "string"
@@ -836,7 +836,7 @@ def test_the_tool_gives_the_path_through_and_a_refusal_comes_back_plain(worker, 
     no_path = {name: value for name, value in ASK_FILE.items() if name != "path"}
     assert _dispatch(TOOL, no_path) == {"error": f"{TOOL}: the stop test_file needs the path of one test file"}
     assert _dispatch(TOOL, {**ASK, "stop": "pause"}) == {
-        "error": f'{TOOL}: stop must be "question", "review_limit" or "test_file"',
+        "error": f'{TOOL}: stop must be "question", "review_limit", "test_file" or "files"',
     }
     assert _dispatch(TOOL, {**ASK, "path": TEST_FILE}) == {"error": f"{TOOL}: the path is only for the stop test_file"}
     assert _every_row(worker.stores) == before
@@ -872,14 +872,17 @@ def test_the_tool_gives_the_path_through_and_a_refusal_comes_back_plain(worker, 
 
     schema = _schema()
     properties = schema["parameters"]["properties"]
-    assert properties["stop"]["enum"] == ["question", "review_limit", "test_file"]
+    assert properties["stop"]["enum"] == ["question", "review_limit", "test_file", "files"]
     assert properties["stop"]["description"] == (
         "'question' (the default, when you leave it out) is your own question. "
         "'review_limit' is for a review round limit: give the summary of the "
         "corrections as the question. "
         "'test_file' asks the owner to add one test file of this project to your "
         "task: give its path in path, and say in the question, in plain words, which "
-        "check it is and why the work needs it."
+        "check it is and why the work needs it. "
+        "'files' asks the owner to add the one or two files that your sent-back card "
+        "needs: give those exact files in paths, and say in the question, in plain "
+        "words, what the fix needs and why, without naming a file."
     )
     assert properties["path"]["type"] == "string"
     assert properties["path"]["description"] == (
@@ -889,7 +892,9 @@ def test_the_tool_gives_the_path_through_and_a_refusal_comes_back_plain(worker, 
     assert schema["parameters"]["required"] == ["question", "choices", "words"]
     sentence = (
         "Use the stop test_file only when your rule file tells you to: give the one "
-        "test file in path, never in the question."
+        "test file in path, never in the question. "
+        "Use the stop files only when your rule file tells you to: give the one or two "
+        "files in paths, never in the question."
     )
     assert schema["description"].count(sentence) == 1
     assert f"with the summary of the corrections as the question. {sentence} On success" in schema["description"]

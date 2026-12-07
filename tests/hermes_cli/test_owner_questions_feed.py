@@ -1067,7 +1067,7 @@ def test_a_brief_stop_that_holds_design_options_keeps_its_own_route(owner, monke
 
 
 def test_a_worker_cannot_declare_a_brief_stop(owner):
-    assert oq.STOPS == ("question", "review_limit", "test_file")
+    assert oq.STOPS == ("question", "review_limit", "test_file", "files")
     project = _project(owner)
     with _board(project) as conn:
         card, run = _running(conn, project, "Working card")

@@ -596,7 +596,9 @@ KANBAN_ASK_OWNER_SCHEMA = {
         "each one line of at most 160 characters. At a review round limit, "
         "use the stop review_limit, with the summary of the corrections as "
         "the question. Use the stop test_file only when your rule file tells "
-        "you to: give the one test file in path, never in the question. On "
+        "you to: give the one test file in path, never in the question. Use "
+        "the stop files only when your rule file tells you to: give the one "
+        "or two files in paths, never in the question. On "
         "success your task is held for the owner's answer, so end the turn."
     ),
     "parameters": {
@@ -639,7 +641,7 @@ KANBAN_ASK_OWNER_SCHEMA = {
             },
             "stop": {
                 "type": "string",
-                "enum": ["question", "review_limit", "test_file"],
+                "enum": ["question", "review_limit", "test_file", "files"],
                 "description": (
                     "'question' (the default, when you leave it out) is your "
                     "own question. 'review_limit' is for a review round "
@@ -647,7 +649,11 @@ KANBAN_ASK_OWNER_SCHEMA = {
                     "question. 'test_file' asks the owner to add one test "
                     "file of this project to your task: give its path in "
                     "path, and say in the question, in plain words, which "
-                    "check it is and why the work needs it."
+                    "check it is and why the work needs it. 'files' asks the "
+                    "owner to add the one or two files that your sent-back "
+                    "card needs: give those exact files in paths, and say in "
+                    "the question, in plain words, what the fix needs and "
+                    "why, without naming a file."
                 ),
             },
             "path": _prop("string", (
@@ -655,6 +661,15 @@ KANBAN_ASK_OWNER_SCHEMA = {
                 "relative to the root of the project, e.g. "
                 "'tests/test_example.py'."
             )),
+            "paths": {
+                "type": "array",
+                "description": (
+                    "Only with the stop files: the exact one or two files, "
+                    "each relative to the root of the project, e.g. "
+                    "['hermes_cli/example.py']."
+                ),
+                "items": {"type": "string"},
+            },
         },
         "required": ["question", "choices", "words"],
     },
