@@ -1765,15 +1765,14 @@ def _requests_changes(reviews: list, head: str, card: str) -> bool:
 
 def _findings(conn: sqlite3.Connection, cards: list) -> str:
     """Each returned card's findings, as its latest run recorded them (``findings`` in the run's metadata,
-    else ``finding``; text or objects only), bounded to 8,000 characters in all."""
+    else ``finding``; text, object or list), bounded to 8,000 characters in all."""
     parts = []
     for card in cards:
         run = kb.latest_run(conn, card)
         meta = run.metadata if run is not None and isinstance(run.metadata, dict) else {}
         found = meta["findings"] if "findings" in meta else meta.get("finding")
-        items = found if isinstance(found, list) else [found]
-        lines = [item if isinstance(item, str) else json.dumps(item, sort_keys=True)
-                 for item in items if item and isinstance(item, (str, dict))]
+        items = found if isinstance(found, list) else [found] if isinstance(found, (str, dict)) else []
+        lines = [item if isinstance(item, str) else json.dumps(item, sort_keys=True) for item in items]
         parts.append("\n".join([f"Review card {card}:", *(lines or ["No findings were recorded."])]))
     return "\n".join(parts)[:_FINDINGS_MAX]
 

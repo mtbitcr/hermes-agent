@@ -1,6 +1,7 @@
 """Card D: each review card's recorded finding reaches the review-return card. ``findings`` wins; when that key is
-absent, ``finding`` is read (a string as is, an object as one sorted JSON line); any other form reads as
-"No findings were recorded." for that card; the 8,000-character cap holds. Real boards and git, as in
+absent, ``finding`` is read. The selected value is judged as a whole: a string as is (even empty), an object as one
+sorted JSON line, a list as every entry in order (a string as is, anything else as sorted JSON); any other type or an
+empty list reads as "No findings were recorded." for that card; the 8,000-character cap holds. Real boards and git, as in
 test_kanban_delivery_review_return.py, whose fixtures and helpers these tests use."""
 
 from __future__ import annotations
@@ -102,9 +103,11 @@ def test_findings_key_still_wins(armed):
     assert "from finding" not in card["body"].replace("from findings", "")
 
 
-@pytest.mark.parametrize("findings", [[], "", {}, None], ids=["empty_list", "empty_string", "empty_object", "null"])
-def test_an_empty_findings_key_still_wins_over_finding(monkeypatch, findings):
-    assert _read(monkeypatch, R1={"findings": findings, "finding": "from finding"}) == f"Review card R1:\n{NONE}"
+@pytest.mark.parametrize("findings, line", [([], NONE), ("", ""), ({}, "{}"), (None, NONE), (5, NONE), (True, NONE)],
+                         ids=["empty_list", "empty_string", "empty_object", "null", "int", "bool"])
+def test_an_empty_or_unusable_findings_key_still_wins_over_finding(monkeypatch, findings, line):
+    """``findings`` present wins, even when its value is unusable: the card never falls back to ``finding``."""
+    assert _read(monkeypatch, R1={"findings": findings, "finding": "from finding"}) == f"Review card R1:\n{line}"
 
 
 def test_a_record_stored_by_the_previous_version_reads_as_before(armed):
@@ -128,13 +131,44 @@ def test_neither_key_reads_as_no_findings(armed):
     assert _section(card) == f"Review card {cards['R12']}:\n{NONE}"
 
 
-@pytest.mark.parametrize("metadata", [{}, {"findings": None}, {"finding": None}, {"finding": ""}, {"finding": []},
-                                      {"finding": {}}, {"findings": ""}, {"findings": []}, {"findings": {}}],
-                         ids=["no_keys", "findings_null", "finding_null", "finding_empty_string",
-                              "finding_empty_list", "finding_empty_object", "findings_empty_string",
-                              "findings_empty_list", "findings_empty_object"])
-def test_an_empty_or_null_record_is_named_as_no_findings(monkeypatch, metadata):
+@pytest.mark.parametrize("metadata", [{}, {"findings": None}, {"finding": None}, {"finding": []}, {"findings": []}],
+                         ids=["no_keys", "findings_null", "finding_null", "finding_empty_list", "findings_empty_list"])
+def test_a_null_or_empty_list_record_is_named_as_no_findings(monkeypatch, metadata):
     assert _read(monkeypatch, R1=metadata) == f"Review card R1:\n{NONE}"
+
+
+@pytest.mark.parametrize("key", ["finding", "findings"])
+@pytest.mark.parametrize("value, line", [("", ""), ({}, "{}")], ids=["empty_string", "empty_object"])
+def test_an_empty_string_or_object_is_rendered_not_replaced_by_no_findings(monkeypatch, key, value, line):
+    """The value is valid at the key level: an empty string is the literal empty text, ``{}`` is one JSON line."""
+    assert _read(monkeypatch, R1={key: value}) == f"Review card R1:\n{line}"
+
+
+@pytest.mark.parametrize("key", ["findings", "finding"])
+def test_a_list_with_a_nested_list_entry_keeps_both_entries_on_the_continuation_card(armed, key):
+    """The dispatcher case of the review: ``[["a.py", "make the check strict"], "control"]`` copies both entries."""
+    kb, db, tid, cards, card = _returning(armed, {"R12": [{key: [["a.py", "make the check strict"], "control"]}]})
+
+    assert _section(card) == f'Review card {cards["R12"]}:\n["a.py", "make the check strict"]\ncontrol'
+    assert NONE not in card["body"]
+    assert [payload["cards"] for payload in _returned(kb, tid)] == [[cards["R12"]]]
+
+
+@pytest.mark.parametrize("key", ["findings", "finding"])
+@pytest.mark.parametrize("value, line", [("", ""), ({}, "{}"), ([], NONE), (None, NONE), (5, NONE), (True, NONE)],
+                         ids=["empty_string", "empty_object", "empty_list", "null", "int", "bool"])
+def test_an_empty_or_scalar_value_on_the_continuation_card(armed, key, value, line):
+    kb, db, tid, cards, card = _returning(armed, {"R12": [{key: value}]})
+
+    assert _section(card) == f"Review card {cards['R12']}:\n{line}"
+    assert [payload["cards"] for payload in _returned(kb, tid)] == [[cards["R12"]]]
+
+
+@pytest.mark.parametrize("key", ["findings", "finding"])
+def test_multibyte_and_nul_entries_of_a_list_reach_the_continuation_card(armed, key):
+    kb, db, tid, cards, card = _returning(armed, {"R12": [{key: ["é€😀 nul\x00in", {"k": "é\x00"}, ["é"]]}]})
+
+    assert _section(card) == (f'Review card {cards["R12"]}:\né€😀 nul\x00in\n{{"k": "\\u00e9\\u0000"}}\n["\\u00e9"]')
 
 
 def test_cap_of_8000_characters_holds(armed):
@@ -175,10 +209,9 @@ def test_multibyte_and_nul_text_reaches_the_return_card_as_recorded(armed, text)
 @pytest.mark.parametrize("metadata", [
     [{"findings": "in a list"}], "a string", 7, 1.5, True, None, {"findings": 5}, {"findings": 1.5},
     {"findings": True}, {"finding": 5}, {"finding": 1.5}, {"finding": False}, {"finding": True},
-    {"findings": [5, 6.5, True, None]}, {"finding": [3]}, {"findings": 0}, {"finding": -3},
+    {"findings": 0}, {"finding": -3},
 ], ids=["list", "string", "int", "float", "bool", "null", "findings_int", "findings_float", "findings_bool",
-        "finding_int", "finding_float", "finding_false", "finding_true", "findings_list_of_unknown", "finding_list_of_int",
-        "findings_zero", "finding_negative"])
+        "finding_int", "finding_float", "finding_false", "finding_true", "findings_zero", "finding_negative"])
 def test_unlisted_metadata_type_reads_as_no_findings(armed, metadata):
     """Metadata that is not a dict, or a value of a type none of missing/string/list/object: that card reads as
     "No findings were recorded."; the continuation is made all the same."""
@@ -211,9 +244,14 @@ def test_unlisted_metadata_type_reads_as_no_findings_for_a_metadata_that_is_not_
     assert _section(card) == f"Review card {cards['R12']}:\n{NONE}"
 
 
-@pytest.mark.parametrize("item", [5, 1.5, True, None, 0, [], ["nested"]])
-def test_a_list_item_of_an_unknown_type_is_not_a_finding(monkeypatch, item):
-    assert _read(monkeypatch, R1={"finding": ["kept", item]}) == "Review card R1:\nkept"
+@pytest.mark.parametrize("key", ["findings", "finding"])
+@pytest.mark.parametrize("item, line", [(5, "5"), (1.5, "1.5"), (True, "true"), (None, "null"), (0, "0"), (-3, "-3"),
+                                        ([], "[]"), (["nested", 1], '["nested", 1]'), ({}, "{}"), ("", ""),
+                                        ({"b": 1, "a": [2]}, '{"a": [2], "b": 1}')],
+                         ids=["int", "float", "true", "null", "zero", "negative", "empty_list", "nested_list",
+                              "empty_object", "empty_string", "object"])
+def test_every_list_entry_is_kept_in_order_as_text_or_sorted_json(monkeypatch, key, item, line):
+    assert _read(monkeypatch, R1={key: ["first", item, "last"]}) == f"Review card R1:\nfirst\n{line}\nlast"
 
 
 def test_the_latest_run_decides_and_an_older_run_never_shows(armed):
