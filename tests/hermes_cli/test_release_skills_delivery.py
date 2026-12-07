@@ -18,6 +18,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -438,7 +439,12 @@ def test_each_role_gets_one_entry_and_one_line_and_a_role_without_a_result_is_fa
         "refreshed": 1, "failed": 2,
     }
     assert row["roles"][0]["not_seeded_by_marker"] == 2
-    assert told == [_message(released, *_four("Raphael CEO"), _unfinished("Delivery and infrastructure"),
+    # The sync lists the kept skills in the order the file system lists the built-in folders, so the
+    # message must follow the recorded order, whatever it is on this machine.
+    kept_line = _kept_line("Raphael CEO", [(item["name"], item["reason"]) for item in kept])
+    assert told == [_message(released, "Raphael CEO: 1 skill updated.", kept_line,
+                             f"Raphael CEO: not updated: {ESSENTIAL} (link).",
+                             _unfinished("Delivery and infrastructure"),
                              _unfinished("Planning and architecture"), DONE)]
     assert "official" not in json.dumps(row) and "/" not in json.dumps(row)
     assert "official" not in told[0] and "/" not in told[0] and str(tmp_path) not in told[0]
@@ -908,6 +914,7 @@ def test_a_released_run_hides_an_identifier_inside_a_skill_name_of_the_real_refr
     host = run_tests.FakeHost()
     host._served_homes = lambda: homes
 
+    _children_wait_on_the_real_clock(monkeypatch)
     code = run_tests._run(monkeypatch, host)
 
     _still_released(code, host, batch_id)
@@ -998,6 +1005,7 @@ def test_a_released_run_with_a_card_id_in_a_skill_name_tells_the_owner_one_skill
     host = run_tests.FakeHost()
     host._served_homes = lambda: [run_root]
 
+    _children_wait_on_the_real_clock(monkeypatch)
     code = run_tests._run(monkeypatch, host)
 
     _still_released(code, host, batch_id)
@@ -1863,6 +1871,26 @@ def _bundled_alpha(served, body: str, name: str = "../marker-alpha") -> None:
         f"---\nname: {name}\ndescription: test skill\n---\n{body}\n", encoding="utf-8")
 
 
+def _children_wait_on_the_real_clock(monkeypatch) -> None:
+    """``run_tests._run`` puts a fake clock in the time module, and a real child's wait polls with
+    ``time.sleep`` once its pipes close: a slow exit would spend the clock's call limit at once.
+    Each process started here waits on the real functions, and the fake ones return after it."""
+    real = {name: getattr(time, name) for name in ("sleep", "monotonic", "time")}
+    before = subprocess.run
+
+    def run(*args, **kwargs):
+        fake = {name: getattr(time, name) for name in real}
+        for name, value in real.items():
+            setattr(time, name, value)
+        try:
+            return before(*args, **kwargs)
+        finally:
+            for name, value in fake.items():
+                setattr(time, name, value)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
 def test_a_released_run_hides_the_technical_names_of_the_real_refresh_results(
         run_root, served, steps, told, monkeypatch, tmp_path):
     """The real refresh, in its own child for each role, with no answer replaced: the root keeps a
@@ -1882,6 +1910,7 @@ def test_a_released_run_hides_the_technical_names_of_the_real_refresh_results(
     (planner / "skills").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
     host = run_tests.FakeHost()
     host._served_homes = lambda: [run_root, planner]
+    _children_wait_on_the_real_clock(monkeypatch)
 
     code = run_tests._run(monkeypatch, host)
 
@@ -2419,6 +2448,7 @@ def test_a_released_run_with_a_mark_in_a_skill_name_tells_the_owner_one_skills_m
     host = run_tests.FakeHost()
     host._served_homes = lambda: [run_root]
 
+    _children_wait_on_the_real_clock(monkeypatch)
     code = run_tests._run(monkeypatch, host)
 
     _still_released(code, host, batch_id)
