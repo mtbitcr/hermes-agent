@@ -2160,6 +2160,8 @@ PLAIN_NAMES = [
     # a leading "~" that is a mark, not a home path: a "~" or "~~" followed by a space or another mark, or a "~x~" pair
     ("~~old~~ notes", "old notes"), ("~ Old guide", " Old guide"), ("~~", ""), ("~old~ notes", "old notes"),
     ("~~日本~~ 語", "日本 語"), ("~ 🙂", " 🙂"), ("~\u00a0x", "\u00a0x"), ("~*bold*", "bold"), ("~_it_", "it"),
+    # a mark inside the first token: not a home reference, so the plain form is shown
+    ("~root*x", "rootx"), ("~root*x guide", "rootx guide"), ("~~root backup", "root backup"), ("~ root backup", " root backup"),
 ]
 # A name that holds no mark: shown as it is (a single "_" between ASCII letters or digits stays).
 UNMARKED_NAMES = ["code_review", "a_b_c", "snake_case_2", "1_2", "my_skill-2", "Notes daily", "alpha", "x_" + "y" * 100]
@@ -2230,7 +2232,8 @@ def test_a_kept_or_refused_skill_whose_plain_form_is_technical_is_a_skill_with_a
 
 
 @pytest.mark.parametrize("raw", [BOLD_CARD, BOLD_ROLE, BOLD_MARKER, UNDERSCORE_CARD, "Checklist _t_0123abcd_",
-                                 "~/notes", "~user", "~"])
+                                 "~/notes", "~user", "~", "~root backup guide", "~alice notes", "~名前 notes",
+                                 "~root\tbackup *guide*", "~root\0x guide"])
 def test_the_real_sender_shows_a_skill_with_a_technical_name_in_the_formatted_text_and_in_the_plain_text_fallback(
         conn, served, refusing_wire, telegram, monkeypatch, raw):
     """The real ``_send_telegram`` with its formatter, a fake bot that refuses the parse, and so the real

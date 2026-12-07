@@ -821,8 +821,14 @@ def _technical(text: str, identifiers: set[str]) -> bool:
 
 
 def _is_home_path(text: str) -> bool:
-    """``~`` or ``~user``: a tilde with no space and no formatting mark after it. Any other leading tilde is a mark."""
-    return text.startswith("~") and not any(char.isspace() for char in text) and _FORMATTING_MARKS.search(text, 1) is None
+    """A home reference: a first token (up to the first whitespace) that is ``~user`` with no formatting mark after the
+    tilde, whatever words follow, or a name that is exactly ``~``. Any other leading tilde is a mark."""
+    if not text.startswith("~"):
+        return False
+    token = text.split(None, 1)[0]
+    if token == "~":
+        return text == "~"
+    return _FORMATTING_MARKS.search(token, 1) is None
 
 
 def _plain_skill_name(name: str) -> str:
