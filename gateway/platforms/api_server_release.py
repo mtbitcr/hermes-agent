@@ -196,7 +196,7 @@ def _after_start(
         return "could_not_start", _ANSWERS["could_not_start"]
     # Any other snapshot, as a release that stopped midway (releasing, and no unit runs) or units that
     # could not be read: the words the decision gives it.
-    words = f"{release['status']} {release['unit']} {release['outcome_text']}"
+    words = f"{release['status']} {release['unit']} {_OUTCOMES[release['outcome']]}"  # no hold notice here
     return ("stopped" if busy == [] else "unreadable"), words
 
 
@@ -211,7 +211,7 @@ def _after_put_off(
     if batch["state"] == "deferred":  # still put off, and waiting
         return "put_off", _ANSWERS["put_off"]
     release = _release(batch, busy, held)  # no longer waiting: the words the decision gives it
-    return release["state"], f"{release['status']} {release['unit']} {release['outcome_text']}"
+    return release["state"], f"{release['status']} {release['unit']} {_OUTCOMES[release['outcome']]}"
 
 
 def _refused(action, batch_id, version, digest, batches, busy) -> Optional[tuple[int, str, str]]:

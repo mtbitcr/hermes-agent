@@ -224,7 +224,7 @@ async def test_every_key_and_value_of_today_stays_beside_the_new_keys(root, monk
 
     noon = SimpleNamespace(time=lambda: int(datetime(2026, 12, 4, 12, 0, tzinfo=ledger.VIENNA).timestamp()))
     monkeypatch.setattr(ledger, "time", noon)
-    monkeypatch.setattr(api_server_release, "time", noon)
+    monkeypatch.setattr(api_server_release, "time", noon, raising=False)
     _merge("a", PLATFORM_TITLE, tier=0)
     batch = _merge_app("b", APP_TITLE)
 

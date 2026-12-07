@@ -64,7 +64,7 @@ def noon(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     moment = int(datetime(2026, 12, 4, 12, 0, tzinfo=ledger.VIENNA).timestamp())
     monkeypatch.setattr(ledger, "time", SimpleNamespace(time=lambda: moment))
-    monkeypatch.setattr(api_server_release, "time", SimpleNamespace(time=lambda: moment))
+    monkeypatch.setattr(api_server_release, "time", SimpleNamespace(time=lambda: moment), raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -639,15 +639,17 @@ async def test_a_put_off_while_another_accept_lands_first_answers_from_the_final
     assert _answers(root) == 2
     assert units.started == []
     # The final read alone gives the words and the actions: the batch is accepted, never put off.
-    # Accepted a moment ago, so the words carry the notice that new work is held.
-    words = (
-        "Accepted. Its release has not begun. Its release unit is not running. No outcome yet."
-        " The release starts once the work that was already running has ended. No new work starts meanwhile."
-    )
+    # The message is what it always was; accepted a moment ago, only the card's outcome words carry the
+    # notice that new work is held.
+    words = "Accepted. Its release has not begun. Its release unit is not running. No outcome yet."
     assert (body["answer"], body["message"]) == ("accepted", words)
     assert body["decision"]["waiting"] is None
     release = body["decision"]["release"]
     assert (release["batch_id"], release["state"]) == (shown["batch_id"], "accepted")
+    assert release["outcome_text"] == (
+        "No outcome yet. The release starts once the work that was already running has ended."
+        " No new work starts meanwhile."
+    )
     assert (release["unit_running"], release["actions"]) == (False, ["start"])
 
 

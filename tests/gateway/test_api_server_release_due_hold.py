@@ -69,7 +69,7 @@ class _Clock:
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
     moved = _Clock(_at(17, 30))  # inside the due window
     monkeypatch.setattr(ledger, "time", moved)
-    monkeypatch.setattr(api_server_release, "time", moved)
+    monkeypatch.setattr(api_server_release, "time", moved, raising=False)
     return moved
 
 
@@ -264,8 +264,48 @@ async def test_accept_answer_words_come_from_the_final_read(root, clock, monkeyp
         response = await client.post(f"{VIEW}/{shown['batch_id']}/defer", json=_shown(shown))
         body = await response.json()
 
-    words = f"Accepted. Its release has not begun. Its release unit is not running. {ACCEPT_NOTICE}"
-    assert (body["answer"], body["message"]) == ("accepted", words)
+    words = f"Accepted. Its release has not begun. Its release unit is not running. {NO_OUTCOME}"
+    assert (body["answer"], body["message"]) == ("accepted", words)  # the message never carries the notice
+    assert body["decision"]["release"]["outcome_text"] == ACCEPT_NOTICE
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_unit_answer_message_stays_todays_while_the_card_has_the_notice(root, clock, monkeypatch):
+    def unreadable():
+        raise release_unit.UnitError("the user manager cannot be read")
+
+    _merge("a", TITLE)
+    monkeypatch.setattr(release_unit, "busy_units", unreadable)
+    async with _client() as client:
+        shown = (await (await client.get(VIEW)).json())["waiting"]
+        assert shown["status"] == DUE_NOTICE
+        response = await client.post(f"{VIEW}/{shown['batch_id']}/accept", json=_shown(shown))
+        body = await response.json()
+
+    assert response.status == 200
+    assert release_due_hold.state(clock.time) == {
+        "active": True, "reason": "accepted", "latest_end": _at(17, 30) + 20 * MINUTE,
+    }  # the Accept hold is really active
+    assert body["answer"] == "unreadable"
+    assert body["message"] == (
+        "Accepted. Its release has not begun. Whether its release unit is running could not be read. No outcome yet."
+    )
+    assert body["decision"]["release"]["unit_running"] is None
+    assert body["decision"]["release"]["outcome_text"] == ACCEPT_NOTICE
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_answer_message_stays_todays_while_the_card_has_the_notice(root, clock, units):
+    batch = _accepted(_merge("a", TITLE))
+    _begin(batch)  # releasing, decided a moment ago, and no release unit is at work
+    units.exits = [1]
+    async with _client() as client:
+        response = await client.post(f"{VIEW}/{batch['batch_id']}/start")
+        body = await response.json()
+
+    assert response.status == 200
+    assert body["answer"] == "stopped"
+    assert body["message"] == "Releasing. Its release unit is not running. No outcome yet."
     assert body["decision"]["release"]["outcome_text"] == ACCEPT_NOTICE
 
 
@@ -418,7 +458,7 @@ async def test_an_unimportable_hold_rule_keeps_todays_words(root, clock, monkeyp
     client = _client()  # registers the routes, which imports the route module again
     fresh = sys.modules["gateway.platforms.api_server_release"]
     assert fresh is not api_server_release
-    monkeypatch.setattr(fresh, "time", clock)
+    monkeypatch.setattr(fresh, "time", clock, raising=False)
     async with client:
         response = await client.get(VIEW)
         body = await response.json()
