@@ -187,6 +187,15 @@ def _checkout_name(roots: Sequence[Path], raw: str) -> str | None:
     return rel.as_posix()
 
 
+def _written_is_checkout(roots: Sequence[Path], raw: str) -> bool:
+    """Whether *raw*, as the caller wrote it with ``.`` and ``..`` folded and no link resolved, is the checkout itself."""
+    text = str(raw)
+    if os.path.isabs(text):
+        full = Path(os.path.normpath(text))
+        return any(full == base for base in roots)
+    return os.path.normpath(text) == "."
+
+
 def _ratchet_names(root: Path) -> frozenset[str]:
     """The keys of the line ratchet; none when it is missing or cannot be read."""
     entries, ok = _load_list(root, RATCHET_LIST, _ratchet_ceilings)
@@ -220,21 +229,25 @@ def _written_has_link(roots: Sequence[Path], root: Path, raw: str) -> bool:
     return False
 
 
-def _is_folder_as_written(full: Path, raw: str) -> bool:
+def _is_folder_as_written(full: Path, raw: str, linked: bool = False) -> bool:
     """Whether rule 9 takes the written path itself for a folder: it ends with ``/`` or is a folder that is not a link.
-    A link is never a folder here, whatever it points at. A path that cannot be examined is a file."""
+    A link is never a folder here, whatever it points at, and a path written through a link (*linked*) is not examined:
+    ``lstat`` of the whole path would classify the destination. A path that cannot be examined is a file."""
     if str(raw).endswith("/"):
         return True
+    if linked:
+        return False
     try:
         return stat.S_ISDIR(os.lstat(full).st_mode)
     except (OSError, ValueError):
         return False
 
 
-def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = ()) -> list[tuple[str | None, bool, str | None, bool, bool]]:
+def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = ()) -> list[tuple[str | None, bool, str | None, bool, bool, bool]]:
     """Each owned path as (path relative to *root* with ``/`` where links are resolved, is a folder, the name relative
     to the checkout as written with no link resolved or ``None``, whether a component as written is a link, whether the
-    written path itself is a folder for rule 9, which never follows a link to classify it). The
+    written path itself is a folder for rule 9, which never follows a link to classify it, whether the written path is
+    the checkout itself with no link below it: the only explicit ownership of the whole checkout). The
     resolved path is ``None`` when the written name is the line ratchet or a key of it and the path cannot be resolved
     or resolves outside the checkout: rule 9 refuses it and rules 1 to 8 have no target. A permission failure while
     telling a file from a folder passes for such a name too: it is a file, and rule 9 reports it."""
@@ -243,17 +256,18 @@ def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = (
         full = Path(raw) if Path(raw).is_absolute() else root / raw
         name = _checkout_name((root, *roots), raw)
         linked = name is not None and _written_has_link((root, *roots), root, raw)
+        explicit_root = name is None and _written_is_checkout((root, *roots), raw) and not _written_has_link((root, *roots), root, raw)
         try:
             resolved = full.resolve()
         except (OSError, RuntimeError):
             if not _names_ratchet_file(root, name):
                 raise
-            result.append((None, False, name, linked, False))
+            result.append((None, False, name, linked, False, explicit_root))
             continue
         if not resolved.is_relative_to(root):
             if not _names_ratchet_file(root, name):
                 raise ValueError(f"owned path {raw!r} resolves outside the repository")
-            result.append((None, False, name, linked, False))
+            result.append((None, False, name, linked, False, explicit_root))
             continue
         try:
             is_dir = str(raw).endswith("/") or resolved.is_dir()
@@ -261,7 +275,7 @@ def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = (
             if not _names_ratchet_file(root, name):
                 raise
             is_dir = False
-        result.append((resolved.relative_to(root).as_posix(), is_dir, name, linked, _is_folder_as_written(full, raw)))
+        result.append((resolved.relative_to(root).as_posix(), is_dir, name, linked, _is_folder_as_written(full, raw, linked), explicit_root))
     return result
 
 
@@ -602,18 +616,18 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     given_root = Path(os.path.abspath(root))
     root = _resolve_root(root)
     owned_paths = _normalize_owned(root, owned, (given_root,))
-    owned_dirs = [rel for rel, is_dir, _, _, _ in owned_paths if is_dir]
-    ceiling_inputs = [(name, linked) for _, _, name, linked, folder in owned_paths if not folder and name is not None]
+    owned_dirs = [rel for rel, is_dir, *_ in owned_paths if is_dir]
+    ceiling_inputs = [(name, linked) for _, _, name, linked, folder, _ in owned_paths if not folder and name is not None]
     keys = tuple(dict.fromkeys(keys))
     symbols = _check_symbols(symbols)
     wanted = frozenset(symbols)
     if "." in owned_dirs:
-        explicit_root = any(is_dir and rel == "." and name is None for rel, is_dir, name, _, _ in owned_paths)
+        explicit_root = any(is_dir and rel == "." and explicit for rel, is_dir, _, _, _, explicit in owned_paths)
         ceiling_rows, unreadable_ceilings = ([], []) if explicit_root else _ceiling_hints(root, ceiling_inputs)
         counts = {rule: 0 for rule in RULE_NAMES}
         counts[9] = len(ceiling_rows)
         return Report(tuple(ceiling_rows), counts, tuple(sorted(unreadable_ceilings)))
-    owned_files = {rel for rel, is_dir, _, _, _ in owned_paths if not is_dir and rel is not None}
+    owned_files = {rel for rel, is_dir, *_ in owned_paths if not is_dir and rel is not None}
     dormant_rows, unreadable_lists = _dormant_hints(root, owned_files)
     ceiling_rows, unreadable_ceilings = _ceiling_hints(root, ceiling_inputs)
     unlistable: set[str] = set()

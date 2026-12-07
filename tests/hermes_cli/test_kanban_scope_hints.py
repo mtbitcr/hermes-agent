@@ -3758,3 +3758,127 @@ def test_an_empty_owned_name_is_the_checkout_and_keeps_owning_everything(link_re
     _keys_9(link_repo, "rootlink")
     report = hints.find_hints(link_repo, ["", "rootlink", "lib/a.py"])
     assert report.hints == () and report.unreadable == () and set(report.counts.values()) == {0}
+
+
+# ---------------------------------------------------------------------------
+# Rule 9: an exact key below a linked parent, and explicit checkout-root ownership
+# ---------------------------------------------------------------------------
+
+
+def _parent_link_9(root: Path, leaf: str) -> None:
+    """``alias`` is a link to the folder ``tgt``; ``tgt/item.py`` is a folder or a 3-line file."""
+    (root / "tgt").mkdir()
+    (root / "alias").symlink_to("tgt")
+    if leaf == "dir":
+        (root / "tgt" / "item.py").mkdir()
+    else:
+        _put(root, "tgt/item.py", THREE_LINES)
+
+
+@pytest.mark.parametrize("leaf", ["dir", "file"])
+def test_an_exact_key_below_a_linked_parent_is_refused_whatever_is_at_its_destination(link_repo, leaf):
+    _parent_link_9(link_repo, leaf)
+    _keys_9(link_repo, "alias/item.py")
+    lines = _cli_9(link_repo, "alias/item.py", "lib/a.py")
+    assert [line for line in lines if line.startswith("unreadable\t")] == ["unreadable\talias/item.py"]
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
+    assert lines[-2] == COUNT_9 + "1" and lines[-1] == "# unreadable: 1"
+
+
+def test_an_exact_key_below_a_linked_parent_keeps_the_other_rows_in_any_order(link_repo):
+    _parent_link_9(link_repo, "dir")
+    _keys_9(link_repo, "alias/item.py")
+    for owned in (("alias/item.py", "lib/a.py", "lib/b.py"), ("lib/a.py", "alias/item.py", "lib/b.py"),
+                  ("lib/a.py", "lib/b.py", "alias/item.py")):
+        lines = _cli_9(link_repo, *owned)
+        assert [line for line in lines if "\trule 9 (" in line] == [
+            f"lib/a.py\t{_label_9(10, 3)}", f"lib/b.py\t{_label_9(3, 3)}"]
+        assert f"unreadable\talias/item.py" in lines and lines[-1] == "# unreadable: 1"
+
+
+def test_a_name_below_a_linked_parent_that_is_not_a_key_gives_no_row_and_no_refusal(link_repo):
+    _parent_link_9(link_repo, "dir")
+    _keys_9(link_repo)
+    lines = _cli_9(link_repo, "alias/item.py", "lib/a.py")
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
+    assert not [line for line in lines if line.startswith("unreadable\t")]
+
+
+def test_a_name_written_as_a_folder_below_a_linked_parent_is_still_a_folder(link_repo):
+    _parent_link_9(link_repo, "dir")
+    _keys_9(link_repo, "alias/item.py")
+    lines = _cli_9(link_repo, "alias/item.py/", "lib/a.py")
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
+    assert not [line for line in lines if line.startswith("unreadable\t")]
+
+
+def test_a_multibyte_exact_key_below_a_linked_parent_is_refused(link_repo):
+    (link_repo / "tgt-链接").mkdir()
+    (link_repo / "ünï").symlink_to("tgt-链接")
+    (link_repo / "tgt-链接" / "ключ.py").mkdir()
+    _keys_9(link_repo, "ünï/ключ.py")
+    lines = _cli_9(link_repo, "ünï/ключ.py", "lib/a.py")
+    assert "unreadable\tünï/ключ.py" in lines and f"lib/a.py\t{_label_9(10, 3)}" in lines
+
+
+def test_a_real_folder_key_below_a_real_parent_is_still_a_folder_with_no_refusal(link_repo):
+    (link_repo / "real" / "item.py").mkdir(parents=True)
+    _keys_9(link_repo, "real/item.py")
+    lines = _cli_9(link_repo, "real/item.py", "lib/a.py")
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
+    assert not [line for line in lines if line.startswith("unreadable\t")]
+
+
+def _root_alias_9(root: Path, kind: str) -> str:
+    """The written alias of the checkout: an absolute link outside it, or an in-checkout link to a child then ``..``."""
+    if kind == "outside":
+        (root.parent / "outside-link").symlink_to(root)
+        return str(root.parent / "outside-link")
+    (root / "childlink").symlink_to("lib")
+    return "childlink/.."
+
+
+@pytest.mark.parametrize("kind", ["outside", "below"])
+def test_a_link_that_resolves_to_the_checkout_does_not_hide_a_directly_named_key(link_repo, kind):
+    alias = _root_alias_9(link_repo, kind)
+    _keys_9(link_repo)
+    for owned in ((alias, "lib/a.py"), ("lib/a.py", alias), (alias, "lib/a.py", "lib/b.py")):
+        lines = _cli_9(link_repo, *owned)
+        rows = [line for line in lines if "\trule 9 (" in line]
+        assert rows == [f"lib/a.py\t{_label_9(10, 3)}"] + ([f"lib/b.py\t{_label_9(3, 3)}"] if "lib/b.py" in owned else [])
+        assert not [line for line in lines if line.startswith("unreadable\t")]
+        assert lines[-1] == COUNT_9 + str(len(rows))
+
+
+@pytest.mark.parametrize("kind", ["outside", "below"])
+def test_a_link_that_resolves_to_the_checkout_still_lists_nothing_for_rules_1_to_8(link_repo, kind):
+    alias = _root_alias_9(link_repo, kind)
+    _keys_9(link_repo)
+    lines = _cli_9(link_repo, alias, "lib/a.py")
+    assert [line for line in _non_rule_9(lines) if "\t" in line] == []
+    assert hints.find_hints(link_repo, [alias, "lib/a.py"]).counts[8] == 0
+
+
+@pytest.mark.parametrize("spelling", [".", "", "lib/..", "ABS"])
+def test_the_written_checkout_root_still_owns_the_whole_checkout_and_lists_nothing(link_repo, spelling):
+    _keys_9(link_repo)
+    owned = str(link_repo) if spelling == "ABS" else spelling
+    lines = _cli_9(link_repo, owned, "lib/a.py")
+    assert [line for line in lines if "\t" in line] == []
+    assert lines[-1] == COUNT_9 + "0"
+
+
+def test_a_written_dot_still_owns_everything_beside_a_link_alias_of_the_checkout(link_repo):
+    alias = _root_alias_9(link_repo, "below")
+    _keys_9(link_repo)
+    lines = _cli_9(link_repo, ".", alias, "lib/a.py")
+    assert [line for line in lines if "\t" in line] == [] and lines[-1] == COUNT_9 + "0"
+
+
+def test_a_written_dot_still_owns_everything_when_the_root_option_is_itself_a_link(link_repo, tmp_path):
+    (tmp_path / "rootspelling").symlink_to(link_repo)
+    _keys_9(link_repo)
+    run = subprocess.run([sys.executable, str(SCRIPT), "--root", str(tmp_path / "rootspelling"), "--owned", ".", "--owned", "lib/a.py"],
+                         env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr
+    assert [line for line in run.stdout.splitlines() if "\t" in line] == []
