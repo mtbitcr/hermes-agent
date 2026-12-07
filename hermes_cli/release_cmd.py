@@ -31,6 +31,7 @@ import contextlib
 import fcntl
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -59,6 +60,8 @@ from hermes_cli.config import (
     get_project_root,
     read_raw_config,
 )
+from gateway.platforms.base import BasePlatformAdapter, utf16_len
+import plugins.platforms.telegram.adapter  # noqa: F401  # the sender's formatter imports it when called (K6)
 from hermes_cli.kanban_delivery_github import GitHubTransportError
 from hermes_cli.profiles import seed_profile_skills
 from hermes_cli.release_guards import GATEWAY_UNIT, GUARDS, SERVE_UNIT, Pins, RecordedMerge
@@ -70,6 +73,7 @@ from hermes_cli.release_owner_app_reader import LiveOwnerAppReader
 from hermes_cli.release_routes import RoutePlan
 from hermes_cli.release_runner import SANDBOX_TUNNEL_UNIT, run_release
 from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_deleted
+from tools import send_message_senders
 
 # The archive check of the owner app fetch (card 2), after the first platform unit stop, opens the
 # archive with tarfile, which tries each compression format in turn and imports its module on first
@@ -138,6 +142,31 @@ _JOURNEYS_REASON_MAX = 200
 _JOURNEYS_REFUSED = "Refused: "
 _JOURNEYS_FAILED = "the start script failed"
 _JOURNEYS_NOT_VALID = "Journeys not started: the journeys settings file is not valid."
+_ROLE_NAMES = {  # the plain names of the owner app's Settings page
+    "default": "Raphael CEO",
+    "raphael-planner": "Planning and architecture",
+    "raphael-business": "Business operations",
+    "raphael-designer": "Product design",
+    "raphael-claude-worker": "Software engineering",
+    "raphael-builder": "Delivery and infrastructure",
+    "raphael-verifier": "Independent verification",
+}
+_OTHER_ROLE = "Another team role"
+_RECORD_NOT_SAVED = "The skill record of this release could not be saved."
+_TECHNICAL_SKILL = "a skill with a technical name"
+_CARD_ID = re.compile(r"(?<![A-Za-z0-9])t_[0-9a-f]{8}(?![A-Za-z0-9])", re.IGNORECASE)
+# The quoted file of a MEDIA: tag, with the closing boundary of the send command (MEDIA_TAG_CLEANUP_RE in gateway/platforms/base.py)
+_FILE_DIRECTIVE = re.compile(
+    r'''[`"'*_]{0,3}MEDIA:\s*(?P<path>`[^`\n]+?`|"[^"\n]+?"|'[^'\n]+?')'''
+    r'''(?=[\s`"'*_,;:)\]}\[''' "（）〈〉《》：，。；！？、\u201c\u201d\u2018\u2019【】" r''']|MEDIA:|\.(?:\s|$)|$)[`"'*_]{0,3}\.?''',
+    re.IGNORECASE)
+_FORMATTING_MARKS = re.compile(r"[*~`|\[\]]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")  # each _ not between ASCII letters or digits
+_TECHNICAL_REASON = "a technical reason"
+_PLAIN_REASONS = frozenset({  # the reasons of the refresh that read as plain words; any other is technical
+    "changed", "unreadable", "link", "nested", "name", "overlap", "copy write failed", "record write failed",
+    "backup present",
+})
+_TELEGRAM_MESSAGE_LIMIT = 4096  # UTF-16 units: the limit _send_telegram (tools/send_message_senders.py) splits at
 # The owner app guards prepare does not ask: the run asks them after its fetch, which alone brings
 # APP_NEW into the owner app copy (card 9, decision N1).
 _AFTER_FETCH = ("G3", "G4", "G5")
@@ -765,20 +794,145 @@ def _route_line(batch_id: int, plan: RoutePlan) -> str:
     return " ".join(parts)
 
 
+def _names_a_file(text: str) -> bool:
+    """True when the send command takes a quoted file out of ``text``: a ``MEDIA:`` tag whose quoted path, normalized as
+    the command does (``_normalize_media_tag_path``) and expanded, is not empty and is followed by a boundary."""
+    for match in _FILE_DIRECTIVE.finditer(text):
+        path = match.group("path").strip()
+        if len(path) >= 2 and path[0] == path[-1] and path[0] in "`\"'":
+            path = path[1:-1].strip()
+        path = path.lstrip("`\"'").rstrip("`\"',.;:)}]")
+        if path:
+            try:
+                os.path.expanduser(path)
+            except (OSError, RuntimeError, ValueError):
+                continue
+            return True
+    return False
+
+
+def _technical(text: str, identifiers: set[str]) -> bool:
+    """True when ``text`` holds, in any case, an internal role name (one of ``identifiers``), a path, a
+    card id, a file directive or the word marker; a plain substring match, so a false hit only shows the harmless phrase."""
+    folded = text.casefold()
+    return (_CARD_ID.search(text) is not None or "marker" in folded or "/" in text or "\\" in text
+            or _names_a_file(text)
+            or text.startswith("~") or text in (".", "..") or any(name in folded for name in identifiers))
+
+
+def _plain_skill_name(name: str) -> str:
+    """``name`` without its formatting marks, found in the name as it is: what the owner reads, so the
+    Telegram sender, which turns marks into formatting or drops them, cannot join the pieces of a name."""
+    return _FORMATTING_MARKS.sub("", name)
+
+
+def _fits_one_telegram_message(text: str) -> bool:
+    """Whether the real Telegram sender sends ``text`` as one message: its own formatter, then its own
+    splitter at the limit in UTF-16 units. A library that is missing sends nothing, so nothing is split;
+    a text the formatter or the counter cannot handle does not fit."""
+    try:
+        formatted = send_message_senders._telegram_format(text)[0]
+        chunks = BasePlatformAdapter.truncate_message(formatted, _TELEGRAM_MESSAGE_LIMIT, len_fn=utf16_len)
+    except ImportError:
+        return True
+    except Exception:
+        return False
+    return len(chunks) <= 1
+
+
+def _skills_parts(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> tuple[str, list[str], list[str], list[str]]:
+    """The pieces of the owner's skills text, from the entries alone, with plain role names and no
+    technical skill name and no formatting mark in a skill name: its first line, the full lines, the count lines of the short form, and the
+    last lines. The count the marker holds back is never shown."""
+    identifiers = {name.casefold() for name in (*_ROLE_NAMES, *(entry["role"] for entry in roles)) if name}
+    lines, counts = [], []
+    unfinished = False
+    for entry in roles:
+        name = _ROLE_NAMES.get(entry["role"], _OTHER_ROLE)
+        if entry["status"] != "refreshed":
+            unfinished = True
+            line = (f"{name}: this role no longer exists, so it was not refreshed."
+                    if entry["reason"] == "unavailable" else
+                    f"{name}: the refresh did not finish, so this role keeps its earlier skills until the"
+                    " next release.")
+            lines.append(line)
+            counts.append(line)
+            continue
+        if entry["updated"]:
+            lines.append(f"{name}: {entry['updated']} skill updated." if entry["updated"] == 1
+                         else f"{name}: {entry['updated']} skills updated.")
+        for key, phrase in (("kept", "kept as it is"), ("refused", "not updated")):
+            if entry[key]:
+                named = ", ".join(
+                    f"{_TECHNICAL_SKILL if _technical(item['name'], identifiers) or _technical(plain, identifiers) else plain}"
+                    f" ({item['reason'] if item['reason'] in _PLAIN_REASONS else _TECHNICAL_REASON})"
+                    for item in entry[key] for plain in [_plain_skill_name(item["name"])])
+                lines.append(f"{name}: {phrase}: {named}.")
+        if entry["updated"] or entry["kept"] or entry["refused"]:
+            counts.append(f"{name}: {entry['updated']} skills updated, {len(entry['kept'])} kept,"
+                          f" {len(entry['refused'])} not updated.")
+    ending = ["The release itself is done."] * unfinished + ([] if saved else [_RECORD_NOT_SAVED])
+    return f"Team skills after release {batch_id}:", lines, counts, ending
+
+
+def _skills_message(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> str:
+    """The full text of the owner's one message about the team's skills, or "" when there is nothing
+    to say: no role changed, kept or refused a skill, no refresh failed and the record was saved. With
+    nothing but an unsaved record, the one line of the record sentence. Whether it fits in one Telegram
+    message is decided later, by ``_skills_to_send``."""
+    head, lines, _, ending = _skills_parts(batch_id, roles, saved)
+    if not lines:
+        return "" if saved else f"{head} {_RECORD_NOT_SAVED}"
+    return "\n".join([head, *lines, *ending])
+
+
+def _short_skills_message(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> str:
+    """The short form of the skills text: a count line for each role that has something to say and no
+    skill name; built only when the full text does not fit in one Telegram message."""
+    head, _, counts, ending = _skills_parts(batch_id, roles, saved)
+    return "\n".join([head, *counts, *ending])
+
+
+def _skills_to_send(batch_id: int, roles: list[dict[str, Any]], saved: bool, full: str) -> str:
+    """Right before the send, the text of the one message: the built ``full`` text when the real
+    Telegram formatter and splitter keep it in one message; else the short per-role form when that
+    fits; else one line that sends the owner to the release record."""
+    if not full or _fits_one_telegram_message(full):
+        return full
+    short = _short_skills_message(batch_id, roles, saved)
+    if _fits_one_telegram_message(short):
+        return short
+    return " ".join([f"Team skills after release {batch_id}: many roles changed, see the release record.",
+                     "The release itself is done.", *([] if saved else [_RECORD_NOT_SAVED])])
+
+
+def _tell_owner_about_skills(prepare: Callable[[], str]) -> None:
+    """Prepare the skills text with ``prepare`` and send it when it is not empty. Whatever goes wrong
+    or interrupts it, even a KeyboardInterrupt or a SystemExit, the message is not sent and the
+    outcome, the exit status and the pause of the release or the recovery stay as they are; the
+    journal shows only the error type."""
+    try:
+        if text := prepare():
+            _tell_owner(text)
+    except BaseException as error:
+        print(f"The owner was not told about the skills ({type(error).__name__}).")
+
+
 def _deliver_skills(batch_id: int, actions: ReleaseHostActions) -> None:
     """After a released batch, run the approved skill delivery in every role the gateway serves,
     the root first: the role's seeding with its full result, one role at a time. One
-    ``skills_delivered`` row records each role (names, reasons and counts, never a path) and the
-    owner gets one plain line per role, rendered from its entry. A named role deleted since the list
-    was read gets no sync and fails as unavailable. An error, a missing result or the time limit
-    fails only that role, and the journal shows only the type of an error. Nothing here raises, and
-    nothing changes the outcome, the exit status or the pause."""
+    ``skills_delivered`` row records each role (names, reasons and counts, never a path). The owner
+    is told only when a role's skills changed or its refresh failed, in plain role names (see
+    ``_skills_message``). A named role deleted since the list was read gets no sync and fails as
+    unavailable. An error, a missing result or the time limit fails only that role, and the journal
+    shows only the type of an error. Nothing here raises, and nothing changes the outcome, the exit
+    status or the pause."""
     try:
         homes = [Path(home) for home in actions._served_homes()]
     except (Exception, KeyboardInterrupt) as error:
         print(f"The skills were not delivered: the role list could not be read ({type(error).__name__}).")
-        _tell_owner(f"Skills after release {batch_id}: the role list could not be read, so no role was"
-                    " refreshed. The release itself is done.")
+        _tell_owner_about_skills(lambda: f"Team skills after release {batch_id}: the list of roles could not"
+                                 " be read, so no role was refreshed. The release itself is done.")
         return
     roles = []
     for index, home in enumerate(homes):
@@ -804,30 +958,16 @@ def _deliver_skills(batch_id: int, actions: ReleaseHostActions) -> None:
             entry["reason"] = type(error).__name__
             print(f"The skills of role {role} were not refreshed ({type(error).__name__}).")
         roles.append(entry)
-    lines = []
-    for entry in roles:  # each line from its role's entry alone: its status and its four items
-        head = f"Skills after release {batch_id}, role {entry['role']}:"
-        kept, refused = (", ".join(f"{item['name']} ({item['reason']})" for item in entry[key]) or "none"
-                         for key in ("kept", "refused"))
-        items = (f"{entry['updated']} updated; kept: {kept}; refused: {refused};"
-                 f" {entry['not_seeded_by_marker']} not seeded because of the marker.")
-        if entry["status"] == "refreshed":
-            lines.append(f"{head} refreshed. {items}")
-        elif entry["reason"] == "unavailable":
-            lines.append(f"{head} not refreshed (the role no longer exists). {items} The release itself"
-                         " is done.")
-        else:
-            lines.append(f"{head} not refreshed (the refresh did not finish). {items} It keeps its earlier"
-                         " skills until the next release; the release itself is done.")
     refreshed = sum(entry["status"] == "refreshed" for entry in roles)
     payload = {"roles": roles, "refreshed": refreshed, "failed": len(roles) - refreshed}
     try:
         with contextlib.closing(release_ledger.connect()) as conn:
             release_ledger.record_skill_delivery(conn, batch_id, payload)
+        saved = True
     except (Exception, KeyboardInterrupt) as error:
         print(f"The skill record could not be saved ({type(error).__name__}).")
-        lines.append("The skill record could not be saved.")
-    _tell_owner("\n".join(lines))
+        saved = False
+    _tell_owner_about_skills(lambda: _skills_to_send(batch_id, roles, saved, _skills_message(batch_id, roles, saved)))
 
 
 def _start_journeys() -> None:
