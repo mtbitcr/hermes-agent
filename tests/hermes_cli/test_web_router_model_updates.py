@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import contextlib
+import copy
 import errno
 import functools
 import importlib
@@ -96,11 +97,65 @@ def home():
     return get_hermes_home()
 
 
+# Every test that takes ``team`` starts from the same roles and Project, and none of them checks
+# how that setup is made. The first two run the real setup (the first one also opens this
+# process's logs). The paths the second one's setup added are kept once, with every SQLite file
+# checkpointed, and each later test gets its own copy of them in its own home. The copy is kept
+# only when that setup changed no file that was already there and nothing kept names a test folder.
+_SETUP_COPY: dict = {"builds": 0}
+
+
+def _home_state(home: Path) -> dict[str, bytes | None]:
+    return {
+        path.relative_to(home).as_posix(): path.read_bytes() if path.is_file() else None
+        for path in home.rglob("*")
+    }
+
+
+def _keep_setup_copy(home, before, project, tmp_path_factory):
+    after, folder = _home_state(home), os.path.dirname(home)
+    if folder in repr(project) or any(after.get(relative, b"") != data for relative, data in before.items()):
+        return
+    saved = tmp_path_factory.mktemp("team-setup")
+    for relative in sorted(set(after) - set(before)):
+        (saved / relative).parent.mkdir(parents=True, exist_ok=True)
+        if after[relative] is None:
+            (saved / relative).mkdir(exist_ok=True)
+        else:
+            shutil.copy2(home / relative, saved / relative)
+    for database in sorted(saved.rglob("*.db")):
+        with contextlib.closing(sqlite3.connect(database)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    added = sorted(relative for relative in set(after) - set(before) if (saved / relative).exists())
+    if any(folder.encode() in path.read_bytes() for path in saved.rglob("*") if path.is_file()):
+        return
+    _SETUP_COPY.update(saved=saved, added=added, project=copy.deepcopy(project))
+
+
 @pytest.fixture()
-def team(dash, owner, roles, live_models):
+def team(request, dash, owner, tmp_path_factory):
     """The dashboard over two roles on A, the planner on another model, one Project."""
-    project = _project(owner)
-    return _Team(dash, owner, project, _slug(owner, project), live_models)
+    home, saved = get_hermes_home(), _SETUP_COPY.get("saved")
+    before = _home_state(home)
+    if saved is not None and not set(before) & set(_SETUP_COPY["added"]):
+        listed = request.getfixturevalue("live_models")
+        for relative in _SETUP_COPY["added"]:
+            if (saved / relative).is_dir():
+                (home / relative).mkdir()
+            else:
+                shutil.copy2(saved / relative, home / relative)
+        for relative in reversed(_SETUP_COPY["added"]):
+            if (saved / relative).is_dir():
+                shutil.copystat(saved / relative, home / relative)
+        project = copy.deepcopy(_SETUP_COPY["project"])
+    else:
+        request.getfixturevalue("roles")
+        listed = request.getfixturevalue("live_models")
+        project = _project(owner)
+        _SETUP_COPY["builds"] += 1
+        if _SETUP_COPY["builds"] == 2:
+            _keep_setup_copy(home, before, project, tmp_path_factory)
+    return _Team(dash, owner, project, _slug(owner, project), listed)
 
 
 class _Team:
