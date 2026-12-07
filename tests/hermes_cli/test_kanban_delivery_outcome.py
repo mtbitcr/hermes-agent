@@ -129,6 +129,19 @@ def test_a_red_check_of_another_head_does_not_return_the_latest_row(owner):
     assert _outcomes(owner, project) == {"Publish the site": _outcome("open")}
 
 
+@pytest.mark.parametrize("code", ["ci_cause", "red_check_waiting"])
+def test_a_waiting_record_on_its_own_does_not_return_the_row(owner, code):
+    """Only red_check_returned reads returned: a ci_cause (or red_check_waiting) record alone leaves the row open."""
+    project = _project(owner, "Website Pilot")
+    task_id = _card(project, "Publish the site", status="done")
+    row_id = _delivery(project, task_id, "open")
+    row = {"id": row_id, "source_task_id": task_id, "pull_request_head": "a" * 40, "pull_request_number": 41}
+    with _board(project) as conn, kanban_db.write_txn(conn):
+        kd._waiting(conn, row, code, case="C", ids={"check_runs": [900]})
+
+    assert _outcomes(owner, project) == {"Publish the site": _outcome("open")}
+
+
 @pytest.mark.parametrize("state", UNFINISHED)
 def test_an_open_row_reads_open(owner, state):
     from hermes_cli.kanban_delivery import unfinished_delivery_task_ids
