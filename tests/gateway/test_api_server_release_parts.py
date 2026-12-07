@@ -215,7 +215,16 @@ async def test_a_refused_batch_does_not_say_both_parts_went_back(root):
 
 
 @pytest.mark.asyncio
-async def test_every_key_and_value_of_today_stays_beside_the_new_keys(root):
+async def test_every_key_and_value_of_today_stays_beside_the_new_keys(root, monkeypatch):
+    # Fixed at 12:00 Vienna time, outside the hold on new work (17:20 to 19:00), whatever time this runs at.
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from gateway.platforms import api_server_release
+
+    noon = SimpleNamespace(time=lambda: int(datetime(2026, 12, 4, 12, 0, tzinfo=ledger.VIENNA).timestamp()))
+    monkeypatch.setattr(ledger, "time", noon)
+    monkeypatch.setattr(api_server_release, "time", noon, raising=False)
     _merge("a", PLATFORM_TITLE, tier=0)
     batch = _merge_app("b", APP_TITLE)
 
