@@ -1406,8 +1406,10 @@ def _red_body(row: dict, reason: str, tests: list) -> str:
 
 def _continued(conn: sqlite3.Connection, source: str, head: str) -> tuple:
     """Owner rule 3: the identity of the source, H and "continuation", and the card the source card's own
-    review_followup_recorded events name for it with that card's status, done or archived included; the
-    card and status are None while none is recorded."""
+    review_followup_recorded events name for it with that card's status, done or archived included, but not an
+    archived card a release spent (:func:`spent`); the card and status are None while none counts."""
+    from hermes_cli.kanban_delivery_return_release import spent
+
     identity = kb._review_followup_identity_key(reviewed_task_id=source, candidate=f"{head} continuation")
     for (payload,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? "
                                    "AND kind = 'review_followup_recorded' ORDER BY id DESC", (source,)):
@@ -1415,6 +1417,8 @@ def _continued(conn: sqlite3.Connection, source: str, head: str) -> tuple:
         if recorded.get("identity") == identity and recorded.get("followup_task_id"):
             item = recorded["followup_task_id"]
             status = conn.execute("SELECT status FROM tasks WHERE id = ?", (item,)).fetchone()
+            if status and status[0] == "archived" and spent(conn, source, head, item):
+                continue
             return identity, item, status[0] if status else None
     return identity, None, None
 
@@ -1426,20 +1430,20 @@ def _reworking(conn: sqlite3.Connection, source: str, head: str) -> bool:
 
 
 def _return_branch(db_path: Path, row: dict) -> Optional[tuple]:
-    """Owner rule 2: H's continuation branch, named from the source card and H only, made at H before the write
-    transaction or reused when it points at H already, in the continuation's repository. By the owner's rule of
-    round 2 that is the primary folder the project registry records for the source card's project, whose origin
-    names the repository the delivery recorded and which holds H. When the folder cannot be read, either fact
-    is false or the name points at another commit, the pass is refused and records nothing. No branch is ever
-    deleted: a pass stopped before its commit leaves only this branch at H, which the next pass reuses. None
-    when H's continuation is recorded already, as that card has its branch."""
-    from hermes_cli import projects_db
+    """Owner rule 2: H's continuation branch, named from the source card and H (``release.continuation_branch``, which
+    adds the card a release spent once one did), made at H before the write transaction or reused when it points at
+    H already, in the continuation's repository. By the owner's rule of round 2 that is the primary folder the project
+    registry records for the source card's project, whose origin names the repository the delivery recorded and which
+    holds H. When the folder cannot be read, either fact is false or the name points at another commit, the pass is
+    refused and records nothing. No branch is ever deleted: a pass stopped before its commit leaves only this branch
+    at H, which the next pass reuses. None when H's continuation is recorded already, as that card has its branch."""
+    from hermes_cli import kanban_delivery_return_release as release, projects_db
 
-    source, head = row["source_task_id"], row["pull_request_head"]
-    branch, folder = f"delivery-return/{source}-{head[:12]}", None
+    source, head, folder = row["source_task_id"], row["pull_request_head"], None
     with kb.connect_closing(db_path=db_path) as conn:
         if _continued(conn, source, head)[1] is not None:
             return None
+        branch = release.continuation_branch(conn, source, head)
         project = kb.get_task(conn, source).project_id
         (repository,) = conn.execute(f"SELECT {_RECEIPT.format('d')} FROM kanban_deliveries AS d WHERE d.id = ?",
                                      (row["id"],)).fetchone()
@@ -1760,13 +1764,14 @@ def _requests_changes(reviews: list, head: str, card: str) -> bool:
 
 
 def _findings(conn: sqlite3.Connection, cards: list) -> str:
-    """Each returned card's findings, as its latest run recorded them (``findings`` in the run's
-    metadata, as kanban_complete records it), bounded to 8,000 characters in all."""
+    """Each returned card's findings, as its latest run recorded them (``findings`` in the run's metadata,
+    else ``finding``; text, object or list), bounded to 8,000 characters in all."""
     parts = []
     for card in cards:
         run = kb.latest_run(conn, card)
-        found = run.metadata.get("findings") if run is not None and isinstance(run.metadata, dict) else None
-        items = found if isinstance(found, list) else [] if found is None else [found]
+        meta = run.metadata if run is not None and isinstance(run.metadata, dict) else {}
+        found = meta["findings"] if "findings" in meta else meta.get("finding")
+        items = found if isinstance(found, list) else [found] if isinstance(found, (str, dict)) else []
         lines = [item if isinstance(item, str) else json.dumps(item, sort_keys=True) for item in items]
         parts.append("\n".join([f"Review card {card}:", *(lines or ["No findings were recorded."])]))
     return "\n".join(parts)[:_FINDINGS_MAX]
@@ -1821,6 +1826,7 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
     and any other answer but 200, with or without a status, is read back once (:func:`_read_back`): armed at
     exactly H, else unknown, never refused, and never sent again."""
     from hermes_cli.kanban_delivery_github import GitHubTransport, GitHubTransportError
+    from hermes_cli.kanban_delivery_return_release import release_return
 
     source, head, number, repository = (row[key] for key in (
         "source_task_id", "pull_request_head", "pull_request_number", "repository"))
@@ -1849,7 +1855,7 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
         raise _transport_refusal(error) from None
     returned = [card[0] for card in evidence[3] if whole and _requests_changes(reviews, head, card[0])]
     if returned:
-        return _return_review(db_path, row, evidence, github, returned)
+        return release_return(db_path, row, evidence, github, returned)
     if not evidence[2] or whole and not _lenses_approve(reviews, head, evidence[2]):
         return None  # a card returned changes, or a lens or the bot's latest review does not approve H
     attempt, exact, moved, observed = secrets.token_hex(8), whole and exact_base_settings(), None, {}
