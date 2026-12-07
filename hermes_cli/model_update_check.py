@@ -13,16 +13,21 @@ runs three checks on it, cheapest first:
    can pass, and one decision per new version, across the visible rows of
    every proven account of its predecessors (also of one that another,
    unproven role keeps out), is reused for each of them. Lists that disagree,
-   or one that could not be read, refuse it; an agreed set must hold each
+   or one that could not be read, refuse it; an agreed set, on the Codex
+   effort vocabulary, is the new version's effort evidence and must hold each
    role's effort; with no advertised level the route's name rule decides.
 3. Probe: one short coding question per distinct sign-in, with fallbacks
-   disabled.
+   disabled. On Codex the final request of a real run must carry the selected
+   effort; a practice run's probe is as it was.
 
 The first ranked candidate that passes all three is filed as one suggestion
 through Decisions (a ``provider_model_policy`` recommendation on the board of
 the planning card's project) and the run writes one receipt, the task event
 ``model_update_checked``, on that card. One suggestion covers one new version
-of one model for every role that uses it.
+of one model for every role that uses it. A candidate that rests on an agreed
+set first writes it to the learned effort record (``model_efforts.json`` at
+the shared root), inside the filing step and before the board insert; when
+that write fails the run stops and files nothing.
 
 Proposal-only on purpose: the check never calls the route batch, never writes
 configuration and never writes the approved update record. Only the Update
@@ -46,9 +51,11 @@ import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
@@ -571,13 +578,29 @@ def _probe_call(provider: str, model: str, sign_in, effort: str, question: str) 
     raise LookupError("the check has no probe for this provider")
 
 
-def _one_request(client: Any) -> None:
+# A real run's Codex probe must send its selected effort exactly; a practice run's probe is as it was.
+_EXACT_EFFORT: ContextVar = ContextVar("model_update_check_exact_effort", default=True)
+
+
+def _wire_effort(request: Any) -> Optional[str]:
+    """The reasoning effort a Responses request body carries; None when it carries none or is no JSON object."""
+    try:
+        reasoning = json.loads(request.content).get("reasoning")
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return None
+    return effort if isinstance(effort, str) else None
+
+
+def _one_request(client: Any, effort: Optional[str] = None) -> None:
     """Bind the probe client's own HTTP client to one request: no redirect, nothing sent again.
 
     The SDKs' HTTP clients follow redirects. Here a redirect answer comes back
     as it is, and the SDK raises on any answer that is no success. Any second
     request through this client (a redirect hop, a retry, a repeat) is refused
     before it is sent. A client whose HTTP client cannot be bound sends nothing.
+    With a selected positive ``effort`` the one request must carry exactly that
+    effort in its final body, or it is refused before it is sent.
     """
     import httpx
 
@@ -586,10 +609,12 @@ def _one_request(client: Any) -> None:
         raise LookupError("the probe's HTTP client cannot be bound to one request")
     sent = []
 
-    def once(_request) -> None:
+    def once(request) -> None:
         if sent:
             raise LookupError("the probe sends one request")
         sent.append(True)
+        if effort is not None and _wire_effort(request) != effort:
+            raise LookupError("the request does not carry the selected effort")
 
     http.follow_redirects = False
     http.event_hooks = {**http.event_hooks, "request": [*http.event_hooks["request"], once]}
@@ -651,7 +676,7 @@ def _codex_probe(model: str, value: str, messages: list, reasoning: Optional[dic
         max_retries=0,
     )
     try:
-        _one_request(client)
+        _one_request(client, reasoning["effort"] if reasoning is not None and _EXACT_EFFORT.get() else None)
         kwargs = aux._build_call_kwargs(
             "openai-codex",
             model,
@@ -1135,31 +1160,54 @@ def _agreement(facts: list) -> tuple:
     return "unadvertised", None
 
 
+def _projection(agreement: Optional[tuple]) -> tuple:
+    """The agreed advertised efforts on the Codex effort vocabulary, in its order; ``()`` without an agreed set.
+
+    A level the vocabulary lacks (``minimal``, ``ultra``) is no evidence and is
+    dropped, so it never reaches the learned record's ``efforts`` or ``refused``.
+    """
+    from agent.reasoning_effort import CODEX_GPT56_EFFORTS
+
+    if agreement is None or agreement[0] != "agreed":
+        return ()
+    return tuple(effort for effort in CODEX_GPT56_EFFORTS if effort in agreement[1])
+
+
 def _effort_refusal(model: _Model, agreement: Optional[tuple]) -> Optional[dict]:
     """The compatibility record when the lists' agreement refuses the candidate, else None.
 
     It only ever refuses: a candidate it lets through still needs the capability row's check.
+    An agreed set counts through its projection (``_projection``); one that projects to no
+    effort the route can send supplies no effort evidence, so it refuses the candidate.
     """
     if agreement is None:
         return None
-    outcome, agreed = agreement
+    outcome, _agreed = agreement
     needed = _needed_efforts(model)
     if outcome in _EFFORT_REFUSALS:
         return {"effort": None, "context": None, "efforts": needed, "result": outcome,
                 "reason": _EFFORT_REFUSALS[outcome]}
-    missing = [effort for effort in needed if outcome == "agreed" and effort not in agreed]
+    if outcome != "agreed":
+        return None
+    projection = _projection(agreement)
+    if not projection:
+        return {"effort": False, "context": None, "efforts": needed, "result": "effort_not_offered",
+                "reason": "The account lists advertise no effort level the new version can be sent."}
+    missing = [effort for effort in needed if effort not in projection]
     if not missing:
         return None
     return {"effort": False, "context": None, "efforts": needed, "result": "effort_not_offered",
             "reason": "The account lists do not offer the effort a role uses: " + ", ".join(missing) + "."}
 
 
-def _compatibility(model: _Model, new: Capability, old: Capability) -> dict:
+def _compatibility(model: _Model, new: Capability, old: Capability, projection: tuple = ()) -> dict:
     """The local check: True, False or None (unknown) per property, and why it stops.
 
     Every exact effort an affected role runs this model at must be one the
     candidate's route accepts, and the candidate's context window must be
-    known and not smaller than the current model's known one.
+    known and not smaller than the current model's known one. A nonempty
+    ``projection`` (``_projection``) is the candidate's effort evidence in
+    place of the name rule, but only for a row that is known to reason.
     """
     needed = _needed_efforts(model)
     found = {"effort": None, "context": None, "efforts": needed, "result": "compatible", "reason": ""}
@@ -1167,11 +1215,12 @@ def _compatibility(model: _Model, new: Capability, old: Capability) -> dict:
         found.update(result="capability_unknown",
                      reason="The catalog has no capability row for the new version.")
         return found
-    if needed and new.efforts is None:
+    efforts = frozenset(projection) if projection and new.reasoning else new.efforts
+    if needed and efforts is None:
         found.update(result="effort_unknown",
                      reason="The catalog does not show which efforts the new version accepts.")
         return found
-    missing = [effort for effort in needed if effort not in (new.efforts or ())]
+    missing = [effort for effort in needed if effort not in (efforts or ())]
     found["effort"] = not missing
     if missing:
         found.update(result="effort_unsupported",
@@ -1227,7 +1276,7 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
     if not catalog["refreshed"]:
         return None
     compatibility = _compatibility(model, seams.capabilities(provider, to_model),
-                                   seams.capabilities(provider, model.model))
+                                   seams.capabilities(provider, model.model), _projection(agreement))
     checked["compatibility"] = compatibility
     if compatibility["result"] != "compatible":
         # Unknown is not a pass: every property must be proven before the probe.
@@ -1345,8 +1394,86 @@ def _held_now(card: _Card, pair: tuple, month: str, proved: frozenset) -> Option
     return blocked
 
 
+def _learned_key(provider: str, model: str) -> str:
+    """The key the effort record reader looks ``model`` up by: lower-case bare slug, no ``-900k`` suffix."""
+    bare = model.strip().lower().rsplit("/", 1)[-1]
+    if bare.endswith("-900k"):
+        bare = bare[: -len("-900k")]
+    return f"{provider}:{bare}"
+
+
+def _learned_entry(projection: tuple, moment: datetime) -> dict:
+    """One record entry: the projection accepted, the vocabulary's other levels refused, no thinking proof."""
+    from agent.reasoning_effort import CODEX_GPT56_EFFORTS
+
+    stamp = moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+    return {
+        "efforts": list(projection),
+        "refused": [effort for effort in CODEX_GPT56_EFFORTS if effort not in projection],
+        "thinking": {"adaptive": None, "manual": None, "disable": None},
+        "source": "account_list",
+        "observed_at": int(stamp.timestamp()),
+    }
+
+
+def _replace_strictly(target: Any, payload: bytes) -> None:
+    """Put ``payload`` at ``target`` by staging a whole file beside it and one ``os.replace``.
+
+    The staged file is written, flushed, synchronized and closed before the
+    replace. A failure at any step removes the staged file and re-raises, with
+    the former bytes (or no file) still at ``target``. No copy, truncation,
+    in-place write, second replace or fresh resolution of the path follows a
+    refused replace: this is not ``utils.atomic_replace``.
+    """
+    descriptor, staged = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staged, target)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(staged)
+        raise
+
+
+def _write_learned(provider: str, model: str, projection: tuple, moment: datetime) -> bool:
+    """Write ``model``'s agreed levels to the learned effort record; False when they could not be saved.
+
+    The reader's path is resolved once, with a missing leaf allowed, and that
+    one path is the lock key, the read path and the replacement target. Under
+    the required sibling lock a missing record starts as an empty version 1
+    record; an existing one must be a UTF-8 JSON object with the integer
+    ``schema_version`` 1 and an object at ``models``, or nothing is written.
+    Every other member stays; only the destination's own key is replaced.
+    Nothing but the failure's type is logged.
+    """
+    from agent import model_effort_record
+
+    try:
+        target = model_effort_record.record_path().resolve()
+        entry = _learned_entry(projection, moment)
+        if not 0 <= entry["observed_at"] <= 253_402_300_799:
+            raise ValueError("the filing moment is outside the record's range")
+        with cross_process_init_lock(target, timeout_seconds=_FILING_GUARD_SECONDS, required=True):
+            try:
+                record = json.loads(target.read_bytes().decode("utf-8"))
+            except FileNotFoundError:
+                record = {"schema_version": 1, "models": {}}
+            if not isinstance(record, dict) or type(record.get("schema_version")) is not int \
+                    or record["schema_version"] != 1 or not isinstance(record.get("models"), dict):
+                raise ValueError("the record is not a version 1 record")
+            record["models"][_learned_key(provider, model)] = entry
+            _replace_strictly(target, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    except Exception as exc:
+        logger.warning("model update check: the learned effort record could not be saved (%s)", type(exc).__name__)
+        return False
+    return True
+
+
 def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[[], datetime],
-          proved: frozenset = frozenset()) -> Optional[dict | str]:
+          proved: frozenset = frozenset(), projection: tuple = ()) -> Optional[dict | str | bool]:
     """File the one suggestion, or None when this planning card already filed one.
 
     The budget check and the new row share one write transaction on the
@@ -1364,7 +1491,10 @@ def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[
     UTC month, never on ``month``, the month its run started in; practice
     keeps ``month``. The result of a hold that stands now is returned
     instead, and nothing is filed; a record that cannot be read then raises,
-    as at the first read.
+    as at the first read. A nonempty ``projection`` (the agreed efforts the
+    candidate rests on) is written to the learned effort record after the
+    last hold check and before the insert, still under the guard; False is
+    returned, and nothing is filed, when that write fails.
     """
     pair = (checked["provider"], checked["from_model"], checked["to_model"])
     evidence = dict(_PRACTICE_EVIDENCE if practice else _EVIDENCE)
@@ -1392,6 +1522,8 @@ def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[
         held = None if practice else _held_now(card, pair, month, proved)
         if held is not None:
             return held
+        if projection and not practice and not _write_learned(pair[0], pair[2], projection, moment):
+            return False
         subject = SUBJECT_PREFIX + ":".join((*pair, month))
         task_id = kb.create_recommendation(
             conn,
@@ -1516,7 +1648,7 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                     undone for _month, _decision, undone in past.get((model.provider, model.model, to_model), [])
                     if undone)
                 try:
-                    filed = _file(card, checked, month, practice, seams.now, proved)
+                    filed = _file(card, checked, month, practice, seams.now, proved, _projection(agreement))
                 except model_policy.EnrollmentUnavailable:
                     # As at the first read: nothing is filed, and no hold is named.
                     receipt["reason"] = "The approved update record could not be read."
@@ -1524,6 +1656,11 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                 if filed is None:
                     checked["result"] = "budget_spent"
                     receipt["reason"] = "Another run of this planning card filed its one suggestion first."
+                    return
+                if filed is False:
+                    # The agreed levels could not be written: the prior record stands and nothing is offered.
+                    checked["result"] = "effort_record_unsaved"
+                    receipt["reason"] = "The learned effort record could not be saved."
                     return
                 if isinstance(filed, str):
                     # A hold recorded while the checks ran: the candidate takes its result, as if read first.
@@ -1576,6 +1713,7 @@ def run_update_check(*, practice_role: Optional[str] = None,
         "budget": {"planning_card": card.task_id, "filed_before": []},
         "error": None,
     }
+    exact = _EXACT_EFFORT.set(practice_role is None)
     try:
         _run(seams, card, practice_role, receipt)
     except Exception as exc:
@@ -1584,5 +1722,7 @@ def run_update_check(*, practice_role: Optional[str] = None,
         receipt["reason"] = "The check stopped on an unexpected error."
         _write_receipt(card, receipt)
         raise
+    finally:
+        _EXACT_EFFORT.reset(exact)
     _write_receipt(card, receipt)
     return receipt

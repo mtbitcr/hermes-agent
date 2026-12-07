@@ -32,7 +32,7 @@ import threading
 import tomllib
 import warnings
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -849,16 +849,18 @@ def _every_log_record():
     ]
     prior = [(found, found.level, found.disabled) for found in loggers]
     logging.setLogRecordFactory(capture)
+    # Each setLevel clears every logger's cache, so setting them one by one grows with the square of the loggers
+    # a long run has made. The levels are assigned directly and the root's one setLevel clears the caches once.
     for found in loggers:
-        found.setLevel(logging.DEBUG)
-        found.disabled = False
+        found.level, found.disabled = logging.DEBUG, False
+    logging.getLogger().setLevel(logging.DEBUG)
     try:
         yield records
     finally:
         logging.setLogRecordFactory(factory)
         for found, level, disabled in prior:
-            found.setLevel(level)
-            found.disabled = disabled
+            found.level, found.disabled = level, disabled
+        logging.getLogger().setLevel(prior[0][1])
 
 
 def _raw_text(records):
@@ -1955,7 +1957,8 @@ def _row(slug, *levels, **extra):
     return row
 
 
-def _codex_run(world, monkeypatch, routes, accounts, catalogs, *, argv=(), capabilities=None, capability_row=None):
+def _codex_run(world, monkeypatch, routes, accounts, catalogs, *, argv=(), capabilities=None, capability_row=None,
+               answers=None, when=None, real_probe=False):
     """One real run on Codex accounts: each role's own pool account and its live list over HTTP.
 
     ``accounts`` maps a role to its placeholder bearer; ``catalogs`` maps a
@@ -1981,15 +1984,18 @@ def _codex_run(world, monkeypatch, routes, accounts, catalogs, *, argv=(), capab
         answer = catalogs[bearer]
         if isinstance(answer, Exception):
             raise type(answer)(f"{answer} {LEAK} {headers}")
+        if isinstance(answer, httpx.Response):  # a status or a body the backend sent as it is
+            return answer
         return httpx.Response(200, json={"models": answer})
 
     monkeypatch.setattr(httpx, "get", get)
-    fake = Fake(routes=routes, lists={}, capabilities=capabilities)
+    fake = Fake(routes=routes, lists={}, capabilities=capabilities, answers=answers)
+    fake.when = when or fake.when
     seams = fake.seams(muc)
 
     def probe(provider, model, sign_in, effort, question):
         timeline.append(("probe", model))
-        return seams.probe(provider, model, sign_in, effort, question)
+        return (muc._probe_call if real_probe else seams.probe)(provider, model, sign_in, effort, question)
 
     receipt = _command(world, replace(seams, sign_ins=muc._role_sign_ins, account_models=muc._account_model_ids,
                                       capabilities=capability_row or seams.capabilities, probe=probe), *argv)
@@ -2095,8 +2101,14 @@ def test_matching_sets_in_different_orders_agree_and_file_on_the_project_board(w
     first_probe = timeline.index(("probe", SOL_NEW))
     assert _asked(timeline[:first_probe]) == sorted([x, y]) and _asked(timeline) == sorted([x, y])
     assert decided == [[(ALL_LEVELS, ALL_LEVELS), (ALL_LEVELS,)]]
-    # No effort record or other file was written, backfilled or migrated; the filing guard is one empty lock file.
-    assert _files(world.root) == {**files, GUARD: hashlib.sha256(b"").hexdigest()}
+    # The agreed levels are the one file written: the learned record at the root, beside its own empty lock and
+    # the filing guard. Nothing else was written, backfilled or migrated.
+    written = _files(world.root)
+    assert written.pop("model_efforts.json") == hashlib.sha256((world.root / "model_efforts.json").read_bytes()).hexdigest()
+    assert written == {**files, GUARD: hashlib.sha256(b"").hexdigest(),
+                       "model_efforts.json.init.lock": hashlib.sha256(b"").hexdigest()}
+    assert _learned(world) == {"schema_version": 1, "models": {
+        "openai-codex:gpt-6.2-sol": _entry(("low", "medium", "high", "xhigh", "max"), ("none",), fake.when)}}
     assert model_policy.read_model_updates() == ()
 
 
@@ -2449,9 +2461,9 @@ def test_of_two_unlisted_destinations_only_the_one_that_disagrees_carries_the_re
     assert _asked(timeline) == sorted([x, y])
 
 
-@pytest.mark.parametrize("capability,result", [((True, 200_000, frozenset(LOW_TO_HIGH)), "effort_unsupported"),
-                                               ((True, 100_000), "context_smaller"),
-                                               ((None, None), "capability_unknown")])
+@pytest.mark.parametrize("capability,result", [((True, 100_000), "context_smaller"),
+                                               ((None, None), "capability_unknown"),
+                                               ((False, 200_000), "effort_unsupported")])
 def test_agreement_never_bypasses_the_transport_compatibility_gate(world, monkeypatch, capability, result):
     x = _bearer("acct-placeholder-x")
 
@@ -2465,6 +2477,8 @@ def test_agreement_never_bypasses_the_transport_compatibility_gate(world, monkey
 
     assert _results(receipt) == [(SOL, SOL_NEW, result)]
     assert receipt["result"] == "nothing_filed" and _suggestions(world) == [] and fake.probe_calls == []
+    # A refused candidate writes no learned record and takes no record lock.
+    assert not list(world.root.glob("model_efforts.json*"))
 
 
 def test_effort_agreement_writes_no_credential_account_id_raw_response_or_raw_error(world, monkeypatch):
@@ -4205,3 +4219,1142 @@ def test_only_a_well_formed_later_utc_month_holds_an_earlier_filing(world, case)
     else:
         assert (receipt["result"], receipt["filed"]["subject_id"]) == ("filed", _update(*PAIR, "2026-12"))
     assert clock.moments == []
+
+
+# ---------------------------------------------------------------------------
+# The learned effort record: the agreed levels are written once, under the filing guard,
+# before the suggestion is offered. Everything here is offline: placeholder bearers,
+# fake list answers and a temporary Hermes root.
+# ---------------------------------------------------------------------------
+
+RECORD = "model_efforts.json"
+VOCABULARY = ("none", "low", "medium", "high", "xhigh", "max")
+WRITE_FAILED = "The learned effort record could not be saved."
+
+
+def _learned(world):
+    """The record's parsed JSON read from the root file built by hand, or None while no file exists."""
+    path = world.root / RECORD
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _entry(efforts, refused, when):
+    """The entry the check writes for one agreed set: no thinking proof, the account list as its source."""
+    return {"efforts": list(efforts), "refused": list(refused),
+            "thinking": {"adaptive": None, "manual": None, "disable": None},
+            "source": "account_list", "observed_at": int(when.timestamp())}
+
+
+def _one_codex_run(world, monkeypatch, *, effort="max", rows=None, **kwargs):
+    """One predecessor, one account, and a destination the account lists with ``rows`` (all levels by default)."""
+    x = _bearer("acct-placeholder-x")
+    rows = [_row(SOL_NEW, *ALL_LEVELS)] if rows is None else rows
+    return _codex_run(world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, effort, "routine")],
+                      accounts={DEFAULT: x}, catalogs={x: [_row(SOL), *rows]}, **kwargs)
+
+
+def test_agreed_exact_effort_the_capability_row_omits_is_proved_written_and_offered(world, monkeypatch):
+    """The lists' agreed set is the new version's effort evidence, so max passes where the row's own set omits it."""
+    receipt, fake, timeline = _one_codex_run(
+        world, monkeypatch, rows=[_row(SOL_NEW, *ALL_LEVELS), _row(SOL_NEW, *reversed(ALL_LEVELS))],
+        capabilities={SOL_NEW: (True, 200_000, frozenset(LOW_TO_HIGH))})
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "passed")]
+    assert receipt["result"] == "filed" and len(_suggestions(world)) == 1
+    assert [call[3] for call in fake.probe_calls] == ["max"]
+    assert _learned(world) == {"schema_version": 1, "models": {
+        "openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}}
+
+
+def test_a_new_version_can_use_an_agreed_positive_effort_its_name_rule_omits(world, monkeypatch):
+    from agent.reasoning_effort import codex_supported_efforts
+
+    assert "max" not in codex_supported_efforts(SOL_NEWER)  # the name rule of this version stops at xhigh
+    _catalog(monkeypatch, {SOL, SOL_NEWER}, {SOL: 272_000, SOL_NEWER: 272_000})
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, "max", "routine")], accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL), _row(SOL_NEWER, *ALL_LEVELS)]}, capability_row=_muc()._capability_row)
+
+    assert _results(receipt) == [(SOL, SOL_NEWER, "passed")]
+    assert [call[3] for call in fake.probe_calls] == ["max"]
+    assert _learned(world)["models"] == {"openai-codex:" + SOL_NEWER: _entry(ALL_LEVELS, ("none",), fake.when)}
+
+
+def test_the_entry_lands_in_the_shared_root_under_the_dispatchers_env_and_the_offer_in_the_project_board(
+        world, monkeypatch):
+    """The worker's HERMES_HOME is a profile home: the record still goes to the root, beside the shared boards."""
+    root, profile = world.root, world.root / "profiles" / PLANNER
+    assert world.env["HERMES_HOME"] == str(profile) and world.env["HERMES_KANBAN_BOARD"] == "planning"
+    assert world.env["HERMES_KANBAN_TASK"] == world.card
+    assert world.env["HERMES_KANBAN_DB"] == str(root / "kanban" / "boards" / "planning" / "kanban.db")
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed" and receipt["filed"]["board"] == "shop"
+    expected = root / "model_efforts.json"  # by hand: the root beside the boards, never HERMES_HOME
+    assert json.loads(expected.read_text(encoding="utf-8")) == {"schema_version": 1, "models": {
+        "openai-codex:gpt-6.2-sol": _entry(("low", "medium", "high", "xhigh", "max"), ("none",), fake.when)}}
+    assert sorted(path.relative_to(root).as_posix() for path in root.rglob("model_efforts.json*")) == [
+        "model_efforts.json", "model_efforts.json.init.lock"]
+    assert not list(profile.glob("model_efforts.json*"))
+    assert not (Path.home() / ".hermes" / "model_efforts.json").exists()
+    subject = _update("openai-codex", SOL, SOL_NEW)
+    count = "SELECT COUNT(*) AS n FROM tasks WHERE task_kind = 'recommendation' AND recommendation_subject_id = ?"
+    assert _rows(_board_files(root)["shop"], count, (subject,))[0]["n"] == 1
+    assert _rows(_board_files(root)["planning"], count, (subject,))[0]["n"] == 0
+    # The reader, under the worker's own env, finds the very file the check wrote and the entry in it.
+    from agent import model_effort_record
+
+    with _as(world.env):
+        assert model_effort_record.record_path() == expected
+        assert model_effort_record.record_path().resolve() == expected.resolve()
+        entry = model_effort_record.lookup("openai-codex", SOL_NEW)
+    assert (entry.efforts, entry.refused) == (("low", "medium", "high", "xhigh", "max"), ("none",))
+
+
+# ---------------------------------------------------------------------------
+# The write's faults. Each one stops the run with the fixed reason, offers nothing and leaves the prior
+# record as it was. The first candidate passes every check; a second one would too, were the first offered.
+# ---------------------------------------------------------------------------
+
+_NO_THINKING = {"adaptive": None, "manual": None, "disable": None}
+EARLIER = {"schema_version": 1, "models": {"openai-codex:gpt-5.6-sol": {
+    "efforts": ["low", "high"], "refused": ["max"], "thinking": _NO_THINKING, "source": "probe",
+    "observed_at": 1_700_000_000}}}
+
+
+def _bytes(value):
+    return value if isinstance(value, bytes) else json.dumps(value).encode("utf-8")
+
+
+def _stopped_run(world, monkeypatch):
+    x = _bearer("acct-placeholder-x")
+    return _codex_run(world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, "high", "routine")],
+                      accounts={DEFAULT: x},
+                      catalogs={x: [_row(SOL), _row(SOL_NEWER, *ALL_LEVELS), _row(SOL_NEW, *ALL_LEVELS)]})
+
+
+def _stopped_for_the_write(world, receipt, fake, before, *, lock=True, names=None):
+    """The fixed reason, a stopped run, nothing offered, the former record as it was and no staged file."""
+    assert receipt["reason"] == WRITE_FAILED
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert _results(receipt) == [(SOL, SOL_NEWER, "effort_record_unsaved")]
+    assert len(fake.probe_calls) == 1 and _suggestions(world) == []
+    path = world.root / RECORD
+    if names is None:
+        assert (path.read_bytes() if path.is_file() else None) == before
+        names = ([RECORD] if before is not None else []) + ([RECORD + ".init.lock"] if lock else [])
+    assert sorted(found.name for found in world.root.glob(RECORD + "*")) == sorted(names)
+
+
+BAD_RECORDS = {
+    "empty": b"",
+    "malformed": b'{"schema_version": 1, "models": {',
+    "a-raw-nul-byte": b'{"schema_version": 1, "models": {}}\x00',
+    "invalid-utf8": b'{"schema_version": 1, "models": {}, "note": "\xff\xfe"}',
+    "a-list": b"[]",
+    "a-string": b'"model_efforts"',
+    "null": b"null",
+    "models-a-list": b'{"schema_version": 1, "models": []}',
+    "models-null": b'{"schema_version": 1, "models": null}',
+    "models-missing": b'{"schema_version": 1}',
+    "version-missing": b'{"models": {}}',
+    "version-a-string": b'{"schema_version": "1", "models": {}}',
+    "version-a-bool": b'{"schema_version": true, "models": {}}',
+    "version-a-float": b'{"schema_version": 1.0, "models": {}}',
+    "version-two": b'{"schema_version": 2, "models": {}}',
+    "version-zero": b'{"schema_version": 0, "models": {}}',
+    "version-negative": b'{"schema_version": -1, "models": {}}',
+}
+
+
+@pytest.mark.parametrize("text", list(BAD_RECORDS.values()), ids=list(BAD_RECORDS))
+def test_a_record_that_is_not_a_readable_version_one_record_is_kept_and_nothing_is_offered(world, monkeypatch, text):
+    (world.root / RECORD).write_bytes(text)
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, text)
+
+
+@pytest.mark.parametrize("fault", ["resolve", "record-path"])
+def test_a_record_path_that_cannot_be_resolved_stops_the_run_with_no_lock_and_no_file(world, monkeypatch, fault):
+    from agent import model_effort_record
+
+    class Unresolvable:
+        def resolve(self):
+            raise OSError(errno.ELOOP, "too many levels of symbolic links")
+
+    def broken():
+        if fault == "record-path":
+            raise RuntimeError("no root home can be resolved")
+        return Unresolvable()
+
+    monkeypatch.setattr(model_effort_record, "record_path", broken)
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, None, lock=False)
+
+
+def test_a_lock_that_cannot_be_opened_stops_the_run_and_leaves_the_record(world, monkeypatch):
+    (world.root / RECORD).write_bytes(_bytes(EARLIER))
+    (world.root / (RECORD + ".init.lock")).mkdir()
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, _bytes(EARLIER))
+
+
+def test_a_lock_held_past_the_deadline_stops_the_run_and_leaves_the_record(world, monkeypatch):
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 0.05)
+    (world.root / RECORD).write_bytes(_bytes(EARLIER))
+
+    with (world.root / (RECORD + ".init.lock")).open("a+b") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, _bytes(EARLIER))
+
+
+@pytest.mark.parametrize("fault", ["a-directory", "an-io-error"])
+def test_a_record_that_cannot_be_read_stops_the_run_and_leaves_it(world, monkeypatch, fault):
+    path = world.root / RECORD
+    read_bytes = Path.read_bytes
+
+    def failing(self):
+        if self.name == RECORD:
+            raise OSError(errno.EIO, "input/output error")
+        return read_bytes(self)
+
+    if fault == "a-directory":
+        path.mkdir()
+    else:
+        path.write_bytes(_bytes(EARLIER))
+
+    with monkeypatch.context() as scoped:  # only the run reads through the failing call, not the asserts below
+        if fault == "an-io-error":
+            scoped.setattr(Path, "read_bytes", failing)
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, None if fault == "a-directory" else _bytes(EARLIER),
+                           names=[RECORD, RECORD + ".init.lock"] if fault == "a-directory" else None)
+    assert path.is_dir() == (fault == "a-directory")
+
+
+class _Staged:
+    """The staged file once it is open; ``step`` names the one call that fails."""
+
+    def __init__(self, real, step):
+        self.real, self.step = real, step
+
+    def __enter__(self):
+        return self
+
+    def fileno(self):
+        return self.real.fileno()
+
+    def write(self, data):
+        if self.step == "write":
+            raise OSError(errno.ENOSPC, "no space left on device")
+        return self.real.write(data)
+
+    def flush(self):
+        if self.step == "flush":
+            raise OSError(errno.EIO, "input/output error")
+        return self.real.flush()
+
+    def __exit__(self, *failure):
+        self.real.close()
+        if self.step == "close" and failure[0] is None:
+            raise OSError(errno.EIO, "input/output error")
+
+
+class _FailingOs:
+    """``os`` as the module under test sees it: one staging step fails, every other call is the real one."""
+
+    def __init__(self, step):
+        self.step, self.replaced = step, []
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def fdopen(self, descriptor, mode):
+        return _Staged(os.fdopen(descriptor, mode), self.step)
+
+    def fsync(self, descriptor):
+        if self.step == "sync":
+            raise OSError(errno.EIO, "input/output error")
+        return os.fsync(descriptor)
+
+    def replace(self, source, target):
+        self.replaced.append((source, target))
+        if self.step == "replace":
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return os.replace(source, target)
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["no-record", "earlier-record"])
+@pytest.mark.parametrize("step", ["create", "write", "flush", "sync", "close", "replace"])
+def test_a_staging_fault_stops_the_run_keeps_the_record_and_removes_the_staged_file(world, monkeypatch, step,
+                                                                                    existing):
+    muc = _muc()
+    before = _bytes(EARLIER) if existing else None
+    if existing:
+        (world.root / RECORD).write_bytes(before)
+    failing = _FailingOs(step)
+    if step == "create":
+        def mkstemp(**_kwargs):
+            raise OSError(errno.ENOSPC, "no space left on device")
+
+        monkeypatch.setattr(muc, "tempfile", SimpleNamespace(mkstemp=mkstemp))
+    else:
+        monkeypatch.setattr(muc, "os", failing)
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, before)
+    # A refused replace is the one attempt: no copy, no truncation, no second replace follows it.
+    assert len(failing.replaced) == (1 if step == "replace" else 0)
+
+
+def test_a_member_that_cannot_be_written_as_utf8_stops_the_run_and_leaves_the_record(world, monkeypatch):
+    before = b'{"schema_version": 1, "models": {}, "note": "\\ud800"}'  # parses; a lone surrogate has no UTF-8
+    (world.root / RECORD).write_bytes(before)
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, before)
+
+
+def test_a_write_failure_puts_no_error_text_in_the_receipt_the_log_or_the_boards(world, monkeypatch):
+    def mkstemp(**_kwargs):
+        raise OSError(errno.EIO, f"the disk answered {LEAK}")
+
+    monkeypatch.setattr(_muc(), "tempfile", SimpleNamespace(mkstemp=mkstemp))
+
+    with _every_log_record() as records:
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, None)
+    assert LEAK not in json.dumps(receipt) + _dump(world) + _raw_text(records)
+    assert [record.getMessage() for record in records if "effort record" in record.getMessage()] == [
+        "model update check: the learned effort record could not be saved (OSError)"]
+
+
+def test_an_earlier_version_one_record_keeps_every_other_member_and_loses_only_the_destinations_entry(
+        world, monkeypatch):
+    destination = "openai-codex:" + SOL_NEW
+    kept = {
+        "openai-codex:gpt-5.6-sol": EARLIER["models"]["openai-codex:gpt-5.6-sol"],
+        "openai-codex:gpt-6.2-sol-extra": "not an entry the reader can use",
+        "anthropic:claude-opus-5-5": {"efforts": ["high"]},
+        "ünï-codex:môdèl\u0000": _entry(("low",), (), _at(2026, 9)),
+        destination: _entry(LOW_TO_HIGH, ("none", "xhigh", "max"), _at(2026, 10)),
+    }
+    seeded = {"schema_version": 1, "note": {"written by": "an earlier version ✓", "nul": "a\u0000b"}, "models": kept}
+    (world.root / RECORD).write_text(json.dumps(seeded, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed"
+    expected = json.loads(json.dumps(seeded))
+    expected["models"][destination] = _entry(ALL_LEVELS, ("none",), fake.when)
+    assert _learned(world) == expected
+    text = (world.root / RECORD).read_text(encoding="utf-8")
+    assert "✓" in text and "môdèl" in text and "\\u0000" in text  # multibyte text stays text; NUL stays escaped
+
+
+# ---------------------------------------------------------------------------
+# What writes no entry: a list that cannot be read, a failed sample check, a spent budget, a hold that
+# lands in flight, each refusal the check already had, and every path this card leaves as it was.
+# ---------------------------------------------------------------------------
+
+LIST_FAULTS = ("a-timeout", "status-401", "status-503", "an-unparsable-body", "the-container-is-a-list",
+               "models-is-a-string", "an-empty-live-list")
+
+
+def _list_fault(kind):
+    """What one account's live list answers instead of its rows; the backend's own raw text rides along."""
+    import httpx
+
+    return {
+        "a-timeout": httpx.ReadTimeout("the list timed out"),
+        "status-401": httpx.Response(401, json={"error": f"denied {LEAK}"}),
+        "status-503": httpx.Response(503, text=f"unavailable {LEAK}"),
+        "an-unparsable-body": httpx.Response(200, content=f"<html>{LEAK}".encode()),
+        "the-container-is-a-list": httpx.Response(200, json=[{"slug": SOL_NEW, "note": LEAK}]),
+        "models-is-a-string": httpx.Response(200, json={"models": f"{SOL_NEW} {LEAK}"}),
+        "an-empty-live-list": httpx.Response(200, json={"models": []}),
+    }[kind]
+
+
+def _lock_is_held(path):
+    """Whether something holds the advisory lock on ``path`` now: one try on an open of its own, let go at once."""
+    with open(path, "a+b") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    return False
+
+
+@pytest.mark.parametrize("shape", ["beside-a-readable-account", "shared-by-two-predecessors"])
+@pytest.mark.parametrize("fault", LIST_FAULTS)
+def test_a_failed_live_list_read_writes_no_entry_offers_nothing_and_asks_once(world, monkeypatch, shape, fault):
+    x, y = _bearer("acct-placeholder-x"), _bearer("acct-placeholder-y")
+    with _every_log_record() as records:
+        if shape == "beside-a-readable-account":
+            receipt, fake, timeline = _mixed_run(world, monkeypatch, "A-first", _list_fault(fault))
+            expected = [(SOL_OLD, SOL_NEW, "efforts_unproven")]
+        else:
+            receipt, fake, timeline = _codex_run(
+                world, monkeypatch,
+                routes=[(DEFAULT, "openai-codex", SOL, "high", "routine"),
+                        (PLANNER, "openai-codex", SOL_OLD, "high", "routine"),
+                        (BUSINESS, "openai-codex", SOL, "high", "routine"),
+                        (DESIGNER, "openai-codex", SOL_OLD, "high", "routine")],
+                accounts={DEFAULT: x, PLANNER: x, BUSINESS: y, DESIGNER: y},
+                catalogs={x: [_row(SOL_OLD), _row(SOL_NEW, *ALL_LEVELS)], y: _list_fault(fault)})
+            expected = [(SOL, SOL_NEW, "not_listed"), (SOL_OLD, SOL_NEW, "not_listed")]
+
+    assert _results(receipt) == expected
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert _suggestions(world) == [] and fake.probe_calls == []
+    asked = [bearer for kind, bearer in timeline if kind == "list"]
+    assert (asked.count(x), asked.count(y), len(asked)) == (1, 1, 2)  # one request per account, not per predecessor
+    assert not list(world.root.glob(RECORD + "*"))  # no entry, no staged file, no record lock
+    written = [_raw_text(records), json.dumps(receipt), _dump(world)]
+    for excluded in (LEAK, "Bearer", "acct-placeholder", x, y):
+        assert not any(excluded in text for text in written), excluded
+
+
+@pytest.mark.parametrize("answer", [RuntimeError("the sample request failed"), "Not 45."],
+                         ids=["the-request-fails", "the-reply-is-wrong"])
+def test_a_failed_sample_check_writes_no_entry(world, monkeypatch, answer):
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, answers={SOL_NEW: answer})
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "probe_failed")]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert len(fake.probe_calls) == 1 and _suggestions(world) == []
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+def test_a_spent_one_offer_budget_writes_no_entry(world, monkeypatch):
+    muc = _muc()
+    others = []
+
+    def another_run_files_first(provider, model):
+        # Past this run's budget check and before its filing, a second run of the card files its one suggestion.
+        if not others:
+            others.append(_command(world, Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+                                               lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]}).seams(muc)))
+        return muc.Capability(reasoning=True, context_window=200_000, efforts=EFFORTS)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, capability_row=another_run_files_first)
+
+    assert [other["result"] for other in others] == ["filed"]
+    assert _results(receipt) == [(SOL, SOL_NEW, "budget_spent")]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert len(fake.probe_calls) == 1
+    assert [row["recommendation_subject_id"] for row in _suggestions(world)] == [_update("anthropic", OPUS, OPUS_NEW)]
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+def test_a_hold_that_lands_while_the_check_runs_writes_no_entry(world, monkeypatch):
+    muc = _muc()
+    owner_env, landed = dict(os.environ), []
+    subject = _update("openai-codex", SOL, SOL_NEW)
+
+    def pending_lands(provider, model):
+        if not landed:  # another Project's check files the same pair on Garden; it waits for the owner
+            with _as(owner_env):
+                landed.append(_past_suggestion(world, "garden", subject, "pending", project=world.garden))
+        return muc.Capability(reasoning=True, context_window=200_000, efforts=EFFORTS)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, capability_row=pending_lands)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "waiting_for_owner")]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert len(fake.probe_calls) == 1
+    assert [(row["board"], row["recommendation_subject_id"]) for row in _suggestions(world)] == [("garden", subject)]
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+_REFUSED = {
+    # case: (route effort, the destination's rows, its capability row or None, the result the check already had)
+    "the-lists-disagree": ("high", [_row(SOL_NEW, *ALL_LEVELS), _row(SOL_NEW, *LOW_TO_HIGH)], None, "efforts_disagree"),
+    "no-level-the-version-can-be-sent": ("high", [_row(SOL_NEW, "minimal", "ultra")], None, "effort_not_offered"),
+    "the-route-effort-is-not-agreed": ("low", [_row(SOL_NEW, "high", "max")], None, "effort_not_offered"),
+    "the-reasoning-capability-is-unknown": ("high", [_row(SOL_NEW, *ALL_LEVELS)], (None, 200_000),
+                                            "capability_unknown"),
+    "the-context-is-smaller": ("high", [_row(SOL_NEW, *ALL_LEVELS)], (True, 100_000), "context_smaller"),
+    "the-version-cannot-reason": ("high", [_row(SOL_NEW, *ALL_LEVELS)], (False, 200_000), "effort_unsupported"),
+}
+
+
+@pytest.mark.parametrize("case", list(_REFUSED))
+def test_a_refused_candidate_sends_no_probe_writes_no_entry_and_takes_no_record_lock(world, monkeypatch, case):
+    effort, rows, capability, result = _REFUSED[case]
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, effort=effort, rows=rows,
+                                             capabilities={SOL_NEW: capability} if capability else None)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, result)]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert fake.probe_calls == [] and _suggestions(world) == []
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+# ---------------------------------------------------------------------------
+# The order of the write, and what a board failure after it leaves.
+# ---------------------------------------------------------------------------
+
+
+def test_the_entry_is_replaced_after_the_sample_check_inside_the_guard_and_before_the_board_insert(
+        world, monkeypatch):
+    seen = {}
+    built = Fake.seams
+
+    def seams(fake, module):
+        made = built(fake, module)
+
+        def probe(*args):
+            seen["at_the_probe"] = sorted(path.name for path in world.root.glob(RECORD + "*"))
+            return made.probe(*args)
+
+        return replace(made, probe=probe)
+
+    monkeypatch.setattr(Fake, "seams", seams)
+    real = kb.create_recommendation
+
+    def insert(*args, **kwargs):
+        seen["at_the_insert"] = (_learned(world), _guard_is_held(world),
+                                 _lock_is_held(world.root / (RECORD + ".init.lock")))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "create_recommendation", insert)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed" and len(fake.probe_calls) == 1
+    assert seen["at_the_probe"] == []  # nothing is staged or published while the sample request is out
+    record, guard_held, record_lock_held = seen["at_the_insert"]
+    assert record == {"schema_version": 1, "models": {
+        "openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}}
+    assert guard_held and not record_lock_held  # inside the filing guard; the record's own lock is already let go
+
+
+def test_a_board_write_that_fails_after_the_replace_leaves_the_committed_entry(world, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(kb, "create_recommendation", refuse)
+
+    with pytest.raises(sqlite3.OperationalError):
+        _one_codex_run(world, monkeypatch)
+
+    [stored] = _receipts(world)
+    assert (stored["payload"]["result"], stored["payload"]["filed"], stored["payload"]["error"]) == (
+        "nothing_filed", None, "OperationalError")
+    assert _suggestions(world) == []
+    assert _learned(world)["models"]["openai-codex:" + SOL_NEW]["efforts"] == list(ALL_LEVELS)  # whole, and kept
+    assert not _guard_is_held(world) and not _lock_is_held(world.root / (RECORD + ".init.lock"))
+    assert sorted(path.name for path in world.root.glob(RECORD + "*")) == [RECORD, RECORD + ".init.lock"]
+
+
+# ---------------------------------------------------------------------------
+# The entry itself: its levels, its key and its moment; the one resolved name of a linked record; the
+# round trip to the reader and to the regular transport.
+# ---------------------------------------------------------------------------
+
+_PROJECTIONS = {
+    # case: (the destination's levels as its rows send them, the route's effort, the entry's efforts and refused)
+    "a-subset": (LOW_TO_HIGH, "high", ("low", "medium", "high"), ("none", "xhigh", "max")),
+    "listed-in-another-order": (("max", "low", "none"), "low", ("none", "low", "max"), ("medium", "high", "xhigh")),
+    "levels-outside-the-vocabulary-are-dropped": (("minimal", "low", "ultra", "high"), "high", ("low", "high"),
+                                                  ("none", "medium", "xhigh", "max")),
+    "every-level": (("none", *ALL_LEVELS), "max", VOCABULARY, ()),
+    # Names are trimmed and lower-cased; multibyte and NUL text is no level of the ladder, so it is never written.
+    "messy-level-names-read-as-ladder-levels": ((" HIGH ", "lów ✓", "hi\u0000gh", "Max\u0000", "Low"), "high",
+                                                ("low", "high"), ("none", "medium", "xhigh", "max")),
+}
+
+
+@pytest.mark.parametrize("case", list(_PROJECTIONS))
+def test_the_entry_holds_the_agreed_levels_in_the_vocabulary_order_and_refuses_the_rest(world, monkeypatch, case):
+    levels, effort, efforts, refused = _PROJECTIONS[case]
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, effort=effort, rows=[_row(SOL_NEW, *levels)])
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "passed")]
+    assert [call[3] for call in fake.probe_calls] == [effort]
+    assert _learned(world) == {"schema_version": 1, "models": {
+        "openai-codex:" + SOL_NEW: _entry(efforts, refused, fake.when)}}
+
+
+def _expected_seconds(moment):
+    import calendar
+
+    return calendar.timegm(moment.utctimetuple()) if moment.tzinfo else calendar.timegm(moment.timetuple())
+
+
+@pytest.mark.parametrize("moment", [
+    datetime(1970, 1, 1, tzinfo=timezone.utc),
+    datetime(1970, 1, 1, 0, 0, 1, tzinfo=timezone.utc),
+    datetime(2026, 11, 2, 9, 0, 0, 999_999, tzinfo=timezone.utc),
+    datetime(2026, 11, 2, 11, 0, tzinfo=timezone(timedelta(hours=2))),
+    datetime(2026, 11, 2, 9, 0),
+    datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+], ids=["epoch-zero", "one-second-after", "microseconds-dropped", "another-offset-as-utc", "naive-as-utc",
+        "the-readers-last-second"])
+def test_a_filing_moment_in_the_readers_range_is_stored_as_whole_utc_seconds(world, moment):
+    from agent import model_effort_record
+
+    assert _muc()._write_learned("openai-codex", SOL_NEW, ("low", "high"), moment) is True
+
+    entry = _learned(world)["models"]["openai-codex:" + SOL_NEW]
+    assert type(entry["observed_at"]) is int and entry["observed_at"] == _expected_seconds(moment)
+    assert model_effort_record.lookup("openai-codex", SOL_NEW) is not None  # the reader takes it
+
+
+@pytest.mark.parametrize("moment", [
+    datetime(1969, 12, 31, 23, 59, 59, tzinfo=timezone.utc),
+    datetime(1900, 1, 1),
+    datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone(timedelta(hours=-5))),
+], ids=["a-second-before-the-epoch", "long-before-the-epoch", "past-the-readers-last-second"])
+def test_a_filing_moment_the_reader_would_not_accept_saves_nothing_and_takes_no_lock(world, moment):
+    (world.root / RECORD).write_bytes(_bytes(EARLIER))
+
+    with _every_log_record() as records:
+        assert _muc()._write_learned("openai-codex", SOL_NEW, ("low", "high"), moment) is False
+
+    assert (world.root / RECORD).read_bytes() == _bytes(EARLIER)
+    assert sorted(path.name for path in world.root.glob(RECORD + "*")) == [RECORD]
+    assert [str(record.getMessage()) for record in records if "learned effort record" in str(record.msg)] == [
+        "model update check: the learned effort record could not be saved (ValueError)"]
+
+
+@pytest.mark.parametrize("model,key", [
+    ("gpt-6.2-sol", "gpt-6.2-sol"),
+    ("GPT-6.2-Sol", "gpt-6.2-sol"),
+    ("  gpt-6.2-sol\t", "gpt-6.2-sol"),
+    ("openai/gpt-6.2-sol", "gpt-6.2-sol"),
+    ("OpenAI/GPT-6.2-SOL-900k", "gpt-6.2-sol"),
+    ("gpt-6.2-sol-900k", "gpt-6.2-sol"),
+    ("gpt-6.2-sól-✓", "gpt-6.2-sól-✓"),
+    ("gpt-6.2\u0000sol", "gpt-6.2\u0000sol"),
+], ids=["plain", "upper-case", "whitespace", "vendor-prefix", "prefix-case-and-900k", "900k", "multibyte", "nul"])
+def test_the_entry_is_stored_under_the_key_the_reader_looks_the_model_up_by(world, model, key):
+    from agent import model_effort_record
+
+    assert _muc()._write_learned("openai-codex", model, ("low", "high"), _at(2026, 11)) is True
+
+    assert list(_learned(world)["models"]) == ["openai-codex:" + key]
+    entry = model_effort_record.lookup("openai-codex", model)
+    assert (entry.efforts, entry.refused) == (("low", "high"), ("none", "medium", "xhigh", "max"))
+
+
+def _aliased_record(world):
+    """The record's path as a link to a file in another directory; the file already holds an earlier entry."""
+    real = world.root / "shared" / "learned-efforts.json"
+    real.parent.mkdir()
+    real.write_bytes(_bytes(EARLIER))
+    (world.root / RECORD).symlink_to(real)
+    return real
+
+
+def test_a_record_reached_through_a_link_is_locked_read_and_replaced_at_its_one_resolved_path(world, monkeypatch):
+    real = _aliased_record(world)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed"
+    link = world.root / RECORD
+    assert link.is_symlink() and os.readlink(link) == str(real)  # the link itself is left as it was
+    expected = json.loads(json.dumps(EARLIER))
+    expected["models"]["openai-codex:" + SOL_NEW] = _entry(ALL_LEVELS, ("none",), fake.when)
+    assert json.loads(real.read_text(encoding="utf-8")) == expected
+    assert sorted(path.name for path in real.parent.iterdir()) == ["learned-efforts.json",
+                                                                   "learned-efforts.json.init.lock"]
+    assert sorted(path.name for path in world.root.glob(RECORD + "*")) == [RECORD]  # no lock, no staged file here
+
+
+def test_two_names_of_one_record_share_one_lock(world, monkeypatch):
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 0.05)
+    real = _aliased_record(world)
+
+    with (real.parent / (real.name + ".init.lock")).open("a+b") as holder:  # held under the record's other name
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    assert receipt["reason"] == WRITE_FAILED and (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert _results(receipt) == [(SOL, SOL_NEWER, "effort_record_unsaved")] and _suggestions(world) == []
+    assert real.read_bytes() == _bytes(EARLIER)
+    assert sorted(path.name for path in real.parent.iterdir()) == ["learned-efforts.json",
+                                                                   "learned-efforts.json.init.lock"]
+
+
+def test_two_cooperating_writes_lose_no_entry(world):
+    muc = _muc()
+    models = [f"gpt-6.{number}-sol" for number in range(10, 30)]
+    start, written = threading.Barrier(2), []
+
+    def write(chunk):
+        start.wait()
+        written.extend(muc._write_learned("openai-codex", model, ("low", "high"), _at(2026, 11)) for model in chunk)
+
+    threads = [threading.Thread(target=write, args=(models[0::2],)), threading.Thread(target=write, args=(models[1::2],))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert written == [True] * len(models)
+    assert sorted(_learned(world)["models"]) == sorted("openai-codex:" + model for model in models)
+
+
+# ---------------------------------------------------------------------------
+# The sample request's final body, and the regular transport's request after the write.
+# ---------------------------------------------------------------------------
+
+
+def _fake_wire(monkeypatch):
+    """HTTPX's own send over a fake transport that answers every request and keeps it; the check's clock is fixed."""
+    import httpx
+
+    muc = _muc()
+    wire = _transport_wire()
+    transport = httpx.MockTransport(wire.answer)
+    monkeypatch.setattr(httpx.Client, "_transport_for_url", lambda _client, _url: transport)
+    monkeypatch.setattr(muc, "_clock", lambda: wire.now)
+    monkeypatch.setattr(muc, "_sign_in_value", lambda _provider, name: f"placeholder-{name}")
+    return wire
+
+
+@pytest.mark.parametrize("effort", ALL_LEVELS)
+def test_the_sample_request_carries_the_selected_positive_effort_in_its_final_body(world, monkeypatch, effort):
+    muc = _muc()
+    wire = _fake_wire(monkeypatch)
+
+    reply = muc._probe_call("openai-codex", SOL_NEW, "codex", effort, muc.PROBE_QUESTION)
+
+    assert reply.text == "45"
+    assert [(body["model"], body["reasoning"]["effort"]) for body in wire.sent()] == [(SOL_NEW, effort)]
+
+
+@pytest.mark.parametrize("effort", ["none", ""])
+def test_a_sample_request_with_no_effort_keeps_the_form_it_had(world, monkeypatch, effort):
+    muc = _muc()
+    wire = _fake_wire(monkeypatch)
+
+    reply = muc._probe_call("openai-codex", SOL_NEW, "codex", effort, muc.PROBE_QUESTION)
+
+    assert reply.text == "45"
+    # As before this card: one request with no reasoning field and nothing asked of it.
+    assert [("reasoning" in body, "include" in body) for body in wire.sent()] == [(False, False)]
+
+
+def _drifting(monkeypatch, sent):
+    """The request builder turns the selected effort into ``sent``: another level, the name rule's, or no level."""
+    from agent import auxiliary_client as aux
+
+    real = aux._build_call_kwargs
+    levels = {"another-level": "low", "the-names-closest-level": "xhigh"}
+
+    def drifted(provider, model, messages, **kwargs):
+        kwargs["reasoning_config"] = {"enabled": True, "effort": levels[sent]} if sent in levels else None
+        return real(provider, model, messages, **kwargs)
+
+    monkeypatch.setattr(aux, "_build_call_kwargs", drifted)
+
+
+@pytest.mark.parametrize("sent", ["another-level", "no-level"])
+def test_a_request_whose_final_body_differs_from_the_selected_effort_is_refused_before_dispatch(
+        world, monkeypatch, sent):
+    muc = _muc()
+    wire = _fake_wire(monkeypatch)
+    _drifting(monkeypatch, sent)
+
+    with pytest.raises(Exception) as caught:
+        muc._probe_call("openai-codex", SOL_NEW, "codex", "max", muc.PROBE_QUESTION)
+
+    texts, error = [], caught.value
+    while error is not None:
+        texts.append(str(error))
+        error = error.__cause__ or error.__context__
+    assert any("does not carry the selected effort" in text for text in texts)
+    assert wire.requests == []  # the transport never saw it
+
+
+def test_a_run_whose_sample_request_carries_the_selected_effort_offers_and_writes_the_entry(world, monkeypatch):
+    wire = _fake_wire(monkeypatch)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "passed")] and receipt["result"] == "filed"
+    assert [(body["model"], body["reasoning"]["effort"]) for body in wire.sent()] == [(SOL_NEW, "max")]
+    assert _learned(world)["models"] == {"openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}
+
+
+@pytest.mark.parametrize("sent", ["another-level", "no-level"])
+def test_a_run_whose_sample_request_would_not_carry_the_selected_effort_fails_it_and_writes_no_entry(
+        world, monkeypatch, sent):
+    wire = _fake_wire(monkeypatch)
+    _drifting(monkeypatch, sent)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, real_probe=True)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "probe_failed")]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert wire.requests == [] and _suggestions(world) == []
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+def _final_effort(model, ask):
+    """The effort in the regular Codex transport's final serialized request of a role on ``model`` asking ``ask``."""
+    import httpx
+    import openai
+
+    import agent.transports.codex  # noqa: F401 (registers the transport)
+    from agent.transports import get_transport
+
+    transport, base_url = get_transport("codex_responses"), "https://chatgpt.com/backend-api/codex"
+    kwargs = transport.build_kwargs(
+        model=model, messages=[{"role": "user", "content": "Hi"}], tools=[],
+        reasoning_config={"enabled": True, "effort": ask}, request_overrides=None,
+        provider="openai-codex", base_url=base_url, is_codex_backend=True)
+    sent = []
+
+    def handler(request):
+        sent.append(request.content)
+        return httpx.Response(400, json={"error": {"message": "offline", "type": "invalid_request_error"}})
+
+    client = openai.OpenAI(api_key="placeholder", base_url=base_url, max_retries=0,
+                           http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(openai.APIStatusError):
+        client.responses.create(**transport.preflight_kwargs(kwargs))
+    return (json.loads(sent[0]).get("reasoning") or {}).get("effort", "(no effort field)")
+
+
+def test_the_regular_transport_sends_the_proved_level_only_once_the_check_has_written_it(world, monkeypatch):
+    """The name rule of this version stops at xhigh; the entry the check writes lets a role on it ask for max."""
+    from agent import model_effort_record
+
+    assert _final_effort(SOL_NEWER, "max") == "xhigh"  # no entry yet: the name rule's closest level
+    assert model_effort_record.lookup("openai-codex", SOL_NEWER) is None
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, rows=[_row(SOL_NEWER, *ALL_LEVELS)])
+
+    assert _results(receipt) == [(SOL, SOL_NEWER, "passed")] and [call[3] for call in fake.probe_calls] == ["max"]
+    entry = model_effort_record.lookup("openai-codex", SOL_NEWER)
+    assert (entry.efforts, entry.refused) == (ALL_LEVELS, ("none",))
+    assert [_final_effort(SOL_NEWER, level) for level in ALL_LEVELS] == list(ALL_LEVELS)
+
+
+# ---------------------------------------------------------------------------
+# More proofs of the final request, the one resolved path and the lock around the read and the replace.
+# ---------------------------------------------------------------------------
+
+
+def _name_rule_omitted_run(world, monkeypatch):
+    """One real run whose candidate rests on an agreed ``max`` that its name rule omits; the real sample request."""
+    from agent.reasoning_effort import codex_supported_efforts
+
+    assert "max" not in codex_supported_efforts(SOL_NEWER)  # the name rule of this version stops at xhigh
+    _catalog(monkeypatch, {SOL, SOL_NEWER}, {SOL: 272_000, SOL_NEWER: 272_000})
+    x = _bearer("acct-placeholder-x")
+    return _codex_run(
+        world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, "max", "routine")], accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL), _row(SOL_NEWER, *ALL_LEVELS)]}, capability_row=_muc()._capability_row,
+        real_probe=True)
+
+
+def test_the_final_sample_request_carries_an_agreed_effort_the_name_rule_omits(world, monkeypatch):
+    wire = _fake_wire(monkeypatch)
+
+    receipt, fake, timeline = _name_rule_omitted_run(world, monkeypatch)
+
+    assert _results(receipt) == [(SOL, SOL_NEWER, "passed")] and receipt["result"] == "filed"
+    assert [(body["model"], body["reasoning"]["effort"]) for body in wire.sent()] == [(SOL_NEWER, "max")]
+    assert _learned(world)["models"] == {"openai-codex:" + SOL_NEWER: _entry(ALL_LEVELS, ("none",), fake.when)}
+
+
+@pytest.mark.parametrize("sent", ["the-names-closest-level", "another-level", "no-level"])
+def test_an_agreed_effort_the_name_rule_omits_is_refused_before_dispatch_when_the_final_body_differs(
+        world, monkeypatch, sent):
+    wire = _fake_wire(monkeypatch)
+    _drifting(monkeypatch, sent)
+
+    receipt, fake, timeline = _name_rule_omitted_run(world, monkeypatch)
+
+    assert _results(receipt) == [(SOL, SOL_NEWER, "probe_failed")]
+    assert (receipt["result"], receipt["filed"]) == ("nothing_filed", None)
+    assert wire.requests == [] and _suggestions(world) == []  # the transport never saw the request
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+def test_a_practice_probe_on_codex_sends_its_request_as_before_and_writes_no_entry(world, monkeypatch):
+    wire = _fake_wire(monkeypatch)
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, "high", "routine")], accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL, *ALL_LEVELS)]}, argv=("--practice", DEFAULT), real_probe=True)
+
+    assert receipt["result"] == "filed" and _results(receipt) == [(SOL, SOL, "passed")]
+    assert [(body["model"], body["reasoning"]["effort"]) for body in wire.sent()] == [(SOL, "high")]
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+@pytest.mark.parametrize("sent", ["the-names-closest-level", "another-level", "no-level"])
+def test_a_practice_probe_is_not_refused_when_its_final_body_differs_from_its_selected_effort(
+        world, monkeypatch, sent):
+    """A practice probe is as it was: only a real run's probe must send its selected effort exactly."""
+    wire = _fake_wire(monkeypatch)
+    _drifting(monkeypatch, sent)
+    x = _bearer("acct-placeholder-x")
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, "max", "routine")], accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL, *ALL_LEVELS)]}, argv=("--practice", DEFAULT), real_probe=True)
+
+    assert receipt["result"] == "filed" and _results(receipt) == [(SOL, SOL, "passed")]
+    levels = {"the-names-closest-level": "xhigh", "another-level": "low", "no-level": None}
+    assert [(body["model"], (body.get("reasoning") or {}).get("effort")) for body in wire.sent()] == [
+        (SOL, levels[sent])]
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+@pytest.mark.parametrize("how", ["a-practice-run", "a-real-run", "a-practice-run-that-raises"])
+def test_the_exact_effort_check_is_off_only_inside_a_practice_run_and_back_on_after_any_run(world, how):
+    muc = _muc()
+    seen = []
+
+    class Spy(Fake):
+        def seams(self, muc):
+            seams = super().seams(muc)
+            inner = seams.probe
+
+            def probe(*args):
+                seen.append(muc._EXACT_EFFORT.get())
+                return inner(*args)
+
+            def boom(role):
+                seen.append(muc._EXACT_EFFORT.get())
+                raise RuntimeError("a seam failed")
+
+            return replace(seams, probe=probe, **({"route_revision": boom} if how.endswith("raises") else {}))
+
+    spy = Spy(routes=[(PLANNER, "anthropic", OPUS, "max", "routine")],
+              lists={("anthropic", "gateway"): [OPUS, OPUS_NEW]})
+    practice = how.startswith("a-practice")
+    assert muc._EXACT_EFFORT.get() is True
+
+    if how.endswith("raises"):
+        with pytest.raises(RuntimeError):
+            _run(world, spy, practice_role=PLANNER)
+    else:
+        _run(world, spy, practice_role=PLANNER if practice else None)
+
+    assert seen == [not practice]
+    assert muc._EXACT_EFFORT.get() is True
+
+
+_BODIES = {
+    # case: (the request body's bytes, the effort read from it)
+    "an-exact-level": (b'{"reasoning": {"effort": "max", "summary": "auto"}}', "max"),
+    "multibyte-text": ('{"reasoning": {"effort": "mäx ✓"}}'.encode("utf-8"), "mäx ✓"),
+    "escaped-nul-text": (b'{"reasoning": {"effort": "ma\\u0000x"}}', "ma\x00x"),
+    "an-empty-level": (b'{"reasoning": {"effort": ""}}', ""),
+    "a-number": (b'{"reasoning": {"effort": 5}}', None),
+    "a-negative-number": (b'{"reasoning": {"effort": -1}}', None),
+    "zero": (b'{"reasoning": {"effort": 0}}', None),
+    "a-list": (b'{"reasoning": {"effort": ["max"]}}', None),
+    "null-effort": (b'{"reasoning": {"effort": null}}', None),
+    "no-effort-member": (b'{"reasoning": {"summary": "auto"}}', None),
+    "empty-reasoning": (b'{"reasoning": {}}', None),
+    "null-reasoning": (b'{"reasoning": null}', None),
+    "reasoning-text": (b'{"reasoning": "max"}', None),
+    "reasoning-list": (b'{"reasoning": ["max"]}', None),
+    "no-reasoning": (b'{"model": "gpt-6.2-sol"}', None),
+    "an-empty-object": (b"{}", None),
+    "a-json-list": (b"[]", None),
+    "a-json-string": (b'"max"', None),
+    "json-null": (b"null", None),
+    "an-empty-body": (b"", None),
+    "a-cut-body": (b'{"reasoning": {"effort": "max"', None),
+    "a-raw-nul-after-the-object": (b'{"reasoning": {"effort": "max"}}\x00', None),
+    "invalid-utf8": (b'{"reasoning": {"effort": "\xff"}}', None),
+}
+
+
+@pytest.mark.parametrize("case", list(_BODIES))
+def test_the_effort_a_request_body_carries_is_read_exactly_or_not_at_all(case):
+    import httpx
+
+    body, effort = _BODIES[case]
+    request = httpx.Request("POST", "https://chatgpt.com/backend-api/codex/responses", content=body)
+
+    assert _muc()._wire_effort(request) == effort
+
+
+def test_a_request_body_that_cannot_be_read_carries_no_effort():
+    import httpx
+
+    stream = iter([b'{"reasoning": {"effort": "max"}}'])
+    request = httpx.Request("POST", "https://chatgpt.com/backend-api/codex/responses", content=stream)
+    with pytest.raises(httpx.RequestNotRead):
+        request.content
+
+    assert _muc()._wire_effort(request) is None
+
+
+def test_the_record_path_is_asked_for_and_resolved_once_and_that_one_path_serves_the_write(world, monkeypatch):
+    from agent import model_effort_record
+
+    calls = []
+
+    class Counted(type(Path())):
+        def resolve(self, strict=False):
+            calls.append("resolve")
+            return Counted(super().resolve(strict=strict))
+
+    def record_path():
+        calls.append("record_path")
+        return Counted(world.root / RECORD)
+
+    monkeypatch.setattr(model_effort_record, "record_path", record_path)
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed"
+    assert calls == ["record_path", "resolve"]  # asked once, resolved once, nothing resolved again after that
+    assert _learned(world)["models"] == {"openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}
+    assert sorted(path.name for path in world.root.glob(RECORD + "*")) == [RECORD, RECORD + ".init.lock"]
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["no-record", "earlier-record"])
+def test_the_record_lock_is_held_from_before_the_read_through_the_replace_and_let_go_after(
+        world, monkeypatch, existing):
+    muc = _muc()
+    lock = world.root / (RECORD + ".init.lock")
+    if existing:
+        (world.root / RECORD).write_bytes(_bytes(EARLIER))
+    seen = []
+    read_bytes = Path.read_bytes
+
+    def reading(self):
+        if self.name == RECORD:
+            seen.append(("read", _lock_is_held(lock)))
+        return read_bytes(self)
+
+    class Replacing:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def replace(self, source, target):
+            seen.append(("replace", _lock_is_held(lock)))
+            return os.replace(source, target)
+
+    monkeypatch.setattr(muc, "os", Replacing())
+    with monkeypatch.context() as scoped:  # only the run reads through the spy, not the asserts below
+        scoped.setattr(Path, "read_bytes", reading)
+        receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed"
+    assert seen == [("read", True), ("replace", True)]
+    assert not _lock_is_held(lock)
+
+
+@pytest.mark.parametrize("content", [
+    {"schema_version": 1, "models": {}},
+    {"models": {"openai-codex:gpt-9": "kept"}, "schema_version": 1, "z": [1, {"a": None}], "ä": "✓\u0000"},
+], ids=["no-entries", "other-members-only"])
+def test_a_valid_version_one_record_without_the_destination_gains_its_entry_and_keeps_the_rest(world, content):
+    (world.root / RECORD).write_text(json.dumps(content, ensure_ascii=False), encoding="utf-8")
+
+    assert _muc()._write_learned("openai-codex", SOL_NEW, ("low", "high"), _at(2026, 11)) is True
+
+    expected = json.loads(json.dumps(content))
+    expected["models"]["openai-codex:" + SOL_NEW] = _entry(("low", "high"), ("none", "medium", "xhigh", "max"),
+                                                           _at(2026, 11))
+    assert _learned(world) == expected
+
+
+def test_an_entry_the_reader_ignores_at_the_destination_is_replaced_and_its_look_alikes_are_kept(world):
+    from agent import model_effort_record
+
+    destination = "openai-codex:" + SOL_NEW
+    kept = {"openai-codex:GPT-6.2-Sol": "a look-alike key, not the reader's normalized one",
+            "openai-codex:gpt-6.2-sol ": {"efforts": ["low"]},
+            "anthropic:" + SOL_NEW: _entry(("low",), (), _at(2026, 9))}
+    (world.root / RECORD).write_text(json.dumps({"schema_version": 1, "models": {**kept, destination: "not an entry"}}),
+                                     encoding="utf-8")
+    assert model_effort_record.lookup("openai-codex", SOL_NEW) is None  # the reader ignores what is stored there
+
+    assert _muc()._write_learned("openai-codex", SOL_NEW, ("high",), _at(2026, 11)) is True
+
+    assert _learned(world)["models"] == {
+        **kept, destination: _entry(("high",), ("none", "low", "medium", "xhigh", "max"), _at(2026, 11))}
+    assert model_effort_record.lookup("openai-codex", SOL_NEW).efforts == ("high",)
+
+
+# ---------------------------------------------------------------------------
+# The paths this card leaves as they were: no entry is written and no record lock is taken.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("effort,result", [("max", "passed"), ("minimal", "effort_unsupported")],
+                         ids=["name-rule-accepts", "name-rule-refuses"])
+def test_rows_without_level_data_keep_the_name_rule_and_write_no_entry_and_take_no_record_lock(
+        world, monkeypatch, effort, result):
+    x = _bearer("acct-placeholder-x")
+    _catalog(monkeypatch, {SOL, SOL_NEW}, {SOL: 272_000, SOL_NEW: 272_000})
+
+    receipt, fake, timeline = _codex_run(
+        world, monkeypatch, routes=[(DEFAULT, "openai-codex", SOL, effort, "routine")], accounts={DEFAULT: x},
+        catalogs={x: [_row(SOL), _row(SOL_NEW), _row(SOL_NEW, supported_reasoning_levels=[])]},
+        capability_row=_muc()._capability_row)
+
+    assert _results(receipt) == [(SOL, SOL_NEW, result)]
+    assert receipt["result"] == ("filed" if result == "passed" else "nothing_filed")
+    assert [call[3] for call in fake.probe_calls] == ([effort] if result == "passed" else [])
+    assert not list(world.root.glob(RECORD + "*"))  # no entry, no staged file, no record lock
+
+
+def test_a_list_of_ids_only_keeps_the_name_rule_and_writes_no_entry_and_takes_no_record_lock(world, monkeypatch):
+    muc = _muc()
+    _catalog(monkeypatch, {SOL, SOL_NEW}, {SOL: 272_000, SOL_NEW: 272_000})
+    fake = Fake(routes=[(DEFAULT, "openai-codex", SOL, "max", "routine")],
+                lists={("openai-codex", "codex"): (SOL, SOL_NEW, SOL_NEW)})
+
+    receipt = _command(world, replace(fake.seams(muc), capabilities=muc._capability_row))
+
+    assert _results(receipt) == [(SOL, SOL_NEW, "passed")] and receipt["result"] == "filed"
+    assert [call[3] for call in fake.probe_calls] == ["max"]
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+def test_another_providers_offer_writes_no_entry_and_takes_no_record_lock(world):
+    fake = Fake(routes=[(PLANNER, "anthropic", OPUS, "max", "routine"), (BUSINESS, "anthropic", SONNET, "high", "routine")],
+                lists={("anthropic", "gateway"): [OPUS, OPUS_NEW, OPUS_NEW, SONNET, SONNET_NEW]},
+                capabilities={OPUS_NEW: (True, 200_000, frozenset(LOW_TO_HIGH))})
+
+    receipt = _command(world, fake.seams(_muc()))
+
+    assert _results(receipt) == [(OPUS, OPUS_NEW, "effort_unsupported"), (SONNET, SONNET_NEW, "passed")]
+    assert receipt["result"] == "filed" and len(_suggestions(world)) == 1
+    assert not list(world.root.glob(RECORD + "*"))
+
+
+def test_a_codex_practice_run_with_an_agreed_set_writes_no_entry_and_takes_no_record_lock(world, monkeypatch):
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch, effort="high", argv=("--practice", DEFAULT),
+                                             rows=[_row(SOL, *ALL_LEVELS)])
+
+    assert receipt["result"] == "filed" and _results(receipt) == [(SOL, SOL, "passed")]
+    assert [call[3] for call in fake.probe_calls] == ["high"]
+    assert not list(world.root.glob(RECORD + "*"))
