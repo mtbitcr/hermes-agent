@@ -705,8 +705,11 @@ class GitHubTransport:
         found = re.fullmatch(r"[1-9][0-9]{0,19}", url[len(prefix):]) if isinstance(url, str) and url.startswith(prefix) else None
         if url is not None and not found:
             return None  # a URL that names another repository or another thing than a check run
+        attempt = row.get("run_attempt")
+        if attempt is not None and type(attempt) is not int:
+            return None  # an attempt that is supplied but is no integer is no absent one: the row is unavailable
         return {"id": self._id(row.get("id")), "run_id": self._id(row.get("run_id")),
-                "run_attempt": self._id(row.get("run_attempt")),
+                "run_attempt": attempt,
                 "head_sha": self._text(row.get("head_sha")), "name": self._text(row.get("name")),
                 "status": self._text(row.get("status")), "conclusion": self._text(row.get("conclusion")),
                 "check_run_id": int(found[0]) if found else None,

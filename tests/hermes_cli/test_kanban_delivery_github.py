@@ -1448,6 +1448,26 @@ def test_a_job_row_whose_check_run_url_names_another_repository_or_thing_is_unav
     assert jobs[0]["run_attempt"] == 1
 
 
+@pytest.mark.parametrize("attempt", [True, False, "1", "", 1.0, 1.5, [1], {"n": 1}, "2"],
+                         ids=["true", "false", "text_1", "empty", "float_1", "float_1_5", "list", "map", "text_2"])
+def test_a_job_row_that_supplies_a_run_attempt_that_is_not_an_integer_is_unavailable_not_absent(monkeypatch, attempt):
+    """Round 3 finding 8: the run attempt is optional, so an absent or null one is no evidence (None); a supplied one
+    that is not an integer is never the same None. The row is unavailable, as one with a bad check run url is, and
+    a supplied integer is kept for the reader to compare with its run."""
+    path = f"/repos/{REPO}/actions/runs/5/jobs"
+    row = {"id": 31, "run_id": 5, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "cancelled",
+           "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/31",
+           "steps": [{"number": 1, "name": "Run npm ci", "status": "completed", "conclusion": "cancelled"}]}
+    rows = [dict(row, run_attempt=attempt), dict(row), dict(row, run_attempt=None), dict(row, run_attempt=2),
+            dict(row, run_attempt=0)]
+    mod, _ = _answering(monkeypatch, {path + "?filter=latest&per_page=100": (200, {"total_count": 5, "jobs": rows}, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"filter": "latest", "per_page": 100}, facts=True)
+    jobs = answer["data"]["jobs"]
+
+    assert [job["run_attempt"] if job else "unavailable" for job in jobs] == ["unavailable", None, None, 2, 0]
+
+
 def test_the_pull_files_and_check_run_answers_carry_names_and_counts_only(monkeypatch):
     files, run = f"/repos/{REPO}/pulls/7/files", f"/repos/{REPO}/check-runs/31"
     mod, sent = _answering(monkeypatch, {

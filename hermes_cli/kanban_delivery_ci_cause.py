@@ -236,7 +236,8 @@ def _pair_ok(item: dict) -> bool:
 
 def _newest_checks(facts: dict, names: tuple[str, ...]) -> dict[str, list[dict]] | None:
     """The check runs of each required name that sit in its newest suite, as the review decides, from
-    a read that is known to be whole."""
+    a read that is known to be whole. Every row of the page has a distinct id, a name and a suite id; only the
+    status and conclusion of the rows in a newest suite are evidence, those of an older suite's rows are history."""
     checks, total = facts.get("checks"), facts.get("checks_total")
     if not isinstance(checks, list) or not _is_int(total) or total != len(checks):
         return None
@@ -249,9 +250,6 @@ def _newest_checks(facts: dict, names: tuple[str, ...]) -> dict[str, list[dict]]
             and check["id"] not in seen
             and _meaningful(check.get("name"))
             and _is_id(check.get("suite"))
-            and "conclusion" in check
-            and (check["conclusion"] is None or _known(check["conclusion"]))
-            and ("status" not in check or _pair_ok(check))
         ):
             return None
         seen.add(check["id"])
@@ -262,6 +260,13 @@ def _newest_checks(facts: dict, names: tuple[str, ...]) -> dict[str, list[dict]]
     for name, runs in by_name.items():
         top = max((run["suite"] for run in runs), default=None)
         newest[name] = [run for run in runs if run["suite"] == top]
+        if not all(
+            "conclusion" in run
+            and (run["conclusion"] is None or _known(run["conclusion"]))
+            and ("status" not in run or _pair_ok(run))
+            for run in newest[name]
+        ):
+            return None
     return newest
 
 
@@ -581,9 +586,23 @@ def _failed_test_ids(notes: list[dict]) -> list[str] | None:
         path, separator, name = ident.partition("::")
         if not separator or not _clean_path(path) or not name.strip() or _CONTROL.search(ident):
             return None
-        if not _brackets_close(name):
+        if not _brackets_close(name) or not all(part.strip() for part in _components(name)):
             return None
     return ids
+
+
+def _components(name: str) -> list[str]:
+    """The parts of a test id after its path: the text between "::" separators outside parameter brackets, which
+    may hold "::" themselves. The brackets are known to close."""
+    parts, depth, start, index = [], 0, 0, 0
+    while index < len(name):
+        if name.startswith("::", index) and depth == 0:
+            parts.append(name[start:index])
+            index = start = index + 2
+            continue
+        depth += (name[index] == "[") - (name[index] == "]")
+        index += 1
+    return [*parts, name[start:]]
 
 
 def _brackets_close(name: str) -> bool:

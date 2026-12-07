@@ -276,6 +276,44 @@ def test_a_list_that_cannot_be_read_whole_or_a_malformed_path_is_f(facts):
     assert classify(facts) is Case.F
 
 
+@pytest.mark.parametrize(
+    "ident",
+    [
+        f"{TEST_FILE}::TestClass::",
+        f"{TEST_FILE}::TestClass::::test_a",
+        f"{TEST_FILE}::::test_a",
+        f"{TEST_FILE}::test_a::",
+        f"{TEST_FILE}::test_a[1]::",
+        f"{TEST_FILE}::TestClass:: ::test_a",
+        f"{TEST_FILE}::test_a:: ",
+        f"{TEST_FILE}::TestClass::test_a[1]::::test_b",
+        f"{TEST_FILE}::::",
+    ],
+    ids=["trailing-after-class", "doubled", "empty-first-component", "trailing-after-test", "trailing-after-parameter",
+         "blank-middle-component", "blank-last-component", "doubled-after-parameter", "only-separators"],
+)
+def test_a_failed_test_id_with_an_empty_component_outside_its_parameters_is_f(ident):
+    """Round 3 finding 11: a node id cut at a separator, or with an empty component between two, is incomplete
+    evidence however the count note reads."""
+    assert classify(_a_with(tests=(ident,))) is Case.F
+
+
+@pytest.mark.parametrize(
+    "ident",
+    [
+        f"{TEST_FILE}::test_a",
+        f"{TEST_FILE}::TestClass::test_a",
+        f"{TEST_FILE}::A::B::test_c",
+        f"{TEST_FILE}::test_a[1]",
+        f"{TEST_FILE}::test_a[a::b]",
+        f"{TEST_FILE}::test_a[::]",
+        f"{TEST_FILE}::TestClass::test_a[x::y::z]",
+    ],
+)
+def test_a_complete_failed_test_id_keeps_its_separators_inside_a_parameter_and_is_a(ident):
+    assert classify(_a_with(tests=(ident,))) is Case.A
+
+
 def test_a_failed_slice_with_a_failed_test_but_empty_steps_is_f():
     jobs = [_job(1, SLICE3, steps=[]), _job(3, GATE)]
     assert classify(_red(jobs, {1: _failed(f"{TEST_FILE}::t"), 3: []})) is Case.F
@@ -756,6 +794,43 @@ def test_e_a_check_with_a_missing_field_is_f():
 def test_e_a_conclusion_that_is_not_text_is_f():
     facts = e_doubled_gate()
     facts["checks"][0]["conclusion"] = 5
+    assert classify(facts) is Case.F
+
+
+OLDER_ROW_DAMAGE = {
+    "status_null": lambda row: row.update(status=None),
+    "status_uppercase": lambda row: row.update(status="COMPLETED"),
+    "status_not_text": lambda row: row.update(status=5),
+    "status_unfinished_with_a_conclusion": lambda row: row.update(status="queued"),
+    "conclusion_dropped": lambda row: row.pop("conclusion"),
+    "conclusion_unknown": lambda row: row.update(conclusion="weird"),
+    "conclusion_not_text": lambda row: row.update(conclusion=5),
+}
+
+
+@pytest.mark.parametrize("damage", sorted(OLDER_ROW_DAMAGE))
+def test_e_a_row_of_an_older_suite_is_history_once_its_identity_and_suite_are_valid(damage):
+    """Round 3 finding 9: the status and conclusion of a row that is not in the newest suite decide nothing; two
+    completed, valid matches of the newest suite are E whatever those two fields of the older row are."""
+    facts = _common(checks=[_check(9, 6, "failure"), _check(10, 7, "success"), _check(11, 7, "success")])
+    OLDER_ROW_DAMAGE[damage](facts["checks"][0])
+    assert classify(facts) is Case.E
+
+
+@pytest.mark.parametrize("damage", [
+    lambda row: row.update(id=0), lambda row: row.pop("id"), lambda row: row.pop("name"), lambda row: row.update(name=5),
+    lambda row: row.update(suite="6"), lambda row: row.pop("suite"), lambda row: row.update(id=10),
+], ids=["id_zero", "id_missing", "name_missing", "name_not_text", "suite_text", "suite_missing", "id_repeated"])
+def test_e_the_identity_and_suite_of_an_older_row_are_still_checked(damage):
+    facts = _common(checks=[_check(9, 6, "failure"), _check(10, 7, "success"), _check(11, 7, "success")])
+    damage(facts["checks"][0])
+    assert classify(facts) is Case.F
+
+
+@pytest.mark.parametrize("damage", sorted(OLDER_ROW_DAMAGE))
+def test_e_a_newest_suite_row_with_the_same_damage_is_f(damage):
+    facts = _common(checks=[_check(9, 6, "failure"), _check(10, 7, "success"), _check(11, 7, "success")])
+    OLDER_ROW_DAMAGE[damage](facts["checks"][2])
     assert classify(facts) is Case.F
 
 

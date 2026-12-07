@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import sqlite3
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -162,10 +163,10 @@ class Hub:
         return [call[1] for call in self.calls]
 
 
-def read(table, *, names=(GATE,), base=BASE, proven=True, elapsed=1200, hub=None):
+def read(table, *, names=(GATE,), base=BASE, proven=True, elapsed=1200, hub=None, observed=()):
     hub = hub or Hub(table)
     return read_cause(hub, REPO, head=HEAD, names=list(names), number=41, base=base, proven=proven,
-                      elapsed=elapsed, threshold=1200), hub
+                      elapsed=elapsed, threshold=1200, observed_bases=observed), hub
 
 
 def case_of(table, **options):
@@ -402,6 +403,52 @@ MUTATIONS = {
     "checkrun_count_over_list": (CHECKRUN(900), setting("output", {"annotations_count": 1})),
     "pull_number_other": (PULL, setting("number", 42)),
     "pull_head_masked": (PULL, setting("head", {"sha": None})),
+    # Round 3 sweep: the exact status and conclusion pair of every row the reader hands the classifier, the types of
+    # every identity and count, and a pull request whose read cannot confirm it open at H.
+    "run_status_uppercase": (RUNS, first("workflow_runs", setting("status", "COMPLETED"))),
+    "run_status_not_a_string": (RUNS, first("workflow_runs", setting("status", 5))),
+    "run_status_unknown": (RUNS, first("workflow_runs", setting("status", "paused"))),
+    "run_active_with_a_conclusion": (RUNS, first("workflow_runs", setting("status", "in_progress"))),
+    "run_completed_without_a_conclusion": (RUNS, first("workflow_runs", setting("conclusion", None))),
+    "run_conclusion_unknown": (RUNS, first("workflow_runs", setting("conclusion", "weird"))),
+    "run_attempt_text": (RUNS, first("workflow_runs", setting("run_attempt", "1"))),
+    "run_attempt_bool": (RUNS, first("workflow_runs", setting("run_attempt", True))),
+    "run_id_bool": (RUNS, first("workflow_runs", setting("id", True))),
+    "runs_total_negative": (RUNS, setting("total_count", -1)),
+    "runs_total_text": (RUNS, setting("total_count", "1")),
+    "job_status_missing": (JOBS, first("jobs", setting("status", None))),
+    "job_status_uppercase": (JOBS, first("jobs", setting("status", "COMPLETED"))),
+    "job_status_in_progress": (JOBS, first("jobs", setting("status", "in_progress"))),
+    "job_conclusion_missing": (JOBS, first("jobs", setting("conclusion", None))),
+    "job_conclusion_unknown": (JOBS, first("jobs", setting("conclusion", "weird"))),
+    "job_conclusion_not_a_string": (JOBS, first("jobs", setting("conclusion", 5))),
+    "job_attempt_text": (JOBS, first("jobs", setting("run_attempt", "1"))),
+    "job_attempt_bool": (JOBS, first("jobs", setting("run_attempt", True))),
+    "job_run_missing": (JOBS, first("jobs", setting("run_id", None))),
+    "job_id_bool": (JOBS, first("jobs", setting("id", True))),
+    "jobs_total_missing": (JOBS, lacking("total_count")),
+    "jobs_total_over_bound": (JOBS, setting("total_count", 101)),
+    "check_status_missing": (CHECKS, first("check_runs", setting("status", None))),
+    "check_status_uppercase": (CHECKS, first("check_runs", setting("status", "COMPLETED"))),
+    "check_conclusion_missing": (CHECKS, first("check_runs", setting("conclusion", None))),
+    "check_conclusion_unknown": (CHECKS, first("check_runs", setting("conclusion", "weird"))),
+    "check_suite_text": (CHECKS, first("check_runs", setting("check_suite", {"id": "5"}))),
+    "check_suite_not_a_map": (CHECKS, first("check_runs", setting("check_suite", None))),
+    "check_name_missing": (CHECKS, first("check_runs", lacking("name"))),
+    "check_head_missing": (CHECKS, first("check_runs", lacking("head_sha"))),
+    "checks_total_text": (CHECKS, setting("total_count", "1")),
+    "checkrun_name_not_a_string": (CHECKRUN(900), setting("name", 5)),
+    "checkrun_output_not_a_map": (CHECKRUN(900), setting("output", None)),
+    "checkrun_count_bool": (CHECKRUN(900), setting("output", {"annotations_count": True})),
+    "checkrun_count_text": (CHECKRUN(900), setting("output", {"annotations_count": "0"})),
+    "checkrun_head_missing": (CHECKRUN(900), lacking("head_sha")),
+    "checkrun_id_missing": (CHECKRUN(900), lacking("id")),
+    "pull_state_unknown": (PULL, setting("state", "merged")),
+    "pull_state_closed": (PULL, setting("state", "closed")),
+    "pull_head_other": (PULL, setting("head", {"sha": OTHER})),
+    "pull_head_not_a_map": (PULL, setting("head", None)),
+    "pull_head_short": (PULL, setting("head", {"sha": "abc"})),
+    "pull_number_missing": (PULL, lacking("number")),
 }
 
 
@@ -548,10 +595,14 @@ def test_a_pull_that_is_not_open_at_h_at_the_last_read_gives_no_cause(pull):
 
 @pytest.mark.parametrize("change", [{"base": {"sha": OTHER}}, {"changed_files": 3}, {"state": "closed"}, {"head": {"sha": OTHER}}])
 def test_a_pull_that_changes_while_the_files_are_read_gives_no_cause(change):
+    """A changed base, state or head is a confirmed change: no cause. A count of changed files that differs between
+    the two reads is a conflict of the evidence, not a change (round 3 finding 6): F while the pull request is
+    still confirmed open at H on the same base."""
     table = failed_test()
     first_read = table[PULL]
     table[PULL] = lambda n: first_read if n == 1 else {**first_read, **change}
-    assert read(table)[0] is None
+    cause = read(table)[0]
+    assert (cause is not None and cause.case is Case.F) if "changed_files" in change else cause is None
 
 
 def test_a_mergeable_value_that_settles_between_reads_is_not_a_change():
@@ -801,6 +852,358 @@ def test_a_stand_in_without_the_projection_is_refused_by_the_reader_not_trusted(
 
     assert read_cause(Plain(), REPO, head=HEAD, names=[GATE], number=41, base=BASE, proven=True,
                       elapsed=0, threshold=1200) is None
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Round 3: the review's findings 2 to 7 and 10, through the reader
+
+
+def run_row(ident=700, status="completed", conclusion="cancelled", attempt=1):
+    return {"id": ident, "head_sha": HEAD, "status": status, "conclusion": conclusion, "run_attempt": attempt}
+
+
+def listed(*rows):
+    return {"total_count": len(rows), "workflow_runs": list(rows)}
+
+
+def jobs_of_run(ident, *rows):
+    return f"{P}/actions/runs/{ident}/jobs", {"total_count": len(rows), "jobs": list(rows)}
+
+
+def replaced_jobs(table):
+    table[JOBS] = {"total_count": 1, "jobs": [job(950, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], attempt=2)]}
+    table[CHECKRUN(950)], table[NOTES(950)] = check(950, GATE, "cancelled"), ([], False)
+
+
+ASSEMBLY_FAULTS = {
+    "jobs_500": lambda table: table.update({JOBS: 500}),
+    "annotations_403": lambda table: table.update({NOTES(900): 403}),
+    "job_attempt_moved": lambda table: table[JOBS]["jobs"][0].update(run_attempt=2),
+    "replacement_job_and_check_ids": replaced_jobs,
+}
+
+
+@pytest.mark.parametrize("fault", sorted(ASSEMBLY_FAULTS))
+def test_a_workflow_attempt_that_moves_while_the_jobs_are_read_gives_no_cause_whether_or_not_they_assemble(fault):
+    """Finding 2: the first listing shows attempt 1 and the jobs already show attempt 2 (or cannot be read at all);
+    the workflow list is read again after that work whatever it gave, and the moved attempt is stale: no cause."""
+    table = cancelled_gate()
+    ASSEMBLY_FAULTS[fault](table)
+    table[RUNS] = pages(listed(run_row()), listed(run_row(attempt=2)))
+    cause, hub = read(table)
+
+    assert cause is None and hub.paths().count(RUNS) == 2
+
+
+@pytest.mark.parametrize("fault", sorted(ASSEMBLY_FAULTS))
+def test_the_last_two_reads_of_every_f_after_job_work_are_the_workflow_list_and_the_pull(fault):
+    """Finding 2, outcome (e): the attempt did not move and the job facts are unusable: F, but only after the
+    workflow list was read again and the pull request confirmed open at H."""
+    table = cancelled_gate()
+    ASSEMBLY_FAULTS[fault](table)
+    cause, hub = read(table)
+
+    assert cause is not None and cause.case is Case.F and hub.paths()[-2:] == [RUNS, PULL]
+
+
+@pytest.mark.parametrize("active, waits", [
+    (run_row(701, "in_progress", None), True), (run_row(701, "queued", None), True),
+    (run_row(701, "waiting", None), True), (run_row(701, "IN_PROGRESS", None), False),
+    (run_row(701, "in_progress", "cancelled"), False), (run_row(701, "in_progress", "success"), False),
+    (run_row(701, "queued", "cancelled"), False), (run_row(701, "weird", None), False),
+    (run_row(701, "completed", None), False), (run_row(701, "completed", "weird"), False),
+], ids=["in_progress", "queued", "waiting", "uppercase", "in_progress_cancelled", "in_progress_success",
+        "queued_cancelled", "unknown_status", "completed_without_conclusion", "completed_unknown_conclusion"])
+def test_only_a_workflow_with_an_exact_active_pair_makes_a_cancelled_check_wait(active, waits):
+    """Finding 3: the wait is proven by exact status and conclusion values; a malformed or contradictory pair is not
+    proof of it: F with the pull request confirmed open, not a no-event exit that holds the head's record back."""
+    table = cancelled_gate()
+    table[RUNS] = listed(run_row(), active)
+    cause, hub = read(table)
+
+    assert (cause is None and PULL not in hub.paths()) if waits else (cause is not None and cause.case is Case.F)
+
+
+SIBLINGS = {
+    "completed_cancelled": ({}, None),
+    "in_progress_cancelled": ({"status": "in_progress"}, Case.F),
+    "queued_cancelled": ({"status": "queued"}, Case.F),
+    "uppercase_status": ({"status": "COMPLETED"}, Case.F),
+    "status_missing": ({"status": None}, Case.F),
+    "unknown_conclusion": ({"conclusion": "weird"}, Case.F),
+}
+
+
+@pytest.mark.parametrize("patch", sorted(SIBLINGS))
+def test_a_sibling_job_proves_the_wait_only_as_a_completed_cancelled_job(patch):
+    """Finding 3: a failed gate, a valid active run and a sibling job that carries the cancelled conclusion: the
+    wait stands only for a sibling whose status is exactly completed."""
+    changed, expected = SIBLINGS[patch]
+    sibling = {**job(901, "lint", "cancelled", [SETUP, ("Run lint", "cancelled")]), **changed}
+    table = scene([job(900, GATE, "failure", [SETUP, (VERDICT, "failure")]), sibling],
+                  checks=[check(900, GATE, "failure")], runs=[run_row(), run_row(701, "queued", None)])
+    cause = read(table)[0]
+
+    assert (cause is None) if expected is None else (cause is not None and cause.case is expected)
+
+
+@pytest.mark.parametrize("failure", FAILURES, ids=FAILURE_IDS)
+@pytest.mark.parametrize("path", [NOTES(900), NOTES(901)], ids=["gate", "sibling"])
+def test_an_annotation_that_cannot_be_read_does_not_turn_a_proven_wait_into_f(path, failure):
+    """Finding 4: the failed gate, its completed cancelled sibling and the active run decide the wait before any
+    annotation is needed; no annotation or check run answer is asked for, so none can discard the evidence."""
+    table = scene([job(900, GATE, "failure", [SETUP, (VERDICT, "failure")]),
+                   job(901, "lint", "cancelled", [SETUP, ("Run lint", "cancelled")])],
+                  checks=[check(900, GATE, "failure")], runs=[run_row(), run_row(701, "queued", None)])
+    table[path] = failure
+    cause, hub = read(table)
+
+    assert cause is None
+    assert not [seen for seen in hub.paths() if seen.endswith("/annotations") or seen.startswith(f"{P}/check-runs/")]
+
+
+BASE_FAULTS = {
+    "base_missing": lambda pull: pull.pop("base"),
+    "base_null": lambda pull: pull.update(base=None),
+    "base_not_a_map": lambda pull: pull.update(base="main"),
+    "base_empty": lambda pull: pull.update(base={}),
+    "sha_null": lambda pull: pull.update(base={"sha": None}),
+    "sha_int": lambda pull: pull.update(base={"sha": 5}),
+    "sha_short": lambda pull: pull.update(base={"sha": "xyz"}),
+    "sha_uppercase": lambda pull: pull.update(base={"sha": BASE.upper()}),
+}
+
+
+@pytest.mark.parametrize("fault", sorted(BASE_FAULTS))
+def test_a_final_pull_that_confirms_h_open_but_has_no_valid_base_gives_f(fault):
+    """Finding 5: number, state and head match, only the base evidence is unavailable: F, not a no-event exit."""
+    table = cancelled_gate()
+    BASE_FAULTS[fault](table[PULL])
+    cause, hub = read(table)
+
+    assert cause is not None and cause.case is Case.F and hub.paths()[-1] == PULL
+
+
+def faulted_later_read(first_read, fault):
+    later = copy.deepcopy(first_read)
+    BASE_FAULTS[fault](later)
+    return later
+
+
+@pytest.mark.parametrize("fault", sorted(BASE_FAULTS))
+def test_a_final_pull_without_a_valid_base_after_an_earlier_valid_one_gives_f_for_a_and_d(fault):
+    for table in (failed_test(), no_check()):
+        first_read = table[PULL]
+        table[PULL] = lambda n, first_read=first_read: first_read if n == 1 else faulted_later_read(first_read, fault)
+        cause = read(table)[0]
+        assert cause is not None and cause.case is Case.F
+
+
+@pytest.mark.parametrize("change, observed, case", [
+    ({}, (), Case.C), ({}, (BASE,), Case.C), ({"base": {"sha": OTHER}}, (BASE,), None),
+    ({"base": {"sha": OTHER}}, (), Case.C), ({"head": {"sha": None}}, (), None), ({"head": {"sha": OTHER}}, (), None),
+    ({"state": "closed"}, (), None), ({"number": 42}, (), None), ({"state": "merged"}, (), None),
+    ({"state": "closed", "base": {}}, (), None), ({"head": {"sha": OTHER}, "base": {}}, (), None),
+    ({"number": 42, "base": None}, (), None),
+], ids=["same_base", "same_base_observed", "other_base_observed", "other_base_unobserved", "head_masked", "head_other",
+        "closed", "number_other", "state_unknown", "closed_without_base", "head_other_without_base",
+        "number_other_without_base"])
+def test_a_final_pull_that_is_not_open_at_h_or_whose_base_moved_gives_no_cause(change, observed, case):
+    """Finding 5, the controls: a confirmed different base (against one the delivery observed), or a final pull that
+    does not confirm the pull request open at H, writes nothing; the identity is judged before the base."""
+    table = cancelled_gate()
+    table[PULL] = {**table[PULL], **change}
+    cause = read(table, observed=observed)[0]
+
+    assert (cause is None) if case is None else (cause is not None and cause.case is case)
+
+
+def test_a_count_of_changed_files_that_differs_between_the_pull_reads_leaves_a_missing_check_with_f():
+    """Finding 6: a disagreement of the count between two reads of a pull request that stayed open at H on its base is
+    a conflict of the evidence, not a change of the pull request: F (the failed-test world is the existing test)."""
+    table = no_check()
+    first_read = table[PULL]
+    table[PULL] = lambda n: first_read if n == 1 else {**first_read, "changed_files": 3}
+    cause = read(table)[0]
+
+    assert cause is not None and cause.case is Case.F
+    assert case_of(no_check()) is Case.D
+
+
+RERUN = f"{P}/actions/runs/701/jobs"
+
+
+@pytest.mark.parametrize("first, again", [
+    ([run_row()], [run_row(), run_row(701, conclusion="success")]),
+    ([run_row(), run_row(701, conclusion="success")], [run_row()]),
+    ([run_row()], [run_row(701, conclusion="success")]),
+], ids=["a_run_added", "a_run_gone", "a_run_replaced"])
+def test_a_workflow_list_that_differs_only_in_its_members_between_reads_gives_f(first, again):
+    """Finding 6: one completed workflow more (total one to two), fewer, or another, the attempts unchanged and no run
+    active: the lists disagree, the job facts are out, the pull request is still confirmed: F."""
+    table = cancelled_gate()
+    table[RUNS] = pages(listed(*first), listed(*again))
+    table[RERUN] = {"total_count": 0, "jobs": []}
+    cause, hub = read(table)
+
+    assert cause is not None and cause.case is Case.F and hub.paths()[-2:] == [RUNS, PULL]
+
+
+@pytest.mark.parametrize("first, again", [
+    ([run_row()], [run_row(attempt=2), run_row(701, conclusion="success")]),
+    ([run_row()], [run_row(status="in_progress", conclusion=None)]),
+    ([run_row()], [run_row(conclusion="failure")]),
+    ([run_row()], [run_row(), run_row(701, "in_progress", None)]),
+    ([run_row()], [run_row(), run_row(701, "queued", None)]),
+], ids=["attempt_moved_and_a_run_added", "status_moved", "conclusion_moved", "an_active_run_added",
+        "a_queued_run_added"])
+def test_a_workflow_that_moved_or_became_active_while_the_jobs_were_read_gives_no_cause(first, again):
+    """A confirmed move of a run, or a run that became active beside the cancellation (the wait), writes nothing."""
+    table = cancelled_gate()
+    table[RUNS] = pages(listed(*first), listed(*again))
+    table[RERUN] = {"total_count": 0, "jobs": []}
+
+    assert read(table)[0] is None
+
+
+def test_a_job_id_that_two_completed_runs_both_list_is_a_conflict_not_c():
+    """Finding 7: the cancelled required job's Actions job id is also claimed by a green job of another completed run
+    of H, with another check run id: the listings conflict on its identity and run; F. Another id there is C."""
+    def world(green_id, green_check):
+        table = cancelled_gate()
+        table[RUNS] = listed(run_row(), run_row(701, conclusion="success"))
+        path, answer = jobs_of_run(701, job(green_id, "lint", "success", [SETUP, ("Run lint", "success")],
+                                            run=701, check=green_check))
+        table[path] = answer
+        return table
+
+    cause = read(world(900, 950))[0]
+    assert cause is not None and cause.case is Case.F
+    assert case_of(world(901, 951)) is Case.C
+
+
+@pytest.mark.parametrize("detail", [lacking("name"), setting("name", None)], ids=["absent", "null"])
+def test_a_check_run_detail_without_a_name_still_gives_its_count(detail):
+    """Finding 10: the detail's id, head and count are enough to read the annotations: the job and the named check
+    were joined by name already. Only a name that conflicts is refused (the fault table's checkrun_name_other)."""
+    table = uncounted(cancelled_gate())
+    detail(table[CHECKRUN(900)])
+    cause, hub = read(table)
+
+    assert cause is not None and cause.case is Case.C and CHECKRUN(900) in hub.paths()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Round 3 sweep (point 40b): the reads and fields of cases A, B, D and E, one fault at a time, as the fault table above
+# does for C
+
+
+OTHER_WORLDS = {
+    # world: (builder, required names, its case, the call that reads the pull request last, its reads in order)
+    "A": (failed_test, (GATE,), Case.A, 2, [(CHECKS, 1), (RUNS, 1), (JOBS, 1), (NOTES(900), 1), (CHECKRUN(901), 1),
+                                            (NOTES(901), 1), (PULL, 1), (FILES, 1), (RUNS, 2)]),
+    "B": (no_step_job, ("quality",), Case.B, 1, [(CHECKS, 1), (RUNS, 1), (JOBS, 1), (NOTES(900), 1), (RUNS, 2)]),
+    "D": (no_check, (GATE,), Case.D, 2, [(CHECKS, 1), (RUNS, 1), (PULL, 1), (MAIN, 1)]),
+    "E": (doubled, (GATE,), Case.E, 1, [(CHECKS, 1), (RUNS, 1)]),
+}
+OTHER_READS = [pytest.param(world, path, at, id=f"{world}-{path.replace(P + '/', '').replace('/', '_')}-{at}")
+               for world, (*_, reads) in OTHER_WORLDS.items() for path, at in reads]
+
+
+@pytest.mark.parametrize("failure", FAILURES, ids=FAILURE_IDS)
+@pytest.mark.parametrize("world, path, at", OTHER_READS)
+def test_the_single_failure_of_any_read_of_a_b_d_and_e_gives_f_while_the_open_pull_at_h_is_confirmed(
+        world, path, at, failure):
+    build, names, case, _, _ = OTHER_WORLDS[world]
+    assert case_of(build(), names=names) is case
+    table = build()
+    good = table[path]
+    table[path] = lambda n: failure if n == at else good
+    cause, hub = read(table, names=names)
+
+    assert cause is not None and cause.case is Case.F
+    assert hub.paths()[-1] == PULL
+
+
+@pytest.mark.parametrize("failure", FAILURES, ids=FAILURE_IDS)
+@pytest.mark.parametrize("world", sorted(OTHER_WORLDS))
+def test_a_last_pull_read_that_fails_gives_no_cause_for_a_b_d_and_e(world, failure):
+    build, names, _, last, _ = OTHER_WORLDS[world]
+    table = build()
+    good = table[PULL]
+    table[PULL] = lambda n: failure if n == last else good
+
+    assert read(table, names=names)[0] is None
+
+
+OTHER_MUTATIONS = {
+    "A_check_status_uppercase": ("A", CHECKS, first("check_runs", setting("status", "COMPLETED")), Case.F),
+    "A_run_conclusion_unknown": ("A", RUNS, first("workflow_runs", setting("conclusion", "weird")), Case.F),
+    "A_sibling_status_uppercase": ("A", JOBS, lambda d: d["jobs"][1].update(status="COMPLETED"), Case.F),
+    "A_sibling_conclusion_unknown": ("A", JOBS, lambda d: d["jobs"][1].update(conclusion="weird"), Case.F),
+    "A_sibling_steps_missing": ("A", JOBS, lambda d: d["jobs"][1].update(steps=None), Case.F),
+    "A_sibling_step_in_progress": ("A", JOBS, lambda d: d["jobs"][1]["steps"][1].update(status="in_progress"), Case.F),
+    "A_note_title_missing": ("A", NOTES(901), lambda d: d[0][0].update(title=None), Case.F),
+    "A_note_level_missing": ("A", NOTES(901), lambda d: d[0][1].update(level=None), Case.F),
+    "A_note_message_not_a_string": ("A", NOTES(901), lambda d: d[0][1].update(message=5), Case.F),
+    "A_file_name_missing": ("A", FILES, lambda d: d[0][0].pop("filename"), Case.F),
+    "A_file_name_not_a_string": ("A", FILES, lambda d: d[0][0].update(filename=5), Case.F),
+    "A_file_previous_name_not_a_string": ("A", FILES, lambda d: d[0][0].update(previous_filename=5), Case.F),
+    "A_pull_base_missing": ("A", PULL, lacking("base"), Case.F),
+    "A_pull_changed_files_negative": ("A", PULL, setting("changed_files", -1), Case.F),
+    "A_pull_changed_files_short": ("A", PULL, setting("changed_files", 3), Case.F),
+    "B_job_steps_missing": ("B", JOBS, first("jobs", setting("steps", None)), Case.F),
+    "B_job_status_missing": ("B", JOBS, first("jobs", setting("status", None)), Case.F),
+    "B_job_name_other": ("B", JOBS, first("jobs", setting("name", "other")), Case.F),
+    "B_note_title_missing": ("B", NOTES(900), lambda d: d[0][0].update(title=None), Case.F),
+    "B_note_level_missing": ("B", NOTES(900), lambda d: d[0][0].update(level=None), Case.F),
+    "B_check_conclusion_unknown": ("B", CHECKS, first("check_runs", setting("conclusion", "weird")), Case.F),
+    "B_run_status_uppercase": ("B", RUNS, first("workflow_runs", setting("status", "COMPLETED")), Case.F),
+    "D_main_sha_short": ("D", MAIN, setting("object", {"sha": "abc"}), Case.F),
+    "D_main_object_missing": ("D", MAIN, lacking("object"), Case.F),
+    "D_pull_mergeable_text": ("D", PULL, setting("mergeable", "yes"), Case.F),
+    "D_pull_base_not_text": ("D", PULL, setting("base", {"sha": 5}), Case.F),
+    "D_pull_base_missing": ("D", PULL, lacking("base"), Case.F),
+    "D_pull_state_unknown": ("D", PULL, setting("state", "merged"), None),
+    "D_pull_head_other": ("D", PULL, setting("head", {"sha": OTHER}), None),
+    "E_check_suite_missing": ("E", CHECKS, first("check_runs", setting("check_suite", {"id": None})), Case.F),
+    "E_second_conclusion_unknown": ("E", CHECKS, lambda d: d["check_runs"][1].update(conclusion="weird"), Case.F),
+    "E_second_status_uppercase": ("E", CHECKS, lambda d: d["check_runs"][1].update(status="COMPLETED"), Case.F),
+    "E_second_status_in_progress": ("E", CHECKS, lambda d: d["check_runs"][1].update(status="in_progress"), Case.F),
+    "E_second_id_repeated": ("E", CHECKS, lambda d: d["check_runs"][1].update(id=900), Case.F),
+    "E_second_name_other": ("E", CHECKS, lambda d: d["check_runs"][1].update(name="quality"), Case.F),
+    "E_run_status_unknown": ("E", RUNS, first("workflow_runs", setting("status", "paused")), Case.F),
+    "E_pull_base_missing": ("E", PULL, lacking("base"), Case.F),
+    "E_pull_state_closed": ("E", PULL, setting("state", "closed"), None),
+}
+
+
+@pytest.mark.parametrize("name", sorted(OTHER_MUTATIONS))
+def test_a_needed_field_of_case_a_b_d_or_e_that_is_missing_invalid_or_in_conflict_gives_f_or_no_record(name):
+    world, path, change, expected = OTHER_MUTATIONS[name]
+    build, names, case, _, _ = OTHER_WORLDS[world]
+    table = build()
+    change(table[path])
+
+    assert case_of(build(), names=names) is case
+    assert case_of(table, names=names) is expected
+
+
+@pytest.mark.parametrize("damage", [
+    lambda row: row.update(status=None), lambda row: row.update(status="COMPLETED"),
+    lambda row: row.update(status="queued"), lambda row: row.update(conclusion=None),
+    lambda row: row.update(conclusion="weird"), lambda row: row.update(conclusion=5),
+], ids=["status_null", "status_uppercase", "status_unfinished_with_a_conclusion", "conclusion_null",
+        "conclusion_unknown", "conclusion_not_text"])
+def test_the_status_and_conclusion_of_an_older_suite_row_decide_nothing_through_the_reader(damage):
+    """Finding 9 through the reader: two completed matches of the newest suite are E whatever the pair of an
+    older suite's row is; the row still has an id, the name, the head and a suite."""
+    table = doubled()
+    table[CHECKS] = {"total_count": 3, "check_runs": [check(899, GATE, "failure", suite=4), check(900, GATE, "success"),
+                                                      check(901, GATE, "failure")]}
+    damage(table[CHECKS]["check_runs"][0])
+
+    assert case_of(table) is Case.E
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1429,3 +1832,51 @@ def test_a_failed_test_note_whose_message_the_transport_withholds_is_f_through_t
     _tick(kb)
 
     assert [p.get("case") for p in causes_of(kb, tid)] == ["F"]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Round 3: findings 1 and 8 through the real transport and the delivery pass
+
+
+@pytest.mark.parametrize("attempt, case", [
+    (None, "C"), (1, "C"), (True, "F"), (False, "F"), ("1", "F"), ("", "F"), (1.0, "F"), (1.5, "F"), ([1], "F"),
+    (2, "F"), (0, "F"),
+], ids=["absent", "matching_int", "true", "false", "text_1", "empty", "float_1", "float_1_5", "list", "other_int",
+        "zero"])
+def test_a_supplied_job_attempt_that_is_not_the_runs_integer_is_never_taken_for_an_absent_one(causes, attempt, case):
+    """Finding 8, through the transport, the reader and the pass: an omitted attempt is no evidence and the cause is
+    C; a supplied one that is Boolean, text, a float or another number is malformed evidence, and an integer that
+    disagrees with the run is a conflict: F."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    gh["jobs"][700][0]["run_attempt"] = attempt
+    mode(root, "record")
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == [case]
+
+
+@pytest.mark.parametrize("fault", ["ABORT", "FAIL", "ROLLBACK"])
+def test_a_cause_insert_fault_does_not_fail_the_pass_of_a_doubled_check(causes, caplog, fault):
+    """Finding 1, the missing and doubled branch: an error of the ci_cause insert, even one that SQLite takes for
+    the whole transaction, is the optional record's alone: the pass of the row neither fails nor is logged as not
+    reviewed, and a later pass without the fault writes the one cause."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    gh["copies"] = [("completed", "success", OLDER), ("completed", "failure", OLDER)]
+    gh["runs"] = [{"status": "completed", "conclusion": "success", "run_attempt": 1}]
+    gh["jobs"] = {700: [job(900, GATE, "success", [SETUP], head=head)]}
+    mode(root, "record")
+    db = kb.kanban_db_path()
+    _raw(db, "CREATE TRIGGER no_cause BEFORE INSERT ON task_events WHEN NEW.kind = 'delivery_review_waiting' AND "
+             f"json_extract(NEW.payload, '$.code') = 'ci_cause' BEGIN SELECT RAISE({fault}, 'disk I/O error'); END")
+
+    with caplog.at_level(logging.WARNING):
+        _tick(kb)
+
+    assert waits(kb, tid) == [] and not [r for r in caplog.records if "not reviewed" in r.getMessage()]
+    _raw(db, "DROP TRIGGER no_cause")
+    _tick(kb)
+    assert [(p["code"], p.get("case")) for p in waits(kb, tid)] == [("ci_cause", "E")]

@@ -8,10 +8,14 @@ case needs: a required check that is red is bound to its job and annotations, an
 request are read only when a failed test slice could make case A.
 
 A read that fails (an error status, a transport error, a missing or invalid field, a list that is short,
-long, repeated, ended early or in conflict with its count) leaves the facts that depend on it out, so the
-classifier gives F. A pull request or workflow list that changes while the facts are read makes the reading
-stale: nothing is returned for it, nor while a workflow is active beside a cancellation, whose wait stands.
-Nothing here reads the database, the clock or the configuration.
+long, repeated, ended early or in conflict with its count, a count that differs between two reads) leaves
+the facts that depend on it out, so the classifier gives F. Nothing is returned for a confirmed change:
+a workflow run whose attempt, status or conclusion moved, a pull request that is no longer open at the head,
+or whose number, head or base changed; nor while a workflow is active beside a cancellation, whose wait stands
+(decided from exactly validated runs and jobs before any annotation is read). Every F or class is written only
+if the last two reads, the workflow list again after any job work and then the pull request, still confirm
+the pull request open at the head; a final base that is missing or invalid is F, a different valid one is a
+change. Nothing here reads the database, the clock or the configuration.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from __future__ import annotations
 import re
 from typing import NamedTuple, Optional
 
-from hermes_cli.kanban_delivery_ci_cause import Case, _failed_test_ids, classify
+from hermes_cli.kanban_delivery_ci_cause import Case, _failed_test_ids, _known, _pair_ok, classify
 from hermes_cli.kanban_delivery_fences import _PASSING, TEST_JOB_STEPS
 
 RUN_PAGES = 10  # GitHub lists at most 1,000 workflow runs for one head_sha query: up to 10 pages of 100
@@ -121,7 +125,9 @@ def _checks(github, repository: str, head: str, names: list) -> tuple:
 
 def _runs(github, repository: str, head: str) -> list:
     """The workflow runs of the head, page by page of up to 100 within :data:`RUN_PAGES`, each page of the
-    same total and the distinct ids exactly that many, the code host's page flag agreeing with the count."""
+    same total and the distinct ids exactly that many, the code host's page flag agreeing with the count; each
+    run with the exact status and conclusion pair the classifier accepts, so an active run is never taken
+    from a status that is only not ``completed``."""
     runs, seen, total = [], set(), None
     for page in range(1, RUN_PAGES + 1):
         data, more = _get(github, f"/repos/{repository}/actions/runs", head_sha=head, per_page=PAGE_ROWS, page=page)
@@ -130,12 +136,13 @@ def _runs(github, repository: str, head: str) -> list:
             raise _Unavailable
         total = count
         for row in rows:
-            if (not _ident(row.get("id")) or row["id"] in seen or row.get("head_sha") != head
-                    or not _ident(row.get("run_attempt")) or not isinstance(row.get("status"), str)):
+            run = {"id": row.get("id"), "head_sha": head, "status": row.get("status"),
+                   "conclusion": row.get("conclusion"), "run_attempt": row.get("run_attempt")}
+            if (not _ident(run["id"]) or run["id"] in seen or row.get("head_sha") != head
+                    or not _ident(run["run_attempt"]) or not _pair_ok(run)):
                 raise _Unavailable
-            seen.add(row["id"])
-            runs.append({"id": row["id"], "head_sha": head, "status": row["status"],
-                         "conclusion": row.get("conclusion"), "run_attempt": row["run_attempt"]})
+            seen.add(run["id"])
+            runs.append(run)
         if not _more(len(rows), len(seen), total, more, signal=False):
             return runs
     raise _Unavailable  # not read whole within the bound
@@ -162,9 +169,9 @@ def _join(job: dict) -> int:
 
 
 def _jobs_of(github, repository: str, head: str, run: dict) -> list:
-    """The latest jobs of one run: one page of up to 100, whole, each job of the run and the head, its
-    ordered steps, its check run url (when it has one) naming a check run id, and its attempt (when it
-    supplies one) the run's."""
+    """The latest jobs of one run: one page of up to 100, whole, each job of the run and the head, completed
+    with a recognized conclusion, its ordered steps, its check run url (when it has one) naming a check run
+    id, and its attempt (when it supplies one) the run's."""
     data, more = _get(github, f"/repos/{repository}/actions/runs/{run['id']}/jobs", filter="latest",
                       per_page=PAGE_ROWS)
     rows, total = _listing(data, "jobs", PAGE_ROWS)
@@ -174,6 +181,7 @@ def _jobs_of(github, repository: str, head: str, run: dict) -> list:
     for row in rows:
         check, attempt = row.get("check_run_id"), row.get("run_attempt")
         if (not _ident(row.get("id")) or row.get("run_id") != run["id"] or row.get("head_sha") != head
+                or row.get("status") != "completed" or not _known(row.get("conclusion"))
                 or (check is not None and not _ident(check))
                 or (attempt is not None and (not _ident(attempt) or attempt != run["run_attempt"]))):
             raise _Unavailable
@@ -197,8 +205,8 @@ def _notes(github, repository: str, head: str, job: dict, named: dict) -> list:
         output = data.get("output") if isinstance(data, dict) else None
         count = output.get("annotations_count") if isinstance(output, dict) else None
         if (not isinstance(data, dict) or data.get("id") != check or data.get("head_sha") != head
-                or data.get("name") != job["name"] or not _count(count)):
-            raise _Unavailable
+                or data.get("name") not in (None, job["name"]) or not _count(count)):
+            raise _Unavailable  # a name that is absent is no conflict: the job and the named check were joined already
     notes = []
     for page in range(1, ANNOTATION_PAGES + 1):
         data, more = _get(github, f"/repos/{repository}/check-runs/{check}/annotations",
@@ -219,46 +227,51 @@ def _notes(github, repository: str, head: str, job: dict, named: dict) -> list:
     raise _Unavailable
 
 
-def _job_facts(github, repository: str, head: str, runs: list, red: list, named: dict) -> tuple:
-    """``(jobs, annotations)`` of the one completed run whose latest jobs hold every red required check, and
-    the notes of each job there that did not pass. A red check held by no run, by two, or the red checks
-    split over runs, is unavailable: every completed run's jobs are read."""
+def _job_lists(github, repository: str, head: str, runs: list, red: list) -> list:
+    """The latest jobs of the one completed run whose jobs hold every red required check. A red check held by
+    no run, by two, or the red checks split over runs, is unavailable, and so is one Actions job id listed by
+    two runs: every completed run's jobs are read. No annotation is read here: the wait beside a cancelled
+    job is decided from these jobs alone."""
     wanted = {check["id"] for check in red}
-    holding = []
+    holding, listed = [], set()
     for run in runs:
         if run["status"] == "completed":
             jobs = _jobs_of(github, repository, head, run)
+            mine = {job["id"] for job in jobs}
+            if listed & mine:
+                raise _Unavailable  # the listings conflict on this job's identity and run
+            listed |= mine
             joined = {_join(job) for job in jobs}
             if wanted & joined:
                 holding.append((jobs, wanted - joined))
     if len(holding) != 1 or holding[0][1]:
         raise _Unavailable
-    jobs = holding[0][0]
-    return jobs, {job["id"]: _notes(github, repository, head, job, named)
-                  for job in jobs if job["conclusion"] not in _PASSING}
+    return holding[0][0]
+
+
+def _job_notes(github, repository: str, head: str, jobs: list, named: dict) -> dict:
+    """The notes of each job that did not pass."""
+    return {job["id"]: _notes(github, repository, head, job, named) for job in jobs if job["conclusion"] not in _PASSING}
 
 
 def _pull(github, repository: str, number: int) -> dict:
-    """The pull request's identity (number, state, head, base) or unavailable; its ``changed_files`` and
-    ``mergeable`` as the facts that only some cases need: None when invalid."""
+    """The pull request's identity (number, state, head) or unavailable; its ``base_sha``, ``changed_files``
+    and ``mergeable`` as the facts that only some cases need: None when invalid, so that an open pull request
+    at the head whose base evidence is unavailable is still known to be open."""
     data, _ = _get(github, f"/repos/{repository}/pulls/{number}")
     head, base = (data.get(k) if isinstance(data, dict) else None for k in ("head", "base"))
     if (not isinstance(data, dict) or data.get("number") != number or data.get("state") not in ("open", "closed")
-            or not isinstance(head, dict) or not _sha(head.get("sha")) or not isinstance(base, dict)
-            or not _sha(base.get("sha"))):
+            or not isinstance(head, dict) or not _sha(head.get("sha"))):
         raise _Unavailable
+    base_sha = base.get("sha") if isinstance(base, dict) else None
     mergeable, changed = data.get("mergeable"), data.get("changed_files")
-    return {"number": number, "state": data["state"], "head_sha": head["sha"], "base_sha": base["sha"],
+    return {"number": number, "state": data["state"], "head_sha": head["sha"],
+            "base_sha": base_sha if _sha(base_sha) else None,
             "mergeable": mergeable if isinstance(mergeable, bool) else None,
             "changed_files": changed if _count(changed) else None}
 
 
-def _same(before: dict, after: dict) -> bool:
-    """The same pull request, state, head and base, and the same count of changed files when both reads gave
-    one: ``mergeable`` is GitHub's lazy value and may settle between two reads."""
-    return all(before[key] == after[key] for key in ("number", "state", "head_sha", "base_sha")) and (
-        before["changed_files"] is None or after["changed_files"] is None
-        or before["changed_files"] == after["changed_files"])
+_DEPENDING_ON_THE_PULL = ("pull", "main_sha", "elapsed_seconds", "threshold_seconds")
 
 
 def _files(github, repository: str, number: int, count: int) -> list:
@@ -331,6 +344,7 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
     facts: dict = {"required_checks": list(names), "head": head}
     ids: dict = {}
     before = first_runs = None
+    cancelled = False
     try:
         checks, named = _checks(github, repository, head, names)
         runs = _runs(github, repository, head)
@@ -346,18 +360,28 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
         single = all(len(rows) == 1 and rows[0]["status"] == "completed" for rows in newest.values())
         red = [rows[0] for rows in newest.values() if single and rows[0]["conclusion"] not in _PASSING]
         active = any(run["status"] != "completed" for run in runs)
-        if active and any(check["conclusion"] == "cancelled" for check in red):
+        cancelled = any(check["conclusion"] == "cancelled" for check in red)
+        if active and cancelled:
             return None  # a workflow of the head is active: the existing wait stands
         if red:
+            first_runs = runs  # whatever the jobs and notes give, the workflow list is read again after them
             try:
-                jobs, notes = _job_facts(github, repository, head, runs, red, named)
-                first_runs = runs
-                facts.update(jobs=jobs, jobs_total=len(jobs), annotations=notes)
-                ids["jobs"] = [job["id"] for job in jobs if job["conclusion"] not in _PASSING]
+                jobs = _job_lists(github, repository, head, runs, red)
             except _Unavailable:
                 jobs = None
-            if active and jobs is not None and any(job["conclusion"] == "cancelled" for job in jobs):
-                return None  # a workflow is active beside a cancelled job: the existing wait stands
+            if jobs is not None and any(job["conclusion"] == "cancelled" for job in jobs):
+                cancelled = True
+                if active:
+                    return None  # a workflow is active beside a completed cancelled job: the wait stands
+            notes = None
+            if jobs is not None:
+                try:
+                    notes = _job_notes(github, repository, head, jobs, named)
+                except _Unavailable:
+                    jobs = None
+            if jobs is not None:
+                facts.update(jobs=jobs, jobs_total=len(jobs), annotations=notes)
+                ids["jobs"] = [job["id"] for job in jobs if job["conclusion"] not in _PASSING]
             if jobs is not None and any(
                     TEST_JOB_STEPS.get(job["name"]) and job["conclusion"] == "failure" for job in jobs):
                 try:
@@ -373,34 +397,56 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
         if any(not rows for rows in newest.values()):
             try:
                 before = before or _pull(github, repository, number)
+                if before["base_sha"] is None:
+                    raise _Unavailable
                 facts.update(pull={"state": before["state"], "head_sha": before["head_sha"],
                                    "mergeable": before["mergeable"], "base_sha": before["base_sha"]},
                              main_sha=_main(github, repository))
                 if elapsed is not None:
                     facts.update(elapsed_seconds=elapsed, threshold_seconds=threshold)
             except _Unavailable:
-                for key in ("pull", "main_sha", "elapsed_seconds", "threshold_seconds"):
+                for key in _DEPENDING_ON_THE_PULL:
                     facts.pop(key, None)
     if first_runs is not None:
         try:
-            if _by_id(_runs(github, repository, head)) != _by_id(first_runs):
-                return None  # a run, or its attempt, changed while its jobs and notes were read
+            again = _runs(github, repository, head)
         except _Unavailable:
+            again = None
+        agreed = again is not None
+        if agreed:
+            now, then = _by_id(again), _by_id(first_runs)
+            if any(ident in now and now[ident] != run for ident, run in then.items()):
+                return None  # a run's attempt, status or conclusion changed while its jobs and notes were read
+            if set(now) != set(then):
+                if cancelled and any(run["status"] != "completed" for run in again):
+                    return None  # a workflow became active beside the cancellation: the existing wait stands
+                agreed = False  # the two lists disagree on which runs the head has
+        if not agreed:
             for key in ("jobs", "jobs_total", "annotations", "touched"):
                 facts.pop(key, None)
+            ids.pop("jobs", None)
     try:
         after = _pull(github, repository, number)
     except _Unavailable:
         return None
-    if ((after["state"], after["head_sha"]) != ("open", head)
-            or any(seen != after["base_sha"] for seen in observed_bases)
-            or (before is not None and not _same(before, after))):
-        return None  # the pull request is not open at the head any more, or its base or count moved while it was read
+    if (after["state"], after["head_sha"]) != ("open", head):
+        return None  # the pull request is not open at the head any more
+    if before is not None and (before["state"], before["head_sha"]) != (after["state"], after["head_sha"]):
+        return None
+    if after["base_sha"] is None:
+        return Cause(Case.F, ids)  # open at the head, its base evidence unavailable: no class can be verified
+    if (any(seen != after["base_sha"] for seen in observed_bases)
+            or (before is not None and before["base_sha"] not in (None, after["base_sha"]))):
+        return None  # the base moved while the pull request was read
+    if before is not None and None not in (before["changed_files"], after["changed_files"]) \
+            and before["changed_files"] != after["changed_files"]:
+        for key in ("touched", *_DEPENDING_ON_THE_PULL):
+            facts.pop(key, None)  # the two reads disagree on the count: a conflict of the evidence, not a change
     if after["changed_files"] is None:
         facts.pop("touched", None)
     if "pull" in facts:
         if len({read["mergeable"] for read in (before, after) if isinstance(read["mergeable"], bool)}) > 1:
-            for key in ("pull", "main_sha", "elapsed_seconds", "threshold_seconds"):
+            for key in _DEPENDING_ON_THE_PULL:
                 facts.pop(key, None)  # the last read of the pull request contradicts an earlier one
         else:
             facts["pull"] = {"state": after["state"], "head_sha": after["head_sha"],

@@ -1145,6 +1145,21 @@ def _record_cause(conn: sqlite3.Connection, row: dict, cause) -> None:
         logger.exception("kanban delivery: the cause of delivery %s was not recorded", row["id"])
 
 
+def _record_cause_alone(db_path: Path, row: dict, read: tuple, cause) -> tuple:
+    """The one ``ci_cause`` record of the source card and H, in a write transaction of its own and only while the
+    row and the source card are still as ``read``, after the pass's legacy records are committed. A fault that
+    ends that transaction, a rollback a trigger or the disk raises included, loses the optional record and nothing
+    else: the legacy records, the continuation and the pass stand. Returns the source card's read after it."""
+    try:
+        with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
+            if delivery_settings() and _unchanged(conn, row, read):
+                _record_cause(conn, row, cause)
+                return _source_read(conn, row["source_task_id"])
+    except Exception:
+        logger.exception("kanban delivery: the cause of delivery %s was not recorded", row["id"])
+    return read
+
+
 def _closed_outside(db_path: Path, row: dict, merged: bool) -> Optional[str]:
     """GitHub shows the row's pull request closed, merged or not, outside the delivery step. One write
     transaction marks the row closed outside only while it is still in the state it was read in (card C5: not
@@ -1296,9 +1311,7 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
             cause = (_read_cause(db_path, row, github, repository, required, base, proven, named, seen)
                      if named else None)
             if cause is not None:
-                with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
-                    if delivery_settings() and _unchanged(conn, row, read):
-                        _record_cause(conn, row, cause)
+                _record_cause_alone(db_path, row, read, cause)
             return None  # a required check missing, or doubled in its newest suite or with no suite, decides nothing
         outcomes = {_required_check(name, head, {"check_runs": found, "statuses": []}) for name, found in named.items()}
         if outcomes & {"pending", "stale"}:
@@ -1318,9 +1331,9 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
             if not delivery_settings() or not _unchanged(conn, row, read):
                 return None
             _waiting(conn, row, "red_check_waiting", check_runs=failed)
-            if cause is not None:
-                _record_cause(conn, row, cause)
-            read = _source_read(conn, source)  # the records just written moved the source card's revision
+            read = _source_read(conn, source)  # the record just written moved the source card's revision
+        if cause is not None:
+            read = _record_cause_alone(db_path, row, read, cause)  # after the legacy record, apart from it
         return _return_red_check(db_path, row, read, github, repository, {
             run["id"]: (name, run.get("conclusion")) for name, (run,) in named.items()
             if run.get("conclusion") != "success"})
