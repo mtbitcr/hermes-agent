@@ -29,6 +29,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import warnings
 from dataclasses import dataclass, field, replace
@@ -3785,6 +3786,36 @@ def test_a_guard_held_past_its_bound_stops_the_run_on_its_error_and_the_next_run
     assert [row["board"] for row in _suggestions(world)] == ["shop"] and len(_receipts(world)) == 2
 
 
+@pytest.mark.parametrize("freed_after", [2.02, 2.0], ids=["after-the-bound", "at-the-bound"])
+def test_a_guard_taken_only_after_its_bound_is_let_go_and_the_run_stops_on_its_error(world, monkeypatch, freed_after):
+    """The holder lets go on one overlong poll; the helper's next try takes the guard, but late: nothing is filed."""
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 2.0, raising=False)
+    fake = _undo_fake()
+
+    holder, clock = _competing_lock(world, monkeypatch, freed_after, name="kanban/model-update-filing")
+    with holder, pytest.raises(InitLockUnavailable):
+        _run(world, fake)
+
+    assert clock.freed and len(clock.slept) == 1 and _suggestions(world) == [] and not _guard_is_held(world)
+    [stored] = _receipts(world)
+    assert (stored["payload"]["result"], stored["payload"]["filed"], stored["payload"]["error"]) == (
+        "nothing_filed", None, "InitLockUnavailable",
+    )
+    assert [call[1] for call in fake.probe_calls] == [OPUS_NEW]  # the three checks ran before the filing step
+
+
+def test_a_guard_taken_within_its_bound_after_a_wait_files(world, monkeypatch):
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 2.0, raising=False)
+
+    holder, clock = _competing_lock(world, monkeypatch, 1.0, name="kanban/model-update-filing")
+    with holder:
+        receipt = _run(world, _undo_fake())
+
+    assert clock.freed and len(clock.slept) == 1
+    assert (receipt["result"], receipt["filed"]["subject_id"]) == ("filed", _update(*PAIR))
+    assert [row["board"] for row in _suggestions(world)] == ["shop"] and not _guard_is_held(world)
+
+
 @pytest.mark.parametrize("ends", ["committed", "an-error-after-the-insert"])
 def test_the_guard_is_held_through_the_insert_and_let_go_only_after_the_commit_or_the_rollback(world, monkeypatch,
                                                                                                ends):
@@ -4367,6 +4398,11 @@ BAD_RECORDS = {
     "version-two": b'{"schema_version": 2, "models": {}}',
     "version-zero": b'{"schema_version": 0, "models": {}}',
     "version-negative": b'{"schema_version": -1, "models": {}}',
+    "only-white-space": b" \n\t\r\n",
+    "a-byte-order-mark": b'\xef\xbb\xbf{"schema_version": 1, "models": {}}',
+    "a-raw-nul-byte-inside-a-string": b'{"schema_version": 1, "models": {}, "note": "a\x00b"}',
+    "data-after-the-object": b'{"schema_version": 1, "models": {}} {}',
+    "version-listed-twice-the-last-counts": b'{"schema_version": 1, "models": {}, "schema_version": 2}',
 }
 
 
@@ -4377,6 +4413,47 @@ def test_a_record_that_is_not_a_readable_version_one_record_is_kept_and_nothing_
     receipt, fake, timeline = _stopped_run(world, monkeypatch)
 
     _stopped_for_the_write(world, receipt, fake, text)
+
+
+def _with_token(token, place):
+    """EARLIER, an otherwise eligible version 1 record, with ``token`` (bare, so not JSON) as one value of it."""
+    record = json.loads(json.dumps(EARLIER))
+    entry = record["models"]["openai-codex:gpt-5.6-sol"]
+    if place == "a-member-of-an-entry":
+        entry["weight"] = "TOKEN"
+    elif place == "an-array-of-an-entry":
+        entry["history"] = [1, ["TOKEN", 2]]
+    elif place == "outside-models-after":
+        record["note"] = "TOKEN"
+    else:
+        record = {"note": ["TOKEN"], **record}
+    return json.dumps(record).replace('"TOKEN"', token).encode("utf-8")
+
+
+@pytest.mark.parametrize("place", ["a-member-of-an-entry", "an-array-of-an-entry", "outside-models-after",
+                                   "outside-models-before"])
+@pytest.mark.parametrize("token", ["NaN", "Infinity", "-Infinity"])
+def test_a_record_holding_a_non_json_number_token_anywhere_is_kept_and_nothing_is_offered(world, monkeypatch, token,
+                                                                                          place):
+    text = _with_token(token, place)
+    assert token.encode() in text
+    (world.root / RECORD).write_bytes(text)
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, text)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")], ids=["nan", "infinity", "minus-infinity"])
+def test_an_entry_that_would_hold_a_non_json_number_is_not_written_and_the_run_stops(world, monkeypatch, value):
+    muc = _muc()
+    real = muc._learned_entry
+    (world.root / RECORD).write_bytes(_bytes(EARLIER))
+    monkeypatch.setattr(muc, "_learned_entry", lambda projection, moment: {**real(projection, moment), "weight": value})
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, _bytes(EARLIER))
 
 
 @pytest.mark.parametrize("fault", ["resolve", "record-path"])
@@ -4419,6 +4496,134 @@ def test_a_lock_held_past_the_deadline_stops_the_run_and_leaves_the_record(world
     _stopped_for_the_write(world, receipt, fake, _bytes(EARLIER))
 
 
+class _FakeTime:
+    """``time`` as the lock helper and the check's own deadline see it: a fake clock that only ``sleep`` moves.
+
+    The first sleep is one overlong poll: it moves the clock to ``freed_after`` seconds past the start and runs
+    ``let_go``, which frees the competing lock. ``tick`` is what each reading of the clock adds to it.
+    """
+
+    def __init__(self, freed_after=0.0, let_go=None, tick=0.0):
+        self.now = self.start = 1000.0
+        self.freed_after, self.let_go, self.tick = freed_after, let_go, tick
+        self.freed, self.slept = False, []
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self):
+        self.now += self.tick
+        return self.now
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.now += seconds
+        if self.let_go is not None and not self.freed:
+            self.now = max(self.now, self.start + self.freed_after)
+            self.freed = True
+            self.let_go()
+
+
+def _fake_time(monkeypatch, **kwargs):
+    """One fake clock for the lock helper and for the check's own reading of the clock."""
+    clock = _FakeTime(**kwargs)
+    monkeypatch.setattr("hermes_cli.sqlite_util.time", clock)
+    monkeypatch.setattr(_muc(), "time", clock)
+    return clock
+
+
+def _competing_lock(world, monkeypatch, freed_after, name=RECORD):
+    """The competing holder of ``name``'s lock, taken now; the fake clock frees it on its first sleep."""
+    holder = (world.root / (name + ".init.lock")).open("a+b")
+    _FLOCK(holder.fileno(), fcntl.LOCK_EX)
+    clock = _fake_time(monkeypatch, freed_after=freed_after, let_go=lambda: _FLOCK(holder.fileno(), fcntl.LOCK_UN))
+    return holder, clock
+
+
+def _watch_the_record(scoped, touches):
+    """Note in ``touches`` each read of the record and each file staged beside it."""
+    muc = _muc()
+    read_bytes, mkstemp = Path.read_bytes, muc.tempfile.mkstemp
+
+    def reading(self):
+        if self.name == RECORD:
+            touches.append("read")
+        return read_bytes(self)
+
+    def staging(**kwargs):
+        touches.append("staged")
+        return mkstemp(**kwargs)
+
+    scoped.setattr(Path, "read_bytes", reading)
+    scoped.setattr(muc, "tempfile", SimpleNamespace(mkstemp=staging))
+
+
+@pytest.mark.parametrize("freed_after", [2.02, 2.0], ids=["after-the-deadline", "at-the-deadline"])
+def test_a_lock_taken_only_after_the_deadline_is_let_go_and_stops_the_run_with_the_record_kept(
+        world, monkeypatch, freed_after):
+    """The competitor lets go on one overlong poll; the helper's next try then takes the lock, but late."""
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 2.0)
+    before = _bytes(EARLIER)
+    (world.root / RECORD).write_bytes(before)
+
+    holder, clock = _competing_lock(world, monkeypatch, freed_after)
+    touches = []
+    with monkeypatch.context() as scoped, holder:  # only the run is watched, not the asserts below
+        _watch_the_record(scoped, touches)
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, before)
+    assert clock.freed and len(clock.slept) == 1
+    assert not _lock_is_held(world.root / (RECORD + ".init.lock"))
+    assert touches == []  # the late lock is refused before the record is read and before anything is staged
+
+
+def test_a_lock_taken_within_the_deadline_after_a_wait_writes_the_record_and_files(world, monkeypatch):
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 2.0)
+    (world.root / RECORD).write_bytes(_bytes(EARLIER))
+
+    holder, clock = _competing_lock(world, monkeypatch, 1.0)
+    touches = []
+    with monkeypatch.context() as scoped, holder:
+        _watch_the_record(scoped, touches)
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    assert touches == ["read", "staged"]  # the same watch sees the read and the staging when the lock is in time
+    assert clock.freed and len(clock.slept) == 1
+    assert receipt["result"] == "filed" and len(_suggestions(world)) == 1
+    expected = json.loads(json.dumps(EARLIER))
+    expected["models"]["openai-codex:" + SOL_NEWER] = _entry(ALL_LEVELS, ("none",), fake.when)
+    assert _learned(world) == expected
+    assert not _lock_is_held(world.root / (RECORD + ".init.lock"))
+
+
+@pytest.mark.parametrize("bound", [0, -1])
+def test_a_lock_bound_of_zero_or_less_is_one_try_so_a_free_lock_is_taken_and_the_record_written(
+        world, monkeypatch, bound):
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", bound)
+    clock = _fake_time(monkeypatch, tick=0.01)  # every reading of the clock is later than the one before
+
+    receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed" and len(_suggestions(world)) == 1 and clock.slept == []
+    assert _learned(world) == {"schema_version": 1, "models": {
+        "openai-codex:" + SOL_NEWER: _entry(ALL_LEVELS, ("none",), fake.when)}}
+
+
+@pytest.mark.parametrize("bound", [0, -1])
+def test_a_lock_held_with_a_bound_of_zero_or_less_gets_one_try_and_stops_the_run(world, monkeypatch, bound):
+    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", bound)
+    (world.root / RECORD).write_bytes(_bytes(EARLIER))
+    clock = _fake_time(monkeypatch)
+
+    with (world.root / (RECORD + ".init.lock")).open("a+b") as holder:
+        _FLOCK(holder.fileno(), fcntl.LOCK_EX)
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, _bytes(EARLIER))
+    assert clock.slept == []
+
+
 @pytest.mark.parametrize("fault", ["a-directory", "an-io-error"])
 def test_a_record_that_cannot_be_read_stops_the_run_and_leaves_it(world, monkeypatch, fault):
     path = world.root / RECORD
@@ -4459,6 +4664,9 @@ class _Staged:
     def write(self, data):
         if self.step == "write":
             raise OSError(errno.ENOSPC, "no space left on device")
+        # What lands on disk instead of the payload: cut off, nothing, or valid JSON that is another record.
+        data = {"cut": data[:-2], "empty": b"", "altered": data.replace(b'"account_list"', b'"account_lisp"')}.get(
+            self.step, data)
         return self.real.write(data)
 
     def flush(self):
@@ -4520,13 +4728,53 @@ def test_a_staging_fault_stops_the_run_keeps_the_record_and_removes_the_staged_f
     assert len(failing.replaced) == (1 if step == "replace" else 0)
 
 
-def test_a_member_that_cannot_be_written_as_utf8_stops_the_run_and_leaves_the_record(world, monkeypatch):
-    before = b'{"schema_version": 1, "models": {}, "note": "\\ud800"}'  # parses; a lone surrogate has no UTF-8
-    (world.root / RECORD).write_bytes(before)
+@pytest.mark.parametrize("existing", [False, True], ids=["no-record", "earlier-record"])
+@pytest.mark.parametrize("step", ["cut", "empty", "altered", "unreadable", "missing"])
+def test_a_staged_file_that_does_not_read_back_as_the_new_record_is_never_put_in_place(world, monkeypatch, step,
+                                                                                       existing):
+    muc = _muc()
+    before = _bytes(EARLIER) if existing else None
+    if existing:
+        (world.root / RECORD).write_bytes(before)
+    failing = _FailingOs(step)
+    monkeypatch.setattr(muc, "os", failing)
+    if step in ("unreadable", "missing"):
+        def opened(name, *args, **kwargs):
+            if str(name).endswith(".tmp"):
+                raise (FileNotFoundError(errno.ENOENT, "No such file or directory") if step == "missing"
+                       else OSError(errno.EIO, "input/output error"))
+            return open(name, *args, **kwargs)
+
+        monkeypatch.setattr(muc, "open", opened, raising=False)
 
     receipt, fake, timeline = _stopped_run(world, monkeypatch)
 
     _stopped_for_the_write(world, receipt, fake, before)
+    assert failing.replaced == []
+
+
+class _FailingJson:
+    """``json`` as the module under test sees it: the serializer fails, every other call is the real one."""
+
+    def __getattr__(self, name):
+        return getattr(json, name)
+
+    def dumps(self, *args, **kwargs):
+        raise ValueError(f"the serializer broke {LEAK}")
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["no-record", "earlier-record"])
+def test_a_serializer_error_stops_the_run_keeps_the_record_and_offers_nothing(world, monkeypatch, existing):
+    before = _bytes(EARLIER) if existing else None
+    if existing:
+        (world.root / RECORD).write_bytes(before)
+    monkeypatch.setattr(_muc(), "json", _FailingJson())
+
+    with _every_log_record() as records:
+        receipt, fake, timeline = _stopped_run(world, monkeypatch)
+
+    _stopped_for_the_write(world, receipt, fake, before)
+    assert LEAK not in json.dumps(receipt) + _dump(world) + _raw_text(records)
 
 
 def test_a_write_failure_puts_no_error_text_in_the_receipt_the_log_or_the_boards(world, monkeypatch):
@@ -4565,6 +4813,133 @@ def test_an_earlier_version_one_record_keeps_every_other_member_and_loses_only_t
     assert _learned(world) == expected
     text = (world.root / RECORD).read_text(encoding="utf-8")
     assert "✓" in text and "môdèl" in text and "\\u0000" in text  # multibyte text stays text; NUL stays escaped
+
+
+LONG_INT = "9" + "0" * 4300  # 4,301 digits: valid JSON, one digit past what int() converts
+PRECISE = "0.1234567890123456789012345"  # a float keeps 17 digits of it
+# Values a float conversion, an int conversion or a re-encode would change; the escapes are text, never characters.
+_PRECIOUS = ('{"precise": ' + PRECISE + ', "huge": 1e400, "big": ' + LONG_INT + ', "zero": -0.0, "exp": 1E+2, '
+             '"lone": "\\ud800", "multibyte": "ünï ✓ 日本", "nul": "a\\u0000b", "slash": "\\/", '
+             '"NaN": "Infinity -Infinity NaN"}')  # the three words as a key and as text are not the bare tokens
+_KEPT_AS_WRITTEN = (PRECISE, "1e400", LONG_INT, "-0.0", "1E+2", "\\ud800", "ünï ✓ 日本", "a\\u0000b", "\\/",
+                    '"NaN": "Infinity -Infinity NaN"')
+
+
+def _precious_record(destination, old):
+    """A version 1 record by hand: every member outside ``destination`` holds values that only text keeps."""
+    line = '    "' + destination + '": ' + old + ',\n' if old else ""
+    return ('{\n  "note": ' + _PRECIOUS + ',\n  "schema_version": 1,\n  "models": {\n'
+            '    "anthropic:claude-opus-5-5": ' + _PRECIOUS + ',\n' + line +
+            '    "ünï-codex:môdèl": [' + _PRECIOUS + ', 1e400],\n    "zz:last": ' + PRECISE + '\n  },\n'
+            '  "after": [1e400, "\\ud800"]\n}\n')
+
+
+def _middle(after, head, tail):
+    """What ``after`` holds between ``head``, the text it must start with, and ``tail``, the text it must end with."""
+    assert after.startswith(head) and after.endswith(tail) and len(head) + len(tail) <= len(after)
+    return after[len(head):len(after) - len(tail)]
+
+
+@pytest.mark.parametrize("replaced", [True, False], ids=["entry-replaced", "entry-added"])
+def test_an_earlier_record_keeps_every_member_outside_the_destination_exactly_as_written(world, monkeypatch,
+                                                                                         replaced):
+    destination = "openai-codex:" + SOL_NEW
+    old = json.dumps(_entry(LOW_TO_HIGH, ("none", "xhigh", "max"), _at(2026, 10))) if replaced else None
+    text = _precious_record(destination, old)
+    (world.root / RECORD).write_bytes(text.encode("utf-8"))
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed" and len(_suggestions(world)) == 1
+    after = (world.root / RECORD).read_bytes().decode("utf-8")
+    new = _entry(ALL_LEVELS, ("none",), fake.when)
+    if replaced:
+        head, tail = text.split(old, 1)
+        assert json.loads(_middle(after, head, tail)) == new
+    else:
+        at = text.index("\n  },\n")  # the entry follows the last member of models
+        assert json.loads("{" + _middle(after, text[:at], text[at:]).removeprefix(",") + "}") == {destination: new}
+    for snippet in _KEPT_AS_WRITTEN:
+        assert after.count(snippet) == text.count(snippet) > 0, snippet[:40]
+    assert not any(0xD800 <= ord(char) <= 0xDFFF for char in after)
+    assert sorted(found.name for found in world.root.glob(RECORD + "*")) == [RECORD, RECORD + ".init.lock"]
+    from agent import model_effort_record
+
+    with _as(world.env):
+        entry = model_effort_record.lookup("openai-codex", SOL_NEW)
+    assert (entry.efforts, entry.refused) == (ALL_LEVELS, ("none",))
+
+
+LAYOUTS = {
+    "compact-and-empty": ('{"schema_version":1,"models":{}}', '{"schema_version":1,"models":{', "}}"),
+    "spaced-and-empty-with-crlf": (
+        '  {\r\n\t"schema_version" : 1 ,\r\n\t"models" : { }\r\n}  \r\n',
+        '  {\r\n\t"schema_version" : 1 ,\r\n\t"models" : {', " }\r\n}  \r\n"),
+    "compact-with-a-member": ('{"schema_version":1,"models":{"a:b":{}}}', '{"schema_version":1,"models":{"a:b":{}', "}}"),
+    "models-first-with-tabs": (
+        '{\n\t"models": {\n\t\t"a:b": [1e400]\n\t},\n\t"schema_version": 1\n}',
+        '{\n\t"models": {\n\t\t"a:b": [1e400]', '\n\t},\n\t"schema_version": 1\n}'),
+    "version-listed-twice-the-last-counts": (
+        '{"schema_version": 2, "models": {}, "schema_version": 1}',
+        '{"schema_version": 2, "models": {', '}, "schema_version": 1}'),
+    "models-listed-twice-the-last-counts": (
+        '{"models": {"a:b": 1e400}, "schema_version": 1, "models": {"c:d": ' + PRECISE + '}}',
+        '{"models": {"a:b": 1e400}, "schema_version": 1, "models": {"c:d": ' + PRECISE, "}}"),
+}
+
+
+@pytest.mark.parametrize("text,head,tail", list(LAYOUTS.values()), ids=list(LAYOUTS))
+def test_a_record_of_any_layout_gets_the_destinations_entry_added_and_nothing_else_moves(world, monkeypatch, text,
+                                                                                         head, tail):
+    (world.root / RECORD).write_bytes(text.encode("utf-8"))
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed"
+    after = (world.root / RECORD).read_bytes().decode("utf-8")
+    added = json.loads("{" + _middle(after, head, tail).removeprefix(",") + "}")
+    assert added == {"openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}
+
+
+def test_a_destination_listed_twice_is_replaced_where_the_reader_sees_it_and_every_other_byte_stays(world,
+                                                                                                    monkeypatch):
+    destination = "openai-codex:" + SOL_NEW
+    first = json.dumps(_entry(("low",), (), _at(2026, 9)))
+    last = json.dumps(_entry(LOW_TO_HIGH, ("none", "xhigh", "max"), _at(2026, 10)))
+    text = ('{"schema_version": 1, "models": {"' + destination + '": ' + first + ', "x:y": 1e400, "' + destination
+            + '": ' + last + ', "z:z": ' + PRECISE + '}}')
+    (world.root / RECORD).write_bytes(text.encode("utf-8"))
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed"
+    after = (world.root / RECORD).read_bytes().decode("utf-8")
+    new = _entry(ALL_LEVELS, ("none",), fake.when)
+    head, tail = text.split(last, 1)
+    assert json.loads(_middle(after, head, tail)) == new
+    assert after.count(first) == 1 and json.loads(after)["models"][destination] == new
+
+
+@pytest.mark.parametrize("existing", ["no-record", "entry-replaced", "entry-added"])
+def test_the_record_keeps_the_layout_the_previous_version_wrote(world, monkeypatch, existing):
+    """Only the destination's entry differs from a whole rewrite of the same data, as the previous version made it."""
+    destination = "openai-codex:" + SOL_NEW
+    models = {}
+    if existing != "no-record":
+        models = {"openai-codex:gpt-5.6-sol": EARLIER["models"]["openai-codex:gpt-5.6-sol"],
+                  "ünï:môdèl": _entry(("low",), (), _at(2026, 9))}
+        if existing == "entry-replaced":
+            models = {**models, destination: _entry(LOW_TO_HIGH, ("none", "xhigh", "max"), _at(2026, 10)),
+                      "zz:last": _entry(("high",), (), _at(2026, 8))}
+        (world.root / RECORD).write_text(json.dumps({"schema_version": 1, "models": models}, ensure_ascii=False,
+                                                    indent=2) + "\n", encoding="utf-8")
+
+    receipt, fake, timeline = _one_codex_run(world, monkeypatch)
+
+    assert receipt["result"] == "filed"
+    models[destination] = _entry(ALL_LEVELS, ("none",), fake.when)
+    assert (world.root / RECORD).read_text(encoding="utf-8") == json.dumps(
+        {"schema_version": 1, "models": models}, ensure_ascii=False, indent=2) + "\n"
 
 
 # ---------------------------------------------------------------------------

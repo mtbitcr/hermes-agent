@@ -62,7 +62,7 @@ from typing import Any, Callable, Optional
 
 from hermes_cli import fallback_config
 from hermes_cli import kanban_db as kb
-from hermes_cli.sqlite_util import cross_process_init_lock
+from hermes_cli.sqlite_util import InitLockUnavailable, cross_process_init_lock
 from plugins.dashboard_auth.raphael_workspace import model_policy
 
 logger = logging.getLogger(__name__)
@@ -1416,14 +1416,74 @@ def _learned_entry(projection: tuple, moment: datetime) -> dict:
     }
 
 
-def _replace_strictly(target: Any, payload: bytes) -> None:
+def _refuse_constant(name: str) -> Any:
+    raise ValueError("not a JSON value")
+
+
+# The record is read as strictly as it is written: no NaN or Infinity, and a number keeps its text as a
+# 1-tuple, so no float or digit limit can change or refuse a member this code never looks at.
+_RECORD_JSON = json.JSONDecoder(
+    parse_constant=_refuse_constant, parse_int=lambda text: (text,), parse_float=lambda text: (text,),
+)
+_SPACE = re.compile(r"[ \t\n\r]*")
+# A missing record starts as an empty version 1 record, laid out as ``json.dumps(..., indent=2)`` lays it out.
+_NO_RECORD = '{\n  "schema_version": 1,\n  "models": {\n  }\n}\n'
+
+
+def _members(text: str, start: int) -> list:
+    """(key, value start, value end) of each member of the object that opens at ``start`` in valid JSON ``text``."""
+    def skip(at: int) -> int:
+        return _SPACE.match(text, at).end()
+
+    found, at = [], skip(start + 1)
+    while text[at] != "}":
+        key, at = _RECORD_JSON.raw_decode(text, at)
+        begin = skip(skip(at) + 1)
+        end = _RECORD_JSON.raw_decode(text, begin)[1]
+        found.append((key, begin, end))
+        at = skip(end)
+        if text[at] == ",":
+            at = skip(at + 1)
+    return found
+
+
+def _with_entry(text: str, key: str, body: str) -> str:
+    """``text`` with the entry ``body`` of ``key`` where the reader finds it (the last); no other character moves."""
+    opening = [begin for name, begin, _end in _members(text, _SPACE.match(text, 0).end()) if name == "models"][-1]
+    members = _members(text, opening)
+    body = body.replace("\n", "\n    ")
+    for name, begin, end in reversed(members):
+        if name == key:
+            return text[:begin] + body + text[end:]
+    at = members[-1][2] if members else opening + 1
+    added = ("," if members else "") + "\n    " + json.dumps(key, ensure_ascii=False) + ": " + body
+    return text[:at] + added + text[at:]
+
+
+@contextmanager
+def _bounded_lock(path: Any, seconds: float):
+    """``cross_process_init_lock`` that also refuses a lock taken after its deadline.
+
+    The helper checks the time only after a failed try, so a poll that outlasts
+    the bound can end in a lock it never measured. A bound of zero or less is
+    one try there, and cannot be late here.
+    """
+    started = time.monotonic()
+    with cross_process_init_lock(path, timeout_seconds=seconds, required=True):
+        if seconds > 0 and time.monotonic() >= started + seconds:
+            raise InitLockUnavailable("the lock was taken only after its deadline")
+        yield
+
+
+def _replace_strictly(target: Any, payload: bytes, expected: Any) -> None:
     """Put ``payload`` at ``target`` by staging a whole file beside it and one ``os.replace``.
 
-    The staged file is written, flushed, synchronized and closed before the
-    replace. A failure at any step removes the staged file and re-raises, with
-    the former bytes (or no file) still at ``target``. No copy, truncation,
-    in-place write, second replace or fresh resolution of the path follows a
-    refused replace: this is not ``utils.atomic_replace``.
+    The staged file is written, flushed, synchronized and closed, then read
+    back: it must parse strictly (``_RECORD_JSON``) as ``expected``. Only then
+    is it replaced. A failure at any step removes the staged file and
+    re-raises, with the former bytes (or no file) still at ``target``. No
+    copy, truncation, in-place write, second replace or fresh resolution of
+    the path follows a refused replace: this is not ``utils.atomic_replace``.
     """
     descriptor, staged = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
     try:
@@ -1431,6 +1491,9 @@ def _replace_strictly(target: Any, payload: bytes) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
+        with open(staged, "rb") as handle:
+            if _RECORD_JSON.decode(handle.read().decode("utf-8")) != expected:
+                raise ValueError("the staged record is not the former record with only the destination replaced")
         os.replace(staged, target)
     except BaseException:
         with suppress(OSError):
@@ -1442,12 +1505,16 @@ def _write_learned(provider: str, model: str, projection: tuple, moment: datetim
     """Write ``model``'s agreed levels to the learned effort record; False when they could not be saved.
 
     The reader's path is resolved once, with a missing leaf allowed, and that
-    one path is the lock key, the read path and the replacement target. Under
-    the required sibling lock a missing record starts as an empty version 1
-    record; an existing one must be a UTF-8 JSON object with the integer
-    ``schema_version`` 1 and an object at ``models``, or nothing is written.
-    Every other member stays; only the destination's own key is replaced.
-    Nothing but the failure's type is logged.
+    one path is the lock key, the read path and the replacement target. The
+    required sibling lock must be held within ``_FILING_GUARD_SECONDS`` of the
+    attempt, or nothing is read or written. Under it a missing record starts
+    as an empty version 1 record; an existing one must be strict JSON (no NaN
+    or Infinity) in UTF-8, an object with the integer ``schema_version`` 1 and
+    an object at ``models``, or nothing is written. Only the destination's own
+    entry is spliced into the record's text: every other member keeps the
+    exact text it was written in. The staged file is read back and must be
+    the former record with only that entry replaced. Nothing but the
+    failure's type is logged.
     """
     from agent import model_effort_record
 
@@ -1456,16 +1523,19 @@ def _write_learned(provider: str, model: str, projection: tuple, moment: datetim
         entry = _learned_entry(projection, moment)
         if not 0 <= entry["observed_at"] <= 253_402_300_799:
             raise ValueError("the filing moment is outside the record's range")
-        with cross_process_init_lock(target, timeout_seconds=_FILING_GUARD_SECONDS, required=True):
+        with _bounded_lock(target, _FILING_GUARD_SECONDS):
             try:
-                record = json.loads(target.read_bytes().decode("utf-8"))
+                text = target.read_bytes().decode("utf-8")
             except FileNotFoundError:
-                record = {"schema_version": 1, "models": {}}
-            if not isinstance(record, dict) or type(record.get("schema_version")) is not int \
-                    or record["schema_version"] != 1 or not isinstance(record.get("models"), dict):
+                text = _NO_RECORD
+            record = _RECORD_JSON.decode(text)
+            if not isinstance(record, dict) or record.get("schema_version") != ("1",) \
+                    or not isinstance(record.get("models"), dict):
                 raise ValueError("the record is not a version 1 record")
-            record["models"][_learned_key(provider, model)] = entry
-            _replace_strictly(target, (json.dumps(record, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+            key = _learned_key(provider, model)
+            body = json.dumps(entry, ensure_ascii=False, indent=2, allow_nan=False)
+            record["models"][key] = _RECORD_JSON.decode(body)
+            _replace_strictly(target, _with_entry(text, key, body).encode("utf-8"), record)
     except Exception as exc:
         logger.warning("model update check: the learned effort record could not be saved (%s)", type(exc).__name__)
         return False
@@ -1505,8 +1575,8 @@ def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[
         flag: flag == "production_effect" and not practice
         for flag in kb.RECOMMENDATION_SCOPE_FLAGS
     }
-    guard = nullcontext() if practice else cross_process_init_lock(
-        kb.kanban_home() / "kanban" / "model-update-filing", timeout_seconds=_FILING_GUARD_SECONDS, required=True,
+    guard = nullcontext() if practice else _bounded_lock(
+        kb.kanban_home() / "kanban" / "model-update-filing", _FILING_GUARD_SECONDS,
     )
     with guard, kb.connect_closing(db_path=_board_store(card.project_board)) as conn, kb.write_txn(conn):
         spent = conn.execute(
