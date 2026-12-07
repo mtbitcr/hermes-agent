@@ -1463,6 +1463,95 @@ def test_the_pull_files_and_check_run_answers_carry_names_and_counts_only(monkey
     assert one["output"] == {"annotations_count": 0} and one["id"] == 31 and TOKEN not in repr((listed, one))
 
 
+def _listed_files(monkeypatch, rows):
+    """The classification read of a pull request's files, for the page ``rows`` that GitHub answers."""
+    path = f"/repos/{REPO}/pulls/7/files"
+    mod, sent = _answering(monkeypatch, {path: (200, rows, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request("GET", path, facts=True)
+    assert answer["status"] == 200 and answer["next_page"] is False and sent == [("GET", path)]
+    return answer["data"]
+
+
+def test_a_renamed_file_row_without_previous_filename_projects_it_as_none_and_keeps_the_filename(monkeypatch):
+    row = {"filename": "src/new.py", "status": "renamed", "additions": 0, "changes": 0, "sha": HEAD}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": "src/new.py", "previous_filename": None}]
+
+
+@pytest.mark.parametrize("previous, current", [
+    ("src/old.py", "src/new.py"), ("src/ü/é.py", "src/ü/é2.py"), ("a/ü日本.py", "b/日本ü.py"),
+    ("ü" * 256, "é" * 256)], ids=["ascii", "latin", "cjk", "256_multibyte_characters"])
+def test_a_renamed_file_row_with_both_paths_projects_both_exactly(monkeypatch, previous, current):
+    row = {"filename": current, "previous_filename": previous, "status": "renamed"}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": current, "previous_filename": previous}]
+
+
+def test_a_renamed_file_row_path_at_the_size_limit_passes_whole_and_one_character_more_does_not(monkeypatch):
+    whole, longer = "p/" + "a" * 254, "p/" + "a" * 255
+    assert (len(whole), len(longer)) == (256, 257)
+    rows = _listed_files(monkeypatch, [
+        {"filename": whole, "previous_filename": whole, "status": "renamed"},
+        {"filename": "n.py", "previous_filename": longer, "status": "renamed"},
+        {"filename": longer, "previous_filename": "o.py", "status": "renamed"}])
+    assert rows == [{"filename": whole, "previous_filename": whole}, {"filename": "n.py", "previous_filename": None},
+                    {"filename": None, "previous_filename": "o.py"}]
+    assert longer not in repr(rows)
+
+
+@pytest.mark.parametrize("previous", [None, 5, True, 1.5, ["old.py"], {"path": "old.py"}, "p" * 257, "p" * 5000],
+                         ids=["null", "int", "bool", "float", "list", "dict", "257_chars", "5000_chars"])
+def test_a_renamed_file_row_whose_previous_filename_is_not_a_usable_string_projects_it_as_none(monkeypatch, previous):
+    row = {"filename": "new.py", "previous_filename": previous, "status": "renamed"}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": "new.py", "previous_filename": None}]
+
+
+@pytest.mark.parametrize("secret", [TOKEN, BASIC, STRAY], ids=["token", "basic_form", "stray_token"])
+def test_a_renamed_file_row_whose_previous_filename_holds_a_credential_projects_it_as_none_and_leaks_nothing(
+        monkeypatch, secret):
+    row = {"filename": "src/new.py", "previous_filename": f"src/{secret}.py", "status": "renamed"}
+    rows = _listed_files(monkeypatch, [row])
+    assert rows == [{"filename": "src/new.py", "previous_filename": None}]
+    assert secret not in repr(rows) and "[redacted]" not in repr(rows) and "ghs_" not in repr(rows)
+
+
+@pytest.mark.parametrize("previous", ["", "src/a\x00b.py"], ids=["empty", "nul"])
+def test_a_renamed_file_row_previous_filename_the_standard_projection_leaves_whole_passes_unchanged(
+        monkeypatch, previous):
+    row = {"filename": "src/new.py", "previous_filename": previous, "status": "renamed"}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": "src/new.py", "previous_filename": previous}]
+
+
+@pytest.mark.parametrize("extra", [{}, {"status": "modified"}, {"status": "added"}, {"status": "removed"},
+                                   {"status": "copied"}, {"status": "changed"}, {"status": "unchanged"}],
+                         ids=["no_status", "modified", "added", "removed", "copied", "changed", "unchanged"])
+def test_a_file_row_that_is_not_a_rename_has_no_previous_filename_unless_github_sent_the_key(monkeypatch, extra):
+    rows = _listed_files(monkeypatch, [
+        {"filename": "a.py", **extra}, {"filename": "b.py", "previous_filename": "a.py", **extra},
+        {"filename": "c.py", "previous_filename": 5, **extra}])
+    assert rows == [{"filename": "a.py"}, {"filename": "b.py", "previous_filename": "a.py"},
+                    {"filename": "c.py", "previous_filename": None}]
+
+
+@pytest.mark.parametrize("status", ["Renamed", "RENAMED", "renamed ", " renamed", "renamed\n", "rename", "", None, 1,
+                                    True, 1.5, ["renamed"], {"renamed": True}],
+                         ids=["capitalised", "upper", "trailing_space", "leading_space", "newline", "stem", "empty",
+                              "null", "int", "bool", "float", "list", "dict"])
+def test_a_status_that_is_not_exactly_renamed_does_not_force_the_previous_filename(monkeypatch, status):
+    rows = _listed_files(monkeypatch, [{"filename": "a.py", "status": status},
+                                       {"filename": "b.py", "previous_filename": "a.py", "status": status}])
+    assert rows == [{"filename": "a.py"}, {"filename": "b.py", "previous_filename": "a.py"}]
+
+
+def test_each_file_row_of_a_page_is_projected_on_its_own_status_and_never_carries_it(monkeypatch):
+    rows = [{"filename": "a.py", "status": "renamed"}, "x",
+            {"filename": "b.py", "previous_filename": "a0.py", "status": "renamed"},
+            {"filename": "c.py", "status": "modified"}, None,
+            {"filename": "d.py", "previous_filename": TOKEN, "status": "renamed"}, {"status": "renamed"}]
+    assert _listed_files(monkeypatch, rows) == [
+        {"filename": "a.py", "previous_filename": None}, None, {"filename": "b.py", "previous_filename": "a0.py"},
+        {"filename": "c.py"}, None, {"filename": "d.py", "previous_filename": None},
+        {"filename": None, "previous_filename": None}]
+
+
 def test_the_existing_projection_of_every_endpoint_is_what_it_was_without_the_option(github, monkeypatch):
     mod = _transport_module(monkeypatch, github)
     read = mod.GitHubTransport("read_checks", REPO, key_path=github["key_file"])

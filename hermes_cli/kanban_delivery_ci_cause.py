@@ -22,10 +22,14 @@ no failed test path is among the changed files and no shared test file changed. 
 only: the owner's restart rule decides what a later step does. Case C (a cancelled job) needs no
 changed file: a cancelled required job (or a cancelled sibling of a gate that failed only at its
 verdict step) with every workflow of the head completed. The platform gate is the job named
-PLATFORM_GATE; a required job of another name, such as "quality", is an ordinary job. Names of jobs
-and steps and the titles of notes match a known value only when they are equal to it, never by a
-prefix or a part. A job that is used as evidence and whose steps show a failure before its tests, or
-whose steps contradict its result, yields F.
+PLATFORM_GATE; a required job of another name, such as "quality", is an ordinary job. Case B needs
+every job that did not pass to be a failed job with no steps and a note titled other than "Failed
+test", or the gate failed only at its verdict step with that step failed, not timed out, and at least
+one job of the first kind. Case D needs at least one required name with no check and every other
+required name with one finished check in its newest suite. Names of jobs and steps and the titles of
+notes match a known value only when they are equal to it, never by a prefix or a part. A job that is
+used as evidence and whose steps show a failure before its tests, or whose steps contradict its
+result, yields F.
 
 The facts are one dict:
 
@@ -37,21 +41,24 @@ The facts are one dict:
 - runs and runs_total: every workflow run of the head (id, head_sha, status, conclusion, run_attempt)
   and their total count (W). A completed run has a conclusion; a run that is not completed has none.
 - jobs and jobs_total: the latest jobs of the run that holds the red check, each with id, name,
-  status, conclusion, steps (each with name and conclusion), run_id, run_attempt and head_sha (J, and
-  S, the step evidence). The run_id must name a completed run of the list on the same attempt, and
-  every red required check must have a job with its id, name and conclusion. Every required check must
-  be single and finished, and the run's conclusion must agree with each required check that has a job
-  in it (both passing or both not). A job that did not pass needs steps that agree with its result:
-  a cancelled job has no failed step, a failed job that has steps has a failed one, and a job has no
+  status, conclusion, steps (each with name, conclusion and, if given, the status "completed"), run_id,
+  head_sha and, if given, check_run_id and run_attempt (J, and S, the step evidence). A job is the job
+  of the check run named by its check_run_id, or by its own id when that is null or absent, and no two
+  jobs share that id. The run_id must name a completed run of the list, on the same attempt when the
+  job gives one, and every red required check must have a job with its id, name and conclusion.
+  Every required check must be single and finished, a green one that has a job must agree with it, and
+  a red one must not sit in a run that passed. A job that did not pass needs steps that agree with its
+  result: a cancelled job has no failed step, a failed job that has steps has a failed one, and a job has no
   failed step other than its own named test step (TEST_JOB_STEPS) or, on the gate, its verdict step
   (GATE_VERDICT_STEP), so a failed setup step, on the gate too, gives F. A job of a Linux test slice
   also needs its named test step to report failure before its Failed test notes count.
 - annotations: for each job id that did not pass, the gate included, the annotations read for that
-  job (title, message), each with a title and a message that say something (A); an empty list is a
+  job (title, message), each with a title that says something, and a message that says something when
+  the title is "Failed test" (A), which is the only note whose message is read; an empty list is a
   successful empty read, an omitted or malformed entry, or a note that is blank, only a placeholder,
-  cut or partly masked, is no read: a title or message of 256 characters or more may have been cut by
-  the transport, and one with an ellipsis, three dots, two asterisks or REDACTED is masked or cut.
-  A note titled exactly "Failed test" is read for its text by case A only. It is allowed only on a
+  cut or partly masked, is no read: a title (or Failed test message) of more than 256 characters may
+  have been cut by the transport, and one with an ellipsis, three dots, two asterisks or REDACTED is
+  masked or cut. A note titled exactly "Failed test" is read for its text by case A only. It is allowed only on a
   Linux slice that failed with its named test step (TEST_JOB_STEPS) reporting failure: on the gate, on
   another job, or on a slice whose test step is skipped, cancelled, not finished, absent or not the
   named one, it contradicts the jobs and the answer is F. A note may carry its level (notice, warning
@@ -139,7 +146,7 @@ GATE_VERDICT_STEP = "Evaluate job results"
 # ordinary job: it is not exempt from the rules that the jobs besides the gate must meet.
 PLATFORM_GATE = "All required checks pass"
 # The transport cuts annotation text to 256 characters (kanban_delivery_github._MAX_TEXT), so a text
-# that long may be a cut one.
+# longer than that may be a cut one.
 _NOTE_CAP = 256
 _CONCLUSIONS = frozenset(
     {"success", "failure", "cancelled", "skipped", "neutral", "timed_out", "action_required", "stale", "startup_failure"}
@@ -293,9 +300,23 @@ def _settle(facts: dict) -> _Settled | None:
 
 
 def _valid_steps(steps: object) -> bool:
+    """Each step has a name and a known conclusion, and a status only if it is exactly "completed"."""
     return isinstance(steps, list) and all(
-        isinstance(step, dict) and _meaningful(step.get("name")) and _known(step.get("conclusion")) for step in steps
+        isinstance(step, dict)
+        and _meaningful(step.get("name"))
+        and _known(step.get("conclusion"))
+        and ("status" not in step or step["status"] == "completed")
+        for step in steps
     )
+
+
+def _optional_id(value: object) -> bool:
+    return value is None or _is_id(value)
+
+
+def _join_key(job: dict) -> int:
+    """The id of the check run that the job is the job of: its check_run_id, else (no check run URL) its own id."""
+    return job["id"] if job.get("check_run_id") is None else job["check_run_id"]
 
 
 def _read_jobs(facts: dict) -> list[dict] | None:
@@ -304,6 +325,7 @@ def _read_jobs(facts: dict) -> list[dict] | None:
     if not isinstance(jobs, list) or not jobs or not _is_int(total) or total != len(jobs):
         return None
     seen: set[int] = set()
+    keys: set[int] = set()
     for job in jobs:
         if not (
             isinstance(job, dict)
@@ -314,27 +336,30 @@ def _read_jobs(facts: dict) -> list[dict] | None:
             and _known(job.get("conclusion"))
             and _valid_steps(job.get("steps"))
             and _is_id(job.get("run_id"))
-            and _is_id(job.get("run_attempt"))
+            and _optional_id(job.get("check_run_id"))
+            and _optional_id(job.get("run_attempt"))
             and job.get("head_sha") == facts["head"]
+            and _join_key(job) not in keys
         ):
             return None
         seen.add(job["id"])
+        keys.add(_join_key(job))
     return jobs
 
 
 def _whole_text(text: object) -> bool:
-    """Note text that says something and that the projection did not cut or mask: under the cap, and
+    """Note text that says something and that the projection did not cut or mask: at most the cap, and
     with no ellipsis, run of dots or asterisks, or REDACTED marker."""
-    return _meaningful(text) and len(text) < _NOTE_CAP and not _MASK.search(text)
+    return _meaningful(text) and len(text) <= _NOTE_CAP and not _MASK.search(text)
 
 
 def _note_ok(note: object) -> bool:
-    return (
-        isinstance(note, dict)
-        and _whole_text(note.get("title"))
-        and _whole_text(note.get("message"))
-        and ("level" not in note or (isinstance(note["level"], str) and note["level"] in _LEVELS))
-    )
+    """A note has a whole title and a known level if it has one; only a Failed test note needs a whole message."""
+    if not isinstance(note, dict) or not _whole_text(note.get("title")):
+        return False
+    if note["title"] == _FAILED_TEST and not _whole_text(note.get("message")):
+        return False
+    return "level" not in note or (isinstance(note["level"], str) and note["level"] in _LEVELS)
 
 
 def _annotations(facts: dict, job: dict) -> list[dict] | None:
@@ -361,10 +386,10 @@ def _evidence(facts: dict, settled: _Settled) -> _Evidence | None:
     jobs = _read_jobs(facts)
     if jobs is None:
         return None
-    by_id = {job["id"]: job for job in jobs}
+    by_key = {_join_key(job): job for job in jobs}
     joined = []
     for check in checks:
-        job = by_id.get(check["id"])
+        job = by_key.get(check["id"])
         if job is None:
             if check["conclusion"] not in _PASSING:
                 return None
@@ -374,11 +399,10 @@ def _evidence(facts: dict, settled: _Settled) -> _Evidence | None:
         joined.append((check, job))
     run = settled.runs.get(jobs[0]["run_id"])
     if run is None or run["status"] != "completed" or any(
-        job["run_id"] != run["id"] or job["run_attempt"] != run["run_attempt"] for job in jobs
+        job["run_id"] != run["id"] or job.get("run_attempt") not in (None, run["run_attempt"]) for job in jobs
     ):
         return None
-    run_passed = run["conclusion"] in _PASSING
-    if any((check["conclusion"] in _PASSING) != run_passed for check, _ in joined):
+    if run["conclusion"] in _PASSING and any(check["conclusion"] not in _PASSING for check, _ in joined):
         return None
     red_jobs = [job for check, job in joined if check["conclusion"] not in _PASSING]
     gates = [job for job in red_jobs if job["name"] == PLATFORM_GATE]
@@ -488,30 +512,36 @@ def _verify_e(facts: dict) -> _Verified | None:
     return _Verified(settled)
 
 
+def _not_started(job: dict, notes: list[dict]) -> bool:
+    """The host did not start the job: it failed with no steps and has a note titled other than Failed test,
+    and none titled so. Only the titles are read."""
+    titles = [note["title"] for note in notes]
+    return job["conclusion"] == "failure" and job["steps"] == [] and bool(titles) and _FAILED_TEST not in titles
+
+
 def _is_b(facts: dict, verified: _Verified) -> bool:
+    """Every job that did not pass is a job the host did not start or the gate failed at its verdict step, and
+    at least one is a job the host did not start."""
     evidence = verified.evidence
     gate_ids = {job["id"] for job in evidence.gates}
     host_failure = False
     for job in evidence.gates + evidence.others:
-        exempt = job["id"] in gate_ids
-        if job["steps"]:
-            if exempt:
-                continue
-            return False
-        notes = evidence.notes[job["id"]]
-        if any(note["title"] == _FAILED_TEST for note in notes):
-            return False
-        if job["conclusion"] == "failure" and notes:
+        if _not_started(job, evidence.notes[job["id"]]):
             host_failure = True
-        elif not exempt:
+        elif job["id"] not in gate_ids or not _gate_failed_at_verdict(job):
             return False
     return host_failure
 
 
 def _gate_failed_at_verdict(job: dict) -> bool:
-    """The gate failed, and in its one verdict step only."""
+    """The gate failed, and in its one verdict step only, which itself failed (it did not time out)."""
     failed = [step for step in job["steps"] if step["conclusion"] in _STEP_FAILED]
-    return job["conclusion"] == "failure" and len(failed) == 1 and failed[0]["name"] == GATE_VERDICT_STEP
+    return (
+        job["conclusion"] == "failure"
+        and len(failed) == 1
+        and failed[0]["name"] == GATE_VERDICT_STEP
+        and failed[0]["conclusion"] == "failure"
+    )
 
 
 def _is_c(facts: dict, verified: _Verified) -> bool:
@@ -587,11 +617,18 @@ def _is_a(facts: dict, verified: _Verified) -> bool:
     return not any(is_shared_test_path(path) for path in touched) and not failed_paths & touched
 
 
+def _one_settled(checks: list[dict]) -> bool:
+    return len(checks) == 1 and checks[0]["conclusion"] is not None
+
+
 def _is_d(facts: dict, verified: _Verified) -> bool:
+    """At least one required name has no check, and every other has one finished check in its newest suite."""
     settled, pull = verified.settled, facts["pull"]
+    newest = [settled.newest[name] for name in settled.names]
     return (
         settled.all_completed
-        and not any(settled.newest[name] for name in settled.names)
+        and not all(newest)
+        and all(_one_settled(checks) for checks in newest if checks)
         and pull["state"] == "open"
         and pull["head_sha"] == facts["head"]
         and pull["mergeable"] is True

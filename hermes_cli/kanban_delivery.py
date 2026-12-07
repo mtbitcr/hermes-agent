@@ -1106,9 +1106,11 @@ def _published_age(conn: sqlite3.Connection, source: str, head: str) -> Optional
     return max(_now() - found[0], 0) if found is not None and type(found[0]) is int else None
 
 
-def _read_cause(db_path: Path, row: dict, github, repository: str, required, base, proven: bool, named: dict):
+def _read_cause(db_path: Path, row: dict, github, repository: str, required, base, proven: bool, named: dict,
+                seen: tuple = ()):
     """With ``kanban.delivery.outside_cause`` record or act: the cause of H's red, missing or doubled required
-    checks (:func:`hermes_cli.kanban_delivery_ci_facts.read_cause`), read outside every transaction; None when
+    checks (:func:`hermes_cli.kanban_delivery_ci_facts.read_cause`), read outside every transaction against the
+    check runs ``named`` the pass's decision chose and the bases ``seen`` its pull request reads showed; None when
     the setting is off, when a missing check is still within :data:`_CAUSE_WAIT` of its head's publication
     (the current wait), or when nothing can be said. Never raises: the pass goes on as it does with the setting off."""
     try:
@@ -1122,9 +1124,12 @@ def _read_cause(db_path: Path, row: dict, github, repository: str, required, bas
             age = _published_age(conn, row["source_task_id"], row["pull_request_head"])
         if not all(named.values()) and age is not None and age < _CAUSE_WAIT:
             return None
+        selected = {name: sorted((run["id"], run["check_suite"].get("id") if isinstance(run.get("check_suite"), dict)
+                                  else None, run.get("status"), run.get("conclusion")) for run in found)
+                    for name, found in named.items()}
         return read_cause(github, repository, head=row["pull_request_head"], names=list(required),
                           number=row["pull_request_number"], base=base, proven=proven, elapsed=age,
-                          threshold=_CAUSE_WAIT)
+                          threshold=_CAUSE_WAIT, selected=selected, observed_bases=tuple(seen))
     except Exception:
         logger.exception("kanban delivery: the cause of delivery %s's checks was not read", row["id"])
         return None
@@ -1156,12 +1161,14 @@ def _closed_outside(db_path: Path, row: dict, merged: bool) -> Optional[str]:
     return _CLOSED_OUTSIDE
 
 
-def _review_pull(db_path: Path, github, repository: str, row: dict) -> tuple:
+def _review_pull(db_path: Path, github, repository: str, row: dict, seen: Optional[list] = None) -> tuple:
     """A review or arm pass's read of the row's pull request, or the merge step's of a row only a close outside
     ends (card C5), through the fenced pull endpoint: ``(open at H, the state stored)``. GitHub's pull request
     object with the row's own number, state closed and a boolean merged marks the row closed outside
-    (:func:`_closed_outside`); any other answer stores nothing."""
+    (:func:`_closed_outside`); any other answer stores nothing. The base the read shows is added to ``seen``."""
     pull = _pull(github, repository, row)
+    if seen is not None and isinstance(pull.get("base"), dict) and "sha" in pull["base"]:
+        seen.append(pull["base"]["sha"])
     if (pull.get("number"), pull.get("state")) == (row["pull_request_number"], "closed") and type(
             pull.get("merged")) is bool:  # closed outside the delivery step: final, never read again
         return False, _closed_outside(db_path, row, pull["merged"])
@@ -1262,9 +1269,10 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
                 base = payload["base_commit"]
                 proven = payload.get("base_is_ancestor") is True
                 break
+    seen: list = []  # the base each read of the pull request showed
     try:
         github = GitHubTransport("read_checks", repository)
-        at_head, stored = _review_pull(db_path, github, repository, row)
+        at_head, stored = _review_pull(db_path, github, repository, row, seen)
         if not at_head:
             return stored  # the pull request closed outside the delivery step, or moved off H: no card for a stale head
         on_base, stored = _review_base(db_path, github, repository, row, read)
@@ -1285,7 +1293,8 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
             if len(found) > 1 and all(type(suite) is int for suite in suites):  # a rerun keeps its run's older suite
                 named[name] = [run for run in found if run["check_suite"]["id"] == max(suites)]
         if not named or any(len(found) != 1 for found in named.values()):
-            cause = _read_cause(db_path, row, github, repository, required, base, proven, named) if named else None
+            cause = (_read_cause(db_path, row, github, repository, required, base, proven, named, seen)
+                     if named else None)
             if cause is not None:
                 with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
                     if delivery_settings() and _unchanged(conn, row, read):
@@ -1297,14 +1306,14 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
         if any(run.get("conclusion") == "cancelled" for (run,) in named.values()):  # H's newer CI run may make it again
             if _run_not_completed(github, repository, head):
                 return None  # a run of H not completed: wait, as for a pending check
-        at_head, stored = _review_pull(db_path, github, repository, row)
+        at_head, stored = _review_pull(db_path, github, repository, row, seen)
         if not at_head:
             return stored  # the pull request closed outside the delivery step, or left H, while CI was read
         if outcomes == {"success"}:
             return _create_review_cards(db_path, row, read, repository, base, required, reviewer, route)
         failed = [{"id": run["id"], "conclusion": run.get("conclusion")} for (run,) in named.values()
                   if run.get("conclusion") != "success"]  # the red required checks, as the decision requests read them
-        cause = _read_cause(db_path, row, github, repository, required, base, proven, named)
+        cause = _read_cause(db_path, row, github, repository, required, base, proven, named, seen)
         with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
             if not delivery_settings() or not _unchanged(conn, row, read):
                 return None

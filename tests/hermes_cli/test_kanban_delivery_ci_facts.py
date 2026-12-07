@@ -23,7 +23,7 @@ from tests.hermes_cli.test_kanban_delivery_cancelled_check import runs  # noqa: 
 from tests.hermes_cli.test_kanban_delivery_github import REPO
 from tests.hermes_cli.test_kanban_delivery_publish_step import _events, _tick
 from tests.hermes_cli.test_kanban_delivery_review_cards import (  # noqa: F401  (world is a fixture)
-    CHECK, OLDER, _cards, _raw, _ready, _source, _state, world,
+    CHECK, NEWER, OLDER, _cards, _raw, _ready, _source, _state, world,
 )
 
 HEAD, BASE, OTHER = "a" * 40, "b" * 40, "d" * 40
@@ -37,11 +37,18 @@ SETUP = ("Set up job", "success")
 VERDICT = "Evaluate job results"
 
 
-def job(ident, name, conclusion, steps, run=700, head=HEAD):
-    return {"id": ident, "run_id": run, "run_attempt": 1, "head_sha": head, "name": name, "status": "completed",
-            "conclusion": conclusion, "check_run_id": ident,
+def job(ident, name, conclusion, steps, run=700, head=HEAD, check=0, attempt=1):
+    """One Actions job. ``check`` is the check run id its URL names (0: its own id, None: it has no URL) and
+    ``attempt`` its own run attempt (None: it supplies none)."""
+    return {"id": ident, "run_id": run, "run_attempt": attempt, "head_sha": head, "name": name, "status": "completed",
+            "conclusion": conclusion, "check_run_id": ident if check == 0 else check,
             "steps": [{"number": n, "name": step, "status": "completed", "conclusion": result}
                       for n, (step, result) in enumerate(steps, 1)]}
+
+
+def joined(each):
+    """The check run id a job joins: its URL's, else its own id."""
+    return each["id"] if each["check_run_id"] is None else each["check_run_id"]
 
 
 def check(ident, name, conclusion, suite=5, status="completed", count=0, head=HEAD):
@@ -55,9 +62,12 @@ def note(title, message, level):
 
 def scene(jobs, *, checks=None, notes=None, runs=None, files=None, pull=None, main=BASE):
     """The answers of the classification projection for one head: its checks, workflow runs, the latest jobs of
-    run 700, each job's check run and annotations, the pull request, its files and main."""
+    run 700, each job's check run and annotations (``notes`` by check run id), the pull request, its files and
+    main. The named page states the count of its check run's annotations, as GitHub's list rows do."""
     notes = notes or {}
     checks = checks if checks is not None else [check(900, jobs[0]["name"], jobs[0]["conclusion"])]
+    for row in checks:
+        row["output"]["annotations_count"] = len(notes.get(row["id"], []))
     runs = runs if runs is not None else [{"id": 700, "head_sha": HEAD, "status": "completed",
                                            "conclusion": "cancelled", "run_attempt": 1}]
     table = {
@@ -70,10 +80,27 @@ def scene(jobs, *, checks=None, notes=None, runs=None, files=None, pull=None, ma
         MAIN: {"object": {"sha": main}},
     }
     for each in jobs:
-        listed = notes.get(each["id"], [])
-        table[CHECKRUN(each["id"])] = check(each["id"], each["name"], each["conclusion"], count=len(listed))
-        table[NOTES(each["id"])] = (listed, False)
+        listed = notes.get(joined(each), [])
+        table[CHECKRUN(joined(each))] = check(joined(each), each["name"], each["conclusion"], count=len(listed))
+        table[NOTES(joined(each))] = (listed, False)
     return table
+
+
+def uncounted(table):
+    """The named page states no annotations count, so each count is read from its check run."""
+    for row in table[CHECKS]["check_runs"]:
+        row["output"] = {"annotations_count": None}
+    return table
+
+
+def pages(*answers):
+    """A path whose n-th read answers ``answers[n-1]``, the last one for any later read."""
+    return lambda n: answers[min(n, len(answers)) - 1]
+
+
+def run_rows(first, count, status="completed", conclusion="cancelled"):
+    return [{"id": first + n, "head_sha": HEAD, "status": status, "conclusion": conclusion, "run_attempt": 1}
+            for n in range(count)]
 
 
 def cancelled_gate():
@@ -154,12 +181,20 @@ def case_of(table, **options):
                          ids=["platform_gate", "quality_npm_ci"])
 def test_a_sole_cancelled_required_job_with_every_workflow_completed_is_c(table, names):
     """Point 19: the cancelled check, its completed cancelled job and a completed cancelled run give C with the ids
-    that verify it; nothing but the bounded GETs of the facts is read, each of the classification projection."""
+    that verify it; nothing but the bounded GETs of the facts is read, each of the classification projection. The
+    named page states the check's annotations count, so the check run itself is not read (point 15)."""
     cause, hub = read(table, names=names)
 
     assert cause == Cause(Case.C, {"check_runs": [900], "runs": [{"id": 700, "attempt": 1}], "jobs": [900]})
-    assert hub.paths() == [CHECKS, RUNS, JOBS, CHECKRUN(900), NOTES(900), RUNS, PULL]
+    assert hub.paths() == [CHECKS, RUNS, JOBS, NOTES(900), RUNS, PULL]
     assert {(method, facts) for method, _, _, facts in hub.calls} == {("GET", True)}
+
+
+def test_the_check_run_is_read_for_its_count_only_when_the_named_page_states_none():
+    """Finding 4, positive control: with no count on the named page the check run's own count is the count."""
+    cause, hub = read(uncounted(cancelled_gate()))
+
+    assert cause.case is Case.C and hub.paths() == [CHECKS, RUNS, JOBS, CHECKRUN(900), NOTES(900), RUNS, PULL]
 
 
 def test_the_platform_gate_cancelled_beside_green_siblings_is_c():
@@ -191,10 +226,37 @@ def test_a_failed_test_note_in_a_cancelled_lone_job_gives_f():
     assert case_of(table) is Case.F
 
 
-def test_an_active_workflow_gives_no_c():
+def test_an_active_workflow_gives_no_c_and_no_record_at_all():
+    """Finding 9 (this test held F before): a workflow of the head still active beside the cancellation is the
+    existing wait, so the reader has nothing to record, not an F that would use up the head's one record."""
     runs = [{"id": 700, "head_sha": HEAD, "status": "completed", "conclusion": "cancelled", "run_attempt": 1},
             {"id": 701, "head_sha": HEAD, "status": "in_progress", "conclusion": None, "run_attempt": 1}]
-    assert case_of(scene([job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")])], runs=runs)) is Case.F
+    table = scene([job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")])], runs=runs)
+    cause, hub = read(table)
+
+    assert cause is None and hub.paths() == [CHECKS, RUNS] and PULL not in hub.paths()
+
+
+def test_an_active_workflow_beside_a_failed_gate_and_a_cancelled_sibling_gives_no_record():
+    """Finding 9: the check itself is not cancelled, a job beside it is, and the head's workflow list shows a run
+    still active: the wait stands, nothing is recorded; the same input with every run completed is C."""
+    jobs = [job(900, GATE, "failure", [SETUP, (VERDICT, "failure")]),
+            job(901, "lint", "cancelled", [SETUP, ("Run lint", "cancelled")])]
+    runs = [{"id": 700, "head_sha": HEAD, "status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+            {"id": 701, "head_sha": HEAD, "status": "queued", "conclusion": None, "run_attempt": 1}]
+
+    assert read(scene(jobs, checks=[check(900, GATE, "failure")], runs=runs))[0] is None
+    assert case_of(scene(jobs, checks=[check(900, GATE, "failure")])) is Case.C
+
+
+def test_an_active_workflow_beside_a_failed_check_is_still_classified_by_what_is_read():
+    """Finding 9 leaves the cases that are not cancellations as they were: a failed check with no cancelled job
+    beside an active run is read as before (here F: the classifier needs every workflow completed)."""
+    runs = [{"id": 700, "head_sha": HEAD, "status": "completed", "conclusion": "failure", "run_attempt": 1},
+            {"id": 701, "head_sha": HEAD, "status": "in_progress", "conclusion": None, "run_attempt": 1}]
+    table = scene([job(900, GATE, "failure", [SETUP, ("Run lint", "failure")])], runs=runs,
+                  checks=[check(900, GATE, "failure")])
+    assert case_of(table) is Case.F
 
 
 def test_a_failed_test_outside_the_changed_paths_is_a_and_names_its_test():
@@ -202,8 +264,7 @@ def test_a_failed_test_outside_the_changed_paths_is_a_and_names_its_test():
 
     assert (cause.case, cause.ids["tests"]) == (Case.A, ["tests/test_x.py::test_a"])
     assert cause.ids["jobs"] == [900, 901]
-    assert hub.paths() == [CHECKS, RUNS, JOBS, CHECKRUN(900), NOTES(900), CHECKRUN(901), NOTES(901), PULL, FILES, RUNS,
-                           PULL]
+    assert hub.paths() == [CHECKS, RUNS, JOBS, NOTES(900), CHECKRUN(901), NOTES(901), PULL, FILES, RUNS, PULL]
 
 
 @pytest.mark.parametrize("option, files", [
@@ -260,8 +321,9 @@ C_READS = [(CHECKS, 1), (RUNS, 1), (JOBS, 1), (CHECKRUN(900), 1), (NOTES(900), 1
 @pytest.mark.parametrize("failure", FAILURES, ids=FAILURE_IDS)
 @pytest.mark.parametrize("path, at", C_READS, ids=lambda v: str(v).rsplit("/", 1)[-1])
 def test_a_read_that_fails_gives_f_while_the_open_pull_at_h_is_still_confirmed(path, at, failure):
-    """27a, rows through d of the single failure: F, and the pull request read last still confirms H."""
-    table = cancelled_gate()
+    """27a, rows through d of the single failure: F, and the pull request read last still confirms H. The check
+    run is read only when the named page states no count, so its row reads the uncounted page."""
+    table = uncounted(cancelled_gate()) if path == CHECKRUN(900) else cancelled_gate()
     good = table[path]
     table[path] = lambda n: failure if n == at else good
     cause, hub = read(table)
@@ -320,6 +382,16 @@ MUTATIONS = {
     "job_steps_missing": (JOBS, first("jobs", setting("steps", None))),
     "job_step_number_zero": (JOBS, lambda d: d["jobs"][0]["steps"][0].update(number=0)),
     "job_steps_unordered": (JOBS, lambda d: d["jobs"][0]["steps"][1].update(number=1)),
+    "job_step_status_missing": (JOBS, lambda d: d["jobs"][0]["steps"][1].update(status=None)),
+    "job_step_status_in_progress": (JOBS, lambda d: d["jobs"][0]["steps"][1].update(status="in_progress")),
+    "job_step_status_queued": (JOBS, lambda d: d["jobs"][0]["steps"][0].update(status="queued")),
+    "job_step_status_not_a_string": (JOBS, lambda d: d["jobs"][0]["steps"][1].update(status=1)),
+    "job_step_conclusion_missing": (JOBS, lambda d: d["jobs"][0]["steps"][1].update(conclusion=None)),
+    "job_attempt_other": (JOBS, first("jobs", setting("run_attempt", 2))),
+    "job_attempt_zero": (JOBS, first("jobs", setting("run_attempt", 0))),
+    "job_check_run_id_zero": (JOBS, first("jobs", setting("check_run_id", 0))),
+    "job_check_run_id_negative": (JOBS, first("jobs", setting("check_run_id", -900))),
+    "job_check_run_id_bool": (JOBS, first("jobs", setting("check_run_id", True))),
     "job_row_invalid": (JOBS, lambda d: d["jobs"].__setitem__(0, None)),
     "jobs_total_short": (JOBS, setting("total_count", 2)),
     "checkrun_id_other": (CHECKRUN(900), setting("id", 901)),
@@ -338,7 +410,8 @@ def test_a_needed_field_that_is_missing_invalid_or_in_conflict_gives_f_or_no_rec
     """27b and 27c: one successful answer lacks a field, has an invalid type, value or identity, or a list that is
     short, over its bound or in conflict with its count: the reader gives F, and none when the pull is the answer."""
     path, change = MUTATIONS[name]
-    cause = read(mutated(cancelled_gate, path, change))[0]
+    base = (lambda: uncounted(cancelled_gate())) if path == CHECKRUN(900) else cancelled_gate  # its one read
+    cause = read(mutated(base, path, change))[0]
 
     assert (cause is None) if path == PULL else (cause.case is Case.F)
 
@@ -373,10 +446,38 @@ def test_a_count_that_disagrees_with_the_listed_annotations_gives_f(count):
 
 
 def test_an_empty_annotation_list_needs_an_explicit_zero_count():
-    table = cancelled_gate()
+    table = uncounted(cancelled_gate())
     assert case_of(table) is Case.C
     table[CHECKRUN(900)]["output"] = {}
     assert case_of(table) is Case.F
+    assert case_of(cancelled_gate()) is Case.C  # the named page's explicit zero is the count
+
+
+@pytest.mark.parametrize("count", [None, -1, True, "0", 1.0])
+def test_a_named_count_that_is_not_a_whole_number_is_none_given_and_the_check_run_is_read(count):
+    """Finding 4: only a valid count on the named page is used; anything else leaves the count to the check run."""
+    table = cancelled_gate()
+    table[CHECKS]["check_runs"][0]["output"]["annotations_count"] = count
+    cause, hub = read(table)
+
+    assert cause.case is Case.C and CHECKRUN(900) in hub.paths()
+
+
+def test_a_named_count_of_one_against_an_empty_list_is_f_and_the_check_run_is_not_asked():
+    """Finding 4: the named page said one annotation; the check run (never read) would say none: the list has none."""
+    table = cancelled_gate()
+    table[CHECKS]["check_runs"][0]["output"]["annotations_count"] = 1
+    cause, hub = read(table)
+
+    assert cause.case is Case.F and CHECKRUN(900) not in hub.paths()
+
+
+def test_a_named_count_of_zero_against_a_listed_note_is_f_and_the_check_run_is_not_asked():
+    table = cancelled_gate()
+    table[NOTES(900)] = ([note("Annotation", "text", "warning")], False)
+    cause, hub = read(table)
+
+    assert cause.case is Case.F and CHECKRUN(900) not in hub.paths()
 
 
 def test_a_listing_that_never_ends_is_read_within_its_bound_and_gives_f():
@@ -398,7 +499,7 @@ def test_a_listing_that_never_ends_is_read_within_its_bound_and_gives_f():
 def test_an_annotation_list_that_never_ends_or_repeats_is_read_within_ten_pages():
     table = cancelled_gate()
     table[NOTES(900)] = ([note("T", "m", "warning")], True)
-    table[CHECKRUN(900)]["output"]["annotations_count"] = 10
+    table[CHECKS]["check_runs"][0]["output"]["annotations_count"] = 10
     cause, hub = read(table)
 
     assert cause.case is Case.F and hub.paths().count(NOTES(900)) == 10
@@ -461,12 +562,234 @@ def test_a_mergeable_value_that_settles_between_reads_is_not_a_change():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Round 2: the independent review's findings, each through the reader's own seam
+
+
+def test_a_job_is_joined_to_the_check_run_its_url_names_not_to_its_own_id():
+    """Finding 1: the Actions job id and the check run id are two numbers; the validated URL's is the join."""
+    table = scene([job(1900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], check=900)])
+    cause, hub = read(table)
+
+    assert cause == Cause(Case.C, {"check_runs": [900], "runs": [{"id": 700, "attempt": 1}], "jobs": [1900]})
+    assert NOTES(900) in hub.paths() and NOTES(1900) not in hub.paths()
+
+
+def test_a_job_with_no_check_run_url_is_joined_by_its_own_id():
+    """Finding 1: the match main makes when the URL is absent: the job's and the check's ids are equal."""
+    assert case_of(scene([job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], check=None)])) is Case.C
+    assert case_of(scene([job(901, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], check=None)],
+                         checks=[check(900, GATE, "cancelled")])) is Case.F
+
+
+@pytest.mark.parametrize("attempt, case", [(None, Case.C), (1, Case.C), (2, Case.F)], ids=["absent", "same", "other"])
+def test_a_jobs_own_attempt_is_optional_and_when_given_is_its_workflows(attempt, case):
+    """Finding 1: the attempt is the workflow's; a job that supplies one must agree with it, one that does not is fine."""
+    assert case_of(scene([job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], attempt=attempt)])) is case
+
+
+def two_failed_jobs(repeated):
+    """Two required checks failed to start (B), both jobs in run 700; with ``repeated`` run 701 holds the join of one."""
+    steps = []
+    runs = run_rows(700, 2 if repeated else 1, conclusion="failure")
+    listed = [note("Payment required", "the job was not started", "failure")]
+    table = scene([job(900, "quality", "failure", steps), job(901, "lint", "failure", steps)], runs=runs,
+                  checks=[check(900, "quality", "failure")], notes={900: listed, 901: listed})
+    table[CHECKS] = pages({"total_count": 1, "check_runs": [check(900, "quality", "failure", count=1)]},
+                          {"total_count": 1, "check_runs": [check(901, "lint", "failure", count=1)]})
+    if repeated:
+        table[f"{P}/actions/runs/701/jobs"] = {"total_count": 1, "jobs": [job(901, "lint", "failure", steps, run=701)]}
+    return table
+
+
+def test_a_join_repeated_by_a_second_run_for_one_of_two_red_checks_is_f():
+    """Finding 1: two red required checks, run 700 holds both jobs and run 701 repeats the join of one of them."""
+    assert case_of(two_failed_jobs(True), names=("quality", "lint")) is Case.F
+    assert case_of(two_failed_jobs(False), names=("quality", "lint")) is Case.B  # the control: one run holds both
+
+
+def test_two_jobs_of_one_run_naming_the_same_check_run_are_f():
+    table = scene([job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")]),
+                   job(901, "lint", "cancelled", [SETUP, ("Run lint", "cancelled")], check=900)])
+    assert case_of(table) is Case.F
+
+
+def many_runs(count, jobs=None):
+    """``count`` completed cancelled runs of the head, one per page of 100 at most, run 700 holding the gate's job."""
+    jobs = jobs or [job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")])]
+    table = scene(jobs, runs=run_rows(700, count))
+    for number in range(701, 700 + count):
+        table[f"{P}/actions/runs/{number}/jobs"] = {"total_count": 0, "jobs": []}
+    return table
+
+
+@pytest.mark.parametrize("count", [11, 100])
+def test_every_completed_run_of_a_full_page_is_read_and_one_cancellation_among_them_is_c(count):
+    """Finding 10: the reader adds no cap of its own below the page bound (it read at most ten runs' jobs)."""
+    cause, hub = read(many_runs(count))
+
+    assert cause.case is Case.C and len(cause.ids["runs"]) == count
+    assert hub.paths().count(JOBS) == 1 and sum(1 for p in hub.paths() if p.endswith("/jobs")) == count
+
+
+def test_a_run_list_over_its_page_bound_in_pages_is_read_whole():
+    """Finding 3 (positive control): 150 runs in two pages of 100 and 50, each flag agreeing with the count."""
+    table = many_runs(150)
+    rows = table[RUNS]["workflow_runs"]
+    one, two = ({"total_count": 150, "workflow_runs": rows[:100]}, True), ({"total_count": 150, "workflow_runs": rows[100:]}, False)
+    table[RUNS] = pages(one, two, one, two)
+    cause, hub = read(table)
+
+    assert cause.case is Case.C and hub.paths().count(RUNS) == 4  # two pages, and two again after the jobs
+
+
+def test_a_complete_page_of_thirty_one_jobs_is_read_whole_and_is_c():
+    """Finding 10: the reader adds no cap of thirty non-passing jobs; a cancelled run with 31 cancelled jobs is C."""
+    jobs = [job(900, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")])] + [
+        job(1000 + n, f"job {n}", "cancelled", [SETUP, (f"Run {n}", "cancelled")]) for n in range(30)]
+    cause, hub = read(scene(jobs))
+
+    assert cause.case is Case.C and len(cause.ids["jobs"]) == 31
+    assert hub.paths().count(JOBS) == 1 and sum(1 for p in hub.paths() if p.endswith("/annotations")) == 31
+
+
+def test_two_runs_listed_in_another_order_on_the_second_read_are_the_same_runs():
+    """Finding 10: the lists are compared by run id and attempt; a change in order alone is not a change."""
+    table = cancelled_gate()
+    runs = run_rows(700, 2)
+    table[f"{P}/actions/runs/701/jobs"] = {"total_count": 0, "jobs": []}
+    table[RUNS] = pages({"total_count": 2, "workflow_runs": runs}, {"total_count": 2, "workflow_runs": runs[::-1]})
+    cause, _ = read(table)
+
+    assert cause.case is Case.C
+
+
+def test_a_run_that_changes_its_status_between_the_two_run_reads_gives_no_cause():
+    table = cancelled_gate()
+    runs = run_rows(700, 2)
+    table[f"{P}/actions/runs/701/jobs"] = {"total_count": 0, "jobs": []}
+    later = [dict(runs[0]), {**runs[1], "status": "in_progress", "conclusion": None}]
+    table[RUNS] = pages({"total_count": 2, "workflow_runs": runs}, {"total_count": 2, "workflow_runs": later})
+    assert read(table)[0] is None
+
+
+def test_a_named_page_that_says_another_page_follows_gives_f():
+    """Finding 3: the named page holds the whole count of a page of at most 100, and no page after it."""
+    table = cancelled_gate()
+    table[CHECKS] = (table[CHECKS], True)
+    cause, hub = read(table)
+
+    assert cause.case is Case.F and hub.paths() == [CHECKS, PULL]
+
+
+def test_a_workflow_page_of_more_than_100_rows_is_f():
+    table = cancelled_gate()
+    table[RUNS] = {"total_count": 101, "workflow_runs": run_rows(700, 101)}
+    cause, hub = read(table)
+
+    assert cause.case is Case.F and hub.paths() == [CHECKS, RUNS, PULL]
+
+
+@pytest.mark.parametrize("answer", [
+    ({"total_count": 150, "workflow_runs": run_rows(700, 100)}, False),
+    ({"total_count": 1, "workflow_runs": run_rows(700, 1)}, True),
+], ids=["ends_before_its_count", "continues_after_its_count"])
+def test_a_workflow_page_flag_that_disagrees_with_the_count_is_f(answer):
+    """Finding 3: a page that ends the list before the count, or goes on after it, is evidence in conflict."""
+    table = cancelled_gate()
+    table[RUNS] = answer
+    cause, hub = read(table)
+
+    assert cause.case is Case.F and JOBS not in hub.paths()
+
+
+@pytest.mark.parametrize("count, case", [(100, Case.C), (101, Case.F)])
+def test_an_annotation_page_holds_at_most_100_rows(count, case):
+    """Finding 3: 101 rows on one page are refused even when the count says 101; 100 on one page are read."""
+    table = cancelled_gate()
+    table[CHECKS]["check_runs"][0]["output"]["annotations_count"] = count
+    table[NOTES(900)] = ([note("T", "m", "notice")] * count, False)
+
+    assert case_of(table) is case
+
+
+def test_an_annotation_page_that_ends_before_its_count_or_goes_on_after_it_is_f():
+    table = cancelled_gate()
+    table[CHECKS]["check_runs"][0]["output"]["annotations_count"] = 2
+    table[NOTES(900)] = ([note("T", "m", "notice")], False)
+    assert case_of(table) is Case.F
+    table[CHECKS]["check_runs"][0]["output"]["annotations_count"] = 1
+    table[NOTES(900)] = ([note("T", "m", "notice")], True)
+    assert case_of(table) is Case.F
+    table[NOTES(900)] = ([note("T", "m", "notice")], False)
+    assert case_of(table) is Case.C
+
+
+@pytest.mark.parametrize("count, case", [(100, Case.A), (101, Case.F)])
+def test_a_files_page_holds_at_most_100_rows(count, case):
+    """Finding 3: 101 changed files on one page are refused even when the pull request counts 101."""
+    table = failed_test(files=[{"filename": f"docs/{n}.md"} for n in range(count)])
+    table[PULL]["changed_files"] = count
+
+    assert case_of(table) is case
+
+
+def test_a_files_page_that_goes_on_after_its_count_or_ends_before_it_is_f():
+    table = failed_test()
+    table[FILES] = (table[FILES][0], True)
+    assert case_of(table) is Case.F
+    table = failed_test()
+    table[PULL]["changed_files"] = 3
+    assert case_of(table) is Case.F
+
+
+@pytest.mark.parametrize("change", [lambda row: row.pop("changed_files"), lambda row: row.update(changed_files=None),
+                                    lambda row: row.update(changed_files=-1), lambda row: row.update(changed_files=True),
+                                    lambda row: row.update(changed_files="2")],
+                         ids=["absent", "none", "negative", "bool", "text"])
+def test_a_last_pull_read_without_a_valid_changed_files_count_gives_f_for_a(change):
+    """Finding 6: the pull request is still confirmed open at H, so an A that needs the count is F, not no record."""
+    table = failed_test()
+    first_read = table[PULL]
+
+    def last(n):
+        later = dict(first_read)
+        if n > 1:
+            change(later)
+        return later
+
+    table[PULL] = last
+    cause, _ = read(table)
+
+    assert cause is not None and cause.case is Case.F
+
+
+def test_a_last_pull_read_lacking_a_field_no_case_needs_still_confirms_the_pull():
+    """Finding 6, positive control: C needs only the pull request's identity, state, head and base."""
+    table = cancelled_gate()
+    del table[PULL]["changed_files"], table[PULL]["mergeable"]
+    assert case_of(table) is Case.C
+
+
+@pytest.mark.parametrize("first_value, last_value, case", [
+    (True, True, Case.D), (None, True, Case.D), (True, False, Case.F), (False, True, Case.F), (True, None, Case.F),
+    (None, None, Case.F), (False, False, Case.F)])
+def test_d_takes_the_exact_boolean_of_the_last_pull_read_and_refuses_two_that_conflict(first_value, last_value, case):
+    """Finding 7: ``mergeable`` is a lazy value: null settling is not a change, true then false is a conflict, and
+    the last read's value is the one D needs (true)."""
+    table = no_check()
+    first_read = table[PULL]
+    table[PULL] = lambda n: {**first_read, "mergeable": first_value if n == 1 else last_value}
+
+    assert case_of(table) is case
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # What is never read, and what never leaves
 
 
 def test_nothing_is_read_that_no_case_needs_and_nothing_is_written():
     for table, expected in ((no_check(), [CHECKS, RUNS, PULL, MAIN, PULL]), (doubled(), [CHECKS, RUNS, PULL]),
-                            (cancelled_gate(), [CHECKS, RUNS, JOBS, CHECKRUN(900), NOTES(900), RUNS, PULL])):
+                            (cancelled_gate(), [CHECKS, RUNS, JOBS, NOTES(900), RUNS, PULL])):
         cause, hub = read(table)
         assert hub.paths() == expected and {call[0] for call in hub.calls} == {"GET"}
 
@@ -494,7 +817,7 @@ def causes(runs, monkeypatch):
     from hermes_cli import kanban_delivery_github as transport
 
     table = transport._exchange
-    gh.update(jobs={}, notes={}, files=[{"filename": "docs/a.md"}, {"filename": "src/b.py"}], main=BASE,
+    gh.update(jobs={}, notes={}, files=[{"filename": "docs/a.md"}, {"filename": "src/b.py"}], main=BASE, counts=None,
               pull={"base": {"sha": BASE}, "changed_files": 2, "mergeable": True})
 
     def exchange(method, target, authorization, payload=None):
@@ -503,8 +826,9 @@ def causes(runs, monkeypatch):
         mine = None
         if method == "GET" and path.endswith("/jobs") and path.startswith(f"{P}/actions/runs/"):
             jobs = gh["jobs"].get(int(path.split("/")[-2]))
-            raw = [{**{k: v for k, v in j.items() if k != "check_run_id"},
-                    "check_run_url": f"https://{transport.API_HOST}/repos/{REPO}/check-runs/{j['check_run_id']}"}
+            raw = [{**{k: v for k, v in j.items() if k != "check_run_id" and not (k == "run_attempt" and v is None)},
+                    **({"check_run_url": f"https://{transport.API_HOST}/repos/{REPO}/check-runs/{j['check_run_id']}"}
+                       if j["check_run_id"] is not None else {})}
                    for j in jobs or ()]
             mine = (200, {"total_count": len(raw), "jobs": raw}, False) if jobs is not None else (404, None, False)
         elif method == "GET" and path == f"{P}/pulls/41/files":
@@ -514,7 +838,7 @@ def causes(runs, monkeypatch):
         elif method == "GET" and path.startswith(f"{P}/check-runs/"):
             ident = int(path.split("/")[5])
             listed = gh["notes"].get(ident, [])
-            row = next((j for j in found if j["id"] == ident), None)
+            row = next((j for j in found if joined(j) == ident), None)
             if path.endswith("/annotations"):
                 mine = (200, [{"title": n["title"], "message": n["message"], "annotation_level": n["level"]}
                               for n in listed], False)
@@ -522,7 +846,12 @@ def causes(runs, monkeypatch):
                 mine = (200, check(ident, row["name"], row["conclusion"], suite=OLDER, count=len(listed),
                                    head=gh["head"]), False)
         if mine is None:
-            return table(method, target, authorization, payload)
+            answer = table(method, target, authorization, payload)
+            if method == "GET" and path.endswith("/check-runs") and gh["counts"] is not None and answer[0] == 200:
+                rows = [{**row, "output": {"annotations_count": gh["counts"].get(row["id"])}}  # the named page's counts
+                        for row in answer[1]["check_runs"]]
+                answer = (200, {**answer[1], "check_runs": rows}, *answer[2:])
+            return answer
         gh["calls"].append((method, path))
         gh["queries"].append((path, query))
         if gh["each"]:
@@ -892,3 +1221,211 @@ def test_no_read_of_the_cause_runs_inside_a_write_transaction(causes):
     _tick(kb)
 
     assert locked == [] and len(causes_of(kb, tid)) == 1
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Round 2 on the delivery pass: findings 4, 5, 8, 9 and 11 through the real transport, finding 13 at the reader
+
+
+@pytest.mark.parametrize("message", [None, 7, "", "x" * 300, "é" * 10 + "\x00"],
+                         ids=["none", "int", "empty", "long", "multibyte and NUL"])
+def test_a_note_that_is_not_a_failed_tests_needs_no_message(message):
+    """Finding 13: the B case reads a note's title; the message of any other note is neither kept nor asked for."""
+    table = no_step_job()
+    table[NOTES(900)] = ([{"title": "Payment required", "message": message, "level": "failure"}], False)
+
+    assert case_of(table, names=("quality",)) is Case.B
+
+
+@pytest.mark.parametrize("message", [None, 7])
+def test_a_failed_test_note_without_its_message_text_gives_f_not_a(message):
+    table = failed_test()
+    table[NOTES(901)] = ([note("Failed test", "count 1", "notice"),
+                          {"title": "Failed test", "message": message, "level": "failure"}], False)
+
+    assert case_of(table) is Case.F
+
+
+def test_a_failed_test_name_of_exactly_256_characters_is_whole_text_and_one_more_is_cut_text():
+    stem = "tests/test_x.py::test_"
+    name = stem + "a" * (256 - len(stem))
+    assert len(name) == 256
+
+    assert case_of(failed_test((name,))) is Case.A
+    assert case_of(failed_test((name + "a",))) is Case.F
+
+
+@pytest.mark.parametrize("counts, detail", [(None, True), ({900: 0}, False)], ids=["no count", "counted"])
+def test_the_delivery_pass_reads_a_check_run_for_its_count_only_when_the_named_page_states_none(causes, counts, detail):
+    """Finding 4 through the transport: the named page's annotations_count is the count, and the check run is read
+    for it only when the page states none. Every call is a GET either way."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    gh["counts"] = counts
+    mode(root, "record")
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == ["C"]
+    assert (("GET", CHECKRUN(900)) in gh["calls"]) is detail and {call[0] for call in gh["calls"]} == {"GET"}
+
+
+def test_a_base_that_moved_since_the_deliverys_own_pull_reads_records_no_cause_until_the_reads_agree(causes):
+    """Finding 5: the delivery's reads of the pull request showed one base, the cause read's last read shows
+    another, so the cause is not of what the decision saw: no record; a later pass whose reads all agree records."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    mode(root, "record")
+
+    def move():
+        if gh["calls"][-1] == ("GET", JOBS):
+            gh["pull"] = {**gh["pull"], "base": {"sha": OTHER}}
+
+    gh["each"] = move
+    _tick(kb)
+
+    assert [(p["code"], p.get("case")) for p in waits(kb, tid)] == [("red_check_waiting", None)]
+    gh["each"] = None
+    _tick(kb)
+    assert [(p["code"], p.get("case")) for p in waits(kb, tid)] == [("red_check_waiting", None), ("ci_cause", "C")]
+
+
+def test_a_missing_check_whose_base_and_main_moved_since_the_deliverys_pull_read_records_no_cause(causes, monkeypatch):
+    """Finding 5 for D: the pull request is on the current main at the cause read, which is the case D, but not on
+    the base the delivery's own read showed; the next pass, whose reads all agree, records D."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    gh["copies"], gh["runs"] = [], []
+    published = _raw(kb.kanban_db_path(), "SELECT created_at FROM task_events WHERE task_id = ? AND "
+                     "kind = 'delivery_published'", tid)[0]["created_at"]
+    from hermes_cli import kanban_delivery
+
+    monkeypatch.setattr(kanban_delivery, "_now", lambda: published + 1200)
+    mode(root, "record")
+
+    def move():
+        if gh["calls"][-1] == ("GET", RUNS):
+            gh["pull"] = {**gh["pull"], "base": {"sha": OTHER}}
+            gh["main"] = OTHER
+
+    gh["each"] = move
+    _tick(kb)
+
+    assert waits(kb, tid) == []
+    gh["each"] = None
+    _tick(kb)
+    assert [(p["code"], p.get("case")) for p in waits(kb, tid)] == [("ci_cause", "D")]
+
+
+@pytest.mark.parametrize("swapped, case", [(True, "F"), (False, "C")], ids=["another check run", "the same check run"])
+def test_a_cause_read_of_other_check_runs_than_the_decisions_is_f_and_of_the_same_is_c(causes, swapped, case):
+    """Finding 8: the decision showed check run 900 (the older suite); the cause read shows 901 in a newer suite.
+    The red record names 900, so a cause of 901 is not its cause: F. With the same check run the case is C."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    if swapped:
+        gh["jobs"] = {700: [job(901, GATE, "cancelled", [SETUP, (VERDICT, "cancelled")], head=head)]}
+    mode(root, "record")
+
+    def swap():
+        reads = [call for call in gh["calls"] if call[1].startswith(f"{P}/commits/") and call[1].endswith("/check-runs")]
+        if swapped and len(reads) == 2:
+            gh["copies"] = [("completed", "cancelled", OLDER), ("completed", "cancelled", NEWER)]
+
+    gh["each"] = swap
+    _tick(kb)
+
+    assert [p["check_runs"][0]["id"] for p in waits(kb, tid) if p["code"] == "red_check_waiting"] == [900]
+    assert [p.get("case") for p in causes_of(kb, tid)] == [case]
+    if case == "C":
+        assert causes_of(kb, tid)[0]["ids"]["check_runs"] == [900]
+
+
+def test_a_workflow_that_turns_active_during_the_cause_read_leaves_no_cause_until_all_are_completed(causes):
+    """Finding 9 through the transport: the delivery's guard read every workflow completed, the cause read's own
+    list shows one active beside the cancellation. The wait stands and nothing is recorded; a later pass that finds
+    them all completed records C."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    mode(root, "record")
+    reads = []
+
+    def active():
+        if gh["calls"][-1] == ("GET", RUNS):
+            reads.append(1)
+            if len(reads) == 2:
+                gh["runs"] = [{"status": "in_progress", "conclusion": None, "run_attempt": 1}]
+
+    gh["each"] = active
+    _tick(kb)
+
+    assert causes_of(kb, tid) == [] and len(reads) >= 2  # the guard, the cause read, and the return step's own
+    gh["each"] = None
+    lone_gate(gh, head)
+    _tick(kb)
+    assert [p.get("case") for p in causes_of(kb, tid)] == ["C"]
+
+
+@pytest.mark.parametrize("rename, case", [
+    ({"status": "renamed"}, "F"),
+    ({"status": "renamed", "previous_filename": "docs/old.md"}, "A"),
+    ({"status": "renamed", "previous_filename": 7}, "F"),
+    ({"status": "modified"}, "A"),
+], ids=["renamed without its old path", "renamed with its old path", "old path not text", "not renamed"])
+def test_a_renamed_file_row_without_its_previous_path_gives_f_through_the_transport(causes, rename, case):
+    """Finding 11: a renamed row always carries previous_filename through the transport, None when GitHub gave none
+    (or no text), and a changed-path list with such a row is not evidence for A."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    gh["copies"] = [("completed", "failure", OLDER)]
+    gh["runs"] = [{"status": "completed", "conclusion": "failure", "run_attempt": 1}]
+    gh["jobs"] = {700: [job(900, GATE, "failure", [SETUP, (VERDICT, "failure")], head=head),
+                        job(901, SLICE, "failure", [SETUP, ("Run tests (slice 3/12)", "failure")], head=head)]}
+    gh["notes"] = {901: [note("Failed test", "count 1", "notice"), note("Failed test", "tests/test_x.py::test_a", "failure")]}
+    gh["files"] = [{"filename": "docs/a.md", **rename}, {"filename": "src/b.py"}]
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "delivery_bound", {"source_task_id": tid, "head": head, "base_commit": BASE,
+                                                           "base_is_ancestor": True})
+    finally:
+        conn.close()
+    mode(root, "record")
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == [case]
+    assert {call[0] for call in gh["calls"]} == {"GET"}
+
+
+@pytest.mark.parametrize("message", ["x" * 300, "é" * 10 + "\x00", None, 7],
+                         ids=["over the limit", "multibyte and NUL", "none", "not text"])
+def test_a_note_of_another_title_whose_message_the_transport_withholds_leaves_the_cause_as_it_was(causes, message):
+    """Finding 13 through the transport: a message the transport cannot pass whole (cut, absent, not text) is
+    withheld as None, and only a Failed test note needs its message, so another note's message cannot turn a
+    sole cancelled required job into F."""
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    gh["notes"] = {900: [{"title": "Cancelled by the platform", "message": message, "level": "notice"}]}
+    mode(root, "record")
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == ["C"]
+
+
+def test_a_failed_test_note_whose_message_the_transport_withholds_is_f_through_the_delivery(causes):
+    kb, root, repo, gh = causes
+    tid, head = _ready(causes)
+    lone_gate(gh, head)
+    gh["notes"] = {900: [{"title": "Failed test", "message": "x" * 300, "level": "failure"}]}
+    mode(root, "record")
+
+    _tick(kb)
+
+    assert [p.get("case") for p in causes_of(kb, tid)] == ["F"]

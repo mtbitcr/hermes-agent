@@ -369,8 +369,9 @@ def test_b_beside_a_red_lint_job_is_f():
 
 def test_b_with_a_malformed_annotation_is_f():
     jobs = [_job(1, SLICE3, steps=[]), _job(2, GATE)]
-    for note in ([{"title": "Notice"}], [{"message": "n"}], [{"title": 5, "message": "n"}], ["n"], None):
+    for note in ([{"message": "n"}], [{"title": 5, "message": "n"}], ["n"], None):
         assert classify(_red(jobs, {1: note, 2: []})) is Case.F, note
+    assert classify(_red(jobs, {1: [{"title": "Notice"}], 2: []})) is Case.B
 
 
 NOTE = [{"title": "Notice", "message": "The job was not started because of a payment issue"}]
@@ -409,9 +410,11 @@ def test_b_the_gate_supplies_evidence_only_when_it_shows_a_host_failure(facts):
     assert classify(facts) is not Case.B
 
 
-def test_b_the_gate_is_exempt_from_the_rule_for_the_other_failed_jobs():
-    jobs = [_job(1, SLICE3, steps=[]), _job(2, GATE, steps=[])]
+def test_b_the_gate_is_exempt_from_the_rule_for_the_other_failed_jobs_only_at_its_verdict_step():
+    jobs = [_job(1, SLICE3, steps=[]), _job(2, GATE)]
     assert classify(_red(jobs, {1: NOTE, 2: []})) is Case.B
+    jobs = [_job(1, SLICE3, steps=[]), _job(2, GATE, steps=[])]
+    assert classify(_red(jobs, {1: NOTE, 2: []})) is Case.F
 
 
 @pytest.mark.parametrize("extra", [[], [{"title": "Notice", "message": "n"}]])
@@ -597,9 +600,13 @@ def test_a_cancelled_required_check_still_waits_while_any_run_of_the_head_is_goi
     jobs = [_job(1, SLICE3, steps=[]), _job(3, GATE, "cancelled")]
     note = [{"title": "Notice", "message": "n"}]
     facts = _red(jobs, {1: note, 3: []})
-    assert classify(facts) is Case.B
+    assert classify(facts) is Case.F
     _set_runs(facts, facts["runs"] + [_run(101, "queued", conclusion=None)])
     assert classify(facts) is Case.F
+    facts = _red([_job(1, SLICE3, steps=[]), _job(3, GATE)], {1: note, 3: []})
+    assert classify(facts) is Case.B
+    _set_runs(facts, facts["runs"] + [_run(101, "queued", conclusion=None)])
+    assert classify(facts) is Case.B
 
 
 @pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "pending", "requested", None, 3])
@@ -807,7 +814,6 @@ def test_the_positive_fixtures_join_the_check_to_its_job_by_id_name_and_conclusi
         pytest.param(lambda f: f["jobs"][0].update(run_id=101), id="jobs-of-two-runs"),
         pytest.param(lambda f: f["runs"][0].update(run_attempt=2), id="run-is-on-a-later-attempt"),
         pytest.param(lambda f: [job.pop("run_id") for job in f["jobs"]], id="run-id-missing"),
-        pytest.param(lambda f: [job.pop("run_attempt") for job in f["jobs"]], id="run-attempt-missing"),
         pytest.param(lambda f: [job.pop("head_sha") for job in f["jobs"]], id="job-head-missing"),
         pytest.param(lambda f: _set_jobs(f, [job for job in f["jobs"] if job["name"] != GATE]), id="gate-job-absent"),
         pytest.param(lambda f: _set_jobs(f, []), id="no-jobs"),
@@ -1049,7 +1055,7 @@ def test_a_job_with_an_invalid_field_is_f(build, field, value):
 
 
 @pytest.mark.parametrize("build", RED_BUILDS)
-@pytest.mark.parametrize("field", ["id", "name", "status", "conclusion", "steps", "run_id", "run_attempt", "head_sha"])
+@pytest.mark.parametrize("field", ["id", "name", "status", "conclusion", "steps", "run_id", "head_sha"])
 def test_a_job_with_a_missing_field_is_f(build, field):
     facts = build()
     del facts["jobs"][0][field]
@@ -1163,8 +1169,7 @@ def test_d_and_e_do_not_need_the_changed_files():
 
 @pytest.mark.parametrize("build", [a_timing_test, c_cancelled_slice])
 @pytest.mark.parametrize("annotations", [None, "x", [], (), {}, {2: []}, {"1": []}, {1: None}, {1: "x"}, {1: {}}, {1: [{}]},
-                                       {1: [{"title": "t"}]}, {1: [{"title": "t", "message": 5}]}, {1: ["x"]},
-                                       {1: [{"title": None, "message": "m"}]}], ids=repr)
+                                       {1: ["x"]}, {1: [{"title": None, "message": "m"}]}], ids=repr)
 def test_annotations_of_a_failed_job_that_were_not_read_or_are_malformed_are_f(build, annotations):
     facts = build()
     facts["annotations"] = annotations
@@ -1211,8 +1216,8 @@ GATE_NOTE_BUILDS = [
     pytest.param(c_cancelled_slice, 3, Case.C, id="C"),
 ]
 BAD_NOTE_READS = [
-    None, "x", 0, {}, "", [{}], [{"title": "t"}], [{"title": "t", "message": 5}], ["x"], [{"title": None, "message": "m"}],
-    [{"title": "Notice", "message": None}], (),
+    None, "x", 0, {}, "", [{}], ["x"], [{"title": None, "message": "m"}], [{"message": "m"}], [{"title": "t", "level": 5}],
+    [{"title": "Failed test"}], [{"title": "Failed test", "message": None}], (),
 ]
 
 
@@ -1296,11 +1301,12 @@ def _gate_and_quality(quality_conclusion, run_conclusion):
     return facts
 
 
-def test_a_run_that_failed_while_a_required_gate_of_that_run_succeeded_is_f():
+def test_a_green_required_job_of_a_failed_run_does_not_stand_in_the_way_but_a_red_one_does():
     assert classify(_gate_and_quality("failure", "failure")) is Case.F
-    assert classify(_gate_and_quality("success", "failure")) is Case.F
-    assert classify(_gate_and_quality("success", "cancelled")) is Case.F
-    assert classify(_gate_and_quality("skipped", "failure")) is Case.F
+    for green in ("success", "skipped", "neutral"):
+        for run in ("failure", "cancelled"):
+            assert classify(_gate_and_quality(green, run)) is Case.A, (green, run)
+        assert classify(_gate_and_quality(green, "success")) is Case.F, green
 
 
 def test_a_passing_required_check_of_another_run_is_not_judged_by_this_run():
@@ -1425,20 +1431,25 @@ def _a_with_ids(*ids, count=None):
     return _red(jobs, {1: _failed(*ids, count=count), 3: []})
 
 
-def test_a_test_id_cut_by_the_annotation_projection_is_f():
+def test_a_test_id_longer_than_the_annotation_projection_cap_is_f_and_one_of_exactly_the_cap_is_whole():
     full = _test_id(293)
     assert len(full) == 293
-    cut = full[:256]
-    assert classify(_a_with_ids(cut)) is Case.F
+    assert classify(_a_with_ids(full)) is Case.F
+    assert classify(_a_with_ids(full[:257])) is Case.F
+    assert classify(_a_with_ids(full[:256])) is Case.A
 
 
-@pytest.mark.parametrize("length, expected", [(1 + len(TEST_FILE) + 2, Case.A), (255, Case.A), (256, Case.F), (257, Case.F), (5000, Case.F)])
-def test_a_test_id_at_or_over_the_projection_cap_may_be_clipped(length, expected):
+@pytest.mark.parametrize(
+    "length, expected",
+    [(1 + len(TEST_FILE) + 2, Case.A), (255, Case.A), (256, Case.A), (257, Case.F), (5000, Case.F)],
+)
+def test_a_test_id_over_the_projection_cap_may_be_clipped(length, expected):
     assert classify(_a_with_ids(_test_id(length))) is expected
 
 
 def test_one_clipped_id_among_whole_ones_is_f():
-    assert classify(_a_with_ids(f"{TEST_FILE}::a", _test_id(256))) is Case.F
+    assert classify(_a_with_ids(f"{TEST_FILE}::a", _test_id(257))) is Case.F
+    assert classify(_a_with_ids(f"{TEST_FILE}::a", _test_id(256))) is Case.A
 
 
 def test_a_count_with_thousands_of_digits_is_f_and_never_raises():
@@ -1784,18 +1795,22 @@ NOTE_JOBS = [
 ]
 BAD_ENTRIES = [
     {},
-    {"title": "Notice"},
     {"message": "m"},
     None,
     "x",
     {"title": None, "message": "m"},
-    {"title": "Notice", "message": None},
-    {"title": "Notice", "message": 5},
+    {"title": 5, "message": "m"},
+    {"title": "Notice", "level": "info"},
     *[{"title": blank, "message": "m"} for blank in BLANK_TEXTS],
-    *[{"title": "Notice", "message": blank} for blank in BLANK_TEXTS],
     *[{"title": blank, "message": blank} for blank in BLANK_TEXTS],
-    *[{"title": "Notice", "message": mask} for mask in MASKED_TEXTS],
-    {"title": "Notice", "message": " [REDACTED] "},
+    *[{"title": mask, "message": "m"} for mask in MASKED_TEXTS],
+    {"title": " [REDACTED] ", "message": "m"},
+    {"title": "Failed test"},
+    {"title": "Failed test", "message": None},
+    {"title": "Failed test", "message": 5},
+    *[{"title": "Failed test", "message": blank} for blank in BLANK_TEXTS],
+    *[{"title": "Failed test", "message": mask} for mask in MASKED_TEXTS],
+    {"title": "Failed test", "message": " [REDACTED] "},
 ]
 
 
@@ -2122,16 +2137,24 @@ NOTE_PLACES = [
     pytest.param(c_cancelled_slice, 1, Case.C, id="C-slice"),
 ]
 BAD_NOTES = [
-    pytest.param(CUT_NOTE, id="cut-by-the-projection"),
-    pytest.param(MASKED_NOTE, id="masked-by-the-projection"),
-    pytest.param(SECRET_NOTE, id="secret-replaced-by-the-projection"),
+    pytest.param({"title": "Notice…", "message": "The runner lost its connection"}, id="title-ends-in-ellipsis"),
+    pytest.param({"title": "Notice...", "message": "The runner lost its connection"}, id="title-ends-in-dots"),
+    pytest.param({"title": "No***ice", "message": "The runner lost its connection"}, id="title-masked"),
+    pytest.param({"title": "[REDACTED]", "message": "The runner lost its connection"}, id="title-redacted"),
+    pytest.param({"title": "n" * 257, "message": "The runner lost its connection"}, id="title-over-the-cap"),
+    pytest.param({"title": "日" * 257, "message": "The runner lost its connection"}, id="multibyte-title-over-the-cap"),
+]
+WHOLE_TITLE_NOTES = [
+    pytest.param(CUT_NOTE, id="message-cut-by-the-projection"),
+    pytest.param(MASKED_NOTE, id="message-masked-by-the-projection"),
+    pytest.param(SECRET_NOTE, id="message-secret-replaced-by-the-projection"),
     pytest.param({"title": "Notice", "message": "The runner lost its connection..."}, id="message-ends-in-dots"),
     pytest.param({"title": "Notice", "message": "The runner lost its connection…"}, id="message-ends-in-ellipsis"),
     pytest.param({"title": "Notice", "message": "The runner *** its connection"}, id="message-masked-inside"),
     pytest.param({"title": "Notice", "message": "n" * 256}, id="message-of-the-cap-length"),
+    pytest.param({"title": "Notice", "message": "n" * 257}, id="message-over-the-cap"),
     pytest.param({"title": "n" * 256, "message": "The runner lost its connection"}, id="title-of-the-cap-length"),
-    pytest.param({"title": "Notice…", "message": "The runner lost its connection"}, id="title-ends-in-ellipsis"),
-    pytest.param({"title": "No***ice", "message": "The runner lost its connection"}, id="title-masked"),
+    pytest.param({"title": "日" * 256, "message": "The runner lost its connection"}, id="multibyte-title-of-the-cap-length"),
     pytest.param({"title": "Notice", "message": "日" * 256}, id="multibyte-message-of-the-cap-length"),
 ]
 
@@ -2150,13 +2173,24 @@ def test_a_complete_note_leaves_the_case_as_it_is(build, job_id, expected):
 
 @pytest.mark.parametrize("build, job_id, expected", NOTE_PLACES)
 @pytest.mark.parametrize("note", BAD_NOTES)
-def test_a_check_note_that_is_cut_or_partly_masked_is_f(build, job_id, expected, note):
+def test_a_check_note_whose_title_is_cut_or_partly_masked_is_f(build, job_id, expected, note):
     assert classify(_note_beside(build, job_id, note)) is Case.F
 
 
+@pytest.mark.parametrize("build, job_id, expected", NOTE_PLACES)
+@pytest.mark.parametrize("note", WHOLE_TITLE_NOTES)
+def test_a_check_note_with_a_whole_title_keeps_its_case_whatever_its_message(build, job_id, expected, note):
+    assert classify(_note_beside(build, job_id, note)) is expected
+
+
 @pytest.mark.parametrize("note", BAD_NOTES)
-def test_the_only_note_of_a_job_that_the_host_did_not_start_must_be_whole(note):
+def test_the_only_note_of_a_job_that_the_host_did_not_start_must_have_a_whole_title(note):
     assert classify(_note_beside(b_payment_note, 1, note, replace=True)) is Case.F
+
+
+@pytest.mark.parametrize("note", WHOLE_TITLE_NOTES)
+def test_the_only_note_of_a_job_that_the_host_did_not_start_needs_a_whole_title_only(note):
+    assert classify(_note_beside(b_payment_note, 1, note, replace=True)) is Case.B
 
 
 @pytest.mark.parametrize("build, job_id, expected", NOTE_PLACES)
@@ -2313,7 +2347,7 @@ CUT_TEST_NAMES = [
     pytest.param(f"{TEST_FILE}::test_x[1-", id="unbalanced-bracket"),
     pytest.param(f"{TEST_FILE}::test_x]", id="closing-bracket-only"),
     pytest.param(f"{TEST_FILE}::test_" + "x" * 300, id="over-the-cap"),
-    pytest.param(f"{TEST_FILE}::" + "y" * (256 - len(TEST_FILE) - 2), id="exactly-the-cap"),
+    pytest.param(f"{TEST_FILE}::" + "y" * (257 - len(TEST_FILE) - 2), id="just-over-the-cap"),
     pytest.param(f"{TEST_FILE}::test_x...", id="three-dots"),
     pytest.param(f"{TEST_FILE}::test_x…", id="ellipsis"),
     pytest.param(f"{TEST_FILE}::***", id="masked-asterisks"),
@@ -2609,11 +2643,13 @@ def test_any_other_failed_step_before_the_verdict_step_of_the_gate_is_f(build, e
     assert classify(_with_gate_steps(build, [steps[0], {**steps[1], "conclusion": "skipped"}, steps[2]])) is expected
 
 
-@pytest.mark.parametrize("conclusion", ["failure", "timed_out"])
+@pytest.mark.parametrize("conclusion, timed_out", [("failure", False), ("timed_out", True)])
 @pytest.mark.parametrize("build, expected", SHAPES)
-def test_a_verdict_step_that_failed_or_timed_out_is_the_one_failed_step_a_gate_may_have(build, expected, conclusion):
+def test_a_verdict_step_that_failed_is_the_one_failed_step_a_gate_may_have_but_one_that_timed_out_is_not(
+    build, expected, conclusion, timed_out
+):
     steps = [{"name": "Set up job", "conclusion": "success"}, {"name": "Evaluate job results", "conclusion": conclusion}]
-    assert classify(_with_gate_steps(build, steps)) is expected
+    assert classify(_with_gate_steps(build, steps)) is (Case.F if timed_out else expected)
 
 
 @pytest.mark.parametrize("build, expected", SHAPES)
@@ -2739,3 +2775,475 @@ def test_a_an_unreadable_change_list_is_f(touched):
     facts = a_timing_test()
     facts["touched"] = touched
     assert classify(facts) is Case.F
+
+
+# ---- Review findings 1 and 2: the join by check run id, the optional job attempt, the step status ----
+
+JOINED_SHAPES = [(a_timing_test, Case.A), (b_payment_note, Case.B), (c_cancelled_slice, Case.C)]
+BAD_CHECK_RUN_IDS = [0, -1, True, False, "900", 900.0, "", [], {}]
+BAD_JOB_ATTEMPTS = [0, -1, True, False, "1", 1.0, 2, 99, [], {}]
+BAD_STEP_STATUSES = [
+    "in_progress", "queued", "pending", "waiting", "requested", "", " completed", "completed ", "Completed",
+    "COMPLETED", "complété", "completed\x00", "\x00", "完了", None, 1, 0, True, False, [], {},
+]
+
+
+def _joined_by(build, check_run_id, job_id=5, check_id=900):
+    """The facts of build with its gate job renumbered and bound to check_id through its check_run_id."""
+    facts = build()
+    gate = _gate(facts)
+    facts["annotations"][job_id] = facts["annotations"].pop(gate["id"])
+    gate.update(id=job_id, check_run_id=check_run_id)
+    facts["checks"] = [_check(check_id, 7, "failure")]
+    return facts
+
+
+def _with_green_job(facts, **over):
+    job = _job(over.pop("id"), "docs", "success", steps=[{"name": "Build", "conclusion": "success"}])
+    job.update(over)
+    return _set_jobs(facts, [*facts["jobs"], job])
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_a_job_is_joined_to_its_check_by_its_check_run_id_not_by_its_own_id(build, expected):
+    assert classify(_joined_by(build, 900)) is expected
+
+
+@pytest.mark.parametrize("build", RED_BUILDS)
+def test_a_job_with_a_check_run_id_is_not_joined_to_the_check_that_has_its_own_id(build):
+    assert classify(_joined_by(build, 900, check_id=5)) is Case.F
+    facts = _joined_by(build, 900)
+    facts["checks"] = [_check(901, 7, "failure")]
+    assert classify(facts) is Case.F
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+@pytest.mark.parametrize("key", ["absent", "null"])
+def test_a_job_with_no_check_run_id_is_joined_by_its_own_id(build, expected, key):
+    facts = build()
+    for job in facts["jobs"]:
+        if key == "null":
+            job["check_run_id"] = None
+    assert classify(facts) is expected
+    for job in facts["jobs"]:
+        job["check_run_id"] = job["id"]
+    assert classify(facts) is expected
+
+
+@pytest.mark.parametrize("build", RED_BUILDS)
+def test_the_annotations_of_a_joined_job_stay_keyed_by_the_job_id(build):
+    facts = _joined_by(build, 900)
+    facts["annotations"][900] = facts["annotations"].pop(5)
+    assert classify(facts) is Case.F
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+@pytest.mark.parametrize("extra", [{"id": 900}, {"id": 901, "check_run_id": 900}], ids=["job-id", "check-run-id"])
+def test_two_jobs_with_one_join_key_are_f(build, expected, extra):
+    assert classify(_with_green_job(_joined_by(build, 900), id=901)) is expected
+    assert classify(_with_green_job(_joined_by(build, 900), **extra)) is Case.F
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_two_jobs_that_share_a_check_run_id_are_f_even_when_no_required_check_names_them(build, expected):
+    one = _with_green_job(_joined_by(build, 900), id=901, check_run_id=905)
+    assert classify(_with_green_job(one, id=902, check_run_id=906)) is expected
+    assert classify(_with_green_job(one, id=902, check_run_id=905)) is Case.F
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+@pytest.mark.parametrize("value", BAD_CHECK_RUN_IDS, ids=repr)
+def test_a_present_check_run_id_that_is_not_a_positive_whole_number_makes_the_jobs_unusable(build, expected, value):
+    assert classify(_joined_by(build, value)) is Case.F
+    facts = build()
+    facts["jobs"][0]["check_run_id"] = 901
+    assert classify(facts) is expected
+    facts["jobs"][0]["check_run_id"] = value
+    assert classify(facts) is Case.F
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_a_job_attempt_may_be_absent_or_null(build, expected):
+    facts = build()
+    for job in facts["jobs"]:
+        del job["run_attempt"]
+    assert classify(facts) is expected
+    for job in facts["jobs"]:
+        job["run_attempt"] = None
+    assert classify(facts) is expected
+    facts["jobs"][0]["run_attempt"] = 1
+    assert classify(facts) is expected
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+@pytest.mark.parametrize("position", [0, -1])
+@pytest.mark.parametrize("value", BAD_JOB_ATTEMPTS, ids=repr)
+def test_a_present_job_attempt_that_is_not_the_attempt_of_its_run_is_f(build, expected, position, value):
+    facts = build()
+    for job in facts["jobs"]:
+        del job["run_attempt"]
+    facts["jobs"][position]["run_attempt"] = 1
+    assert classify(facts) is expected
+    facts["jobs"][position]["run_attempt"] = value
+    assert classify(facts) is Case.F
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_a_present_job_attempt_is_compared_with_the_attempt_of_its_own_run(build, expected):
+    facts = build()
+    facts["runs"][0]["run_attempt"] = 3
+    for job in facts["jobs"]:
+        del job["run_attempt"]
+    assert classify(facts) is expected
+    facts["jobs"][0]["run_attempt"] = 3
+    assert classify(facts) is expected
+    facts["jobs"][0]["run_attempt"] = 1
+    assert classify(facts) is Case.F
+
+
+def _set_step_status(facts, status):
+    for job in facts["jobs"]:
+        for step in job["steps"]:
+            step["status"] = status
+    return facts
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+@pytest.mark.parametrize("status", BAD_STEP_STATUSES, ids=repr)
+def test_a_step_that_is_not_completed_makes_the_steps_of_its_job_unusable(build, expected, status):
+    assert classify(_set_step_status(build(), "completed")) is expected
+    for index, job in enumerate(build()["jobs"]):
+        if job["steps"]:
+            facts = build()
+            facts["jobs"][index]["steps"][-1]["status"] = status
+            assert classify(facts) is Case.F, index
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_a_completed_step_still_needs_a_known_conclusion_and_a_missing_status_is_accepted(build, expected):
+    facts = _set_step_status(build(), "completed")
+    assert classify(facts) is expected
+    for conclusion in (None, "", "done", "in_progress", 1, True):
+        broken = _set_step_status(build(), "completed")
+        broken["jobs"][-1]["steps"][-1]["conclusion"] = conclusion
+        assert classify(broken) is Case.F, conclusion
+    mixed = build()
+    mixed["jobs"][-1]["steps"][0]["status"] = "completed"
+    assert classify(mixed) is expected
+
+
+# ---- Review finding 12: case B needs every job that did not pass to be unstarted, or the gate at its verdict ----
+
+VERDICT_TIMED_OUT = [
+    {"name": "Set up job", "conclusion": "success"},
+    {"name": "Evaluate job results", "conclusion": "timed_out"},
+]
+
+
+@pytest.mark.parametrize("steps", [None, []], ids=["gate-steps", "no-steps"])
+@pytest.mark.parametrize("notes", [[], NOTE], ids=["no-note", "titled-note"])
+def test_b_a_cancelled_gate_beside_a_job_the_host_did_not_start_is_f(steps, notes):
+    jobs = [_job(1, SLICE3, steps=[]), _job(2, GATE, "cancelled", steps=steps)]
+    assert classify(_red(jobs, {1: NOTE, 2: notes})) is Case.F
+    assert classify(_red([_job(1, SLICE3, steps=[]), _job(2, GATE)], {1: NOTE, 2: notes})) is Case.B
+
+
+def test_b_a_gate_with_no_steps_and_no_titled_note_beside_a_job_the_host_did_not_start_is_f():
+    jobs = [_job(1, SLICE3, steps=[]), _job(2, GATE, steps=[])]
+    assert classify(_red(jobs, {1: NOTE, 2: []})) is Case.F
+    assert classify(_red(jobs, {1: NOTE, 2: NOTE})) is Case.B
+    assert classify(_red([_job(1, SLICE3, steps=[]), _job(2, GATE)], {1: NOTE, 2: []})) is Case.B
+
+
+def test_b_a_gate_with_no_steps_and_only_failed_test_notes_beside_a_job_the_host_did_not_start_is_f():
+    jobs = [_job(1, SLICE3, steps=[]), _job(2, GATE, steps=[])]
+    assert classify(_red(jobs, {1: NOTE, 2: _failed(f"{TEST_FILE}::t")})) is Case.F
+    assert classify(_red(jobs, {1: NOTE, 2: NOTE})) is Case.B
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_a_gate_whose_verdict_step_timed_out_is_not_a_gate_that_failed_at_its_verdict(build, expected):
+    facts = build()
+    _gate(facts)["steps"] = [dict(step) for step in VERDICT_TIMED_OUT]
+    assert classify(facts) is Case.F
+    _gate(facts)["steps"] = _gate_steps("failure")
+    assert classify(facts) is expected
+
+
+def test_c_a_cancelled_sibling_beside_a_gate_whose_verdict_step_timed_out_is_f_not_c():
+    jobs = [_job(1, SLICE3, "cancelled"), _job(3, GATE, steps=VERDICT_TIMED_OUT)]
+    assert classify(_red(jobs, {1: [], 3: []})) is Case.F
+    jobs[1] = _job(3, GATE)
+    assert classify(_red(jobs, {1: [], 3: []})) is Case.C
+    jobs[1] = _job(3, GATE, "timed_out", steps=_gate_steps("timed_out"))
+    assert classify(_red(jobs, {1: [], 3: []})) is Case.F
+
+
+def test_a_a_failed_slice_beside_a_gate_whose_verdict_step_timed_out_is_f_not_a():
+    jobs = [_job(1, SLICE3), _job(3, GATE, steps=VERDICT_TIMED_OUT)]
+    assert classify(_red(jobs, {1: _failed(f"{TEST_FILE}::t"), 3: []})) is Case.F
+    jobs[1] = _job(3, GATE)
+    assert classify(_red(jobs, {1: _failed(f"{TEST_FILE}::t"), 3: []})) is Case.A
+
+
+def test_a_timed_out_step_still_counts_as_a_failed_step_of_a_job_that_did_not_pass():
+    steps = [{"name": "Set up job", "conclusion": "success"}, {"name": "Run ruff", "conclusion": "timed_out"}]
+    assert classify(_red([_job(1, LINT, "cancelled", steps=steps), _job(3, GATE)], {1: [], 3: []})) is Case.F
+    steps[1]["conclusion"] = "cancelled"
+    assert classify(_red([_job(1, LINT, "cancelled", steps=steps), _job(3, GATE)], {1: [], 3: []})) is Case.C
+
+
+# ---- Review finding 13: only a Failed test note needs a message, and a text of exactly the cap is whole ----
+
+UNREAD_NOTES = [
+    pytest.param({"title": "Notice"}, id="message-missing"),
+    pytest.param({"title": "Notice", "message": None}, id="message-null"),
+    pytest.param({"title": "Notice", "message": ""}, id="message-empty"),
+    pytest.param({"title": "Notice", "message": "   "}, id="message-blank"),
+    pytest.param({"title": "Notice", "message": "x" * 256}, id="message-at-the-cap"),
+    pytest.param({"title": "Notice", "message": "x" * 257}, id="message-over-the-cap"),
+    pytest.param({"title": "Notice", "message": "ü✓日" * 500}, id="message-multibyte-far-over-the-cap"),
+    pytest.param({"title": "Notice", "message": "cut off..."}, id="message-with-dots"),
+    pytest.param({"title": "Notice", "message": "***"}, id="message-masked"),
+    pytest.param({"title": "Notice", "message": "[REDACTED]"}, id="message-redacted"),
+    pytest.param({"title": "Notice", "message": "…"}, id="message-ellipsis"),
+    pytest.param({"title": "Notice", "message": 5}, id="message-not-text"),
+    pytest.param({"title": "Notice", "message": ["x"]}, id="message-a-list"),
+    pytest.param({"title": "Notice", "message": "nul \x00 inside"}, id="message-nul"),
+    pytest.param({"title": "Notice", "level": "warning"}, id="message-missing-with-a-level"),
+]
+BAD_TITLES = [
+    None, "", "   ", "***", "...", "…", "[REDACTED]", "cut…", "x" * 257, "ü" * 300, 5, True, ["Notice"],
+    "\n", "\x00",
+]
+
+
+def _b_with_notes(notes, gate_notes=()):
+    return _red([_job(1, SLICE3, steps=[]), _job(2, GATE)], {1: list(notes), 2: list(gate_notes)})
+
+
+@pytest.mark.parametrize("note", UNREAD_NOTES)
+def test_a_note_that_is_not_a_failed_test_needs_no_message_and_none_is_read(note):
+    assert classify(_b_with_notes([note])) is Case.B
+    assert classify(_b_with_notes([NOTE[0], note], [note])) is Case.B
+    cancelled = [_job(1, SLICE3, "cancelled"), _job(2, SLICE4, "success"), _job(3, GATE)]
+    assert classify(_red(cancelled, {1: [note], 2: [], 3: [note]})) is Case.C
+    failed = [_job(1, SLICE3), _job(3, GATE)]
+    assert classify(_red(failed, {1: _failed(f"{TEST_FILE}::t") + [note], 3: [note]})) is Case.A
+
+
+@pytest.mark.parametrize("title", BAD_TITLES, ids=repr)
+def test_a_note_without_a_whole_title_is_still_unusable(title):
+    assert classify(_b_with_notes([{"title": title, "message": "n"}])) is Case.F
+    assert classify(_b_with_notes([{"title": "Notice"}, {"title": title}])) is Case.F
+    assert classify(_b_with_notes([{"message": "n"}])) is Case.F
+    assert classify(_b_with_notes([{"title": "Notice"}])) is Case.B
+
+
+@pytest.mark.parametrize("level", ["info", "", None, 5, True, "Notice", ["notice"]], ids=repr)
+def test_a_present_level_that_is_not_a_known_level_still_makes_a_note_unusable(level):
+    assert classify(_b_with_notes([{"title": "Notice", "level": level}])) is Case.F
+    for known in ("notice", "warning", "failure"):
+        assert classify(_b_with_notes([{"title": "Notice", "level": known}])) is Case.B
+
+
+@pytest.mark.parametrize("fill", ["T", "é", "日"])
+@pytest.mark.parametrize("length, expected", [(1, Case.B), (255, Case.B), (256, Case.B), (257, Case.F), (1000, Case.F)])
+def test_a_title_of_exactly_the_cap_is_whole_and_a_longer_one_is_not(length, expected, fill):
+    assert classify(_b_with_notes([{"title": fill * length}])) is expected
+    assert classify(_b_with_notes([{"title": fill * length, "message": "n"}])) is expected
+
+
+def _id_of_length(length, fill="x"):
+    head = f"{TEST_FILE}::test_"
+    return head + fill * (length - len(head))
+
+
+@pytest.mark.parametrize("fill", ["x", "é", "日"])
+@pytest.mark.parametrize("length, expected", [(255, Case.A), (256, Case.A), (257, Case.F), (300, Case.F)])
+def test_a_failed_test_id_of_exactly_the_cap_gives_a_and_a_longer_one_is_f(length, expected, fill):
+    ident = _id_of_length(length, fill)
+    assert len(ident) == length
+    assert classify(_a_with(tests=(ident,))) is expected
+    assert classify(_a_with(tests=(f"{TEST_FILE}::other", ident), count=2)) is expected
+
+
+@pytest.mark.parametrize("position", [0, 1], ids=["count-note", "id-note"])
+@pytest.mark.parametrize(
+    "message",
+    [None, "", "   ", "***", "...", "…", "[REDACTED]", 5, ["x"], "x" * 257, "count 1" + "." * 3, "ü" * 300],
+    ids=repr,
+)
+def test_a_failed_test_note_without_a_whole_message_is_f(position, message):
+    facts = a_timing_test()
+    assert classify(facts) is Case.A
+    facts["annotations"][1][position]["message"] = message
+    assert classify(facts) is Case.F
+    del facts["annotations"][1][position]["message"]
+    assert classify(facts) is Case.F
+
+
+def test_a_failed_test_note_is_the_only_note_whose_message_is_required():
+    facts = a_timing_test()
+    facts["annotations"][1].append({"title": "Notice"})
+    facts["annotations"][1].append({"title": "Warning", "message": None, "level": "warning"})
+    assert classify(facts) is Case.A
+    facts["annotations"][1].append({"title": "Failed test", "level": "failure"})
+    assert classify(facts) is Case.F
+
+
+# ---- Review finding 14: a head with one required name missing and the others settled, and a green sibling ----
+
+
+def _d_names(*checks, names=(GATE, "quality")):
+    facts = d_no_run_at_all()
+    facts["required_checks"] = list(names)
+    return _set_checks(facts, list(checks))
+
+
+def _quality(check_id=10, conclusion="success", suite=7):
+    return _check(check_id, suite, conclusion, name="quality")
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled", "skipped", "neutral", "timed_out"])
+def test_d_one_required_name_with_no_check_beside_a_settled_one_is_d(conclusion):
+    assert classify(_d_names(_quality(conclusion=conclusion))) is Case.D
+    assert classify(_d_names(_quality(conclusion=conclusion), names=("quality", GATE))) is Case.D
+
+
+def test_d_several_missing_names_beside_a_settled_one_are_d():
+    names = (GATE, "quality", "lint")
+    assert classify(_d_names(_quality(), names=names)) is Case.D
+    assert classify(_d_names(_quality(), _check(11, 7, "failure", name="lint"), names=names)) is Case.D
+    assert classify(_d_names(names=names)) is Case.D
+
+
+def test_d_every_name_missing_is_still_d():
+    assert classify(_d_names()) is Case.D
+    assert classify(d_no_run_at_all()) is Case.D
+
+
+@pytest.mark.parametrize(
+    "checks",
+    [
+        pytest.param([_check(10, 7, None, name="quality")], id="other-name-unfinished"),
+        pytest.param([{**_check(10, 7, None, name="quality"), "status": "in_progress"}], id="other-name-in-progress"),
+        pytest.param([{**_check(10, 7, None, name="quality"), "status": "queued"}], id="other-name-queued"),
+        pytest.param([_quality(10), _quality(11)], id="other-name-doubled"),
+        pytest.param([_quality(10, "success"), _quality(11, "failure")], id="other-name-doubled-with-two-conclusions"),
+        pytest.param([_quality(10), _quality(11, suite=3), _quality(12, None)], id="other-name-doubled-and-unfinished"),
+        pytest.param([_quality(10, None), _quality(11, suite=3)], id="other-name-unfinished-in-the-newest-suite"),
+    ],
+)
+def test_d_another_name_that_is_not_one_settled_check_is_not_d(checks):
+    assert classify(_d_names(*checks)) is Case.F
+    assert classify(_d_names(_quality())) is Case.D
+
+
+def test_d_a_doubled_check_of_an_older_suite_is_only_history():
+    assert classify(_d_names(_quality(10, suite=7), _quality(11, suite=3), _quality(12, "failure", suite=3))) is Case.D
+    assert classify(_d_names(_quality(10, suite=3), _quality(11, suite=3), _quality(12, suite=7))) is Case.D
+
+
+def test_d_a_missing_name_beside_two_others_needs_both_others_settled():
+    names = (GATE, "quality", "lint")
+    assert classify(_d_names(_quality(), _check(11, 7, "success", name="lint"), names=names)) is Case.D
+    assert classify(_d_names(_quality(), _check(11, 7, None, name="lint"), names=names)) is Case.F
+    assert classify(_d_names(_quality(), _quality(12), _check(11, 7, "success", name="lint"), names=names)) is Case.F
+
+
+def test_d_every_name_present_is_not_d():
+    assert classify(_d_names(_quality(), _check(11, 7, "success"))) is not Case.D
+    assert classify(_d_names(_quality(), _check(11, 7, "success"))) is Case.F
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "waiting", "pending", "requested"])
+def test_d_a_missing_name_beside_a_settled_one_still_waits_for_every_run_of_the_head(status):
+    facts = _d_names(_quality())
+    _set_runs(facts, [_run(101, status, conclusion=None)])
+    assert classify(facts) is Case.F
+    _set_runs(facts, [_run(101, "completed", conclusion="success")])
+    assert classify(facts) is Case.D
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda f: f["pull"].update(state="closed"), id="pull-closed"),
+        pytest.param(lambda f: f["pull"].update(head_sha=OTHER), id="pull-head-moved"),
+        pytest.param(lambda f: f["pull"].update(mergeable=None), id="mergeable-unknown"),
+        pytest.param(lambda f: f["pull"].update(mergeable=False), id="not-mergeable"),
+        pytest.param(lambda f: f["pull"].update(mergeable=1), id="mergeable-not-a-boolean"),
+        pytest.param(lambda f: f["pull"].update(base_sha=OTHER), id="base-is-not-main"),
+        pytest.param(lambda f: f.update(main_sha=OTHER), id="main-moved"),
+        pytest.param(lambda f: f.update(elapsed_seconds=1199), id="before-the-threshold"),
+        pytest.param(lambda f: f.pop("pull"), id="no-pull"),
+    ],
+)
+def test_d_with_a_settled_name_keeps_every_other_rule_of_d(mutate):
+    facts = _d_names(_quality())
+    assert classify(facts) is Case.D
+    mutate(facts)
+    assert classify(facts) is Case.F
+
+
+def _with_a_required_sibling(build, conclusion="success", run_conclusion="failure"):
+    facts = build()
+    facts["required_checks"] = [GATE, "quality"]
+    facts["runs"][0]["conclusion"] = run_conclusion
+    steps = [{"name": "Set up job", "conclusion": "success"}, {"name": "Run npm ci", "conclusion": "success"}]
+    facts["jobs"].append(_job(50, "quality", conclusion, steps=steps))
+    facts["jobs_total"] = len(facts["jobs"])
+    facts["annotations"][50] = []
+    return _set_checks(facts, [*facts["checks"], _check(50, 7, conclusion, name="quality")])
+
+
+@pytest.mark.parametrize("run_conclusion", ["failure", "cancelled"])
+@pytest.mark.parametrize("conclusion", ["success", "skipped", "neutral"])
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_a_green_sibling_that_agrees_with_its_job_is_fine_in_a_red_run(build, expected, conclusion, run_conclusion):
+    assert classify(_with_a_required_sibling(build, conclusion, run_conclusion)) is expected
+
+
+@pytest.mark.parametrize("build", RED_BUILDS)
+def test_a_green_required_sibling_that_disagrees_with_its_job_is_f(build):
+    facts = _with_a_required_sibling(build)
+    assert classify(facts) is not Case.F
+    facts["jobs"][-1]["conclusion"] = "failure"
+    assert classify(facts) is Case.F
+    facts = _with_a_required_sibling(build)
+    facts["jobs"][-1]["name"] = "quality "
+    assert classify(facts) is Case.F
+
+
+@pytest.mark.parametrize("build", RED_BUILDS)
+def test_a_red_required_check_joined_to_a_job_of_a_passing_run_is_f(build):
+    assert classify(build()) is not Case.F
+    for conclusion in ("success", "skipped", "neutral"):
+        facts = build()
+        facts["runs"][0]["conclusion"] = conclusion
+        assert classify(facts) is Case.F, conclusion
+        assert classify(_with_a_required_sibling(build, run_conclusion=conclusion)) is Case.F, conclusion
+
+
+@pytest.mark.parametrize("build", RED_BUILDS)
+def test_a_red_required_sibling_needs_its_job_in_the_same_run(build):
+    facts = _with_a_required_sibling(build, "failure")
+    facts["jobs"][-1]["steps"] = [dict(step) for step in STEPS]
+    assert classify(facts) is Case.F
+    facts = _with_a_required_sibling(build, "failure")
+    del facts["jobs"][-1]
+    facts["jobs_total"] -= 1
+    assert classify(facts) is Case.F
+    facts = _with_a_required_sibling(build)
+    del facts["jobs"][-1]
+    facts["jobs_total"] -= 1
+    assert classify(facts) is not Case.F
+
+
+@pytest.mark.parametrize("build, expected", JOINED_SHAPES)
+def test_a_green_required_check_with_no_job_is_still_not_in_the_way(build, expected):
+    facts = _with_a_required_sibling(build)
+    del facts["jobs"][-1]
+    facts["jobs_total"] -= 1
+    assert classify(facts) is expected

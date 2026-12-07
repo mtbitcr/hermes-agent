@@ -8,9 +8,10 @@ case needs: a required check that is red is bound to its job and annotations, an
 request are read only when a failed test slice could make case A.
 
 A read that fails (an error status, a transport error, a missing or invalid field, a list that is short,
-long, repeated or in conflict with its count) leaves the facts that depend on it out, so the classifier
-gives F. A pull request or workflow list that changes while the facts are read makes the reading stale:
-nothing is returned for it. Nothing here reads the database, the clock or the configuration.
+long, repeated, ended early or in conflict with its count) leaves the facts that depend on it out, so the
+classifier gives F. A pull request or workflow list that changes while the facts are read makes the reading
+stale: nothing is returned for it, nor while a workflow is active beside a cancellation, whose wait stands.
+Nothing here reads the database, the clock or the configuration.
 """
 
 from __future__ import annotations
@@ -25,9 +26,8 @@ RUN_PAGES = 10  # GitHub lists at most 1,000 workflow runs for one head_sha quer
 ANNOTATION_PAGES = 10
 FILE_PAGES = 30  # GitHub lists at most 3,000 files of a pull request
 MAX_FILES = 3000
-MAX_JOB_RUNS = 10  # the completed runs of the head whose jobs are read to find the red check's run
-MAX_RED_JOBS = 30  # the jobs of one run that did not pass, each with its own annotation reads
 MAX_TESTS = 200  # the failed test ids a record may hold
+PAGE_ROWS = 100  # every list is read with per_page=100
 _SHA = re.compile(r"[0-9a-f]{40}")
 
 
@@ -76,15 +76,33 @@ def _listing(data, key: str, limit: int) -> tuple:
     return rows, total
 
 
-def _checks(github, repository: str, head: str, names: list) -> list:
-    """Each required name's check runs on the head: one whole page of up to 100 rows by ``filter=latest`` and
-    the exact name, each row of the head and the name, with distinct positive ids and a valid suite."""
-    found = []
+def _more(rows: int, seen: int, total: int, more, *, signal: bool) -> bool:
+    """Whether a page after this one is read: a page holds at most 100 rows and a list never more than its count,
+    the next-page flag names no page after the last counted row and does not end the list before it. With
+    ``signal`` the flag must be known (the list's end is shown by it alone); without, an unknown flag leaves the
+    count to decide."""
+    if rows > PAGE_ROWS or seen > total:
+        raise _Unavailable
+    if seen == total:
+        if more is True or (signal and more is None):
+            raise _Unavailable
+        return False
+    if more is False or (signal and more is None) or not rows:
+        raise _Unavailable
+    return True
+
+
+def _checks(github, repository: str, head: str, names: list) -> tuple:
+    """``(checks, named)``: each required name's check runs on the head, one whole page of up to 100 rows by
+    ``filter=latest`` and the exact name that no next page follows, each row of the head and the name, with
+    distinct positive ids and a valid suite; and, by check id, the name and the output's annotations count the
+    page supplies (None when it supplies no valid count)."""
+    found, named = [], {}
     for name in names:
-        data, _ = _get(github, f"/repos/{repository}/commits/{head}/check-runs",
-                       filter="latest", check_name=name, per_page=100)
-        rows, total = _listing(data, "check_runs", 100)
-        if len(rows) != total:
+        data, more = _get(github, f"/repos/{repository}/commits/{head}/check-runs",
+                          filter="latest", check_name=name, per_page=PAGE_ROWS)
+        rows, total = _listing(data, "check_runs", PAGE_ROWS)
+        if len(rows) != total or more is True:
             raise _Unavailable
         for row in rows:
             suite = row.get("check_suite")
@@ -93,17 +111,20 @@ def _checks(github, repository: str, head: str, names: list) -> list:
                 raise _Unavailable
             found.append({"id": row["id"], "name": name, "status": row.get("status"),
                           "conclusion": row.get("conclusion"), "suite": suite["id"]})
+            output = row.get("output")
+            counted = output.get("annotations_count") if isinstance(output, dict) else None
+            named[row["id"]] = (name, counted if _count(counted) else None)
     if len({check["id"] for check in found}) != len(found):
         raise _Unavailable
-    return found
+    return found, named
 
 
 def _runs(github, repository: str, head: str) -> list:
     """The workflow runs of the head, page by page of up to 100 within :data:`RUN_PAGES`, each page of the
-    same total and the distinct ids exactly that many."""
+    same total and the distinct ids exactly that many, the code host's page flag agreeing with the count."""
     runs, seen, total = [], set(), None
     for page in range(1, RUN_PAGES + 1):
-        data, more = _get(github, f"/repos/{repository}/actions/runs", head_sha=head, per_page=100, page=page)
+        data, more = _get(github, f"/repos/{repository}/actions/runs", head_sha=head, per_page=PAGE_ROWS, page=page)
         rows, count = _listing(data, "workflow_runs", 10**9)
         if total is not None and count != total:
             raise _Unavailable
@@ -115,111 +136,129 @@ def _runs(github, repository: str, head: str) -> list:
             seen.add(row["id"])
             runs.append({"id": row["id"], "head_sha": head, "status": row["status"],
                          "conclusion": row.get("conclusion"), "run_attempt": row["run_attempt"]})
-        if len(seen) > total or (not rows and len(seen) < total):
-            raise _Unavailable
-        if len(seen) == total:
-            if more is True:
-                raise _Unavailable  # the code host names a page after the last run it counted
+        if not _more(len(rows), len(seen), total, more, signal=False):
             return runs
     raise _Unavailable  # not read whole within the bound
 
 
 def _steps(steps) -> list:
+    """The ordered steps of one job: each numbered in order, its status exactly ``completed`` and its
+    conclusion a string; any other pair is unavailable, never reduced to its conclusion."""
     if not isinstance(steps, list):
         raise _Unavailable
     out, last = [], 0
     for step in steps:
-        if not isinstance(step, dict) or not _ident(step.get("number")) or step["number"] <= last:
+        if (not isinstance(step, dict) or not _ident(step.get("number")) or step["number"] <= last
+                or step.get("status") != "completed" or not isinstance(step.get("conclusion"), str)):
             raise _Unavailable
         last = step["number"]
-        out.append({"name": step.get("name"), "conclusion": step.get("conclusion")})
+        out.append({"name": step.get("name"), "status": "completed", "conclusion": step["conclusion"]})
     return out
+
+
+def _join(job: dict) -> int:
+    """The check run id of a job: its check run url's id, else its own id (the match main makes)."""
+    return job["id"] if job["check_run_id"] is None else job["check_run_id"]
 
 
 def _jobs_of(github, repository: str, head: str, run: dict) -> list:
     """The latest jobs of one run: one page of up to 100, whole, each job of the run and the head, its
-    ordered steps, and its check run url, when it has one, naming its own id."""
-    data, more = _get(github, f"/repos/{repository}/actions/runs/{run['id']}/jobs", filter="latest", per_page=100)
-    rows, total = _listing(data, "jobs", 100)
+    ordered steps, its check run url (when it has one) naming a check run id, and its attempt (when it
+    supplies one) the run's."""
+    data, more = _get(github, f"/repos/{repository}/actions/runs/{run['id']}/jobs", filter="latest",
+                      per_page=PAGE_ROWS)
+    rows, total = _listing(data, "jobs", PAGE_ROWS)
     if len(rows) != total or more is True:
         raise _Unavailable
     jobs = []
     for row in rows:
+        check, attempt = row.get("check_run_id"), row.get("run_attempt")
         if (not _ident(row.get("id")) or row.get("run_id") != run["id"] or row.get("head_sha") != head
-                or row.get("check_run_id") not in (None, row["id"])):
+                or (check is not None and not _ident(check))
+                or (attempt is not None and (not _ident(attempt) or attempt != run["run_attempt"]))):
             raise _Unavailable
-        jobs.append({"id": row["id"], "name": row.get("name"), "status": row.get("status"),
+        jobs.append({"id": row["id"], "check_run_id": check, "name": row.get("name"), "status": row.get("status"),
                      "conclusion": row.get("conclusion"), "steps": _steps(row.get("steps")),
-                     "run_id": row["run_id"], "run_attempt": row.get("run_attempt"), "head_sha": head})
-    if len({job["id"] for job in jobs}) != len(jobs):
+                     "run_id": row["run_id"], "run_attempt": attempt, "head_sha": head})
+    if len({job["id"] for job in jobs}) != len(jobs) or len({_join(job) for job in jobs}) != len(jobs):
         raise _Unavailable
     return jobs
 
 
-def _notes(github, repository: str, head: str, job: dict) -> list:
-    """The annotations of one job that did not pass: the check run's own count, then its list, which must
-    end (no next page) with exactly that many whole notes within :data:`ANNOTATION_PAGES` pages."""
-    data, _ = _get(github, f"/repos/{repository}/check-runs/{job['id']}")
-    output = data.get("output") if isinstance(data, dict) else None
-    count = output.get("annotations_count") if isinstance(output, dict) else None
-    if (not isinstance(data, dict) or data.get("id") != job["id"] or data.get("head_sha") != head
-            or data.get("name") != job["name"] or not _count(count)):
-        raise _Unavailable
+def _notes(github, repository: str, head: str, job: dict, named: dict) -> list:
+    """The annotations of one job that did not pass: the check run's own count, from the named check page when
+    it supplied one for this check and name, else from the check run itself; then its list, which must end
+    (the page flag) with exactly that many notes within :data:`ANNOTATION_PAGES` pages of up to 100. A note
+    keeps its message only when it is a failed test's, the one message a case reads."""
+    check = _join(job)
+    title, count = named.get(check, (None, None))
+    if count is None or title != job["name"]:
+        data, _ = _get(github, f"/repos/{repository}/check-runs/{check}")
+        output = data.get("output") if isinstance(data, dict) else None
+        count = output.get("annotations_count") if isinstance(output, dict) else None
+        if (not isinstance(data, dict) or data.get("id") != check or data.get("head_sha") != head
+                or data.get("name") != job["name"] or not _count(count)):
+            raise _Unavailable
     notes = []
     for page in range(1, ANNOTATION_PAGES + 1):
-        data, more = _get(github, f"/repos/{repository}/check-runs/{job['id']}/annotations", per_page=100, page=page)
-        if not isinstance(data, list) or more is None or (more and not data):
+        data, more = _get(github, f"/repos/{repository}/check-runs/{check}/annotations",
+                          per_page=PAGE_ROWS, page=page)
+        if not isinstance(data, list):
             raise _Unavailable
         for note in data:
-            if not isinstance(note, dict) or not all(isinstance(note.get(k), str) for k in ("title", "message", "level")):
+            if not isinstance(note, dict) or not all(isinstance(note.get(k), str) for k in ("title", "level")):
                 raise _Unavailable
-            notes.append({"title": note["title"], "message": note["message"], "level": note["level"]})
-        if not more:
-            break
-    else:
-        raise _Unavailable
-    if len(notes) != count:
-        raise _Unavailable
-    return notes
+            kept = {"title": note["title"], "level": note["level"]}
+            if note["title"] == "Failed test":
+                if not isinstance(note.get("message"), str):
+                    raise _Unavailable
+                kept["message"] = note["message"]
+            notes.append(kept)
+        if not _more(len(data), len(notes), count, more, signal=True):
+            return notes
+    raise _Unavailable
 
 
-def _job_facts(github, repository: str, head: str, runs: list, red: list) -> tuple:
+def _job_facts(github, repository: str, head: str, runs: list, red: list, named: dict) -> tuple:
     """``(jobs, annotations)`` of the one completed run whose latest jobs hold every red required check, and
-    the notes of each job there that did not pass. No run, or more than one, holding them is unavailable."""
-    candidates = [run for run in runs if run["status"] == "completed"]
-    if len(candidates) > MAX_JOB_RUNS:
-        raise _Unavailable
+    the notes of each job there that did not pass. A red check held by no run, by two, or the red checks
+    split over runs, is unavailable: every completed run's jobs are read."""
+    wanted = {check["id"] for check in red}
     holding = []
-    for run in candidates:
-        jobs = _jobs_of(github, repository, head, run)
-        ids = {job["id"] for job in jobs}
-        if all(check["id"] in ids for check in red):
-            holding.append(jobs)
-    if len(holding) != 1:
+    for run in runs:
+        if run["status"] == "completed":
+            jobs = _jobs_of(github, repository, head, run)
+            joined = {_join(job) for job in jobs}
+            if wanted & joined:
+                holding.append((jobs, wanted - joined))
+    if len(holding) != 1 or holding[0][1]:
         raise _Unavailable
-    jobs = holding[0]
-    unfinished = [job for job in jobs if job["conclusion"] not in _PASSING]
-    if len(unfinished) > MAX_RED_JOBS:
-        raise _Unavailable
-    return jobs, {job["id"]: _notes(github, repository, head, job) for job in unfinished}
+    jobs = holding[0][0]
+    return jobs, {job["id"]: _notes(github, repository, head, job, named)
+                  for job in jobs if job["conclusion"] not in _PASSING}
 
 
 def _pull(github, repository: str, number: int) -> dict:
+    """The pull request's identity (number, state, head, base) or unavailable; its ``changed_files`` and
+    ``mergeable`` as the facts that only some cases need: None when invalid."""
     data, _ = _get(github, f"/repos/{repository}/pulls/{number}")
     head, base = (data.get(k) if isinstance(data, dict) else None for k in ("head", "base"))
     if (not isinstance(data, dict) or data.get("number") != number or data.get("state") not in ("open", "closed")
             or not isinstance(head, dict) or not _sha(head.get("sha")) or not isinstance(base, dict)
-            or not _sha(base.get("sha")) or not _count(data.get("changed_files"))
-            or data.get("mergeable") not in (True, False, None)):
+            or not _sha(base.get("sha"))):
         raise _Unavailable
+    mergeable, changed = data.get("mergeable"), data.get("changed_files")
     return {"number": number, "state": data["state"], "head_sha": head["sha"], "base_sha": base["sha"],
-            "mergeable": data["mergeable"], "changed_files": data["changed_files"]}
+            "mergeable": mergeable if isinstance(mergeable, bool) else None,
+            "changed_files": changed if _count(changed) else None}
 
 
 def _same(before: dict, after: dict) -> bool:
-    """The same pull request, state, head, base and count of changed files: ``mergeable`` is GitHub's lazy
-    value and may settle between two reads."""
-    return all(before[key] == after[key] for key in ("number", "state", "head_sha", "base_sha", "changed_files"))
+    """The same pull request, state, head and base, and the same count of changed files when both reads gave
+    one: ``mergeable`` is GitHub's lazy value and may settle between two reads."""
+    return all(before[key] == after[key] for key in ("number", "state", "head_sha", "base_sha")) and (
+        before["changed_files"] is None or after["changed_files"] is None
+        or before["changed_files"] == after["changed_files"])
 
 
 def _files(github, repository: str, number: int, count: int) -> list:
@@ -229,8 +268,8 @@ def _files(github, repository: str, number: int, count: int) -> list:
         raise _Unavailable
     names, paths = [], []
     for page in range(1, FILE_PAGES + 1):
-        data, more = _get(github, f"/repos/{repository}/pulls/{number}/files", per_page=100, page=page)
-        if not isinstance(data, list) or more is None or (more and not data):
+        data, more = _get(github, f"/repos/{repository}/pulls/{number}/files", per_page=PAGE_ROWS, page=page)
+        if not isinstance(data, list):
             raise _Unavailable
         for row in data:
             if not isinstance(row, dict) or not isinstance(row.get("filename"), str):
@@ -241,11 +280,11 @@ def _files(github, repository: str, number: int, count: int) -> list:
                 if not isinstance(row["previous_filename"], str):
                     raise _Unavailable
                 paths.append(row["previous_filename"])
-        if not more:
+        if not _more(len(data), len(names), count, more, signal=True):
             break
     else:
         raise _Unavailable
-    if len(names) != count or len(set(names)) != len(names):
+    if len(set(names)) != len(names):
         raise _Unavailable
     return list(dict.fromkeys(paths))
 
@@ -268,19 +307,35 @@ def _newest(checks: list, names: list) -> dict:
     return out
 
 
+def _decided(newest: dict) -> dict:
+    """Each name's newest check runs as ``(id, suite, status, conclusion)``, in the order of their ids."""
+    return {name: sorted((c["id"], c["suite"], c["status"], c["conclusion"]) for c in rows)
+            for name, rows in newest.items()}
+
+
+def _by_id(runs: list) -> dict:
+    return {run["id"]: run for run in runs}
+
+
 def read_cause(github, repository: str, *, head: str, names: list, number: int, base: Optional[str],
-               proven: bool, elapsed: Optional[int], threshold: int) -> Optional[Cause]:
+               proven: bool, elapsed: Optional[int], threshold: int, selected: Optional[dict] = None,
+               observed_bases: tuple = ()) -> Optional[Cause]:
     """The case of a red, missing or doubled required check of ``head`` and its safe ids, or None when the
-    reading is stale or the pull request cannot be confirmed open at ``head`` at its end.
+    reading is stale, the pull request cannot be confirmed open at ``head`` on the base the delivery's own
+    pull request reads showed, or a workflow is active beside a cancellation (the existing wait).
 
     ``base`` is the base the delivery bound ``head`` to and ``proven`` the delivery's own record that it is an
-    ancestor of ``head``; ``elapsed`` is the seconds since the head's publication, when known."""
+    ancestor of ``head``; ``elapsed`` is the seconds since the head's publication, when known. ``selected``
+    is each required name's check runs the delivery's decision read chose (:func:`_decided`), and
+    ``observed_bases`` the bases its pull request reads showed: the evidence read here must agree with them."""
     facts: dict = {"required_checks": list(names), "head": head}
     ids: dict = {}
     before = first_runs = None
     try:
-        checks = _checks(github, repository, head, names)
+        checks, named = _checks(github, repository, head, names)
         runs = _runs(github, repository, head)
+        if selected is not None and _decided(_newest(checks, names)) != selected:
+            raise _Unavailable  # not the check runs the decision was made on
     except _Unavailable:
         checks = runs = None
     if checks is not None:
@@ -290,21 +345,27 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
                "runs": [{"id": run["id"], "attempt": run["run_attempt"]} for run in runs]}
         single = all(len(rows) == 1 and rows[0]["status"] == "completed" for rows in newest.values())
         red = [rows[0] for rows in newest.values() if single and rows[0]["conclusion"] not in _PASSING]
+        active = any(run["status"] != "completed" for run in runs)
+        if active and any(check["conclusion"] == "cancelled" for check in red):
+            return None  # a workflow of the head is active: the existing wait stands
         if red:
             try:
-                jobs, notes = _job_facts(github, repository, head, runs, red)
+                jobs, notes = _job_facts(github, repository, head, runs, red, named)
                 first_runs = runs
                 facts.update(jobs=jobs, jobs_total=len(jobs), annotations=notes)
                 ids["jobs"] = [job["id"] for job in jobs if job["conclusion"] not in _PASSING]
             except _Unavailable:
                 jobs = None
+            if active and jobs is not None and any(job["conclusion"] == "cancelled" for job in jobs):
+                return None  # a workflow is active beside a cancelled job: the existing wait stands
             if jobs is not None and any(
                     TEST_JOB_STEPS.get(job["name"]) and job["conclusion"] == "failure" for job in jobs):
                 try:
                     if base is None or not proven:
                         raise _Unavailable
                     before = _pull(github, repository, number)
-                    if before["base_sha"] != base or before["head_sha"] != head or before["state"] != "open":
+                    if (before["base_sha"] != base or before["head_sha"] != head or before["state"] != "open"
+                            or before["changed_files"] is None):
                         raise _Unavailable
                     facts["touched"] = _files(github, repository, number, before["changed_files"])
                 except _Unavailable:
@@ -322,7 +383,7 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
                     facts.pop(key, None)
     if first_runs is not None:
         try:
-            if _runs(github, repository, head) != first_runs:
+            if _by_id(_runs(github, repository, head)) != _by_id(first_runs):
                 return None  # a run, or its attempt, changed while its jobs and notes were read
         except _Unavailable:
             for key in ("jobs", "jobs_total", "annotations", "touched"):
@@ -331,8 +392,19 @@ def read_cause(github, repository: str, *, head: str, names: list, number: int, 
         after = _pull(github, repository, number)
     except _Unavailable:
         return None
-    if (after["state"], after["head_sha"]) != ("open", head) or (before is not None and not _same(before, after)):
-        return None  # the pull request is not open at the head any more, or moved while its files were read
+    if ((after["state"], after["head_sha"]) != ("open", head)
+            or any(seen != after["base_sha"] for seen in observed_bases)
+            or (before is not None and not _same(before, after))):
+        return None  # the pull request is not open at the head any more, or its base or count moved while it was read
+    if after["changed_files"] is None:
+        facts.pop("touched", None)
+    if "pull" in facts:
+        if len({read["mergeable"] for read in (before, after) if isinstance(read["mergeable"], bool)}) > 1:
+            for key in ("pull", "main_sha", "elapsed_seconds", "threshold_seconds"):
+                facts.pop(key, None)  # the last read of the pull request contradicts an earlier one
+        else:
+            facts["pull"] = {"state": after["state"], "head_sha": after["head_sha"],
+                             "mergeable": after["mergeable"], "base_sha": after["base_sha"]}
     case = classify(facts)
     if case is Case.A:
         tests = sorted({test for job in facts["jobs"] if job["id"] in facts["annotations"]

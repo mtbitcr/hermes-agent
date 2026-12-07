@@ -726,7 +726,8 @@ class GitHubTransport:
         if not isinstance(row, dict):
             return None
         out = {"filename": self._text(row.get("filename"))}
-        if "previous_filename" in row:
+        # a rename missing either whole path must not read as one ordinary path
+        if "previous_filename" in row or row.get("status") == "renamed":
             out["previous_filename"] = self._text(row.get("previous_filename"))
         return out
 
