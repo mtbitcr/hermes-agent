@@ -246,20 +246,23 @@ def test_deep_builder_cannot_leave_the_claude_family():
 
 
 @pytest.mark.parametrize(
-    ("role", "approved_tier"),
-    [("raphael-claude-worker", "deep"), ("raphael-builder", "routine")],
+    ("role", "approved_tiers"),
+    [("raphael-claude-worker", ("routine", "deep")), ("raphael-builder", ("routine",))],
 )
-def test_openai_task_route_requires_an_exact_lock(role, approved_tier):
-    """The alternate Worker route requires the deep tier."""
+def test_openai_task_route_requires_an_exact_lock(role, approved_tiers):
+    """Each alternate OpenAI route needs a lock for its exact role and tier; the deep Builder has none.
+
+    The routine routes are retry-only (the routine Worker since item 216 (a)), so only the owner's retry mints them.
+    """
     with pytest.raises(ValueError):
         assignment_for(role, "openai-codex")
     for tier in ("routine", "deep"):
-        if tier == approved_tier:
+        if tier in approved_tiers:
             lane = task_assignment_for(role, "openai-codex", tier)
             assert (lane.model, lane.reasoning_effort) == ("gpt-6.2-sol", "max")
             assert model_policy.mint_policy_lock(
                 role, "openai-codex", lane.model, lane.reasoning_effort, tier,
-                owner_retry=role == "raphael-builder",
+                owner_retry=tier == "routine",
             ).startswith(f"{model_policy.POLICY_LOCK_AUTHORITY}:v")
         else:
             with pytest.raises(ValueError):
@@ -304,20 +307,24 @@ def _old_refusal(route):
     )
 
 
-def test_only_an_owner_retry_mints_the_routine_builder_alternate_lock():
+ROUTINE_WORKER_ROUTE = ("raphael-claude-worker", "openai-codex", "gpt-6.2-sol", "max", "routine")
+
+
+@pytest.mark.parametrize("route", [RETRY_ONLY_ROUTE, ROUTINE_WORKER_ROUTE], ids=["builder", "worker"])
+def test_only_an_owner_retry_mints_the_routine_builder_alternate_lock(route):
     with pytest.raises(ValueError, match="retry") as refused:
-        model_policy.mint_policy_lock(*RETRY_ONLY_ROUTE)
-    assert _old_refusal(RETRY_ONLY_ROUTE) is None
+        model_policy.mint_policy_lock(*route)
+    assert _old_refusal(route) is None
     assert str(refused.value)
     with pytest.raises(ValueError, match="retry"):
-        model_policy.mint_policy_lock(*RETRY_ONLY_ROUTE, owner_retry=False)
+        model_policy.mint_policy_lock(*route, owner_retry=False)
 
-    lock = model_policy.mint_policy_lock(*RETRY_ONLY_ROUTE, owner_retry=True)
-    assert model_policy.policy_lock_error(lock, *RETRY_ONLY_ROUTE) is None
-    # The head before the gate stored this very lock for the route, and it verifies as it did.
-    stored = _lock_the_previous_head_minted(*RETRY_ONLY_ROUTE)
+    lock = model_policy.mint_policy_lock(*route, owner_retry=True)
+    assert model_policy.policy_lock_error(lock, *route) is None
+    # The lock has the same form as the lock that the head before the gate stored for a route, and it verifies.
+    stored = _lock_the_previous_head_minted(*route)
     assert lock == stored
-    assert model_policy.policy_lock_error(stored, *RETRY_ONLY_ROUTE) is None
+    assert model_policy.policy_lock_error(stored, *route) is None
 
 
 @pytest.mark.parametrize("flag", [1, "yes", "True", None, 0, "", [True], 1.0], ids=repr)
@@ -461,8 +468,9 @@ def test_role_wide_model_update_does_not_move_the_task_only_route():
     assert (deep.model, deep.reasoning_effort) == ("claude-opus-5-5", "max")
     with pytest.raises(ValueError):
         assignment_for(role, provider)
-    with pytest.raises(ValueError):
-        task_assignment_for(role, provider, "routine")
+    # The routine task-only route of item 216 (a) does not move either.
+    routine = task_assignment_for(role, provider, "routine")
+    assert (routine.model, routine.reasoning_effort) == (model, effort)
 
 
 @pytest.mark.parametrize("tier", ["routine", "deep"])

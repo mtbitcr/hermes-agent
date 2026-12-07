@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import builtins
 import errno
-import hashlib
 import inspect
 import io
 import json
@@ -29,7 +28,6 @@ from hermes_cli.release_owner_app_page_check import HOURLY, PageCheckRefused, mo
 from hermes_constants import get_default_hermes_root
 
 REPO = Path(__file__).resolve().parents[2]
-MODULE = REPO / "hermes_cli" / "release_owner_app_page_check.py"
 ENTRY = REPO / "tests" / "fork_freeze" / "dormant_modules.d" / "hermes_cli__release_owner_app_page_check.py.json"
 
 PUBLIC = {"HOURLY", "PageCheckRefused", "move", "move_back"}
@@ -1459,10 +1457,13 @@ def test_a_move_and_its_way_back_load_no_module_and_run_no_command(site, record)
     assert [event for event in events if event.startswith(("socket.", "urllib.", "http.", "subprocess."))] == []
 
 
-# --- points 8, 18 e and 24: dormant, with an entry file of its own ---
+# --- card 9 imports this module in the release command, so it is live and has no dormant entry ---
 
 
-def test_module_is_recorded_as_dormant_in_its_own_entry_file():
-    assert json.loads(ENTRY.read_text(encoding="utf-8")) == {
-        "hermes_cli/release_owner_app_page_check.py": hashlib.sha256(MODULE.read_bytes()).hexdigest()
-    }
+def test_module_is_live_and_no_longer_recorded_as_dormant():
+    from hermes_cli import release_cmd
+
+    assert release_cmd.release_owner_app_page_check is page_check
+    assert not os.path.lexists(ENTRY)
+    recorded = json.loads((REPO / "tests" / "fork_freeze" / "dormant_modules.json").read_text(encoding="utf-8"))
+    assert "hermes_cli/release_owner_app_page_check.py" not in recorded

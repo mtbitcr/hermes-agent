@@ -14,8 +14,10 @@ removes variables from its own environment; the start's own checks refuse
 while a release unit is at work. After the action, one more read of the
 release record and the release units is the only source of the answer and of
 the decision returned with it; the request, the exit code and every earlier read
-decide nothing. Each title is shown as ``owner_title`` shows it, the one title
-boundary of every owner surface; the version and digest keep their own fields.
+decide nothing. Whether Raphael holds new work is read last, once per read, from
+``release_due_hold.state``, and only adds words: an error or an unknown answer leaves today's words.
+Each title is shown as ``owner_title`` shows it, the one title boundary of every owner surface; the
+version and digest keep their own fields.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import asyncio
 import logging
 import re
 import sys
+import time
 from typing import Any, Optional
 
 from aiohttp import web
@@ -44,6 +47,10 @@ _WAITING = {
     "open": "Waiting for your decision.",
     "deferred": "Put off by you. New changes still join it.",
 }
+# What is added after today's words while Raphael holds new work: to the waiting batch when the hold's
+# reason is "due", and to an accepted or releasing release with no outcome yet for any hold.
+_DUE_HOLD = " Raphael is starting no new work for now, so the release can start soon after you accept."
+_RELEASE_HOLD = " The release starts once the work that was already running has ended. No new work starts meanwhile."
 _TIERS = {
     0: "Tier 0, low risk: the release goes forward once.",
     1: "Tier 1, medium risk: the release goes forward once.",
@@ -138,10 +145,10 @@ async def _answer(request: web.Request, action: str, body: dict[str, Any]) -> we
     shown = set(body) == {"version", "digest"} and type(version) is int and version >= 0 and type(digest) is str
     if batch_id is None or (action != "start" and not (shown and _DIGEST.fullmatch(digest))):
         return _refusal(400, "Invalid release decision request", "invalid_argument")
-    batches, busy = await asyncio.to_thread(_read)
+    batches, busy, held = await asyncio.to_thread(_read)
     refused = _refused(action, batch_id, version, digest, batches, busy)
     if refused:
-        return _refusal(*refused, _view(batches, busy))
+        return _refusal(*refused, _view(batches, busy, held))
     _RESERVED.add(batch_id)
     try:
         if action != "start":
@@ -156,21 +163,21 @@ async def _answer(request: web.Request, action: str, body: dict[str, Any]) -> we
     finally:
         _RESERVED.discard(batch_id)
     # One readback, for the answer and the decision it returns, so the two cannot disagree.
-    batches, busy = await asyncio.to_thread(_read)
+    batches, busy, held = await asyncio.to_thread(_read)
     if action == "defer":
-        answer, message = _after_put_off(batch_id, batches, busy)
+        answer, message = _after_put_off(batch_id, batches, busy, held)
     else:  # accept and start again alike, whatever the start child exited with
-        answer, message = _after_start(batch_id, batches, busy)
+        answer, message = _after_start(batch_id, batches, busy, held)
     return web.json_response({
         "object": "hermes.owner_workspace.release_answer",
         "answer": answer,
         "message": message,
-        "decision": _view(batches, busy),
+        "decision": _view(batches, busy, held),
     })
 
 
 def _after_start(
-    batch_id: int, batches: list[dict[str, Any]], busy: Optional[list[tuple[str, str]]]
+    batch_id: int, batches: list[dict[str, Any]], busy: Optional[list[tuple[str, str]]], held: Optional[str] = None
 ) -> tuple[str, str]:
     """The answer after the start child, as (answer, message), from the final read alone.
 
@@ -178,7 +185,7 @@ def _after_start(
     returned with them: ``_release`` reads this batch from the same snapshot, and tells which batch
     a busy unit belongs to by the unit's name.
     """
-    release = _release(next(batch for batch in batches if batch["batch_id"] == batch_id), busy)
+    release = _release(next(batch for batch in batches if batch["batch_id"] == batch_id), busy, held)
     if release["outcome"]:  # released, restored, refused or failed: never announced as running
         return release["outcome"], release["outcome_text"]
     if release["unit_running"]:  # its own unit is starting or at work, accepted or already releasing
@@ -189,12 +196,12 @@ def _after_start(
         return "could_not_start", _ANSWERS["could_not_start"]
     # Any other snapshot, as a release that stopped midway (releasing, and no unit runs) or units that
     # could not be read: the words the decision gives it.
-    words = f"{release['status']} {release['unit']} {release['outcome_text']}"
+    words = f"{release['status']} {release['unit']} {_OUTCOMES[release['outcome']]}"  # no hold notice here
     return ("stopped" if busy == [] else "unreadable"), words
 
 
 def _after_put_off(
-    batch_id: int, batches: list[dict[str, Any]], busy: Optional[list[tuple[str, str]]]
+    batch_id: int, batches: list[dict[str, Any]], busy: Optional[list[tuple[str, str]]], held: Optional[str] = None
 ) -> tuple[str, str]:
     """The answer after the put off, as (answer, message), from the final read alone.
 
@@ -203,8 +210,8 @@ def _after_put_off(
     batch = next(batch for batch in batches if batch["batch_id"] == batch_id)
     if batch["state"] == "deferred":  # still put off, and waiting
         return "put_off", _ANSWERS["put_off"]
-    release = _release(batch, busy)  # no longer waiting: the words the decision gives it
-    return release["state"], f"{release['status']} {release['unit']} {release['outcome_text']}"
+    release = _release(batch, busy, held)  # no longer waiting: the words the decision gives it
+    return release["state"], f"{release['status']} {release['unit']} {_OUTCOMES[release['outcome']]}"
 
 
 def _refused(action, batch_id, version, digest, batches, busy) -> Optional[tuple[int, str, str]]:
@@ -229,16 +236,37 @@ def _refused(action, batch_id, version, digest, batches, busy) -> Optional[tuple
     return None
 
 
-def _read() -> tuple[list[dict[str, Any]], Optional[list[tuple[str, str]]]]:
+def _read() -> tuple[list[dict[str, Any]], Optional[list[tuple[str, str]]], Optional[str]]:
     """Every read: the release record as ``hermes release status`` reads it, which refuses a record it
-    cannot read, and the release units at work (None: unreadable)."""
+    cannot read, the release units at work (None: unreadable), and last, whether Raphael holds new work."""
     batches, _live, _finished = release_cmd._record()
     try:
         busy = release_unit.busy_units()
     except release_unit.UnitError as error:
         logger.debug("[api_server] the release units could not be read: %s", error)
         busy = None
-    return batches, busy
+    return batches, busy, _held()
+
+
+def _held() -> Optional[str]:
+    """The reason the hold rule gives for holding new work, "due" or "accepted"; None for no hold.
+
+    An error, a rule that cannot be imported, or an answer in any other form, is no hold.
+    """
+    try:
+        from hermes_cli.release_due_hold import state  # inside the guard: an unimportable rule is no hold
+
+        return _hold_reason(state(time.time))
+    except Exception as error:
+        logger.debug("[api_server] the hold on new work could not be read: %s", error)
+    return None
+
+
+def _hold_reason(answer: Any) -> Optional[str]:
+    """The reason of an active hold answer, "due" or "accepted"; None for any other form."""
+    if isinstance(answer, dict) and answer.get("active") is True and answer.get("reason") in ("due", "accepted"):
+        return answer["reason"]
+    return None
 
 
 def _decide(batch_id: int, decision: str, version: int, digest: str) -> None:
@@ -272,13 +300,15 @@ async def _run_start(batch_id: int) -> None:
     )
 
 
-def _view(batches: list[dict[str, Any]], busy: Optional[list[tuple[str, str]]]) -> dict[str, Any]:
+def _view(
+    batches: list[dict[str, Any]], busy: Optional[list[tuple[str, str]]], held: Optional[str] = None
+) -> dict[str, Any]:
     """The decision in plain words: the waiting batch, and the current or last release."""
     waiting, current = _waiting_batch(batches), _current(batches)
     return {
         "object": "hermes.owner_workspace.release_decision",
-        "waiting": None if waiting is None else _waiting(waiting),
-        "release": None if current is None else _release(current, busy),
+        "waiting": None if waiting is None else _waiting(waiting, held),
+        "release": None if current is None else _release(current, busy, held),
     }
 
 
@@ -298,7 +328,7 @@ def _current(batches: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     return None
 
 
-def _waiting(batch: dict[str, Any]) -> dict[str, Any]:
+def _waiting(batch: dict[str, Any], held: Optional[str] = None) -> dict[str, Any]:
     from hermes_cli.owner_workspace import owner_title
 
     members = batch["members"]
@@ -307,7 +337,7 @@ def _waiting(batch: dict[str, Any]) -> dict[str, Any]:
         sentence = f"{RISK_NOT_RECORDED} {sentence}"
     return {
         "batch_id": batch["batch_id"],
-        "status": _WAITING[batch["state"]],
+        "status": _WAITING[batch["state"]] + (_DUE_HOLD if held == "due" and batch["state"] == "open" else ""),
         "titles": [owner_title(member["title"]) for member in members],
         "count": len(members),
         "tier": batch["tier"],
@@ -320,12 +350,15 @@ def _waiting(batch: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _release(batch: dict[str, Any], busy: Optional[list[tuple[str, str]]]) -> dict[str, Any]:
+def _release(
+    batch: dict[str, Any], busy: Optional[list[tuple[str, str]]], held: Optional[str] = None
+) -> dict[str, Any]:
     from hermes_cli.owner_workspace import owner_title
 
     running = None if busy is None else any(unit == release_unit.unit_name(batch["batch_id"]) for unit, _ in busy)
     titles = [owner_title(member["title"]) for member in batch["members"]]
     has_parts = _has_parts(batch)
+    waits_for_work = held is not None and batch["state"] in ("accepted", "releasing") and batch["outcome"] is None
     return {
         "batch_id": batch["batch_id"],
         "state": batch["state"],
@@ -333,7 +366,7 @@ def _release(batch: dict[str, Any], busy: Optional[list[tuple[str, str]]]) -> di
         "unit_running": running,
         "unit": _UNIT[running],
         "outcome": batch["outcome"],
-        "outcome_text": _OUTCOMES[batch["outcome"]],
+        "outcome_text": _OUTCOMES[batch["outcome"]] + (_RELEASE_HOLD if waits_for_work else ""),
         "titles": titles,
         "count": len(titles),
         # A failed release is kept for recovery and has not ended, though the record stamps its stop.

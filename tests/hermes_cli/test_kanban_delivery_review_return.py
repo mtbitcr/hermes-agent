@@ -540,7 +540,8 @@ def test_a_reviewed_sources_continuation_keeps_todays_route_without_its_builders
 
     (card,) = _raw(db, CONTINUED, tid)
     (returned,) = _returned(kb, tid)
-    _held(kb, tid, card, returned, "names no admitted")
+    _held(kb, tid, card, returned,
+          "'gpt-6.1-sol'/'max' is not the admitted route for 'raphael-claude-worker'/'openai-codex'/'routine'")
 
 
 def test_a_reviewed_sources_continuation_parks_on_its_builders_route_from_a_provider_default_receipt(armed):

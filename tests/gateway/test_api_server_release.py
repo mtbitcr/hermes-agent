@@ -13,6 +13,7 @@ import hashlib
 import os
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -51,6 +52,19 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HERMES_HOME", str(home))
     _owner_workspace(home, monkeypatch, enabled=True)
     return home
+
+
+@pytest.fixture
+def noon(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The release record's clock and the card's, held at 12:00 Vienna time on a winter day.
+
+    Asked for only by a test that compares the whole sentence of a state the hold notice extends: the
+    hold on new work reads the wall clock (17:20 to 19:00 Vienna time holds a waiting batch), so that test
+    runs outside that window, whatever time it is run at.
+    """
+    moment = int(datetime(2026, 12, 4, 12, 0, tzinfo=ledger.VIENNA).timestamp())
+    monkeypatch.setattr(ledger, "time", SimpleNamespace(time=lambda: moment))
+    monkeypatch.setattr(api_server_release, "time", SimpleNamespace(time=lambda: moment), raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -186,7 +200,7 @@ def _begin(batch: dict) -> None:
 
 
 @pytest.mark.asyncio
-async def test_release_decision_lists_the_waiting_batch_in_plain_words(root):
+async def test_release_decision_lists_the_waiting_batch_in_plain_words(root, noon):
     async with _client() as client:
         empty = await (await client.get(VIEW)).json()
         assert (empty["waiting"], empty["release"]) == (None, None)
@@ -606,7 +620,7 @@ async def test_a_unit_of_another_batch_at_work_answers_another_release_without_s
 
 @pytest.mark.asyncio
 async def test_a_put_off_while_another_accept_lands_first_answers_from_the_final_snapshot(
-    root, units, monkeypatch
+    root, units, monkeypatch, noon
 ):
     _merge("a", "Show the release decision")
     decide = api_server_release._decide
@@ -625,11 +639,17 @@ async def test_a_put_off_while_another_accept_lands_first_answers_from_the_final
     assert _answers(root) == 2
     assert units.started == []
     # The final read alone gives the words and the actions: the batch is accepted, never put off.
+    # The message is what it always was; accepted a moment ago, only the card's outcome words carry the
+    # notice that new work is held.
     words = "Accepted. Its release has not begun. Its release unit is not running. No outcome yet."
     assert (body["answer"], body["message"]) == ("accepted", words)
     assert body["decision"]["waiting"] is None
     release = body["decision"]["release"]
     assert (release["batch_id"], release["state"]) == (shown["batch_id"], "accepted")
+    assert release["outcome_text"] == (
+        "No outcome yet. The release starts once the work that was already running has ended."
+        " No new work starts meanwhile."
+    )
     assert (release["unit_running"], release["actions"]) == (False, ["start"])
 
 
