@@ -2733,6 +2733,43 @@ def test_the_strict_authority_read_refuses_a_record_that_cannot_be_read(
     assert (route.provider, route.model, route.reasoning_effort) == ("anthropic", "claude-sonnet-5-5", "max")
 
 
+@contextlib.contextmanager
+def _record_lookup_fails(error: int):
+    """Every lookup (stat) of the record raises ``error`` inside the block; yields the list of refused lookups."""
+    real_stat, record, refused = os.stat, os.fspath(model_policy._model_updates_path()), []
+
+    def failing(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == record:
+            refused.append(file)
+            raise OSError(error, os.strerror(error), record)
+        return real_stat(file, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "stat", failing)
+        yield refused
+
+
+# Second review, finding 1: only a missing record is no record for the strict read.
+# ELOOP and ENOTDIR are errors an existence probe reads as absence; EIO is the control.
+@pytest.mark.parametrize("error", [errno.ELOOP, errno.ENOTDIR, errno.EIO], ids=["ELOOP", "ENOTDIR", "EIO"])
+def test_the_strict_authority_read_refuses_a_record_whose_lookup_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error
+):
+    _on_disk_route(monkeypatch, tmp_path, "anthropic", "claude-sonnet-5-5", "max")
+    model_policy.apply_model_update_record(_UPDATE)  # Readable, and it moves the role's route.
+    assert assignment_for("raphael-builder", "anthropic").model == "claude-sonnet-5-6"
+
+    with _record_lookup_fails(error) as refused, pytest.raises(model_policy.EnrollmentUnavailable):
+        model_policy.strict_configured_assignment_for("raphael-builder")
+    assert len(refused) == 1
+
+    # The ordinary read keeps its behaviour: no record read, so the hard-coded matrix.
+    with _record_lookup_fails(error) as refused:
+        route = configured_assignment_for("raphael-builder")
+    assert refused
+    assert (route.provider, route.model, route.reasoning_effort) == ("anthropic", "claude-sonnet-5-5", "max")
+
+
 @pytest.mark.parametrize("stored", ["missing", "previous version", "CRLF", "multibyte"])
 def test_the_strict_authority_read_answers_as_the_ordinary_read_when_the_record_reads(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored

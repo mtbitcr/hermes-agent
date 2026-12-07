@@ -202,6 +202,9 @@ _LAST_EXPANDED_CONFIG_BY_PATH: Dict[str, Any] = {}
 _LOAD_CONFIG_CACHE: Dict[str, Tuple[int, int, int, int, Dict[str, Any], Dict[str, Optional[str]]]] = {}
 # path -> (mtime_ns, size, raw yaml dict) for read_raw_config() (no defaults merged in).
 _RAW_CONFIG_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
+# Set only around the model update role selection's authority reread: that load reads the file
+# itself and serves or publishes no cached, last known good or fallback copy.
+_UNCACHED_LOAD: contextvars.ContextVar[bool] = contextvars.ContextVar("hermes_uncached_load", default=False)
 
 # Env var names written to .env that aren't in OPTIONAL_ENV_VARS (managed by setup/provider
 # flows directly). Also the set reload_env() may remove from os.environ.
@@ -2006,10 +2009,9 @@ def atomic_config_write(config_path: Path, data: Any, **kwargs: Any) -> None:
 def load_config(*, strict: bool = False) -> Dict[str, Any]:
     """Load the merged configuration (DEFAULT_CONFIG + config.yaml + managed scope, env-expanded).
     Cached on the file signature; returns a deepcopy since most call sites mutate the result.
-    Read-only hot paths should use ``load_config_readonly()`` to skip the deepcopy.
-    With ``strict`` the user's file is read itself, not from the cache, and an error reading or
-    parsing it raises ``StrictConfigReadError`` instead of serving the last good copy or the
-    defaults; a missing file still loads as the defaults."""
+    With ``strict`` the file is read itself (no cache), and a read or parse error raises
+    ``StrictConfigReadError`` (no last good copy, no defaults; a missing file loads as the defaults).
+    Read-only hot paths should use ``load_config_readonly()`` to skip the deepcopy."""
     return _load_config_impl(want_deepcopy=True, strict=strict)
 
 
@@ -2199,16 +2201,15 @@ def _load_config_impl(*, want_deepcopy: bool, strict: bool = False) -> Dict[str,
         config_path = get_config_path()
         path_key = str(config_path)
 
-        if strict:
-            try:
-                user_sig, cache_sig = _load_config_cache_sig(config_path)
-            except OSError as e:
-                raise StrictConfigReadError(f"Cannot read {config_path}: {e}") from e
-        else:
+        try:
             user_sig, cache_sig = _load_config_cache_sig(config_path)
+        except OSError as e:
+            if strict:
+                raise StrictConfigReadError(f"Cannot read {config_path}: {e}") from e
+            raise
 
         # A strict load never serves a cached copy: it reads the file itself.
-        cached = None if strict else _LOAD_CONFIG_CACHE.get(path_key)
+        cached = None if strict or _UNCACHED_LOAD.get() else _LOAD_CONFIG_CACHE.get(path_key)
         if cached is not None and cache_sig is not None and cached[:4] == cache_sig:
             # Signatures match, but the cached expansion is only valid if every ${VAR} it was
             # expanded against still has the same value — otherwise a load before
@@ -2242,18 +2243,20 @@ def _load_config_impl(*, want_deepcopy: bool, strict: bool = False) -> Dict[str,
             except Exception as e:
                 if strict:
                     raise StrictConfigReadError(f"Cannot read or parse {config_path}: {e}") from e
-                lkg_copy = _last_known_good_fallback(config_path, path_key, cache_sig, e)
+                lkg_copy = None if _UNCACHED_LOAD.get() else _last_known_good_fallback(config_path, path_key, cache_sig, e)
                 if lkg_copy is not None:
                     return copy.deepcopy(lkg_copy) if want_deepcopy else lkg_copy
 
         normalized = _canonicalize_config(config)
         expanded, managed_config = _merge_managed_overlay(_expand_env_vars(normalized))
+        if _UNCACHED_LOAD.get():
+            return expanded
         _LAST_EXPANDED_CONFIG_BY_PATH[path_key] = copy.deepcopy(expanded)
         if cache_sig is not None:
             # The cache stores its own deepcopy so load_config() callers can mutate freely while
             # load_config_readonly() callers all see the same stable object. The env snapshot
             # records the values this expansion was made against so later loads detect drift.
-            cached_copy = copy.deepcopy(expanded)
+            cached_copy = copy.deepcopy(expanded) if want_deepcopy else expanded
             env_snapshot = _env_ref_snapshot(normalized)
             if managed_config:
                 _env_ref_snapshot(managed_config, env_snapshot)
@@ -2365,9 +2368,8 @@ def save_config(
     Full-document replacement callers (dashboard raw YAML editor, callers that
     already deep-merge) must leave this False so intentional deletions survive.
 
-    With ``strict`` an error reading or parsing the existing file, at the readability
-    check or at the re-read of its explicit paths, raises ``StrictConfigReadError`` and
-    saves nothing.
+    With ``strict`` a read or parse error of the existing file (its readability check or the
+    re-read of its explicit paths) raises ``StrictConfigReadError`` and saves nothing.
     """
     with _CONFIG_LOCK:
         if is_managed():
@@ -2378,13 +2380,12 @@ def save_config(
 
         ensure_hermes_home()
         config_path = get_config_path()
-        if strict:
-            try:
-                require_readable_config_before_write(config_path)
-            except (RuntimeError, OSError) as e:
-                raise StrictConfigReadError(str(e)) from e
-        else:
+        try:
             require_readable_config_before_write(config_path)
+        except (RuntimeError, OSError) as e:
+            if strict:
+                raise StrictConfigReadError(str(e)) from e
+            raise
         governed = _profile_under_policy(
             _profile_for_config_path(config_path)
         )
@@ -2402,11 +2403,7 @@ def save_config(
             # _normalize_max_turns_config may inject agent.max_turns from
             # DEFAULT_CONFIG; using the raw dict preserves which paths the
             # user actually set so _strip_default_values can keep them.
-            # A strict save re-reads the file itself and saves nothing when it cannot.
-            _raw_for_paths = (
-                _read_raw_config_impl(want_deepcopy=True, strict=True) if strict
-                else read_raw_config()
-            )
+            _raw_for_paths = _read_raw_config_impl(want_deepcopy=True, strict=True) if strict else read_raw_config()
             explicit_raw_paths: Optional[Set[Tuple[str, ...]]] = (
                 _explicit_config_paths(_raw_for_paths) if _raw_for_paths else None
             )

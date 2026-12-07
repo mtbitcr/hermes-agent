@@ -1101,7 +1101,11 @@ def _load_model_updates(path, *, exact: bool = False) -> tuple:
     a record of this build's shape, a directory included, fails closed.
     """
     try:
-        if not path.exists():
+        try:  # A strict read takes only a missing file for no record: any other failed lookup raises.
+            missing = not (path.stat() if _STRICT_MODEL_UPDATES.get() else path.exists())
+        except FileNotFoundError:
+            missing = True
+        if missing:
             return None, {"version": _MODEL_UPDATES_SCHEMA_VERSION, "updates": []}
         if not path.is_file():
             raise EnrollmentUnavailable(

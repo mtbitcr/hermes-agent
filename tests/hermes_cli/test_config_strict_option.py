@@ -59,6 +59,7 @@ from tests.gateway.test_api_server_owner_model_updates import (  # noqa: F401  (
     _refer_to_the_environment,
     _released_write,
     _revision,
+    _stored_record,
     _suggestion,
     _update,
     _update_with,
@@ -226,6 +227,33 @@ def test_a_strict_load_skips_the_cached_copy():
 
     assert strict != sentinel and strict["model"]["default"] == "claude-sonnet-5-5"
     assert hermes_config.load_config_readonly() == strict
+
+
+# Finding 2 of the second review (facts points 8 and 20 c): the role selection's
+# authority reread (the private ``_UNCACHED_LOAD``) reads the file itself, sees
+# a change the cached copy does not hold, and, read or failed, leaves the
+# ordinary copies as they were: no last good copy dropped, no fallback kept.
+def test_the_authority_reread_reads_the_file_itself_and_leaves_the_ordinary_copies(monkeypatch):
+    path = _written(yaml.safe_dump(_BASE))
+    hermes_config.load_config()
+    entry = hermes_config._LOAD_CONFIG_CACHE[str(path)]
+    sentinel = {"sentinel": True}
+    hermes_config._LOAD_CONFIG_CACHE[str(path)] = cached = (*entry[:4], sentinel, *entry[5:])
+    last_good = hermes_config._LAST_EXPANDED_CONFIG_BY_PATH[str(path)]
+
+    token = hermes_config._UNCACHED_LOAD.set(True)
+    try:
+        fresh = hermes_config.load_config_readonly()
+        _failing_open(monkeypatch, "_load_config_impl", path)
+        failed = hermes_config.load_config_readonly()
+    finally:
+        hermes_config._UNCACHED_LOAD.reset(token)
+
+    assert fresh is not sentinel and fresh["model"]["default"] == "claude-sonnet-5-5"
+    assert not failed["model"]  # The defaults' empty route: the reader refuses the role.
+    assert hermes_config._LOAD_CONFIG_CACHE[str(path)] is cached
+    assert hermes_config._LAST_EXPANDED_CONFIG_BY_PATH[str(path)] is last_good
+    assert hermes_config.load_config_readonly() is sentinel
 
 
 # T5: the saver's own re-read of the file raises with the option and saves nothing.
@@ -1100,20 +1128,6 @@ async def test_an_authority_that_disagrees_with_the_strict_read_stops_the_update
 # selection. That read is strict, so the role is unknown, not admitted on the
 # hard-coded matrix: the Update answers 503 before its decision and writes
 # nothing, and the Undo prepares no new undo.
-def _stored_record() -> None:
-    """A record as the native writer stores it after an earlier Update and its undo."""
-    from plugins.dashboard_auth.raphael_workspace import model_policy
-    from utils import atomic_json_write
-
-    atomic_json_write(model_policy._model_updates_path(), {
-        "version": model_policy._MODEL_UPDATES_SCHEMA_VERSION,
-        "updates": [{
-            "provider": _ROUTES[_REFERRING][0], "from_model": _CURRENT, "to_model": _NEWER,
-            "decision_ref": "an-earlier-decision", "approved_at": 1, "state": "rolled_back",
-        }],
-    })
-
-
 def _failing_record_open(patch, reached: list) -> None:
     """One EIO at the next open of the policy record; ``reached`` gets the functions it was opened in."""
     from plugins.dashboard_auth.raphael_workspace import model_policy
@@ -1202,3 +1216,42 @@ def test_a_record_that_cannot_be_opened_in_the_authority_read_prepares_no_new_un
     assert not _undo_state_path().exists() and _stores(team, suggestion_id) == earlier
     # The result was unknown; the next undo, with no fault, ends whole.
     assert _first_then_second(team, suggestion_id, before, earlier, first, "record open") == "A"
+
+
+# Finding 1 of the second review (facts points 10, 16, 20 b and 24 a): the same
+# Undo with one ELOOP at the lookup of the existing record in the authority read.
+def test_a_failed_lookup_of_the_record_in_the_authority_read_prepares_no_new_undo(
+    dash, owner, roles, live_models, monkeypatch
+):
+    from tests.gateway.test_api_server_owner_model_updates import (
+        _during_the_role_selection,
+        _failing_record_lookup,
+        _in_the_authority,
+    )
+    from tests.hermes_cli.test_web_router_model_updates import (
+        _apply,
+        _configs,
+        _first_then_second,
+        _slug,
+        _stores,
+        _Team,
+        _undo,
+        _undo_state_path,
+    )
+
+    monkeypatch.setattr(hermes_config, "_ROUTE_JOURNAL_BLOCKED", hermes_config._ROUTE_JOURNAL_BLOCKED)
+    project = _project(owner)
+    team = _Team(dash, owner, project, _slug(owner, project), live_models)
+    suggestion_id = _apply(team)
+    before, earlier = (_record_bytes(), _configs()), _stores(team, suggestion_id)
+    reached: list = []
+
+    with pytest.MonkeyPatch.context() as patch:
+        _during_the_role_selection(patch, _failing_record_lookup, reached)
+        first = _undo(team)
+
+    assert len(reached) == 1 and _in_the_authority(reached[0]), reached
+    assert (first.status_code, first.json()) == (503, {"detail": "Service Unavailable"}), first.text
+    assert not _undo_state_path().exists() and _stores(team, suggestion_id) == earlier
+    # The result was unknown; the next undo, with no fault, ends whole.
+    assert _first_then_second(team, suggestion_id, before, earlier, first, "record lookup") == "A"

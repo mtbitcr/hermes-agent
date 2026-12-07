@@ -176,15 +176,14 @@ def roles_on(provider: str, model: str) -> dict[str, str]:
                 continue  # Missing or deleted, so the role runs no model.
             if _strict_route(profile) != wanted:
                 continue  # Read whole, and on another version.
-            # The native loader keeps the defaults it served for a read error
-            # as the file's cached copy; read the file again, not that copy.
-            config_key = str(get_profile_dir(profile) / "config.yaml")
-            hermes_config._LOAD_CONFIG_CACHE.pop(config_key, None)
-            hermes_config._LAST_EXPANDED_CONFIG_BY_PATH.pop(config_key, None)
             # Accepted limit (round-three sheet, points 9-10): the authority reads the user file leniently, so with
             # an administrator file that pins this same route a read fault of the user file here is admitted, and the
             # Update answers "not applied" after its decision with no file changed, not a refusal before it.
-            route = model_policy.strict_configured_assignment_for(profile)
+            token = hermes_config._UNCACHED_LOAD.set(True)  # Reads the file itself; the caches stay as they were.
+            try:
+                route = model_policy.strict_configured_assignment_for(profile)
+            finally:
+                hermes_config._UNCACHED_LOAD.reset(token)
             if (route.provider, route.model) != wanted:
                 raise Unavailable()
             roles[profile] = hermes_config.profile_route_revision(get_profile_dir(profile))
@@ -487,7 +486,7 @@ def _strict_route(profile: str) -> tuple[str, str]:
 
     token = set_hermes_home_override(str(get_profile_dir(profile)))
     try:
-        config = hermes_config.load_config(strict=True)
+        config = hermes_config._load_config_impl(want_deepcopy=False, strict=True)
     finally:
         reset_hermes_home_override(token)
     route = config.get("model")

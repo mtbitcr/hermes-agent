@@ -1267,3 +1267,181 @@ def _released_write(model: str, profile: str, expected_revision: str) -> str:
         return hermes_config.save_config(cfg, expected_revision=expected_revision)
     finally:
         reset_hermes_home_override(token)
+
+
+# ---------------------------------------------------------------------------
+# Findings 1 and 2 of the second review. Finding 1 (facts points 10, 16, 20 a, b
+# and 24 a): a lookup of an existing policy record that fails (ELOOP) inside the
+# native authority read of the role selection is a failed read, not a missing
+# record. Finding 2 (facts points 8 and 20 c): one read error of a role's file in
+# that authority read leaves the ordinary loader's copies as they were.
+# ---------------------------------------------------------------------------
+
+
+def _stored_record() -> None:
+    """A record as the native writer stores it after an earlier Update and its undo."""
+    from utils import atomic_json_write
+
+    atomic_json_write(model_policy._model_updates_path(), {
+        "version": model_policy._MODEL_UPDATES_SCHEMA_VERSION,
+        "updates": [{
+            "provider": _ROUTES[_REFERRING][0], "from_model": _CURRENT, "to_model": _NEWER,
+            "decision_ref": "an-earlier-decision", "approved_at": 1, "state": "rolled_back",
+        }],
+    })
+
+
+def _callers(frame) -> list[str]:
+    names = []
+    while frame is not None:
+        names.append(frame.f_code.co_name)
+        frame = frame.f_back
+    return names
+
+
+def _failing_record_lookup(patch, reached: list) -> None:
+    """One ELOOP at the next lookup (stat) of the policy record; ``reached`` gets the functions it was made in."""
+    real_stat, record = os.stat, os.fspath(model_policy._model_updates_path())
+
+    def failing(file, *args, **kwargs):
+        if not reached and isinstance(file, (str, os.PathLike)) and os.fspath(file) == record:
+            reached.append(_callers(sys._getframe(1)))
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), record)
+        return real_stat(file, *args, **kwargs)
+
+    patch.setattr(os, "stat", failing)
+
+
+def _record_lookups(patch, looked: list) -> None:
+    """Each lookup (stat) of the policy record runs as is; ``looked`` gets where it was made and the error it met."""
+    real_stat, record = os.stat, os.fspath(model_policy._model_updates_path())
+
+    def looking(file, *args, **kwargs):
+        if not (isinstance(file, (str, os.PathLike)) and os.fspath(file) == record):
+            return real_stat(file, *args, **kwargs)
+        try:
+            result = real_stat(file, *args, **kwargs)
+        except OSError as exc:
+            looked.append((_callers(sys._getframe(1)), type(exc)))
+            raise
+        looked.append((_callers(sys._getframe(1)), None))
+        return result
+
+    patch.setattr(os, "stat", looking)
+
+
+def _during_the_role_selection(patch, fault, reached: list) -> None:
+    """``fault(inner, reached)`` for the duration of the shared role selection only."""
+    from hermes_cli import owner_model_updates as updates
+
+    real_roles_on = updates.roles_on
+
+    def roles_on(*args, **kwargs):
+        with pytest.MonkeyPatch.context() as inner:
+            fault(inner, reached)
+            return real_roles_on(*args, **kwargs)
+
+    patch.setattr(updates, "roles_on", roles_on)
+
+
+def _in_the_authority(names: list[str]) -> bool:
+    return {"_load_model_updates", "configured_assignment_for", "roles_on"} <= set(names)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_lookup_of_the_record_in_the_authority_read_stops_the_update_before_its_decision(
+    owner, roles, live_models
+):
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    _stored_record()
+    configs, record = _config_bytes(), _record_bytes()
+    kinds, pending = _event_kinds(project, suggestion_id), _decision(project, suggestion_id)
+    reached: list = []
+
+    status, body, offered = await _update_with(
+        lambda patch: _during_the_role_selection(patch, _failing_record_lookup, reached)
+    )
+
+    assert len(reached) == 1 and _in_the_authority(reached[0]), reached
+    assert (status, _code(body)) == (503, "owner_workspace_unavailable"), body
+    assert record is not None and _config_bytes() == configs and _record_bytes() == record
+    assert _event_kinds(project, suggestion_id) == kinds
+    assert _decision(project, suggestion_id) == pending and len(offered) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_record_that_is_truly_missing_in_the_authority_read_is_no_record_and_the_update_applies(
+    owner, roles, live_models
+):
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    assert _record_bytes() is None
+    looked: list = []
+
+    status, body, offered = await _update_with(
+        lambda patch: _during_the_role_selection(patch, _record_lookups, looked)
+    )
+
+    in_the_authority = [error for names, error in looked if _in_the_authority(names)]
+    assert in_the_authority and set(in_the_authority) == {FileNotFoundError}, looked
+    assert (status, body["data"]["message"]) == (200, _DONE), body
+    assert _decision(project, suggestion_id)["decision"] == "accepted" and not offered
+    assert [profile for profile in _ROUTES if _configured_model(profile) == _NEWER] == list(_ON_CURRENT)
+    assert [(entry["from_model"], entry["to_model"], entry["state"]) for entry in model_policy.read_model_updates()] == [
+        (_CURRENT, _NEWER, "active")
+    ]
+
+
+_DENIED = "rm -rf ~/the-owners-files"
+
+
+def _failing_authority_open(patch, reached: list) -> None:
+    """One EIO at the next open of raphael-business's file that the native authority read makes."""
+    real_open, path = open, os.fspath(get_profile_dir("raphael-business") / "config.yaml")
+
+    def failing(file, *args, **kwargs):
+        if not reached and isinstance(file, (str, os.PathLike)) and os.fspath(file) == path:
+            names = _callers(sys._getframe(1))
+            if "configured_assignment_for" in names:
+                reached.append(names)
+                raise OSError(errno.EIO, _EIO)
+        return real_open(file, *args, **kwargs)
+
+    patch.setattr(hermes_config, "open", failing, raising=False)
+
+
+@pytest.mark.asyncio
+async def test_a_read_error_in_the_authority_read_leaves_the_ordinary_settings_of_the_role(
+    owner, roles, live_models
+):
+    project = _project(owner)
+    suggestion_id = _suggestion(project)
+    path = get_profile_dir("raphael-business") / "config.yaml"
+    path.write_text(yaml.safe_dump({**yaml.safe_load(path.read_text()), "approvals": {"deny": [_DENIED]}}))
+    token = set_hermes_home_override(str(path.parent))
+    try:
+        warm = hermes_config.load_config()  # The ordinary settings the running process holds.
+    finally:
+        reset_hermes_home_override(token)
+    assert warm["approvals"]["deny"] == [_DENIED]
+    configs, record = _config_bytes(), _record_bytes()
+    kinds, pending = _event_kinds(project, suggestion_id), _decision(project, suggestion_id)
+    reached: list = []
+
+    status, body, offered = await _update_with(
+        lambda patch: _during_the_role_selection(patch, _failing_authority_open, reached)
+    )
+
+    assert len(reached) == 1 and {"_load_config_impl", "configured_assignment_for", "roles_on"} <= set(reached[0])
+    assert (status, _code(body)) == (503, "owner_workspace_unavailable"), body
+    assert _config_bytes() == configs and _record_bytes() == record
+    assert _event_kinds(project, suggestion_id) == kinds
+    assert _decision(project, suggestion_id) == pending and len(offered) == 1
+    # The fault is gone and no cache was cleared: the next ordinary load still has the file's settings.
+    token = set_hermes_home_override(str(path.parent))
+    try:
+        after = hermes_config.load_config()
+    finally:
+        reset_hermes_home_override(token)
+    assert after["approvals"]["deny"] == [_DENIED] and after == warm
