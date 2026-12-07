@@ -2351,7 +2351,7 @@ def test_artifact_round_trip_moves_real_bytes_without_model_text(host, sdk):
     assert box.files.read_bytes(imported["path"]) == data
 
 
-@pytest.fixture(params=[(sd.WORKER_PROFILE, "deep"), ("raphael-builder", "routine")])
+@pytest.fixture(params=[(sd.WORKER_PROFILE, "deep"), (sd.WORKER_PROFILE, "routine"), ("raphael-builder", "routine")])
 def openai_coding_route(host, monkeypatch, request):
     from plugins.dashboard_auth.raphael_workspace import model_policy
 
