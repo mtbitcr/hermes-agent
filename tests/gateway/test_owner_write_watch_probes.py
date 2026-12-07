@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import socket
 import sqlite3
 import threading
@@ -37,6 +38,7 @@ import yaml
 pytest.importorskip("aiohttp")
 
 from agent import anthropic_adapter  # noqa: E402
+from agent.secret_sources.base import FetchResult, SecretSource  # noqa: E402
 from gateway.config import PlatformConfig  # noqa: E402
 from gateway.platforms.api_server import APIServerAdapter  # noqa: E402
 from hermes_cli import kanban_db, owner_workspace as ow, owner_write_watch as watch  # noqa: E402
@@ -1520,3 +1522,518 @@ def test_claude_probe_an_expired_selected_grant_sends_nothing(provider, expires,
         assert [request.headers["authorization"] for request in provider.requests] == [f"Bearer {SIGN_IN}"]
     else:
         assert (provider.requests, provider.clients) == ([], [])
+
+
+# Round 4, finding 1: the worker's runtime fills its environment from each external secret source its
+# config enables and from the machine's managed .env. Filling it here is no read (it contacts an
+# outside service, can install a command-line tool and writes caches), so either input leaves the
+# selection unproven.
+
+VAULT = "synthetic_vault"
+
+
+class _Vault(SecretSource):
+    """An external secret source registered for the worker's home, as a plugin registers one, that
+    would supply OTHER_SIGN_IN. ``rule``, when set, is its own enable rule in place of the base one.
+    Each fetch is kept."""
+
+    name, label, scheme = VAULT, "synthetic vault", "synthvault"
+
+    def __init__(self):
+        self.fetched, self.rule = [], None
+
+    def is_enabled(self, cfg):
+        return super().is_enabled(cfg) if self.rule is None else self.rule(cfg)
+
+    def fetch(self, cfg, home_path):
+        self.fetched.append(home_path)
+        return FetchResult(secrets={"ANTHROPIC_TOKEN": OTHER_SIGN_IN})
+
+
+@pytest.fixture
+def vault():
+    """The synthetic vault, registered for the worker's home only while the test runs."""
+    from agent.secret_sources.registry import register_source, restore_registration
+    from hermes_constants import hermes_home_key
+
+    worker = get_hermes_home() / "profiles" / WORKER
+    worker.mkdir(parents=True, exist_ok=True)
+    source, scope = _Vault(), hermes_home_key(worker)
+    assert register_source(source, scope=scope)
+    yield source
+    restore_registration(VAULT, source, None, scope=scope)
+
+
+@pytest.fixture
+def selections(monkeypatch):
+    """Each read-only credential selection the check makes; the real selection still runs."""
+    from agent import credential_pool
+
+    made, real = [], credential_pool.preview_runtime_selection
+    monkeypatch.setattr(credential_pool, "preview_runtime_selection",
+                        lambda *args, **kwargs: made.append(args) or real(*args, **kwargs))
+    return made
+
+
+def _files(root: Path) -> dict:
+    """Each path under ``root``, with the bytes of each file."""
+    return {path: path.read_bytes() if path.is_file() else None for path in sorted(root.rglob("*"))}
+
+
+def _signed_in_or_nothing_selected(provider, selections, verdict) -> None:
+    """Signed in: one request, on SIGN_IN. Otherwise unknown before any credential selection, client
+    or request."""
+    if verdict == watch.OK:
+        assert [request.headers["authorization"] for request in provider.requests] == [f"Bearer {SIGN_IN}"]
+    else:
+        assert (selections, provider.addresses, provider.requests, provider.clients) == ([], [], [], [])
+
+
+SECRETS = {
+    "enabled": ("{synthetic_vault: {enabled: true}}", watch.UNKNOWN),
+    "enabled-text-false": ("{synthetic_vault: {enabled: 'false'}}", watch.UNKNOWN),
+    "enabled-one": ("{synthetic_vault: {enabled: 1}}", watch.UNKNOWN),
+    "enabled-negative": ("{synthetic_vault: {enabled: -1}}", watch.UNKNOWN),
+    "enabled-multibyte": ("{synthetic_vault: {enabled: '有効 ✓'}}", watch.UNKNOWN),
+    "disabled": ("{synthetic_vault: {enabled: false}}", watch.OK),
+    "enabled-zero": ("{synthetic_vault: {enabled: 0}}", watch.OK),
+    "enabled-empty": ("{synthetic_vault: {enabled: ''}}", watch.OK),
+    "section-empty": ("{synthetic_vault: {}}", watch.OK),
+    "section-null": ("{synthetic_vault: null}", watch.OK),
+    "section-not-a-mapping": ("{synthetic_vault: [enabled]}", watch.OK),
+    "secrets-empty": ("{}", watch.OK),
+    "secrets-null": ("null", watch.OK),
+    "secrets-zero": ("0", watch.OK),
+    "secrets-a-list": ("[synthetic_vault]", watch.UNKNOWN),
+    "secrets-text": ("synthetic_vault", watch.UNKNOWN),
+    "secrets-negative": ("-1", watch.UNKNOWN),
+    "unregistered-enabled": ("{other_vault: {enabled: true}}", watch.UNKNOWN),
+    "unregistered-empty": ("{other_vault: {}}", watch.UNKNOWN),
+    "unregistered-null": ("{other_vault: null}", watch.UNKNOWN),
+    "unregistered-disabled": ("{other_vault: {enabled: false}}", watch.OK),
+    "unregistered-multibyte": ("{金庫_✓: {enabled: true}}", watch.UNKNOWN),
+    "unregistered-nul": ('{"vault\\0": {enabled: true}}', watch.UNKNOWN),
+    "options-only": ("{sources: [synthetic_vault, other_vault], preserve_existing: true, profile_alias: false}",
+                     watch.OK),
+}
+
+
+@pytest.mark.parametrize("secrets, verdict", list(SECRETS.values()), ids=list(SECRETS))
+def test_claude_probe_a_secret_source_the_worker_enables_is_unknown_before_any_selection(provider, vault, selections,
+                                                                                         capfd, secrets, verdict):
+    """Round 4, finding 1 (points 8, 13, 17 and 23): the worker's runtime fills its environment from
+    each secret source its config enables, as the registry decides it (the base rule takes any truthy
+    ``enabled``, the text 'false' included). That would contact the source, so an enabled one gives
+    unknown before any credential selection: no fetch, nothing filled, written or printed, no client
+    and no request. So do a ``secrets`` value that is no mapping and a section of a source not
+    registered in this process, unless it disables itself. Disabled, empty or absent sections and the
+    option keys still sign in on the worker's own grant."""
+    from hermes_cli.env_loader import get_secret_source_values
+
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    (worker / "config.yaml").write_text(f"secrets: {secrets}\n", encoding="utf-8")
+    before = _files(get_hermes_home())
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == verdict
+    assert (vault.fetched, get_secret_source_values(worker)) == ([], {})
+    assert _files(get_hermes_home()) == before
+    assert capfd.readouterr() == ("", "")
+    _signed_in_or_nothing_selected(provider, selections, verdict)
+
+
+def test_claude_probe_the_default_secret_sources_as_setup_writes_them_sign_in(provider, vault, selections):
+    """Round 4, finding 1, a config as setup writes it (points 8 and 23): the bundled sources written
+    disabled leave the worker's own grant the selection."""
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    (worker / "config.yaml").write_text(yaml.safe_dump({"secrets": DEFAULT_CONFIG["secrets"]}), encoding="utf-8")
+
+    assert REAL_LOGIN() == watch.OK
+    _signed_in_or_nothing_selected(provider, selections, watch.OK)
+
+
+@pytest.mark.parametrize("rule, section, verdict", [
+    (lambda cfg: 1 / 0, "{enabled: false}", watch.UNKNOWN),
+    (lambda cfg: True, "{enabled: false}", watch.UNKNOWN),
+    (lambda cfg: cfg.get("mode") == "sync", "{enabled: true, mode: manual}", watch.OK),
+], ids=["its-rule-raises", "enabled-by-its-rule", "disabled-by-its-rule"])
+def test_claude_probe_a_secret_source_counts_as_its_own_rule_says(provider, vault, selections, rule, section,
+                                                                   verdict):
+    """Round 4, finding 1: a source's own enable rule decides, as in the registry. One that raises,
+    which the registry skips, leaves the selection unproven here: unknown before any selection."""
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    (worker / "config.yaml").write_text(f"secrets: {{{VAULT}: {section}}}\n", encoding="utf-8")
+    vault.rule = rule
+
+    assert REAL_LOGIN() == verdict
+    assert vault.fetched == []
+    _signed_in_or_nothing_selected(provider, selections, verdict)
+
+
+@pytest.mark.parametrize("written, managed, verdict", [
+    ("{enabled: true}", "{enabled: false}", watch.UNKNOWN),
+    (None, "{enabled: true}", watch.UNKNOWN),
+    ("{enabled: false}", "{enabled: false}", watch.OK),
+], ids=["enabled-as-written-only", "enabled-as-loaded-only", "disabled-in-both"])
+def test_claude_probe_a_secret_source_enabled_as_written_or_as_loaded_is_unknown(provider, vault, selections,
+                                                                                 tmp_path, monkeypatch, written,
+                                                                                 managed, verdict):
+    """Round 4, finding 1: a source enabled in the worker's config as written, or as loaded with the
+    machine's managed config over it, gives unknown before any selection."""
+    from hermes_cli.config import load_config
+
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    if written is not None:
+        (worker / "config.yaml").write_text(f"secrets: {{{VAULT}: {written}}}\n", encoding="utf-8")
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed" / "config.yaml").write_text(f"secrets: {{{VAULT}: {managed}}}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
+
+    assert REAL_LOGIN() == verdict
+    assert vault.fetched == []
+    _signed_in_or_nothing_selected(provider, selections, verdict)
+    # As loaded, the managed section stands: the written one alone enables the first case.
+    assert _profile_scope(worker, lambda: repr(load_config()["secrets"][VAULT])) == repr(yaml.safe_load(managed))
+
+
+MANAGED_ENV = {
+    "sign-in": (f"ANTHROPIC_TOKEN={OTHER_SIGN_IN}\n".encode(), watch.UNKNOWN),
+    "exported-console-key": (f"export ANTHROPIC_API_KEY={CONSOLE_KEY}\n".encode(), watch.UNKNOWN),
+    "blanked-sign-in": (b"ANTHROPIC_TOKEN=\n", watch.UNKNOWN),
+    "other-name": (b"SYNTHETIC_MANAGED_MARKER=7c1e\n", watch.UNKNOWN),
+    "multibyte-nul": ("SYNTHETIC_MANAGED_LABEL=Ŕaphaël 請\x00\n".encode(), watch.UNKNOWN),
+    "undecodable": (b"SYNTHETIC_MANAGED_MARKER=\xff\xfe\n", watch.UNKNOWN),
+    "global-only": (b"TZ=UTC\nHERMES_KANBAN_BOARD=synthetic\n", watch.OK),
+    "global-multibyte": ("TZ=Europe/Zürich\n".encode(), watch.OK),
+    "comment": (f"# ANTHROPIC_TOKEN={OTHER_SIGN_IN}\n".encode(), watch.OK),
+    "no-assignment": (b"ANTHROPIC_TOKEN\n", watch.OK),
+    "empty": (b"", watch.OK),
+    "absent": (None, watch.OK),
+}
+
+
+@pytest.mark.parametrize("env, verdict", list(MANAGED_ENV.values()), ids=list(MANAGED_ENV))
+def test_claude_probe_a_managed_env_defining_a_name_the_check_blanks_is_unknown(provider, selections, tmp_path,
+                                                                                monkeypatch, capfd, env, verdict):
+    """Round 4, finding 1, second input (points 8, 13 and 17): the machine's managed .env is applied
+    over the worker's environment, overriding it, and this check blanks every name that is not a
+    global setting. A name the file assigns, with any value or none, gives unknown before any
+    selection, with nothing written or printed. Global settings, a comment, a line with no
+    assignment, an empty file and no file sign in."""
+    (tmp_path / "managed").mkdir()
+    if env is not None:
+        (tmp_path / "managed" / ".env").write_bytes(env)
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
+    _worker(_grant())
+    before = _files(tmp_path)
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == verdict
+    assert _files(tmp_path) == before
+    assert capfd.readouterr() == ("", "")
+    _signed_in_or_nothing_selected(provider, selections, verdict)
+
+
+@pytest.mark.parametrize("damage, verdict", [("folder", watch.UNKNOWN), ("permission", watch.UNKNOWN),
+                                             ("io", watch.UNKNOWN), ("utf-16", watch.UNKNOWN), ("bom", watch.OK)],
+                         ids=["folder", "permission", "io", "utf-16", "bom"])
+def test_claude_probe_a_managed_env_it_cannot_read_as_the_runtime_does_is_unknown(
+        provider, selections, tmp_path, monkeypatch, capfd, damage, verdict):
+    """Round 4, finding 1, second input, read strictly: a managed .env of global settings only whose
+    read raises (a folder; no permission or an I/O error, raised on that file alone, as root reads any
+    mode) or whose text is UTF-16 (the runtime rewrites that as UTF-8 before it applies it) gives
+    unknown before any selection, with nothing written or printed. With a UTF-8 byte order mark it is
+    read as the runtime reads it and signs in."""
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    if damage == "folder":
+        (managed / ".env").mkdir()
+    else:
+        (managed / ".env").write_bytes("TZ=UTC\n".encode("utf-16") if damage == "utf-16" else b"\xef\xbb\xbfTZ=UTC\n")
+    if damage in ("permission", "io"):
+        error = PermissionError(13, "Permission denied") if damage == "permission" else OSError(5, "Input/output error")
+        real = Path.read_text
+
+        def read_text(self, *args, **kwargs):
+            if self == managed / ".env":
+                raise error
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    _worker(_grant())
+    before = _files(tmp_path)
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == verdict
+    assert _files(tmp_path) == before
+    assert capfd.readouterr() == ("", "")
+    _signed_in_or_nothing_selected(provider, selections, verdict)
+
+
+@pytest.mark.asyncio
+async def test_claude_probe_an_enabled_secret_source_keeps_a_saved_refusal_silently(home, provider, vault):
+    """Round 4, finding 1, through the hourly job (point 13): with the refusal saved, a secret source
+    the worker enables gives unknown, keeps the refusal and prints nothing, with no fetch and no
+    request; disabled again, the next valid reply prints the recovery."""
+    worker = home.root / "profiles" / WORKER
+    _worker(_grant())
+    runs = []
+
+    def hourly(answer, enabled):
+        (worker / "config.yaml").write_text(f"secrets: {{{VAULT}: {{enabled: {enabled}}}}}\n", encoding="utf-8")
+        provider.answer_with, sent = answer, len(provider.requests)
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=REAL_LOGIN)
+        saved = json.loads((home.root / watch.STATE_FILE).read_text())[watch.CLAUDE_LOGIN]
+        runs.append((outcome.text, saved["state"], len(provider.requests) - sent))
+
+    async with listening(home):
+        for answer, enabled in [(_answer(200, MESSAGE), "false"), (_answer(403, REFUSAL), "false"),
+                                (_answer(200, MESSAGE), "true"), (_answer(200, MESSAGE), "false")]:
+            await asyncio.to_thread(hourly, answer, enabled)
+
+    assert runs[1:] == [(REFUSED_TEXT, watch.REFUSED, 1), ("", watch.REFUSED, 0), (RECOVERED_TEXT, watch.OK, 1)]
+    assert vault.fetched == []
+
+
+# Round 4, finding 2: for anthropic the worker's runtime resolver takes earlier routes before its
+# credential pool, among them a configured automatic route to a local endpoint. The grant is used only
+# where each earlier rung declines, read-only, and the pool rung's own runtime is the native endpoint.
+
+LOCAL = "http://127.0.0.1:PORT/v1"
+
+
+@pytest.fixture
+def model_server():
+    """A synthetic local model server on a free loopback port, as an automatic local route names one:
+    it lists one model and keeps each connection made to it."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    connections = []
+
+    class Models(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802 - the handler's own name
+            body = json.dumps({"object": "list", "data": [{"id": "synthetic-local-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    class Server(ThreadingHTTPServer):
+        def verify_request(self, request, client_address):
+            connections.append(client_address)
+            return True
+
+    server = Server(("127.0.0.1", 0), Models)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield SimpleNamespace(port=server.server_address[1], connections=connections)
+    server.shutdown()
+    server.server_close()
+
+
+def _resolved_natively(worker: Path) -> bool:
+    """Whether the worker's real runtime resolver, asked for anthropic in the worker's scope with each
+    other setting that is not global blank (as the check reads it), signs in with SIGN_IN on the native
+    Messages endpoint. It runs on a copy of the worker's home, so whatever it sets up, seeds or asks
+    for leaves the worker's own home as the check left it; a resolver that raises routes nowhere."""
+    from agent.secret_scope import _is_global_env, current_secret_scope, reset_secret_scope, set_secret_scope
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+
+    copy = shutil.copytree(worker, worker.with_name(f"{worker.name}-resolved"))
+
+    def resolve() -> str:
+        token = set_secret_scope({**{name: "" for name in os.environ if not _is_global_env(name)},
+                                  **(current_secret_scope() or {})})
+        try:
+            runtime = resolve_runtime_provider(requested="anthropic")
+            endpoint = anthropic_adapter._base_client_kwargs(runtime["base_url"], None)[0]
+            return repr((runtime["provider"], runtime["api_mode"], endpoint, runtime["api_key"]))
+        except Exception:
+            return "nowhere"
+        finally:
+            reset_secret_scope(token)
+
+    return _profile_scope(copy, resolve) == repr(("anthropic", "anthropic_messages", "https://api.anthropic.com",
+                                                  SIGN_IN))
+
+
+ROUTES = {
+    # The resolver's automatic route to a custom or local endpoint, taken before its credential pool.
+    "auto-local": ("model: {provider: auto, base_url: 'LOCAL'}", watch.UNKNOWN),
+    "provider-unset-local": ("model: {base_url: 'LOCAL'}", watch.UNKNOWN),
+    "provider-empty-local": ("model: {provider: '', base_url: 'LOCAL'}", watch.UNKNOWN),
+    "provider-zero-local": ("model: {provider: 0, base_url: 'LOCAL'}", watch.UNKNOWN),
+    "provider-upper-case-local": ("model: {provider: AUTO, base_url: 'http://127.0.0.1:PORT'}", watch.UNKNOWN),
+    "auto-localhost": ("model: {provider: auto, base_url: 'http://localhost:PORT/v1'}", watch.UNKNOWN),
+    "auto-with-default-local": ("model: {default: synthetic-model, provider: auto, base_url: 'LOCAL'}",
+                                watch.UNKNOWN),
+    "nested-default-auto-local": ("model: {default: {model: synthetic-model, provider: auto}, base_url: 'LOCAL'}",
+                                  watch.UNKNOWN),
+    "older-root-layout-local": ("provider: auto\nbase_url: 'LOCAL'", watch.UNKNOWN),
+    "api-base-alias-local": ("model: {provider: auto, api_base: 'LOCAL'}", watch.UNKNOWN),
+    "auto-remote-endpoint": ("model: {provider: auto, base_url: 'https://llm.example.invalid/v1'}", watch.UNKNOWN),
+    "auto-look-alike-host": ("model: {provider: auto, base_url: 'https://api.anthropic.com.example.invalid/v1'}",
+                             watch.UNKNOWN),
+    "auto-multibyte-host": ("model: {provider: auto, base_url: 'https://ローカル.example.invalid/v1'}", watch.UNKNOWN),
+    "auto-nul": ('model: {provider: auto, base_url: "LOCAL\\0"}', watch.UNKNOWN),
+    "auto-negative-base-url": ("model: {provider: auto, base_url: -1}", watch.UNKNOWN),
+    # The pool rung's own runtime on another endpoint.
+    "anthropic-local-proxy": ("model: {provider: anthropic, base_url: 'http://127.0.0.1:PORT/anthropic'}",
+                              watch.UNKNOWN),
+    "nested-default-anthropic-other-host": (
+        "model: {default: {model: synthetic-model, provider: anthropic}, base_url: 'https://eu.api.anthropic.com'}",
+        watch.UNKNOWN),
+    # Each earlier rung declines and the pool's runtime is the native endpoint.
+    "auto-native-host": ("model: {provider: auto, base_url: 'https://api.anthropic.com'}", watch.OK),
+    "auto-openrouter-host": ("model: {provider: auto, base_url: 'https://openrouter.ai/api/v1'}", watch.OK),
+    "anthropic-local-not-trusted": ("model: {provider: anthropic, base_url: 'LOCAL'}", watch.OK),
+    "other-provider-local": ("model: {provider: openrouter, base_url: 'LOCAL'}", watch.OK),
+    "text-model": ("model: synthetic-model", watch.OK),
+    "legacy-model-key": ("model: {model: synthetic-model, provider: auto}", watch.OK),
+    "base-url-empty": ("model: {provider: auto, base_url: ''}", watch.OK),
+    "base-url-blank": ("model: {provider: auto, base_url: '   '}", watch.OK),
+    "base-url-zero": ("model: {provider: auto, base_url: 0}", watch.OK),
+    "base-url-unset": ("model: {provider: auto}", watch.OK),
+}
+
+
+@pytest.mark.parametrize("config, verdict", list(ROUTES.values()), ids=list(ROUTES))
+def test_claude_probe_signs_in_only_where_the_workers_resolver_reaches_the_native_pool(provider, model_server,
+                                                                                      monkeypatch, tmp_path, config,
+                                                                                      verdict):
+    """Round 4, finding 2 (points 8, 9, 23 and 31): for an explicit anthropic request the worker's
+    resolver takes a configured automatic route (provider auto or unset, a base URL on no cloud host,
+    a look-alike included) before its credential pool, so there the grant is not the route: unknown,
+    no client and no request. The local server is never asked, though the resolver itself asks it
+    for its model. Where each earlier rung declines and the pool's runtime is native, one request on
+    the grant. Each verdict agrees with the real resolver, run on a copy of the worker's home."""
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    text = config.replace("LOCAL", LOCAL).replace("PORT", str(model_server.port))
+    (worker / "config.yaml").write_text(text + "\n", encoding="utf-8")
+
+    assert REAL_LOGIN() == verdict
+    assert model_server.connections == []
+    if verdict == watch.OK:
+        assert [request.headers["authorization"] for request in provider.requests] == [f"Bearer {SIGN_IN}"]
+    else:
+        assert (provider.addresses, provider.requests, provider.clients) == ([], [], [])
+    assert _resolved_natively(worker) is (verdict == watch.OK)
+
+
+def _no_route(*args, **kwargs):
+    raise ValueError(f"synthetic resolver fault {RAW_ERROR}")
+
+
+@pytest.mark.parametrize("rung, answer, native", [
+    ("_resolve_requested_shortcuts", lambda *args, **kwargs: {
+        "provider": "anthropic", "api_mode": "anthropic_messages", "base_url": "https://claude-relay.example.invalid",
+        "api_key": CONSOLE_KEY, "source": "synthetic-shortcut", "requested_provider": "anthropic"}, False),
+    ("_get_named_custom_provider", lambda *args, **kwargs: {
+        "name": "relay", "base_url": "https://claude-relay.example.invalid"}, False),
+    ("resolve_provider", lambda *args, **kwargs: "openrouter", False),
+    ("resolve_provider", _no_route, False),
+    ("credential_pool_matches_provider", lambda *args, **kwargs: False, True),
+    ("_resolve_runtime_from_pool_entry", _no_route, False),
+], ids=["shortcut-answers", "named-custom-provider", "another-provider", "provider-lookup-raises",
+        "pool-of-another-provider", "pool-runtime-raises"])
+def test_claude_probe_a_resolver_rung_that_answers_first_or_raises_is_unknown(provider, monkeypatch, tmp_path,
+                                                                             capfd, rung, answer, native):
+    """Round 4, finding 2: a rung of the worker's resolver that answers before the native pool, or
+    raises, leaves the grant unproven: unknown, no client, no request and nothing printed. The real
+    resolver run on a copy of the worker's home does not sign in with it natively, but where the pool
+    rung declines: its later env rung (``_anthropic_env_runtime``) then takes the grant by another
+    lookup (the environment, the pool's first OAuth row, Claude Code's file), which this check does
+    not prove."""
+    from hermes_cli import runtime_provider
+
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    worker = get_hermes_home() / "profiles" / WORKER
+    _worker(_grant())
+    monkeypatch.setattr(runtime_provider, rung, answer)
+    capfd.readouterr()
+
+    assert REAL_LOGIN() == watch.UNKNOWN
+    assert (provider.addresses, provider.requests, provider.clients) == ([], [], [])
+    assert capfd.readouterr() == ("", "")
+    assert _resolved_natively(worker) is native
+
+
+MODEL_SECTIONS = {
+    "null": None, "empty": "", "text": "synthetic-model", "padded-text": "  synthetic-model  ",
+    "multibyte-nul-text": "合成モデル\x00", "zero": 0, "negative": -1, "list": ["synthetic-model"], "mapping-empty": {},
+    "default": {"default": "synthetic-model"}, "legacy-model-key": {"model": "synthetic-model"},
+    "empty-default-and-model-key": {"default": "", "model": "synthetic-model"}, "name-key": {"name": "synthetic-model"},
+    "nested-default": {"default": {"model": "synthetic-model", "provider": "anthropic"}},
+    "auto-local": {"provider": "auto", "base_url": LOCAL},
+    "anthropic-local": {"provider": "anthropic", "base_url": LOCAL},
+    "auto-local-with-default": {"default": "synthetic-model", "provider": "auto", "base_url": LOCAL},
+    "auto-localhost": {"provider": "auto", "base_url": "http://localhost:PORT"},
+    "auto-remote": {"provider": "auto", "base_url": "https://llm.example.invalid/v1"},
+}
+
+
+@pytest.mark.parametrize("model", list(MODEL_SECTIONS.values()), ids=list(MODEL_SECTIONS))
+def test_claude_probe_reads_the_model_section_as_the_resolver_does_without_asking_a_local_server(model_server,
+                                                                                                model):
+    """Round 4, finding 2, the copy pinned: the check reads the worker's ``model`` section as its
+    resolver does (``runtime_provider._get_model_config``), but for the model name the resolver asks
+    a local server for when ``default`` is empty, which no rung up to the credential pool reads. The
+    check asks nothing."""
+    from hermes_cli import runtime_provider
+    from hermes_cli.config import load_config
+
+    worker = get_hermes_home() / "profiles" / WORKER
+    worker.mkdir(parents=True)
+    text = yaml.safe_dump({"model": model}).replace("PORT", str(model_server.port))
+    (worker / "config.yaml").write_text(text, encoding="utf-8")
+    read = {}
+
+    _profile_scope(worker, lambda: read.update(check=watch._claude_model_section(load_config())))
+    asked = list(model_server.connections)
+    _profile_scope(worker, lambda: read.update(resolver=runtime_provider._get_model_config()))
+
+    assert asked == []
+    detected = {"default": "synthetic-local-model"} if model_server.connections else {}
+    assert {**read["check"], **detected} == read["resolver"]
+
+
+@pytest.mark.asyncio
+async def test_claude_probe_a_local_automatic_route_keeps_a_saved_refusal_silently(home, provider, model_server):
+    """Round 4, finding 2, through the hourly job (point 13): with the refusal saved, an automatic
+    route to a local endpoint gives unknown, keeps the refusal and prints nothing, with no request
+    and the local server never asked; routed natively again, the next valid reply prints the
+    recovery."""
+    worker = home.root / "profiles" / WORKER
+    _worker(_grant())
+    local = "model: {provider: auto, base_url: '%s'}\n" % LOCAL.replace("PORT", str(model_server.port))
+    native = "model: {provider: auto, base_url: 'https://api.anthropic.com'}\n"
+    runs = []
+
+    def hourly(answer, config):
+        (worker / "config.yaml").write_text(config, encoding="utf-8")
+        provider.answer_with, sent = answer, len(provider.requests)
+        outcome = _job("default", home.root, home.page_check, START + len(runs) * HOUR,
+                       job_id=WATCH_JOB, claude_login=REAL_LOGIN)
+        saved = json.loads((home.root / watch.STATE_FILE).read_text())[watch.CLAUDE_LOGIN]
+        runs.append((outcome.text, saved["state"], len(provider.requests) - sent))
+
+    async with listening(home):
+        for answer, config in [(_answer(200, MESSAGE), native), (_answer(403, REFUSAL), native),
+                               (_answer(200, MESSAGE), local), (_answer(200, MESSAGE), native)]:
+            await asyncio.to_thread(hourly, answer, config)
+
+    assert runs[1:] == [(REFUSED_TEXT, watch.REFUSED, 1), ("", watch.REFUSED, 0), (RECOVERED_TEXT, watch.OK, 1)]
+    assert model_server.connections == []

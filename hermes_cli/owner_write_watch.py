@@ -793,13 +793,15 @@ def _claude_grant() -> str:
     loader a malformed config, so it reads nothing until both stores and the role's config read
     cleanly (the role's runtime refuses a config that is no mapping). The config must then load and
     normalize as the runtime loads it, with no fallback, the machine's managed overlay apply in full
-    and anthropic be enabled, and each other file a sign-in is read from be absent or read cleanly
-    (``_claude_sources_read``). The grant must be OAuth, its recorded expiry (if any) outside the
-    runtime's refresh margin, and the role's runtime must route it to the native endpoint, compared as
-    the adapter normalizes a base URL. Nothing is healed, stored, refreshed, written or printed: every
-    config read would first set up the home it reads (its folders, a default SOUL.md), so the role's
-    own home is taken as set up while this runs, and a config version the loader cannot load is taken
-    as already reported, so it copies nothing aside and warns nowhere.
+    and anthropic be enabled. Nothing from outside may fill the role's environment first
+    (``_claude_nothing_filled``), each rung the role's resolver tries before its credential pool must
+    decline (``_claude_rungs_decline``), and each other file a sign-in is read from be absent or read
+    cleanly (``_claude_sources_read``). The grant must be OAuth, its recorded expiry (if any) outside the
+    runtime's refresh margin, and the pool rung's own runtime for it must be the native Messages
+    endpoint, compared as the adapter normalizes a base URL. Nothing is healed, stored, refreshed,
+    written or printed: every config read would first set up the home it reads (its folders, a default
+    SOUL.md), so the role's own home is taken as set up while this runs, and a config version the
+    loader cannot load is taken as already reported, so it copies nothing aside and warns nowhere.
     """
     from agent import anthropic_adapter
     from agent.anthropic_credentials import claude_code_credentials_path
@@ -850,6 +852,11 @@ def _claude_grant() -> str:
             return ""
         if get_active_config_parse_failure() is not None:
             return ""
+        if not _claude_nothing_filled(config, loaded):
+            return ""
+        model_cfg = _claude_model_section(loaded)
+        if not _claude_rungs_decline(model_cfg):
+            return ""
         if not _claude_sources_read():
             return ""
         if _writer_holds(claude_code_credentials_path()):
@@ -863,16 +870,21 @@ def _claude_grant() -> str:
         if expiry is not None and (type(expiry) not in (int, float)
                                    or not now_ms + _CLAUDE_REFRESH_MARGIN_MS < expiry < float("inf")):
             return ""
+        # The pool rung (runtime_provider._resolve_from_pool) takes the grant only with a key and for
+        # the pool's own provider, then builds its runtime on it.
         base_url = runtime_provider._pool_entry_base_url(entry)
-        if not isinstance(base_url, str):
+        if not (runtime_provider._pool_entry_api_key(entry) and isinstance(base_url, str)
+                and runtime_provider.credential_pool_matches_provider("anthropic", "anthropic", base_url=base_url)):
             return ""
-        model = loaded.get("model")
-        _mode, endpoint = runtime_provider._pool_entry_mode_and_url(
-            "anthropic", entry, model if isinstance(model, dict) else {}, None, base_url.rstrip("/"))
+        runtime = runtime_provider._resolve_runtime_from_pool_entry(
+            provider="anthropic", entry=entry, requested_provider="anthropic", model_cfg=model_cfg)
+        endpoint = runtime["base_url"]
         # Compared as the adapter builds its client on it: blanks, a trailing slash and /v1 go.
-        if anthropic_adapter._base_client_kwargs(endpoint, None)[0] != runtime_provider._ANTHROPIC_DEFAULT_BASE_URL:
+        if (runtime["provider"], runtime["api_mode"]) != ("anthropic", "anthropic_messages") \
+                or not isinstance(endpoint, str) \
+                or anthropic_adapter._base_client_kwargs(endpoint, None)[0] != runtime_provider._ANTHROPIC_DEFAULT_BASE_URL:
             return ""
-        return str(runtime_provider._pool_entry_api_key(entry) or "").strip()
+        return str(runtime["api_key"] or "").strip()
     finally:
         reset_secret_scope(token)
         if adopted:
@@ -904,6 +916,102 @@ def _claude_sources_read() -> bool:
         except Exception:
             return False
     return True
+
+
+def _claude_nothing_filled(written: Optional[Dict[str, Any]], loaded: Dict[str, Any]) -> bool:
+    """Nothing from outside fills the role's environment before its runtime selects a sign-in: its
+    config, as written and as loaded, enables no external secret source, and the machine's managed
+    .env assigns no name this check blanks. The runtime fills both first; filling them here is no read
+    (it contacts the source), so either leaves the selection unproven. A ``secrets`` value that is no
+    mapping counts; a registered source counts as its own rule decides, one whose rule raises
+    included; an entry no source registers in this process counts unless it disables itself; and a
+    managed .env that is there must read cleanly. Nothing is fetched, sanitized or written."""
+    from io import StringIO
+
+    from dotenv import dotenv_values
+
+    from agent.secret_scope import _is_global_env
+    from agent.secret_sources.registry import _section, list_sources
+    from hermes_cli import managed_scope
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    sources = list_sources(scope=hermes_home_key(get_hermes_home()))
+    names = {source.name for source in sources}
+    for secrets in ((written or {}).get("secrets") or {}, loaded.get("secrets") or {}):
+        if not isinstance(secrets, dict):
+            return False
+        if not secrets:
+            continue  # an empty section fills nothing
+        for source in sources:
+            try:
+                if source.is_enabled(_section(secrets, source.name)):
+                    return False
+            except Exception:
+                return False
+        if any(name not in names and name not in ("sources", "preserve_existing", "profile_alias")
+               and not (isinstance(section, dict) and section.get("enabled") is False)
+               for name, section in secrets.items()):
+            return False
+    managed = managed_scope.get_managed_dir()
+    if managed is None:
+        return True
+    try:
+        text = (managed / ".env").read_text(encoding="utf-8-sig")
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except Exception:
+        return False
+    # Parsed as the runtime applies it (python-dotenv): a name with no "=" sets nothing.
+    assigned = dotenv_values(stream=StringIO(text), interpolate=False)
+    return all(_is_global_env(name) for name, value in assigned.items() if value is not None)
+
+
+def _claude_model_section(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``model`` section of ``config`` as the role's resolver reads it
+    (``runtime_provider._get_model_config``), but for the model name the resolver asks a local server
+    for when ``default`` is empty: no rung up to the credential pool reads that name for anthropic,
+    and this check asks nothing."""
+    from hermes_cli.config import split_model_config_default
+
+    model_cfg = config.get("model")
+    if isinstance(model_cfg, str) and model_cfg.strip():
+        return {"default": model_cfg.strip()}
+    if not isinstance(model_cfg, dict):
+        return {}
+    cfg = dict(model_cfg)
+    if not cfg.get("default") and cfg.get("model"):
+        cfg["default"] = cfg["model"]
+    if isinstance(cfg.get("default"), dict):
+        cfg_model, cfg_provider = split_model_config_default(cfg["default"])
+        cfg_provider = cfg_provider or str(model_cfg.get("provider") or "")
+        cfg["default"] = cfg_model
+        if cfg_provider and not cfg.get("provider"):
+            cfg["provider"] = cfg_provider
+    # The resolver strips the base URL next: one that cannot be stripped fails it, and fails here.
+    (cfg.get("base_url") or "").strip()
+    return cfg
+
+
+def _claude_rungs_decline(model_cfg: Dict[str, Any]) -> bool:
+    """Each rung the role's resolver tries before its credential pool declines, asked for anthropic
+    with no explicit key or base URL (``runtime_provider.resolve_runtime_provider``), each read as
+    that rung reads it: no requested-name shortcut, no named custom provider, no automatic route
+    (provider auto or unset) to a configured base URL on no cloud host, which the resolver takes
+    before resolving the provider, anthropic resolving to itself, and no OpenCode free tier or
+    explicit runtime. ``model_cfg`` is the role's ``_claude_model_section``; nothing is asked."""
+    from hermes_cli import runtime_provider
+
+    base_url = str(model_cfg.get("base_url") or "").strip()
+    automatic = bool(base_url) and runtime_provider._cfg_provider(model_cfg) in ("auto", "") and not any(
+        runtime_provider.base_url_host_matches(base_url, host) for host in runtime_provider._LOCAL_BYPASS_CLOUD_HOSTS)
+    return not (runtime_provider._resolve_requested_shortcuts("anthropic", None, None, None)
+                or runtime_provider._get_named_custom_provider("anthropic")
+                or automatic
+                or runtime_provider.resolve_provider("anthropic", explicit_api_key=None,
+                                                     explicit_base_url=None) != "anthropic"
+                or runtime_provider._opencode_free_runtime("anthropic", "anthropic", model_cfg, None)
+                or runtime_provider._resolve_explicit_runtime(provider="anthropic", requested_provider="anthropic",
+                                                              model_cfg=model_cfg))
 
 
 class _DeadlineStream:
