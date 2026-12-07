@@ -763,6 +763,7 @@ WORKER, WORKER_PLAIN = "raphael-claude-worker", "Software engineering"
 UNSAFE_NAMES = [
     "raphael-builder", "RAPHAEL-PLANNER", "my-raphael-verifier-copy", "raphael-claude-worker", "default",
     "Default", "task-for-default", "default-theme", "/srv/secret/skills/x", "tools/alpha", "..\\x", "C:\\Users\\owner\\x", "../x", "~/skills", "~",
+    "~/notes", "~\\x", "~user", "~user/x", "~root", "~日本", "~user_name", "~\0x",
     "..", "marker", "MARKER", "Marker-skill", "no-bundled-marker", "markers",
 ]
 
@@ -2145,7 +2146,7 @@ HIDDEN_NAMES = [
     "Checklist _t_0123abcd_", "t_0123**abcd**", "**t_0123abcd**", "T_0123**ABCD**",
     "raphael-**planner**", "raphael-b|uilder", "raphael-[verifier]", "de**fault**", "default_", "__default__",
     "mar*ker", "mar~ker", "mar`ker", "mar|ker", "mar[k]er", "MAR**KER**", "**marker**",
-    ".*.", "*..*", "~~", "~~old~~ notes", "a*/*b", "a*\\*b", "test-**checker**", "Checklist\0t_0123**abcd**",
+    ".*.", "*..*", "a*/*b", "a*\\*b", "test-**checker**", "Checklist\0t_0123**abcd**",
     "日本語 t_0123**abcd** café",
 ]
 # A name with a mark and nothing technical, and the plain form the owner reads.
@@ -2156,6 +2157,9 @@ PLAIN_NAMES = [
     ("é_è", "éè"), ("a_é", "aé"), ("日本_語", "日本語"), ("🙂_🙂", "🙂🙂"), ("a_*_b", "ab"),
     ("Notes\0**daily**", "Notes\0daily"), ("a_\0b", "a\0b"), ("x" * 200 + "**y**", "x" * 200 + "y"),
     ("***", ""), ("*", ""), ("[]", ""), ("naïve **café**", "naïve café"),
+    # a leading "~" that is a mark, not a home path: a "~" or "~~" followed by a space or another mark, or a "~x~" pair
+    ("~~old~~ notes", "old notes"), ("~ Old guide", " Old guide"), ("~~", ""), ("~old~ notes", "old notes"),
+    ("~~日本~~ 語", "日本 語"), ("~ 🙂", " 🙂"), ("~\u00a0x", "\u00a0x"), ("~*bold*", "bold"), ("~_it_", "it"),
 ]
 # A name that holds no mark: shown as it is (a single "_" between ASCII letters or digits stays).
 UNMARKED_NAMES = ["code_review", "a_b_c", "snake_case_2", "1_2", "my_skill-2", "Notes daily", "alpha", "x_" + "y" * 100]
@@ -2225,7 +2229,8 @@ def test_a_kept_or_refused_skill_whose_plain_form_is_technical_is_a_skill_with_a
     assert roles[1]["refused"] == [{"name": "beta", "reason": "nested"}, {"name": raw, "reason": "link"}]
 
 
-@pytest.mark.parametrize("raw", [BOLD_CARD, BOLD_ROLE, BOLD_MARKER, UNDERSCORE_CARD, "Checklist _t_0123abcd_"])
+@pytest.mark.parametrize("raw", [BOLD_CARD, BOLD_ROLE, BOLD_MARKER, UNDERSCORE_CARD, "Checklist _t_0123abcd_",
+                                 "~/notes", "~user", "~"])
 def test_the_real_sender_shows_a_skill_with_a_technical_name_in_the_formatted_text_and_in_the_plain_text_fallback(
         conn, served, refusing_wire, telegram, monkeypatch, raw):
     """The real ``_send_telegram`` with its formatter, a fake bot that refuses the parse, and so the real
@@ -2265,7 +2270,8 @@ def test_a_name_with_a_mark_and_nothing_technical_is_shown_by_its_plain_form_and
 
 
 @pytest.mark.parametrize("raw, plain", [("Notes **daily**", "Notes daily"), ("code_review", "code_review"),
-                                        ("*a_b*", "a_b"), ("Notes\0**daily**", "Notes\0daily")])
+                                        ("*a_b*", "a_b"), ("Notes\0**daily**", "Notes\0daily"),
+                                        ("~~old~~ notes", "old notes"), ("~ Old guide", " Old guide")])
 def test_the_real_sender_shows_the_plain_form_in_the_formatted_text_and_in_the_plain_text_fallback(
         conn, served, refusing_wire, telegram, monkeypatch, raw, plain):
     released = _released(conn, "released")

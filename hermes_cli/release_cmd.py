@@ -817,7 +817,12 @@ def _technical(text: str, identifiers: set[str]) -> bool:
     folded = text.casefold()
     return (_CARD_ID.search(text) is not None or "marker" in folded or "/" in text or "\\" in text
             or _names_a_file(text)
-            or text.startswith("~") or text in (".", "..") or any(name in folded for name in identifiers))
+            or _is_home_path(text) or text in (".", "..") or any(name in folded for name in identifiers))
+
+
+def _is_home_path(text: str) -> bool:
+    """``~`` or ``~user``: a tilde with no space and no formatting mark after it. Any other leading tilde is a mark."""
+    return text.startswith("~") and not any(char.isspace() for char in text) and _FORMATTING_MARKS.search(text, 1) is None
 
 
 def _plain_skill_name(name: str) -> str:
