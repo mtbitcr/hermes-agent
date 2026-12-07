@@ -3592,3 +3592,169 @@ def test_the_real_repository_owning_the_module_of_this_card_gives_no_rule_9_row(
     report = hints.find_hints(REAL_ROOT, ["hermes_cli/kanban_scope_hints.py"])
     assert _rows_9(report) == {} and report.counts[9] == 0
     assert hints.format_report(report)[-1] == COUNT_9 + "0"
+
+
+# ---------------------------------------------------------------------------
+# Rule 9 classifies an owned input by the path itself, never by where a link points
+# ---------------------------------------------------------------------------
+
+READER_9 = "lib/reader_a.py"
+SUB_READER_9 = "lib/reader_sub.py"
+
+
+@pytest.fixture
+def link_repo(ceiling_repo):
+    """``ceiling_repo`` plus a folder ``lib/sub`` with a module, a reader of ``lib/a.py`` and a reader of ``lib/sub/mod.py``."""
+    _put(ceiling_repo, "lib/sub/mod.py", b"def f():\n    return 1\n")
+    _put(ceiling_repo, READER_9, b"from lib.a import x\n")
+    _put(ceiling_repo, SUB_READER_9, b"from lib.sub.mod import f\n")
+    return ceiling_repo
+
+
+def _link_9(root: Path, rel: str, kind: str) -> None:
+    target = {"dir": "sub", "root": os.pardir, "file": "b.py", "dangling": "missing"}[kind] if rel.startswith("lib/") else (
+        {"dir": "lib/sub", "root": ".", "file": "lib/b.py", "dangling": "missing"}[kind])
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).symlink_to(target)
+
+
+def _keys_9(root: Path, *extra: str, **values: int) -> None:
+    mapping = {"lib/a.py": 10, "lib/b.py": 3, **{name: 5 for name in extra}, **values}
+    _ratchet(root, mapping)
+
+
+def _cli_9(root: Path, *owned: str) -> list[str]:
+    run = _run_cli(root, *owned)
+    assert run.returncode == 0, run.stderr
+    return run.stdout.splitlines()
+
+
+def _non_rule_9(lines: list[str]) -> list[str]:
+    return [line for line in lines if "\trule 9 (" not in line and not line.startswith(COUNT_9)
+            and not line.startswith("unreadable\t") and not line.startswith("# unreadable")]
+
+
+LINK_KINDS = [("lib/dirlink", "dir"), ("rootlink", "root"), ("lib/rootlink", "root"), ("lib/dirlink", "file"),
+              ("lib/dirlink", "dangling")]
+REFUSED_LINK_KINDS = [("lib/dirlink", "dir"), ("rootlink", "root"), ("lib/rootlink", "root")]
+
+
+@pytest.mark.parametrize("name, kind", REFUSED_LINK_KINDS)
+def test_an_exact_named_link_that_points_at_a_folder_or_the_checkout_gets_the_refusal_of_any_other_key_input(link_repo, name, kind):
+    _link_9(link_repo, name, kind)
+    _keys_9(link_repo, name)
+    lines = _cli_9(link_repo, name)
+    assert f"unreadable\t{name}" in lines
+    assert not [line for line in lines if "\trule 9 (" in line]
+    assert lines[-1] == "# unreadable: 1" and lines[-2] == COUNT_9 + "0"
+
+
+@pytest.mark.parametrize("name, kind", LINK_KINDS)
+def test_an_exact_named_link_gets_the_same_refusal_whatever_it_points_at(link_repo, name, kind):
+    _link_9(link_repo, name, kind)
+    _keys_9(link_repo, name)
+    lines = _cli_9(link_repo, name)
+    assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{name}"]
+    assert lines[-1] == "# unreadable: 1"
+
+
+@pytest.mark.parametrize("name, kind", REFUSED_LINK_KINDS)
+def test_other_rule_9_inputs_still_give_their_rows_beside_a_named_link_to_a_folder_or_the_checkout(link_repo, name, kind):
+    _link_9(link_repo, name, kind)
+    _keys_9(link_repo, name)
+    for owned in ((name, "lib/a.py", "lib/b.py"), ("lib/a.py", name, "lib/b.py"), ("lib/a.py", "lib/b.py", name)):
+        lines = _cli_9(link_repo, *owned)
+        assert [line for line in lines if "\trule 9 (" in line] == [
+            f"lib/a.py\t{_label_9(10, 3)}", f"lib/b.py\t{_label_9(3, 3)}"]
+        assert f"unreadable\t{name}" in lines and lines[-2] == COUNT_9 + "2" and lines[-1] == "# unreadable: 1"
+
+
+@pytest.mark.parametrize("name, kind", [("lib/dirlink", "dir"), ("rootlink", "root"), ("lib/dirlink", "file"),
+                                        ("lib/dirlink", "dangling")])
+def test_a_named_link_that_is_not_a_key_gives_no_row_and_no_unreadable_line_and_hides_nothing(link_repo, name, kind):
+    _link_9(link_repo, name, kind)
+    _keys_9(link_repo)
+    lines = _cli_9(link_repo, "lib/a.py", name)
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
+    assert not [line for line in lines if line.startswith("unreadable\t")]
+    assert lines[-1] == COUNT_9 + "1"
+
+
+def test_two_links_to_the_checkout_and_a_folder_beside_a_key_file_keep_its_row_and_name_each_refused_link_once(link_repo):
+    _link_9(link_repo, "rootlink", "root")
+    _link_9(link_repo, "lib/dirlink", "dir")
+    _keys_9(link_repo, "rootlink", "lib/dirlink")
+    lines = _cli_9(link_repo, "rootlink", "lib/dirlink", "lib/dirlink", "lib/a.py")
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
+    assert [line for line in lines if line.startswith("unreadable\t")] == ["unreadable\tlib/dirlink", "unreadable\trootlink"]
+
+
+def test_a_named_link_with_a_multibyte_name_is_refused_like_any_other(link_repo):
+    name = "lib/ünï-链接"
+    _link_9(link_repo, name, "dir")
+    _keys_9(link_repo, name)
+    lines = _cli_9(link_repo, "lib/a.py", name)
+    assert f"unreadable\t{name}" in lines and f"lib/a.py\t{_label_9(10, 3)}" in lines
+
+
+def test_a_real_folder_and_a_name_written_as_a_folder_are_still_folders_that_give_no_row_and_no_refusal(link_repo):
+    _link_9(link_repo, "lib/dirlink", "dir")
+    _keys_9(link_repo, "lib/sub", "lib/dirlink")
+    lines = _cli_9(link_repo, "lib/sub", "lib/dirlink/", "lib/a.py")
+    assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
+    assert not [line for line in lines if line.startswith("unreadable\t")]
+
+
+def test_an_owned_dot_still_owns_the_whole_checkout_and_lists_nothing_beside_a_link(link_repo):
+    _link_9(link_repo, "rootlink", "root")
+    _keys_9(link_repo, "rootlink")
+    lines = _cli_9(link_repo, ".", "rootlink", "lib/a.py")
+    assert [line for line in lines if "\t" in line] == []
+    assert lines[-1] == COUNT_9 + "0"
+
+
+def test_rules_1_to_8_for_a_link_to_a_folder_still_own_that_folder(link_repo):
+    _link_9(link_repo, "lib/dirlink", "dir")
+    _keys_9(link_repo)
+    assert _non_rule_9(_cli_9(link_repo, "lib/dirlink")) == _non_rule_9(_cli_9(link_repo, "lib/sub"))
+    assert any(line.startswith(SUB_READER_9 + "\t") for line in _cli_9(link_repo, "lib/dirlink"))
+    for key in ("lib/dirlink", "lib/sub"):
+        _keys_9(link_repo, key)
+        assert _non_rule_9(_cli_9(link_repo, "lib/dirlink")) == _non_rule_9(_cli_9(link_repo, "lib/sub"))
+
+
+def test_rules_1_to_8_for_a_link_to_the_checkout_still_list_nothing_whether_or_not_it_is_a_key(link_repo):
+    _link_9(link_repo, "rootlink", "root")
+    for keyed in (False, True):
+        _keys_9(link_repo, *(["rootlink"] if keyed else []))
+        lines = _cli_9(link_repo, "rootlink", "lib/a.py")
+        assert not [line for line in _non_rule_9(lines) if "\t" in line]
+    assert any(line.startswith(READER_9 + "\t") for line in _cli_9(link_repo, "lib/a.py"))
+
+
+def test_a_named_key_whose_examination_raises_is_refused_and_keeps_the_other_rows(link_repo, monkeypatch):
+    _link_9(link_repo, "lib/dirlink", "dir")
+    _keys_9(link_repo, "lib/dirlink")
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        if str(path).endswith("dirlink"):
+            raise PermissionError(13, "denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(hints.os, "lstat", lstat)
+    report = hints.find_hints(link_repo, ["lib/a.py", "lib/dirlink"])
+    assert _rows_9(report) == {"lib/a.py": (10, 3)} and report.unreadable == ("lib/dirlink",)
+
+
+def test_a_name_with_a_nul_is_refused_as_it_was_and_is_not_taken_for_a_folder(link_repo):
+    with pytest.raises(ValueError):
+        hints.find_hints(link_repo, ["lib/a.py", "lib/dirlink\x00"])
+    assert _rows_9(hints.find_hints(link_repo, ["lib/a.py"])) == {"lib/a.py": (10, 3)}
+
+
+def test_an_empty_owned_name_is_the_checkout_and_keeps_owning_everything(link_repo):
+    _link_9(link_repo, "rootlink", "root")
+    _keys_9(link_repo, "rootlink")
+    report = hints.find_hints(link_repo, ["", "rootlink", "lib/a.py"])
+    assert report.hints == () and report.unreadable == () and set(report.counts.values()) == {0}

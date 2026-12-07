@@ -63,7 +63,9 @@ rules 8 and 9, the owned files that are on a dormant list or have a line ceiling
    anywhere; its key ``_reasons`` is not a file; every other value is an integer of 0 or more, ``true`` and ``false``
    excluded). The path is the name the caller wrote, relative to the checkout with ``.`` and ``..`` folded and no link
    resolved: a link on a named key path makes the file unreadable, and a name that is not a key gives no row for the
-   file it leads to. One row per file with the
+   file it leads to. The name itself is classified, never where a link
+   points: a named link to a folder or to the checkout is a file input here (refused when it is a key, no row otherwise),
+   and it does not stop the rows of the other owned files. One row per file with the
    ceiling (the value), the lines of the file (the newline bytes, plus one when the data is not empty and does not
    end with a newline, as ``tests/test_fork_freeze.py`` counts) and the headroom (ceiling minus lines; it can be below
    0), after the rule 8 row of the file when it has one. A missing ratchet gives no row. A ratchet that is there but
@@ -218,9 +220,21 @@ def _written_has_link(roots: Sequence[Path], root: Path, raw: str) -> bool:
     return False
 
 
-def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = ()) -> list[tuple[str | None, bool, str | None, bool]]:
+def _is_folder_as_written(full: Path, raw: str) -> bool:
+    """Whether rule 9 takes the written path itself for a folder: it ends with ``/`` or is a folder that is not a link.
+    A link is never a folder here, whatever it points at. A path that cannot be examined is a file."""
+    if str(raw).endswith("/"):
+        return True
+    try:
+        return stat.S_ISDIR(os.lstat(full).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = ()) -> list[tuple[str | None, bool, str | None, bool, bool]]:
     """Each owned path as (path relative to *root* with ``/`` where links are resolved, is a folder, the name relative
-    to the checkout as written with no link resolved or ``None``, whether a component as written is a link). The
+    to the checkout as written with no link resolved or ``None``, whether a component as written is a link, whether the
+    written path itself is a folder for rule 9, which never follows a link to classify it). The
     resolved path is ``None`` when the written name is the line ratchet or a key of it and the path cannot be resolved
     or resolves outside the checkout: rule 9 refuses it and rules 1 to 8 have no target. A permission failure while
     telling a file from a folder passes for such a name too: it is a file, and rule 9 reports it."""
@@ -234,12 +248,12 @@ def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = (
         except (OSError, RuntimeError):
             if not _names_ratchet_file(root, name):
                 raise
-            result.append((None, False, name, linked))
+            result.append((None, False, name, linked, False))
             continue
         if not resolved.is_relative_to(root):
             if not _names_ratchet_file(root, name):
                 raise ValueError(f"owned path {raw!r} resolves outside the repository")
-            result.append((None, False, name, linked))
+            result.append((None, False, name, linked, False))
             continue
         try:
             is_dir = str(raw).endswith("/") or resolved.is_dir()
@@ -247,7 +261,7 @@ def _normalize_owned(root: Path, owned: Iterable[str], roots: Sequence[Path] = (
             if not _names_ratchet_file(root, name):
                 raise
             is_dir = False
-        result.append((resolved.relative_to(root).as_posix(), is_dir, name, linked))
+        result.append((resolved.relative_to(root).as_posix(), is_dir, name, linked, _is_folder_as_written(full, raw)))
     return result
 
 
@@ -588,16 +602,20 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     given_root = Path(os.path.abspath(root))
     root = _resolve_root(root)
     owned_paths = _normalize_owned(root, owned, (given_root,))
-    owned_dirs = [rel for rel, is_dir, _, _ in owned_paths if is_dir]
+    owned_dirs = [rel for rel, is_dir, _, _, _ in owned_paths if is_dir]
+    ceiling_inputs = [(name, linked) for _, _, name, linked, folder in owned_paths if not folder and name is not None]
     keys = tuple(dict.fromkeys(keys))
     symbols = _check_symbols(symbols)
     wanted = frozenset(symbols)
     if "." in owned_dirs:
-        return Report((), {rule: 0 for rule in RULE_NAMES})
-    owned_files = {rel for rel, is_dir, _, _ in owned_paths if not is_dir and rel is not None}
+        explicit_root = any(is_dir and rel == "." and name is None for rel, is_dir, name, _, _ in owned_paths)
+        ceiling_rows, unreadable_ceilings = ([], []) if explicit_root else _ceiling_hints(root, ceiling_inputs)
+        counts = {rule: 0 for rule in RULE_NAMES}
+        counts[9] = len(ceiling_rows)
+        return Report(tuple(ceiling_rows), counts, tuple(sorted(unreadable_ceilings)))
+    owned_files = {rel for rel, is_dir, _, _, _ in owned_paths if not is_dir and rel is not None}
     dormant_rows, unreadable_lists = _dormant_hints(root, owned_files)
-    ceiling_rows, unreadable_ceilings = _ceiling_hints(
-        root, [(name, linked) for _, is_dir, name, linked in owned_paths if not is_dir and name is not None])
+    ceiling_rows, unreadable_ceilings = _ceiling_hints(root, ceiling_inputs)
     unlistable: set[str] = set()
     for rel in owned_dirs:
         owned_files.update(p.relative_to(root).as_posix() for p in _walk_files(root / rel, root, unlistable))
