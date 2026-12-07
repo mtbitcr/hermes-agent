@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from agent.conversation_compression import COMPRESSION_RETRY_CONTEXT_REDUCED_STATUS_TEMPLATE
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
-from agent.error_classifier import FailoverReason
+from agent.error_classifier import FailoverReason, _extract_error_body
 from agent.message_sanitization import (
     _looks_like_image_content_rejection, _sanitize_messages_non_ascii,
     _sanitize_messages_surrogates, _sanitize_structure_non_ascii, _sanitize_structure_surrogates,
@@ -668,6 +668,19 @@ _NONRETRYABLE_LABELS = {
 }
 
 
+def _is_organization_oauth_refusal(api_error: Exception, status_code: Any, provider: Any) -> bool:
+    """Anthropic's HTTP 403 ``permission_error`` / ``oauth_not_allowed_for_organization`` response.
+
+    Exact provider, status, type and code from the structured body only; never message text."""
+    if provider != "anthropic" or type(status_code) is not int or status_code != 403:
+        return False
+    error_obj = _extract_error_body(api_error).get("error")
+    if not isinstance(error_obj, dict) or error_obj.get("type") != "permission_error":
+        return False
+    details = error_obj.get("details")
+    return isinstance(details, dict) and details.get("error_code") == "oauth_not_allowed_for_organization"
+
+
 def nonretryable_client_error_result(
     agent: Any, api_error: Exception, classified: Any, *, status_code: Optional[int],
     api_kwargs: Any, api_messages: Any, messages: List[Dict[str, Any]], conversation_history: Any,
@@ -688,6 +701,7 @@ def nonretryable_client_error_result(
     # Summarize once: Cloudflare/proxy HTML pages and raw provider bodies must be
     # collapsed here or they leak verbatim via the ``error`` field.
     _nonretryable_summary = agent._summarize_api_error(api_error)
+    _provider_wait = _is_organization_oauth_refusal(api_error, status_code, provider)
     _label = _NONRETRYABLE_LABELS.get(classified.reason, f"Non-retryable error (HTTP {status_code})")
     agent._emit_status(f"❌ {_label}: {_nonretryable_summary}")
     _vlines(
@@ -746,16 +760,22 @@ def nonretryable_client_error_result(
             f"Provider message: {_nonretryable_summary}\n\n"
             f"{_CONTENT_POLICY_RECOVERY_HINT}"
         )
-        return _content_policy_blocked_result(
+        _policy_result = _content_policy_blocked_result(
             messages, api_call_count, final_response=_policy_response, error_detail=_nonretryable_summary,
         )
+        if _provider_wait:
+            _policy_result["kanban_provider_wait"] = True
+        return _policy_result
     # Billing walls get the same structured recovery descriptor as the max-retries path
     # so every surface renders one consistent signal.
     if classified.reason == FailoverReason.billing:
-        return _billing_failure_result(
+        _billing_result = _billing_failure_result(
             classified=classified, summary=_nonretryable_summary, messages=messages,
             api_call_count=api_call_count, provider=provider, base_url=base_url, model=model,
         )
+        if _provider_wait:
+            _billing_result["kanban_provider_wait"] = True
+        return _billing_result
     _final_response = _nonretryable_summary
     if _welcome_hint:
         _final_response += f"\n\n{_welcome_tier_guidance(classified, model=model, in_chat=True)}"
@@ -766,6 +786,7 @@ def nonretryable_client_error_result(
     result.update({
         "failure_reason": classified.reason.value,
         "failure_retryable": bool(classified.retryable),
+        "kanban_provider_wait": _provider_wait,
     })
     return result
 
