@@ -155,6 +155,10 @@ _TASK_ONLY_ROUTES = {
     ("raphael-claude-worker", "openai-codex", "deep"): _assignment(
         "raphael-claude-worker", "openai-codex", "gpt-6.2-sol", "GPT-6.2 Sol", "max",
     ),
+    # Founder item 216 (a), 2026-12-02: the routine Worker gets the same route, retry-only (see _RETRY_ONLY_ROUTES).
+    ("raphael-claude-worker", "openai-codex", "routine"): _assignment(
+        "raphael-claude-worker", "openai-codex", "gpt-6.2-sol", "GPT-6.2 Sol", "max",
+    ),
     ("raphael-builder", "openai-codex", "routine"): _assignment(
         "raphael-builder", "openai-codex", "gpt-6.2-sol", "GPT-6.2 Sol", "max",
     ),
@@ -552,8 +556,11 @@ def _lock_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-# Only the owner's retry of the one named card mints this route's lock; no other caller may.
-_RETRY_ONLY_ROUTES = frozenset({("raphael-builder", "openai-codex", "routine")})
+# Only the owner's retry of the one named card mints these routes' locks; no other caller may.
+_RETRY_ONLY_ROUTES = frozenset({
+    ("raphael-builder", "openai-codex", "routine"),
+    ("raphael-claude-worker", "openai-codex", "routine"),
+})
 
 
 def mint_policy_lock(
