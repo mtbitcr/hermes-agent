@@ -157,6 +157,8 @@ def repo(tmp_path, _hermetic_git) -> Path:
     os.symlink("sign_up_form.py", path / _LINK)
     _git(path, "add", "-A")
     _git(path, "commit", "-q", "-m", "base")
+    # A card of a delivery has a verified origin: the question is checked against the repository it names.
+    _git(path, "remote", "add", "origin", _REMOTE)
     return path
 
 
@@ -583,7 +585,83 @@ def _the_tool(scene: Scene, card: Card, paths, question=_QUESTION) -> dict:
 
 
 def _with_origin(scene: Scene, url: str = _REMOTE) -> None:
-    _git(scene.repo, "remote", "add", "origin", url)
+    _git(scene.repo, "remote", "set-url", "origin", url)
+
+
+def _the_dispatched_tool(scene: Scene, card: Card, paths, question=_QUESTION) -> dict:
+    """What the real worker tool answers under the exact env a dispatcher's spawn gives the worker of *card*.
+
+    The database and the board name are pinned to the board of the scene, the card and its run are named, and the
+    profile home lies under the root of the boards; the owner's own env is back in place when the call returns.
+    """
+    import tools.kanban_ask_owner  # noqa: F401  (registers the tool)
+
+    root = Path(os.environ["HERMES_HOME"])
+    home = root / "profiles" / "builder"
+    home.mkdir(parents=True, exist_ok=True)
+    board = scene.project["board"]
+    store = scene.conn.execute("PRAGMA database_list").fetchone()[2]
+    (lock,) = scene.conn.execute("SELECT claim_lock FROM tasks WHERE id = ?", (card.id,)).fetchone()
+    with pytest.MonkeyPatch.context() as patch:
+        for name, value in {
+            "HERMES_HOME": str(home),
+            "HERMES_KANBAN_TASK": card.id,
+            "HERMES_KANBAN_WORKSPACE": str(card.workspace),
+            "HERMES_SESSION_SOURCE": "kanban",
+            "HERMES_KANBAN_RUN_ID": str(card.run),
+            "HERMES_KANBAN_CLAIM_LOCK": lock,
+            "HERMES_KANBAN_DB": store,
+            "HERMES_KANBAN_WORKSPACES_ROOT": str(kb.workspaces_root(board=board)),
+            "HERMES_KANBAN_BOARD": board,
+            "HERMES_PROFILE": "builder",
+        }.items():
+            patch.setenv(name, value)
+        # Positive controls: the profile home resolves to the owner's root, and the pin is live for every slug.
+        assert kb.kanban_home() == root
+        assert kb.kanban_db_path(board="another-board") == Path(store)
+        return _dispatch(TOOL, {
+            "stop": "files", "question": question, "choices": CHOICES, "words": "optional", "paths": list(paths),
+        })
+
+
+def _the_origin_read(patch: pytest.MonkeyPatch, answer) -> tuple[list, list]:
+    """Every git call goes through to real git except the read of remote.origin.url, which *answer* gives.
+
+    Returns the reads *answer* was given and the other git calls that went through.
+    """
+    real, faulted, through = subprocess.run, [], []
+
+    def run(args, *rest, **kwargs):
+        if isinstance(args, list) and args[-3:] == ["config", "--get", "remote.origin.url"]:
+            faulted.append(args)
+            return answer(args)
+        through.append(args)
+        return real(args, *rest, **kwargs)
+
+    patch.setattr(subprocess, "run", run)
+    return faulted, through
+
+
+def _times_out(args):
+    raise subprocess.TimeoutExpired(args, 30)
+
+
+def _cannot_start(args):
+    raise FileNotFoundError("git")
+
+
+def _gives(returncode: int, stdout: bytes = b""):
+    return lambda args: subprocess.CompletedProcess(args, returncode, stdout, b"")
+
+
+def _cannot_be_verified(scene: Scene, card: Card, paths, question) -> None:
+    """The declaration is refused because the repository of the card cannot be verified, and nothing is written."""
+    before = scene.everything()
+    with pytest.raises(ValueError) as refused:
+        scene.ask(card, paths, question)
+    assert str(refused.value) == oq.FILES_REPOSITORY_REFUSAL
+    assert scene.everything() == before
+    assert scene.state(card)["status"] == "running"
 
 
 _NAMING = {
@@ -657,6 +735,171 @@ def test_a_word_that_only_holds_the_repository_name_does_not_name_it(scene, ques
     assert scene.declared(card)[1]["question"] == question
 
 
+# ---------------------------------------------------------------------------
+# A name written with no spaces beside the words of another script is still a name (round 3, finding 1)
+# ---------------------------------------------------------------------------
+
+# A letter of each script that is written without spaces between words or glues its particles to the word.
+_UNSPACED_LETTERS = {
+    "Han": "日",
+    "Hiragana": "を",
+    "Katakana": "ヲ",
+    "Hangul": "을",
+    "Thai": "ก",
+    "Lao": "ກ",
+    "Khmer": "ក",
+    "Myanmar": "က",
+}
+_SIDES = {
+    "before": lambda letter: f"{letter}makefile",
+    "after": lambda letter: f"makefile{letter}",
+    "on both sides": lambda letter: f"{letter}makefile{letter}",
+}
+
+
+@pytest.mark.parametrize("side", list(_SIDES))
+@pytest.mark.parametrize("letter", list(_UNSPACED_LETTERS.values()), ids=list(_UNSPACED_LETTERS))
+def test_a_latin_name_beside_a_letter_of_an_unspaced_script_is_a_whole_word(letter, side):
+    assert oq._is_named(_SIDES[side](letter), "makefile") is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["makefiles", "makefile2", "themakefile", "_makefile", "makefile_", "makefileд", "αmakefile", "makefile٣", "makefileé"],
+)
+def test_a_latin_name_beside_a_word_character_of_a_script_written_with_spaces_is_not_a_whole_word(text):
+    assert oq._is_named(text, "makefile") is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "makefile", " makefile ", "(makefile)", "makefile?", "?makefile", "a/makefile/b", "x.makefile.y", "x-makefile-y",
+        "「makefile」", "makefile。", "makefile？", "makefile, please", "\x00makefile\x00", "a\x00makefile\x00b",
+    ],
+)
+def test_a_latin_name_with_no_word_character_beside_it_or_no_character_at_all_is_a_whole_word(text):
+    assert oq._is_named(text, "makefile") is True
+
+
+@pytest.mark.parametrize("letter", list(_UNSPACED_LETTERS.values()), ids=list(_UNSPACED_LETTERS))
+def test_a_name_in_an_unspaced_script_counts_wherever_it_stands(letter):
+    name = letter * 2
+    for text in (name, f"x{name}", f"{name}x", f"x{name}x", f"{letter}{name}{letter}", f"1{name}2", f"_{name}_"):
+        assert oq._is_named(text, name) is True
+    assert oq._is_named(f"x{letter}x", name) is False
+
+
+def test_each_side_of_a_name_is_decided_by_the_edge_character_of_the_name_on_that_side():
+    name = "makefile日"
+    assert oq._is_named("xmakefile日y", name) is False
+    assert oq._is_named("のmakefile日y", name) is True
+    assert oq._is_named("makefile日makefile", name) is True
+
+
+def test_every_occurrence_of_a_name_is_tried_overlapping_ones_too():
+    # The first occurrence ends before the letter w, so it is part of a longer word; the one that overlaps it stands alone.
+    assert oq._is_named("qw.qw.q", "qw.q") is True
+    assert oq._is_named("qw.qw", "qw.q") is False
+    assert oq._is_named("aaa b", "aa") is False
+
+
+@pytest.mark.parametrize("text", ["makefile", "", "日本語"])
+def test_a_name_that_folds_to_nothing_is_skipped(text):
+    assert oq._is_named(text, "") is False
+
+
+_GLUED_NAMING = {
+    "a file name and a Japanese particle": ((_MAKEFILE,), "Makefileを変更してもよいですか？"),
+    "a file name after a Japanese word": ((_MAKEFILE,), "このMakefileは"),
+    "a file name between a Japanese word and a particle": ((_MAKEFILE,), "このMakefileを"),
+    "a file name and a Chinese particle": ((_MAKEFILE,), "可以修改Makefile吗？"),
+    "a file name and a Korean particle": ((_MAKEFILE,), "Makefile을 바꿔도 될까요?"),
+    "the same file in other letter case": ((_MAKEFILE,), "このMAKEFILEを変更してもよいですか？"),
+    "the same file in full-width letters": ((_MAKEFILE,), f"この{_full_width(_MAKEFILE)}を変更してもよいですか？"),
+    "the whole path and a Japanese particle": ((_OTHER,), f"{_OTHER}を変更してもよいですか？"),
+    "the whole path after a Chinese word": ((_OTHER,), f"可以修改{_OTHER}吗？"),
+    "the file name of a path and a Japanese particle": ((_OTHER,), "sign_up_mail.pyを変更してもよいですか？"),
+    "the file name of the second of two paths and a Korean particle": ((_OTHER, _TEST), "test_sign_up_mail.py를 바꿔도 될까요?"),
+    "a file name that starts with a dot and a Korean particle": ((_DOTFILE,), ".gitignore를 바꿔도 될까요?"),
+    "a file name that case folding spells another way": ((_STRASSE,), "STRASSEを変更してもよいですか？"),
+    "a one-letter file name between two Japanese words": ((_LETTER,), "このaを変更してもよいですか？"),
+    "a file name between NUL characters": ((_MAKEFILE,), "このMakefile\x00を変更してもよいですか？"),
+    "a file name written in Han and a particle": ((_JAPANESE,), "日本語を変更してもよいですか？"),
+    "a file name written in Han between two words": ((_JAPANESE,), "このファイル日本語は"),
+    "a file name written in Han inside a Chinese sentence": ((_JAPANESE,), "可以修改这个日本语文件日本語吗？"),
+}
+_GLUED_NOT_NAMING = {
+    "a longer Latin word that holds the name, then a particle": ((_MAKEFILE,), "Makefilesを変更してもよいですか？"),
+    "a longer Latin word that begins with the name, then a particle": ((_MAKEFILE,), "Makefile2を変更してもよいですか？"),
+    "a Latin word that ends with the name, after a Japanese word": ((_MAKEFILE,), "このthemakefileを変更してもよいですか？"),
+    "a longer word that begins with a name that case folding spells another way": ((_STRASSE,), "STRASSENBAHNを変更してもよいですか？"),
+    "the letter of a one-letter file inside Latin words glued to Japanese": (
+        (_LETTER,), "これはsmallなfixで、platformのfileが必要です。変更してもよいですか？",
+    ),
+}
+_GLUED_REPOSITORY_NAMING = {
+    "the name and a Japanese particle": "widget-shopのファイルを変更してもよいですか？",
+    "the name and a Japanese noun": "widget-shopリポジトリのファイルを変更してもよいですか？",
+    "the name after a Japanese word": "このwidget-shopは",
+    "the name and a Chinese noun": "可以修改widget-shop仓库的文件吗？",
+    "the name and a Korean particle": "widget-shop의 파일을 바꿔도 될까요?",
+    "the name in full-width letters and a Japanese particle": f"{_full_width('widget-shop')}のファイルを変更してもよいですか？",
+    "the owner and the name and a Japanese particle": "acme-org/widget-shopのファイルを変更してもよいですか？",
+}
+_GLUED_REPOSITORY_NOT_NAMING = {
+    "a longer Latin word that begins with the name, then a particle": "widget-shoppingのファイルを変更してもよいですか？",
+    "the first word of the name, then a particle": "widgetのファイルを変更してもよいですか？",
+}
+_LOCALIZED_CONTROLS = {
+    "Japanese": "レビューで求められた修正には、このプロジェクトの他のファイルが必要です。変更してもよいですか？",
+    "Chinese": "审查要求的修复还需要该项目的其他文件。可以修改它们吗？",
+    "Korean": "검토에서 요청한 수정에는 이 프로젝트의 다른 파일이 필요합니다. 바꿔도 될까요?",
+}
+
+
+@pytest.mark.parametrize(("paths", "question"), list(_GLUED_NAMING.values()), ids=list(_GLUED_NAMING))
+def test_a_file_name_glued_to_the_words_of_another_script_is_found_and_nothing_is_written(scene, paths, question):
+    card = scene.build()
+    _names_something(scene, card, paths, question)
+    scene.ask(card, paths)
+    assert scene.state(card)["status"] == "blocked"
+
+
+@pytest.mark.parametrize(("paths", "question"), list(_GLUED_NOT_NAMING.values()), ids=list(_GLUED_NOT_NAMING))
+def test_a_word_that_only_holds_a_file_name_does_not_name_it_beside_the_words_of_another_script(scene, paths, question):
+    card = scene.ask(scene.build(), paths, question)
+    assert scene.state(card)["status"] == "blocked"
+    assert scene.declared(card)[1]["question"] == question
+
+
+@pytest.mark.parametrize("question", list(_GLUED_REPOSITORY_NAMING.values()), ids=list(_GLUED_REPOSITORY_NAMING))
+def test_a_repository_name_glued_to_the_words_of_another_script_is_found_and_nothing_is_written(scene, question):
+    card = scene.build()
+    _names_something(scene, card, (_OTHER, _TEST), question)
+    scene.ask(card, (_OTHER, _TEST))
+    assert scene.state(card)["status"] == "blocked"
+
+
+@pytest.mark.parametrize(
+    "question", list(_GLUED_REPOSITORY_NOT_NAMING.values()), ids=list(_GLUED_REPOSITORY_NOT_NAMING),
+)
+def test_a_word_that_only_holds_the_repository_name_does_not_name_it_beside_the_words_of_another_script(scene, question):
+    card = scene.ask(scene.build(), (_OTHER,), question)
+    assert scene.declared(card)[1]["question"] == question
+
+
+@pytest.mark.parametrize("question", list(_LOCALIZED_CONTROLS.values()), ids=list(_LOCALIZED_CONTROLS))
+def test_a_localized_question_that_names_nothing_is_declared(scene, question):
+    card = scene.ask(scene.build(), (_OTHER, _TEST), question)
+    assert scene.state(card)["status"] == "blocked"
+    assert scene.declared(card)[1]["question"] == question
+
+
+# ---------------------------------------------------------------------------
+# A repository that cannot be verified refuses the declaration (round 3, finding 2)
+# ---------------------------------------------------------------------------
+
 _NO_REPOSITORY_NAME = {
     "no remote": None,
     "a remote that is no GitHub repository": "https://example.org/acme-org/widget-shop.git",
@@ -665,14 +908,97 @@ _NO_REPOSITORY_NAME = {
 
 
 @pytest.mark.parametrize("remote", list(_NO_REPOSITORY_NAME.values()), ids=list(_NO_REPOSITORY_NAME))
-def test_with_no_repository_name_only_that_comparison_is_skipped(scene, remote):
-    if remote is not None:
+def test_with_no_repository_name_the_declaration_is_refused_and_nothing_is_written(scene, remote):
+    if remote is None:
+        _git(scene.repo, "remote", "remove", "origin")
+    else:
         _with_origin(scene, remote)
     assert kd._origin_repository(scene.repo) is None
     card = scene.build()
+    # A question that names a path is refused for it, with no git read; any other question for the repository.
     _names_something(scene, card, (_MAKEFILE,), "May it change Makefile?")
-    scene.ask(card, (_OTHER,), "May it change widget-shop?")
-    assert scene.declared(card)[1]["question"] == "May it change widget-shop?"
+    _cannot_be_verified(scene, card, (_OTHER,), "May it change widget-shop?")
+    _cannot_be_verified(scene, card, (_OTHER,), _QUESTION)
+    _cannot_be_verified(scene, card, (_OTHER,), _LOCALIZED_CONTROLS["Japanese"])
+    # The card kept running: once the repository is verified the same declaration is accepted.
+    if remote is None:
+        _git(scene.repo, "remote", "add", "origin", _REMOTE)
+    else:
+        _with_origin(scene)
+    scene.ask(card, (_OTHER,))
+    assert scene.state(card)["status"] == "blocked"
+
+
+_ORIGIN_READS = {
+    "a read with no output": _gives(0),
+    "a read with a non-zero exit": _gives(1),
+    "a read with a non-zero exit that still printed the url": _gives(1, _REMOTE.encode() + b"\n"),
+    "a read with output that names no GitHub repository": _gives(0, b"https://example.org/acme-org/widget-shop.git\n"),
+    "a read with output that is no text": _gives(0, b"\xff\xfe\x00"),
+    "a read that times out": _times_out,
+    "a read that cannot start": _cannot_start,
+}
+
+
+@pytest.mark.parametrize("answer", list(_ORIGIN_READS.values()), ids=list(_ORIGIN_READS))
+def test_a_read_of_the_origin_that_gives_no_name_refuses_the_declaration_and_writes_nothing(scene, answer):
+    card = scene.build()
+    with pytest.MonkeyPatch.context() as patch:
+        reads, others = _the_origin_read(patch, answer)
+        _cannot_be_verified(scene, card, (_OTHER,), _QUESTION)
+        assert len(reads) == 1
+        assert others  # the reads of the base entries of the files went through to real git
+    # Nothing was written and the card kept running: the same declaration is accepted once git answers.
+    scene.ask(card, (_OTHER,))
+    assert scene.state(card)["status"] == "blocked"
+
+
+def test_a_question_that_names_a_path_is_refused_for_it_before_the_repository_is_read(scene):
+    card = scene.build()
+    with pytest.MonkeyPatch.context() as patch:
+        reads, _others = _the_origin_read(patch, _times_out)
+        _names_something(scene, card, (_MAKEFILE,), "May it change Makefile?")
+        _names_something(scene, card, (_OTHER, _TEST), "May it change test_sign_up_mail.py?")
+    assert reads == []
+
+
+def test_a_question_that_names_the_repository_of_a_verified_origin_is_refused_for_it(scene):
+    card = scene.build()
+    with pytest.MonkeyPatch.context() as patch:
+        reads, _others = _the_origin_read(patch, _gives(0, _REMOTE.encode() + b"\n"))
+        _names_something(scene, card, (_OTHER,), "May it change widget-shop?")
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("question", [None, 5, [_MAKEFILE]], ids=["none", "a number", "a list"])
+def test_a_question_that_is_no_text_is_not_held_to_a_repository_that_cannot_be_verified(scene, question):
+    _git(scene.repo, "remote", "remove", "origin")
+    card = scene.build()
+    before = scene.everything()
+    with pytest.raises(ValueError) as refused:
+        scene.ask(card, (_OTHER,), question)
+    assert str(refused.value) not in (oq.FILES_QUESTION_REFUSAL, oq.FILES_REPOSITORY_REFUSAL)
+    assert scene.everything() == before
+
+
+def test_a_card_whose_checkout_is_gone_has_no_repository_to_verify(scene, monkeypatch, tmp_path):
+    card = scene.build()
+    with kb.write_txn(scene.conn):
+        scene.conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(tmp_path / "gone"), card.id))
+    monkeypatch.setattr(atf, "_git_read_base_entry", lambda *args: _AT_BASE)
+    assert kd._repository(tmp_path / "gone") is None
+    _cannot_be_verified(scene, card, (_OTHER,), _QUESTION)
+
+
+def test_the_refusal_of_a_repository_that_cannot_be_verified_says_so_in_plain_words_and_names_nothing():
+    sentence = oq.FILES_REPOSITORY_REFUSAL
+    assert isinstance(sentence, str) and sentence != oq.FILES_QUESTION_REFUSAL
+    assert "repository" in sentence and "could not be verified" in sentence
+    assert "question" in sentence and "cannot be checked" in sentence
+    assert "declare" in sentence and "again" in sentence
+    assert sentence == sentence.strip() and "\n" not in sentence and sentence.isascii()
+    for name in (_REMOTE, "widget-shop", "acme-org", "github", "/", ".py", _MAKEFILE, _OTHER, _TEST):
+        assert name.casefold() not in sentence.casefold()
 
 
 def test_a_read_of_the_repository_name_that_raises_refuses_the_declaration_and_writes_nothing(scene):
@@ -766,6 +1092,83 @@ def test_a_clean_question_reaches_the_feed_with_no_path_no_file_name_and_no_repo
     ):
         assert hidden.casefold() not in shown
     assert card.id not in json.dumps(served)
+
+
+def test_under_the_dispatchers_env_a_japanese_question_naming_the_extensionless_file_never_reaches_the_decisions(scene):
+    card = scene.build()
+    before = scene.everything()
+
+    for question in ("Makefileを変更してもよいですか？", "このMakefileは", "可以修改Makefile吗？", "Makefile을 바꿔도 될까요?"):
+        assert _the_dispatched_tool(scene, card, (_MAKEFILE,), question) == {"error": f"{TOOL}: {oq.FILES_QUESTION_REFUSAL}"}
+        assert scene.everything() == before
+
+    assert scene.state(card)["status"] == "running"
+    assert scene.item(card, owner_answer=True) is None
+    assert "makefile" not in json.dumps(scene.decisions(owner_answer=True), ensure_ascii=False).casefold()
+
+
+def test_under_the_dispatchers_env_a_japanese_question_naming_the_repository_never_reaches_the_decisions(scene):
+    card = scene.build()
+    before = scene.everything()
+
+    for question in (
+        "widget-shopのファイルを変更してもよいですか？", "widget-shopリポジトリのファイルを変更してもよいですか？",
+        "widget-shop의 파일을 바꿔도 될까요?",
+    ):
+        assert _the_dispatched_tool(scene, card, (_OTHER, _TEST), question) == {
+            "error": f"{TOOL}: {oq.FILES_QUESTION_REFUSAL}",
+        }
+        assert scene.everything() == before
+
+    assert scene.state(card)["status"] == "running"
+    assert scene.item(card, owner_answer=True) is None
+    shown = json.dumps(scene.decisions(owner_answer=True), ensure_ascii=False).casefold()
+    assert "widget-shop" not in shown and "acme-org" not in shown
+
+
+def test_under_the_dispatchers_env_a_japanese_question_naming_nothing_reaches_the_decisions_with_the_two_fixed_choices_only(scene):
+    card = scene.build()
+    blobs = _blobs(scene, card, (_OTHER, _TEST))
+    question = _LOCALIZED_CONTROLS["Japanese"]
+
+    assert _the_dispatched_tool(scene, card, (_OTHER, _TEST), question) == {
+        "ok": True, "task_id": card.id, "status": "blocked", "block_kind": "needs_input",
+    }
+
+    served = scene.item(card, owner_answer=True)["question"]
+    assert served["text"] == question
+    assert [(entry["n"], entry["sentence"]) for entry in served["choices"]] == [
+        (1, oq.FILES_CHOICES[0]), (2, oq.FILES_CHOICES[1]),
+    ]
+    shown = json.dumps(scene.decisions(owner_answer=True), ensure_ascii=False).casefold()
+    for hidden in (
+        _OTHER, _TEST, "sign_up_mail", "makefile", "widget-shop", "acme-org", "github.com", str(scene.repo), *blobs, card.base,
+    ):
+        assert hidden.casefold() not in shown
+    assert card.id not in json.dumps(served)
+
+
+def test_under_the_dispatchers_env_a_timeout_of_the_read_of_the_origin_refuses_the_declaration_and_nothing_is_shown(scene):
+    """Only the read of remote.origin.url times out; the reads of the base entries of the files go through to real git."""
+    card = scene.build()
+    before = scene.everything()
+
+    with pytest.MonkeyPatch.context() as patch:
+        reads, others = _the_origin_read(patch, _times_out)
+        assert _the_dispatched_tool(scene, card, (_OTHER, _TEST)) == {"error": f"{TOOL}: {oq.FILES_REPOSITORY_REFUSAL}"}
+    assert len(reads) == 1 and others
+
+    assert scene.everything() == before
+    assert scene.state(card)["status"] == "running"
+    assert scene.item(card, owner_answer=True) is None
+    shown = json.dumps(scene.decisions(owner_answer=True), ensure_ascii=False).casefold()
+    assert "widget-shop" not in shown and "acme-org" not in shown and _QUESTION.casefold() not in shown
+
+    # Once git answers, the same call is accepted.
+    assert _the_dispatched_tool(scene, card, (_OTHER, _TEST)) == {
+        "ok": True, "task_id": card.id, "status": "blocked", "block_kind": "needs_input",
+    }
+    assert scene.item(card, owner_answer=True)["question"]["text"] == _QUESTION
 
 
 @pytest.mark.parametrize("choice", [1, 2])
@@ -1663,7 +2066,17 @@ def test_the_schema_offers_paths_as_a_list_of_strings():
     assert KANBAN_ASK_OWNER_SCHEMA["parameters"]["required"] == ["question", "choices", "words"]
 
 
-def test_under_the_dispatchers_env_the_tool_declares_the_files_stop_on_the_pinned_boards_own_card(worker, monkeypatch):
+@pytest.fixture
+def tree(tmp_path, _hermetic_git) -> Path:
+    """A checkout whose origin names a GitHub repository, as the workspace of the card of a delivery has."""
+    path = tmp_path / "tree"
+    path.mkdir()
+    _git(path, "init", "-q", "-b", "main")
+    _git(path, "remote", "add", "origin", _REMOTE)
+    return path
+
+
+def test_under_the_dispatchers_env_the_tool_declares_the_files_stop_on_the_pinned_boards_own_card(worker, monkeypatch, tree):
     """The exact env of a dispatcher's worker: its own board pinned, its card named, its profile home under the root."""
     assert os.environ["HERMES_KANBAN_DB"] == str(worker.stores["own-board"])
     assert os.environ["HERMES_KANBAN_BOARD"] == "own-board"
@@ -1685,7 +2098,7 @@ def test_under_the_dispatchers_env_the_tool_declares_the_files_stop_on_the_pinne
             )
             conn.execute(
                 "UPDATE tasks SET owned_paths = ?, base_commit = ?, workspace_path = ? WHERE id = ?",
-                (json.dumps([_CODE]), _BASE, _WORKSPACE, worker.mine.id),
+                (json.dumps([_CODE]), _BASE, str(tree), worker.mine.id),
             )
             kb._append_event(conn, source, "review_followup_recorded", {
                 "followup_task_id": worker.mine.id, "implementer": "builder",
@@ -1714,12 +2127,12 @@ def test_under_the_dispatchers_env_the_tool_declares_the_files_stop_on_the_pinne
     ):
         assert _dispatch(TOOL, {**ask, "paths": paths}) == {"error": f"{TOOL}: {error}"}
         assert _every_row(worker.stores) == before
-    assert reads == [(_WORKSPACE, _BASE, "hermes_cli/missing.py")]
+    assert reads == [(str(tree), _BASE, "hermes_cli/missing.py")]
 
     out = _dispatch(TOOL, ask)
 
     assert out == {"ok": True, "task_id": worker.mine.id, "status": "blocked", "block_kind": "needs_input"}
-    assert reads[1:] == [(_WORKSPACE, _BASE, _OTHER), (_WORKSPACE, _BASE, _TEST)]
+    assert reads[1:] == [(str(tree), _BASE, _OTHER), (str(tree), _BASE, _TEST)]
     after = _every_row(worker.stores)
     # Every other board and the root registry are reached and left as they were.
     assert {slug: after[slug] for slug in ("default", "other-board")} == {slug: before[slug] for slug in ("default", "other-board")}
@@ -1788,9 +2201,9 @@ _ASK = {"stop": "files", "question": _QUESTION, "choices": CHOICES, "words": "re
 _ASKED = {"ok": True, "status": "blocked", "block_kind": "needs_input"}
 
 
-def test_under_the_dispatchers_env_a_file_another_card_came_to_hold_while_git_is_read_is_refused(worker, monkeypatch):
+def test_under_the_dispatchers_env_a_file_another_card_came_to_hold_while_git_is_read_is_refused(worker, monkeypatch, tree):
     """The owner's approval of the same file for the other card commits on a separate connection while git is read."""
-    rival = _the_workers_return_card(worker)
+    rival = _the_workers_return_card(worker, workspace=str(tree))
     reads = []
 
     def read_base_entry(worktree, base_commit, path):

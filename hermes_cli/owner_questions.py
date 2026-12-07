@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
 import time
 import unicodedata
@@ -76,6 +75,10 @@ FILES_CHOICES = (
 FILES_NOT_ALLOWED_LINE = "The owner did not allow more files."
 FILES_PATHS_REFUSAL = "the stop files needs the paths of one or two different files"
 FILES_QUESTION_REFUSAL = "the question of the stop files must not name a requested path, a file name or the repository"
+FILES_REPOSITORY_REFUSAL = (
+    "the repository of the card could not be verified, so the question of the stop files cannot be checked; "
+    "you may declare it again"
+)
 # The sentence of the refusal ``review_run``, the one code of card F2 that card F1 does not give.
 REVIEW_RUN_SENTENCE = (
     "This work is in a review, so no check can be added to it and the work needs a replacement as before."
@@ -226,24 +229,55 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold())
 
 
+# The scripts written with no spaces between words, or that glue a particle to the word before it.
+_UNSPACED = ("CJK", "HIRAGANA", "KATAKANA", "HANGUL", "THAI", "LAO", "KHMER", "MYANMAR")
+
+
+def _unspaced(char: str) -> bool:
+    return unicodedata.name(char, "").startswith(_UNSPACED)
+
+
+def _joins(edge: str, near: str) -> bool:
+    """Whether *near*, the character beside a name whose edge character is *edge*, makes it part of a longer word."""
+    return (near.isalnum() or near == "_") and not (_unspaced(edge) or _unspaced(near))
+
+
+def _is_named(text: str, name: str) -> bool:
+    """Whether one occurrence of *name* in *text* (both folded), overlapping ones too, stands as a whole word.
+
+    A side is a boundary when no character, a character that is no letter, digit or underscore, or a letter of an
+    unspaced script is beside it; a name whose own edge letter is of such a script needs none on that side, as it
+    cannot be told from a longer word. A name that folds to nothing is skipped.
+    """
+    start = text.find(name) if name else -1
+    while start != -1:
+        end = start + len(name)
+        if not (_joins(name[0], text[max(start - 1, 0):start]) or _joins(name[-1], text[end:end + 1])):
+            return True
+        start = text.find(name, start + 1)
+    return False
+
+
 def _refuse_names(conn: sqlite3.Connection, task_id: str, question: Any, paths: list[str]) -> None:
     """Refuse a question of the stop files that names a requested path, a file name or the card's repository.
 
-    A name counts as one whole token of the question after NFKC and case folding. The repository is read the way
-    the delivery reads it, from the card's own workspace; a read that raises ends the declaration, and a card with
-    no repository name is compared with its paths alone. A question that is no text is left to ``_plain_text``.
+    A name counts when it stands as a whole word of the question after NFKC and case folding (:func:`_is_named`).
+    The paths and file names are compared first, with no git. Then the repository is read once, the way the delivery
+    reads it, from the card's own workspace: a read that raises ends the declaration, and a read that gives no name
+    refuses it, as the question cannot be checked. A question that is no text is left to ``_plain_text``.
     """
     if not isinstance(question, str):
         return
     from hermes_cli import kanban_delivery
 
+    text = _fold(question)
+    if any(_is_named(text, _fold(name)) for name in (*paths, *(path.rsplit("/", 1)[-1] for path in paths))):
+        raise ValueError(FILES_QUESTION_REFUSAL)
     row = conn.execute("SELECT workspace_path FROM tasks WHERE id = ?", (task_id,)).fetchone()
     repository = kanban_delivery._origin_repository(kanban_delivery._repository(row[0] if row else None))
-    names = [*paths, *(path.rsplit("/", 1)[-1] for path in paths)]
-    if repository:
-        names.append(repository.rsplit("/", 1)[-1])
-    text = _fold(question)
-    if any(re.search(rf"(?<!\w){re.escape(_fold(name))}(?!\w)", text) for name in names):
+    if not repository:
+        raise ValueError(FILES_REPOSITORY_REFUSAL)
+    if _is_named(text, _fold(repository.rsplit("/", 1)[-1])):
         raise ValueError(FILES_QUESTION_REFUSAL)
 
 
@@ -301,7 +335,10 @@ def declare_owner_question(
     as "test_file" with ``kanban_added_files`` as the check, which reads git
     for every path before the write transaction. The question must not name a
     requested path, the name of a requested file or the card's repository
-    (:func:`_refuse_names`, before anything is written). The transaction checks
+    (:func:`_refuse_names`, before anything is written); a card whose
+    repository name cannot be verified is refused with
+    :data:`FILES_REPOSITORY_REFUSAL`, as its question cannot be checked, and
+    may declare again. The transaction checks
     once more that no other open card of the project owns one of the paths
     (``held_by_open_card``, the refusal of the early check), then records the
     card's ``base_commit`` with the paths and their blobs as ``paths``,
