@@ -1466,7 +1466,10 @@ def _bounded_lock(path: Any, seconds: float):
 
     The helper checks the time only after a failed try, so a poll that outlasts
     the bound can end in a lock it never measured. A bound of zero or less is
-    one try there, and cannot be late here.
+    one try there, and cannot be late here. Only the learned-record lock uses
+    this: the filing guard keeps the shared helper's own bound on purpose, so a
+    competing filing never stops an otherwise eligible offer on a path this
+    card leaves unchanged.
     """
     started = time.monotonic()
     with cross_process_init_lock(path, timeout_seconds=seconds, required=True):
@@ -1575,8 +1578,8 @@ def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[
         flag: flag == "production_effect" and not practice
         for flag in kb.RECOMMENDATION_SCOPE_FLAGS
     }
-    guard = nullcontext() if practice else _bounded_lock(
-        kb.kanban_home() / "kanban" / "model-update-filing", _FILING_GUARD_SECONDS,
+    guard = nullcontext() if practice else cross_process_init_lock(
+        kb.kanban_home() / "kanban" / "model-update-filing", timeout_seconds=_FILING_GUARD_SECONDS, required=True,
     )
     with guard, kb.connect_closing(db_path=_board_store(card.project_board)) as conn, kb.write_txn(conn):
         spent = conn.execute(

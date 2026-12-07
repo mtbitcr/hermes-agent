@@ -3786,22 +3786,56 @@ def test_a_guard_held_past_its_bound_stops_the_run_on_its_error_and_the_next_run
     assert [row["board"] for row in _suggestions(world)] == ["shop"] and len(_receipts(world)) == 2
 
 
-@pytest.mark.parametrize("freed_after", [2.02, 2.0], ids=["after-the-bound", "at-the-bound"])
-def test_a_guard_taken_only_after_its_bound_is_let_go_and_the_run_stops_on_its_error(world, monkeypatch, freed_after):
-    """The holder lets go on one overlong poll; the helper's next try takes the guard, but late: nothing is filed."""
-    monkeypatch.setattr(_muc(), "_FILING_GUARD_SECONDS", 2.0, raising=False)
+def _outcome(world):
+    """The one receipt's result and error, and each suggestion filed as (board, subject): what the boards say."""
+    [stored] = _receipts(world)
+    return stored["payload"]["result"], stored["payload"]["error"], [
+        (row["board"], row["recommendation_subject_id"]) for row in _suggestions(world)]
+
+
+@pytest.mark.parametrize("freed_after", [119.95, 120.02], ids=["at-119.95-seconds", "at-120.02-seconds"])
+def test_a_passing_anthropic_candidate_files_when_a_competing_filing_lets_go_of_the_guard_late(
+        world, monkeypatch, freed_after):
+    """The filing guard keeps the lock helper's own bound: a holder let go on one overlong poll never stops it."""
+    assert _muc()._FILING_GUARD_SECONDS == 120.0
     fake = _undo_fake()
 
     holder, clock = _competing_lock(world, monkeypatch, freed_after, name="kanban/model-update-filing")
-    with holder, pytest.raises(InitLockUnavailable):
+    with holder, contextlib.suppress(InitLockUnavailable):  # a stopped run is told apart by its outcome below
         _run(world, fake)
 
-    assert clock.freed and len(clock.slept) == 1 and _suggestions(world) == [] and not _guard_is_held(world)
-    [stored] = _receipts(world)
-    assert (stored["payload"]["result"], stored["payload"]["filed"], stored["payload"]["error"]) == (
-        "nothing_filed", None, "InitLockUnavailable",
-    )
+    assert clock.freed and len(clock.slept) == 1  # the guard really was waited for
     assert [call[1] for call in fake.probe_calls] == [OPUS_NEW]  # the three checks ran before the filing step
+    assert _outcome(world) == ("filed", None, [("shop", _update(*PAIR))]) and not _guard_is_held(world)
+    assert not list(world.root.glob(RECORD + "*"))  # no entry, no staged file, no record lock
+
+
+def _a_codex_candidate_whose_list_has_no_levels(monkeypatch):
+    """A passing Codex candidate whose readable list names ids only: the name rule decides, nothing is learned."""
+    muc = _muc()
+    _catalog(monkeypatch, {SOL, SOL_NEW}, {SOL: 272_000, SOL_NEW: 272_000})
+    fake = Fake(routes=[(DEFAULT, "openai-codex", SOL, "max", "routine")],
+                lists={("openai-codex", "codex"): (SOL, SOL_NEW, SOL_NEW)})
+    return fake, replace(fake.seams(muc), capabilities=muc._capability_row)
+
+
+@pytest.mark.parametrize("freed_after", [119.95, 120.02], ids=["at-119.95-seconds", "at-120.02-seconds"])
+def test_a_passing_codex_candidate_without_level_data_files_when_a_competing_filing_lets_go_of_the_guard_late(
+        world, monkeypatch, freed_after):
+    """The same guard on the name-rule path, which touches no learned record: the outcome it had before this card."""
+    assert _muc()._FILING_GUARD_SECONDS == 120.0
+    fake, seams = _a_codex_candidate_whose_list_has_no_levels(monkeypatch)
+
+    holder, clock = _competing_lock(world, monkeypatch, freed_after, name="kanban/model-update-filing")
+    with holder, contextlib.suppress(InitLockUnavailable):  # a stopped run is told apart by its outcome below
+        _command(world, seams)
+
+    assert clock.freed and len(clock.slept) == 1  # the guard really was waited for
+    assert [call[3] for call in fake.probe_calls] == ["max"]  # the name rule accepted max; the sample ran
+    assert _results(_receipts(world)[-1]["payload"]) == [(SOL, SOL_NEW, "passed")]
+    assert _outcome(world) == ("filed", None, [("shop", _update("openai-codex", SOL, SOL_NEW))])
+    assert not _guard_is_held(world)
+    assert not list(world.root.glob(RECORD + "*"))  # no entry, no staged file, no record lock
 
 
 def test_a_guard_taken_within_its_bound_after_a_wait_files(world, monkeypatch):
