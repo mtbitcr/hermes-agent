@@ -8,9 +8,11 @@ tests use a real HTTP server on 127.0.0.1 and the real execution and delivery st
 temporary HERMES_HOME: nothing here reaches another host or a production service.
 """
 
+import ast
 import asyncio
 import http.server
 import json
+import logging
 import os
 import signal
 import sqlite3
@@ -21,12 +23,13 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
 import pytest
 
-from hermes_cli import owner_write_watch as watch
+from hermes_cli import kanban_db, kanban_delivery, kanban_delivery_github as github, owner_write_watch as watch
 from hermes_constants import get_hermes_home
 
 START = datetime(2026, 10, 5, 9, 0, tzinfo=timezone.utc)
@@ -2563,3 +2566,1326 @@ def test_claude_store_one_output_holds_the_alert_and_the_sentence_and_a_failed_s
     again = next_claude_run(host, monkeypatch, watch.REFUSED)
 
     assert (again.kind, again.text) == ("repeat", both.text)
+
+
+# The pull request runs check (card 4294, facts points 8 to 22): the item of the default profile's indirect
+# checks that fails when the head of a waiting delivery's pull request has had no workflow run for 6 hours.
+# The boards are made by the kanban schema in the test's own home, GitHub is the synthetic transport that
+# ``run()`` takes as ``transport`` (a factory from a repository to the transport), and no test reaches a network.
+
+PR_LABEL = "Checks of waiting pull requests"
+PR_REPO = "mtbitcr/hermes-agent"
+PR_HINT = "GitHub may have turned off this repository's workflows"
+PR_BOARD_UNREAD = "a board database could not be read"
+PR_RUNS_UNREAD = "the workflow runs of a waiting pull request could not be read"
+PR_INCOMPLETE = "the check of waiting pull requests could not be completed"
+PR_FINISHED = ("merged", "updated", "replaced", "returned_for_changes", "closed_outside")
+PR_NAMES = [probe.name for probe in watch.PROBES["default"]] + [
+    "page_check", "automations", "connections", "models", "journeys", "pull_request_runs"]
+FAKE_TOKEN = "pr-runs-token-" + "6f3a9c1e" * 4
+FAKE_KEY_PATH = "/nonexistent/pr-runs-keys/app-private-key.pem"
+UNSET = object()
+
+
+def head(number):
+    """A commit id of 40 lowercase hexadecimal characters, one for each number."""
+    return f"{number:040x}"
+
+
+def epoch(moment):
+    return int(moment.timestamp())
+
+
+def board_file(slug="default"):
+    """A board's own database file, built from the kanban home and the board directory (never from
+    HERMES_KANBAN_DB, which a worker's environment points at its own board)."""
+    if slug == "default":
+        return kanban_db.kanban_home() / "kanban.db"
+    return kanban_db.board_dir(slug) / "kanban.db"
+
+
+def make_board(slug="default"):
+    """A board made by the kanban schema: the default board, or a named one."""
+    if slug == "default":
+        kanban_db.init_db()
+    else:
+        kanban_db.create_board(slug)
+    return board_file(slug)
+
+
+def insert_row(slug, task, number, pr_head, state):
+    """One delivery row of a board, as the kanban schema holds it."""
+    with closing(kanban_db.connect(board_file(slug))) as conn, kanban_db.write_txn(conn):
+        conn.execute(
+            "INSERT INTO kanban_deliveries (source_task_id, source_head, created_at, pull_request_number,"
+            " pull_request_head, pull_request_state) VALUES (?, ?, ?, ?, ?, ?)",
+            (task, f"source-of-{task}-{number}", epoch(START), number, pr_head, state))
+
+
+def insert_event(slug, task, payload, published, kind="delivery_published"):
+    """One task event of a board. ``payload`` is JSON text (or None) or a value to dump; ``published`` is a
+    moment or the raw column value."""
+    text = payload if payload is None or isinstance(payload, str) else json.dumps(payload)
+    stamp = epoch(published) if isinstance(published, datetime) else published
+    with closing(kanban_db.connect(board_file(slug))) as conn, kanban_db.write_txn(conn):
+        conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, ?, ?, ?)",
+                     (task, kind, text, stamp))
+
+
+def waiting(ident, *, number=UNSET, slug="default", age=timedelta(hours=7), state=None, pr_head=UNSET,
+            repository=PR_REPO, event=True):
+    """The delivery row of pull request ``number`` (default: ``ident``) at ``pr_head`` (default: the head of
+    ``ident``) on board ``slug`` and, unless ``event`` is False, the event that published that head ``age``
+    before START. Returns the head."""
+    number = ident if number is UNSET else number
+    pr_head = head(ident) if pr_head is UNSET else pr_head
+    task = f"t_{ident}"
+    insert_row(slug, task, number, pr_head, state)
+    if event:
+        payload = {"branch": f"delivery/{ident}", "pull_request_number": number, "head": pr_head, "state": "open"}
+        if repository is not UNSET:
+            payload["repository"] = repository
+        insert_event(slug, task, payload, START - age)
+    return pr_head
+
+
+def listing(total, *statuses, conclusion="success"):
+    """The transport's answer to the runs listing: one run for each status."""
+    runs = [{"id": 5000 + index, "name": "CI", "status": status,
+             "conclusion": conclusion if status == "completed" else None}
+            for index, status in enumerate(statuses)]
+    return {"status": 200, "data": {"total_count": total, "workflow_runs": runs}}
+
+
+NO_RUN = listing(0)
+
+
+class Runs:
+    """The synthetic transport ``run()`` takes: a factory from a repository to a transport whose ``request``
+    answers from ``answers`` (the head asked for, or the pair of repository and head -> a reply, or an
+    exception to raise) and else ``default``.
+    ``made`` holds the repository of each transport made, ``calls`` each request as
+    (repository, method, path, query, body, facts)."""
+
+    def __init__(self, answers=None, default=None, factory_error=None):
+        self.answers = dict(answers or {})
+        self.default = NO_RUN if default is None else default
+        self.factory_error = factory_error
+        self.made = []
+        self.calls = []
+
+    def __call__(self, repository):
+        self.made.append(repository)
+        if self.factory_error is not None:
+            raise self.factory_error
+        runs = self
+
+        class Transport:
+            def request(self, method, path, *, query=None, body=None, facts=False):
+                return runs.answer(repository, method, path, query, body, facts)
+
+        return Transport()
+
+    def answer(self, repository, method, path, query, body, facts):
+        self.calls.append((repository, method, path, query, body, facts))
+        asked = (query or {}).get("head_sha")
+        reply = self.answers.get((repository, asked), self.answers.get(asked, self.default))
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    def heads(self):
+        return [call[3]["head_sha"] for call in self.calls]
+
+
+def runs_call(pr_head, repository=PR_REPO):
+    """The one request the item makes for a head: the runs listing, first page, nothing else."""
+    return (repository, "GET", f"/repos/{repository}/actions/runs", {"head_sha": pr_head}, None, False)
+
+
+def pr_check():
+    found = [check for check in reported()["checks"] if check["name"] == "pull_request_runs"]
+    assert len(found) == 1
+    return found[0]
+
+
+def pr_clause(number, hours):
+    return f"pull request {number} has had no workflow run for {hours} h"
+
+
+def pr_detail(*clauses):
+    return "; ".join([*clauses, PR_HINT])
+
+
+def test_pull_request_runs_fixtures_write_rows_and_events_as_a_publication_does(tmp_path):
+    """The fixtures (the kanban schema, one file for each board) are read by plain sqlite3, and the delivery
+    code's own receipt join finds the repository of a row: the other tests read what a publication leaves.
+    The finished states of point 9 are the delivery code's own constants and the literal of a return."""
+    make_board()
+    make_board("alpha")
+    waiting(650)
+    waiting(651, slug="alpha", age=timedelta(hours=9), repository="other/repo")
+
+    assert [board["slug"] for board in kanban_db.list_boards()] == ["default", "alpha"]
+    for slug, number, repository, hours in (("default", 650, PR_REPO, 7), ("alpha", 651, "other/repo", 9)):
+        with closing(sqlite3.connect(board_file(slug))) as conn:
+            rows = conn.execute("SELECT id, pull_request_number, pull_request_head, pull_request_state"
+                                " FROM kanban_deliveries").fetchall()
+            receipt = conn.execute(f"SELECT {kanban_delivery._RECEIPT.format('d')} FROM kanban_deliveries AS d").fetchone()
+            events = conn.execute("SELECT task_id, created_at, json_extract(payload, '$.head') FROM task_events"
+                                  " WHERE kind = 'delivery_published'").fetchall()
+        assert rows == [(1, number, head(number), None)]
+        assert receipt == (repository,)
+        assert events == [(f"t_{number}", epoch(START - timedelta(hours=hours)), head(number))]
+    assert {kanban_delivery._MERGED, kanban_delivery._UPDATED, kanban_delivery._REPLACED,
+            kanban_delivery._CLOSED_OUTSIDE, "returned_for_changes"} == set(PR_FINISHED)
+    assert head(650) == "000000000000000000000000000000000000028a" and len(head(650)) == 40
+
+
+def test_pull_request_runs_is_the_last_indirect_item_after_the_journeys_item(tmp_path):
+    """Point 8: one read-only item named pull_request_runs and labelled as the owner chose, after the journeys
+    item, in the report; with nothing waiting it passes with no detail, and the report entry has the fields of
+    the journeys item's."""
+    outcome = Host(tmp_path).run(transport=Runs())
+
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert [check["name"] for check in reported()["checks"]] == PR_NAMES
+    assert PR_NAMES[-2:] == ["journeys", "pull_request_runs"]
+    assert pr_check() == {"name": "pull_request_runs", "label": PR_LABEL, "outcome": watch.PASS, "detail": "",
+                          "method": "read", "path": "", "status": None, "code": None, "at": START.isoformat()}
+
+
+@pytest.mark.parametrize("profile", [name for name in watch.PROBES if name != "default"])
+def test_pull_request_runs_only_the_default_profile_has_the_item(tmp_path, profile):
+    """Point 8: a profile without indirect checks has no item and reads no board and no GitHub, even when a
+    waiting row is old."""
+    make_board()
+    waiting(650)
+    runs = Runs()
+
+    Host(tmp_path, profile=profile).run(transport=runs)
+
+    assert [check["name"] for check in reported()["checks"]] == [probe.name for probe in watch.PROBES[profile]]
+    assert (runs.made, runs.calls) == ([], [])
+
+
+def test_pull_request_runs_an_old_waiting_row_with_no_run_fails_with_the_point_12_detail(tmp_path):
+    """Points 11, 12 and 17a: seven hours after its publication the head of a waiting row has no workflow run:
+    the item fails, naming the pull request with its age, the one message holds that line, the head is read
+    once by the runs listing of the row's repository, and the failure is the last failure the watch keeps."""
+    make_board()
+    pr_head = waiting(650, age=timedelta(hours=7))
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    detail = "pull request 650 has had no workflow run for 7 h; GitHub may have turned off this repository's workflows"
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, detail)
+    assert detail == pr_detail(pr_clause(650, 7))
+    assert (outcome.code, outcome.kind) == (0, "alert")
+    assert outcome.text == f"Owner actions check: 1 failing since 2026-10-05 09:00 UTC.\n- {PR_LABEL}: {detail}"
+    assert (saved()["state"], saved()["failing"]) == (watch.FAILING, ["pull_request_runs"])
+    assert (runs.made, runs.calls) == ([PR_REPO], [runs_call(pr_head)])
+    assert watch.last_failure_path().read_bytes() == watch.report_path().read_bytes()
+
+
+@pytest.mark.parametrize("status, conclusion", [
+    ("queued", None), ("in_progress", None), ("waiting", None), ("requested", None), ("pending", None),
+    ("action_required", None), ("completed", "success"), ("completed", "failure"), ("completed", "cancelled"),
+    ("completed", "skipped"), ("completed", "startup_failure"), ("completed", None)])
+def test_pull_request_runs_a_head_with_a_run_in_any_status_passes(tmp_path, status, conclusion):
+    """Points 11, 13 and 17d: the same row, with one run listed for its head, queued, in progress or finished in
+    any way, passes with no detail and no message beyond the first one; the head was read once."""
+    make_board()
+    pr_head = waiting(650)
+    runs = Runs({pr_head: listing(1, status, conclusion=conclusion)})
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert outcome.kind == "active"
+    assert (saved()["state"], saved()["failing"]) == (watch.OK, [])
+    assert runs.calls == [runs_call(pr_head)]
+
+
+def test_pull_request_runs_the_total_count_decides_whether_the_head_has_a_run(tmp_path):
+    """Point 11: a total_count of 0 means no run, whatever the list holds; a positive one means a run, whatever
+    the first page lists."""
+    make_board()
+    none_counted, some_counted = waiting(650), waiting(651)
+    runs = Runs({none_counted: listing(0, "queued"), some_counted: {"status": 200, "data": {"total_count": 2,
+                                                                                         "workflow_runs": []}}})
+
+    Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert sorted(runs.heads()) == sorted([none_counted, some_counted])
+
+
+@pytest.mark.parametrize("age", [timedelta(0), timedelta(minutes=30), timedelta(hours=5),
+                                 timedelta(hours=5, minutes=59, seconds=59), timedelta(seconds=-1),
+                                 timedelta(hours=-2)])
+def test_pull_request_runs_a_row_under_6_hours_makes_no_call(tmp_path, age):
+    """Points 13 and 15: a waiting row of 5 hours, of no age or published after the run's moment passes, and
+    no transport is made, so no GitHub call and no token."""
+    make_board()
+    waiting(650, age=age)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("age, hours", [
+    (timedelta(hours=6), 6), (timedelta(hours=6, seconds=1), 6), (timedelta(hours=6, minutes=59, seconds=59), 6),
+    (timedelta(hours=7), 7), (timedelta(hours=30), 30), (timedelta(days=4, hours=1, minutes=30), 97)])
+def test_pull_request_runs_a_row_of_6_hours_or_more_is_read_and_its_age_counts_whole_hours(tmp_path, age, hours):
+    """Points 11 and 12: exactly 6 hours is old enough; the age in the detail is whole hours, the fraction
+    dropped."""
+    make_board()
+    pr_head = waiting(650, age=age)
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, hours)))
+    assert runs.calls == [runs_call(pr_head)]
+
+
+HEAD_EVENT, OTHER_HEAD_EVENT = "the head of the row", "another head"
+
+
+@pytest.mark.parametrize("task, kind, payload", [
+    pytest.param(None, None, None, id="no-event"),
+    pytest.param("t_other", "delivery_published", HEAD_EVENT, id="event-of-another-card"),
+    pytest.param(None, "delivery_updated", HEAD_EVENT, id="event-of-another-kind"),
+    pytest.param(None, "delivery_published", OTHER_HEAD_EVENT, id="event-of-another-head"),
+    pytest.param(None, "delivery_published", None, id="null-payload"),
+    pytest.param(None, "delivery_published", "[]", id="list-payload"),
+    pytest.param(None, "delivery_published", "5", id="number-payload"),
+    pytest.param(None, "delivery_published", '"text"', id="text-payload"),
+    pytest.param(None, "delivery_published", "null", id="json-null-payload"),
+    pytest.param(None, "delivery_published", "{}", id="empty-object-payload"),
+    pytest.param(None, "delivery_published", '{"head": 650}', id="number-head"),
+    pytest.param(None, "delivery_published", '{"head": null}', id="null-head"),
+])
+def test_pull_request_runs_a_row_with_no_event_for_its_current_head_has_no_age_and_is_not_read(
+        tmp_path, task, kind, payload):
+    """Point 10: a row whose source card has no delivery_published event naming the row's current head has no
+    known age: it does not fail and is not read."""
+    make_board()
+    pr_head = waiting(650, event=False)
+    if kind is not None:
+        if payload == HEAD_EVENT:
+            payload = {"repository": PR_REPO, "pull_request_number": 650, "head": pr_head}
+        elif payload == OTHER_HEAD_EVENT:
+            payload = {"repository": PR_REPO, "pull_request_number": 650, "head": head(1)}
+        insert_event("default", task or "t_650", payload, START - timedelta(hours=7), kind=kind)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+def test_pull_request_runs_the_newest_event_naming_the_head_gives_the_age(tmp_path):
+    """Point 10: the age is the time since the newest delivery_published event of the source card whose
+    payload names the head: an older publication of the head, a newer event for another head, an event of
+    another kind and an older event that is no JSON do not count."""
+    make_board()
+    pr_head = head(650)
+    insert_row("default", "t_650", 650, pr_head, None)
+    named = {"repository": PR_REPO, "pull_request_number": 650, "head": pr_head}
+    insert_event("default", "t_650", "{not json", START - timedelta(hours=30))
+    insert_event("default", "t_650", named, START - timedelta(hours=20))
+    insert_event("default", "t_650", named, START - timedelta(hours=7))
+    insert_event("default", "t_650", dict(named, head=head(1)), START - timedelta(hours=1))
+    insert_event("default", "t_650", named, START - timedelta(minutes=5), kind="delivery_updated")
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert runs.calls == [runs_call(pr_head)]
+
+
+def test_pull_request_runs_a_head_published_again_counts_from_the_newest_publication(tmp_path):
+    """Point 10: a head published again 2 hours ago is young whatever its first publication was: not read."""
+    make_board()
+    pr_head = waiting(650, age=timedelta(hours=20))
+    insert_event("default", "t_650", {"repository": PR_REPO, "pull_request_number": 650, "head": pr_head},
+                 START - timedelta(hours=2))
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("state", PR_FINISHED)
+def test_pull_request_runs_a_row_in_each_finished_state_does_not_wait(tmp_path, state):
+    """Points 9 and 17e: a row that is merged, updated, replaced, returned for changes or closed outside does
+    not wait, however old it is: it passes and nothing is read."""
+    make_board()
+    waiting(650, state=state, age=timedelta(days=3))
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("state", [None, "", "open", "auto_merge_armed", "base_moved", "review_cards_created",
+                                   "close_pending", "Merged", "merged ", " merged", "fusionné", "merged\x00"])
+def test_pull_request_runs_a_row_in_any_other_state_waits(tmp_path, state):
+    """Point 9: a row waits in every state that is no finished one: none, empty, open, armed, with another
+    spelling or with multibyte or NUL text."""
+    make_board()
+    pr_head = waiting(650, state=state)
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert runs.calls == [runs_call(pr_head)]
+
+
+@pytest.mark.parametrize("number", [None, 0, -5, "", "abc", "é650", "65\x000"])
+def test_pull_request_runs_a_row_with_no_usable_pull_request_number_does_not_wait(tmp_path, number):
+    """Point 9: a row has to have a pull request number: none (a row from before the pull request), zero,
+    negative, empty, text, multibyte or NUL text does not wait."""
+    make_board()
+    waiting(650, number=number, age=timedelta(hours=30))
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("pr_head", [None, ""])
+def test_pull_request_runs_a_row_with_no_head_does_not_wait(tmp_path, pr_head):
+    """Point 9: a row has to have a head: none or empty does not wait."""
+    make_board()
+    waiting(650, pr_head=pr_head, age=timedelta(hours=30))
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+# Boards that hold no waiting row, and boards that cannot be read (points 14, 15 and 17b).
+
+BEFORE_PULL_REQUESTS = (
+    "CREATE TABLE kanban_deliveries (id INTEGER PRIMARY KEY AUTOINCREMENT, source_task_id TEXT NOT NULL, "
+    "source_head TEXT NOT NULL, integration_task_id TEXT, approval_run_id INTEGER, "
+    "created_at INTEGER NOT NULL, UNIQUE(source_task_id, source_head))")
+
+
+def tree(root):
+    """Every path under ``root``, folders too, relative and sorted."""
+    return sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+
+
+def raw_sql(slug, *statements):
+    """Plain sqlite3 statements on a board's database file, outside the kanban code (which would migrate)."""
+    with closing(sqlite3.connect(board_file(slug))) as conn:
+        for statement in statements:
+            conn.execute(statement)
+        conn.commit()
+
+
+def corrupt_board(slug):
+    """Make the board's database file something that is no SQLite database."""
+    path = board_file(slug)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"this is no SQLite database; " * 64)
+    for side in ("-journal", "-wal", "-shm"):
+        Path(f"{path}{side}").unlink(missing_ok=True)
+
+
+def an_empty_boards_folder():
+    kanban_db.boards_root().mkdir(parents=True)
+
+
+def a_default_board_with_no_row():
+    make_board()
+
+
+def an_empty_named_board_and_no_default_board():
+    make_board("alpha")
+
+
+def boards_with_no_deliveries_table():
+    for slug in ("default", "alpha"):
+        make_board(slug)
+        raw_sql(slug, "DROP TABLE kanban_deliveries")
+
+
+def a_board_from_before_the_pull_request_columns():
+    make_board()
+    insert_event("default", "t_650", {"repository": PR_REPO, "branch": "delivery/650", "pull_request_number": 650,
+                                      "head": head(650), "state": "open"}, START - timedelta(hours=7))
+    raw_sql("default", "DROP TABLE kanban_deliveries", BEFORE_PULL_REQUESTS,
+            f"INSERT INTO kanban_deliveries (source_task_id, source_head, created_at)"
+            f" VALUES ('t_650', 'abc', {epoch(START)})")
+
+
+def a_listed_board_with_no_database_file():
+    make_board()
+    kanban_db.write_board_metadata("ghost", name="Ghost")
+
+
+def test_pull_request_runs_a_missing_boards_folder_passes_and_makes_no_call(tmp_path):
+    """Points 14, 15 and 22: no board database and no boards folder at all: no row waits, the item passes, no
+    GitHub call is made and the watch makes no board and no folder."""
+    root = kanban_db.kanban_home()
+    assert not (root / "kanban.db").exists() and not (root / "kanban").exists()
+    before = tree(root)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert (runs.made, runs.calls) == ([], [])
+    assert [path for path in set(tree(root)) - set(before) if "kanban" in path] == []
+
+
+@pytest.mark.parametrize("build", [
+    an_empty_boards_folder, a_default_board_with_no_row, an_empty_named_board_and_no_default_board,
+    boards_with_no_deliveries_table, a_board_from_before_the_pull_request_columns,
+    a_listed_board_with_no_database_file], ids=lambda build: build.__name__)
+def test_pull_request_runs_a_board_with_no_deliveries_table_or_row_passes_and_makes_no_call(tmp_path, build):
+    """Point 14: an empty boards folder, a board with no row, a board with no kanban_deliveries table or with
+    that table from before the pull request columns, and a listed board with no database file: no row waits,
+    so the item passes and no GitHub call is made."""
+    build()
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("slug", ["default", "alpha"])
+def test_pull_request_runs_a_board_that_is_no_database_gives_unknown_and_makes_no_call(tmp_path, slug):
+    """Points 14 and 17b: one board's file that SQLite cannot open as a database gives no verdict: the item is
+    unknown with the fixed detail, a first run gives no message, and no GitHub call is made."""
+    make_board()
+    make_board("alpha")
+    corrupt_board(slug)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert pr_check() == {"name": "pull_request_runs", "label": PR_LABEL, "outcome": watch.UNKNOWN,
+                          "detail": PR_BOARD_UNREAD, "method": "read", "path": "", "status": None, "code": None,
+                          "at": START.isoformat()}
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert saved()["state"] == watch.UNKNOWN
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("error", [
+    sqlite3.OperationalError("unable to open database file"), sqlite3.DatabaseError("file is not a database"),
+    OSError(5, "input/output error"), RuntimeError("boom"), ValueError("bad value")],
+    ids=lambda error: type(error).__name__)
+def test_pull_request_runs_a_board_read_that_raises_gives_unknown_and_makes_no_call(tmp_path, monkeypatch, error):
+    """Points 14 and 17b: the read-only open of a board raises, whatever it raises: unknown, never a pass or a
+    failure, although a row waits in the board."""
+    make_board()
+    waiting(650)
+    runs = Runs()
+
+    def raising(path):
+        raise error
+
+    monkeypatch.setattr(watch, "_read_only", raising)
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("error", [
+    OSError(13, "permission denied"), ValueError("bad slug"), RuntimeError("boom"),
+    sqlite3.DatabaseError("file is not a database")], ids=lambda error: type(error).__name__)
+def test_pull_request_runs_a_boards_listing_that_raises_gives_unknown_and_makes_no_call(tmp_path, monkeypatch, error):
+    """Points 14 and 17b: the listing of the boards raises: unknown, and nothing is read."""
+    make_board()
+    waiting(650)
+    runs = Runs()
+
+    def raising(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(kanban_db, "list_boards", raising)
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+def test_pull_request_runs_a_board_with_no_events_table_gives_unknown_and_makes_no_call(tmp_path):
+    """Point 14: the events of a waiting row cannot be read when the board has no task_events table."""
+    make_board()
+    waiting(650)
+    raw_sql("default", "DROP TABLE task_events")
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("matching", [True, False], ids=["after a matching event", "with no matching event"])
+@pytest.mark.parametrize("payload", ["", "{", "not json", "{\x00}", '{"head": '],
+                         ids=["empty", "open brace", "text", "NUL", "cut off"])
+def test_pull_request_runs_an_event_of_the_row_that_is_no_json_gives_unknown_and_makes_no_call(
+        tmp_path, payload, matching):
+    """Point 14: a delivery_published event of the row's own card whose payload is no JSON cannot be read:
+    unknown, whether or not an older event names the head."""
+    make_board()
+    waiting(650, event=matching)
+    insert_event("default", "t_650", payload, START - HOUR)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+def test_pull_request_runs_an_event_of_another_card_or_kind_that_is_no_json_is_not_read(tmp_path):
+    """Point 10: only the delivery_published events of the row's source card matter: a payload that is no
+    JSON on another card, or of another kind, is no event of the row, so the row is read as usual."""
+    make_board()
+    pr_head = waiting(650)
+    insert_event("default", "t_other", "not json", START - HOUR)
+    insert_event("default", "t_650", "{", START - HOUR, kind="comment")
+    insert_event("default", "t_650", "", START - HOUR, kind="delivery_refused")
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert runs.calls == [runs_call(pr_head)]
+
+
+@pytest.mark.parametrize("stamp", ["abc", "", 12.5, "7 h"], ids=["text", "empty text", "float", "text with a digit"])
+def test_pull_request_runs_an_event_time_that_is_no_integer_gives_unknown_and_makes_no_call(tmp_path, stamp):
+    """Point 14: the time of the event that names the head has to be an integer; any other value is an event
+    that cannot be read (a NULL is refused by the table itself, which declares the column NOT NULL)."""
+    make_board()
+    waiting(650, event=False)
+    insert_event("default", "t_650", {"repository": PR_REPO, "branch": "delivery/650", "pull_request_number": 650,
+                                      "head": head(650), "state": "open"}, stamp)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("stamp", [0, -1, -3600])
+def test_pull_request_runs_an_event_time_of_zero_or_below_is_a_valid_age(tmp_path, stamp):
+    """Point 10: zero and negative times are integers: the head is that old (whole hours since then), it is read
+    and, with no run, the item fails."""
+    make_board()
+    pr_head = waiting(650, event=False)
+    insert_event("default", "t_650", {"repository": PR_REPO, "branch": "delivery/650", "pull_request_number": 650,
+                                      "head": pr_head, "state": "open"}, stamp)
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    hours = (epoch(START) - stamp) // 3600
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, hours)))
+    assert runs.calls == [runs_call(pr_head)]
+
+
+@pytest.mark.parametrize("repository", [UNSET, None, "", 7, [PR_REPO], {"name": PR_REPO}],
+                         ids=["no key", "null", "empty", "number", "list", "mapping"])
+def test_pull_request_runs_a_receipt_with_no_repository_gives_unknown_and_makes_no_call(tmp_path, repository):
+    """Points 5 and 14: the repository of an old row comes from its receipt, the event that names its head
+    and its pull request; a receipt that holds no repository text cannot be read: unknown, no call."""
+    make_board()
+    waiting(650, repository=repository)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+@pytest.mark.parametrize("repository", ["nope", "a/b/c", "../etc/passwd", "mtbitcr/..", "mtbitcr/héros",
+                                        "mtbitcr/hermes-agent\x00", "owner/repo name"],
+                         ids=["no slash", "two slashes", "path", "dots", "multibyte", "NUL", "space"])
+def test_pull_request_runs_a_repository_the_transport_refuses_gives_unknown_and_makes_no_call(
+        tmp_path, monkeypatch, repository):
+    """Points 11 and 14: with no transport given, the item makes the real read-only GitHub transport, which
+    refuses a repository that is no owner/name before any token is asked or any request is sent: unknown."""
+    make_board()
+    waiting(650, repository=repository)
+    sent = []
+    monkeypatch.setattr(github, "_exchange", lambda *args, **kwargs: sent.append(args) or (200, {}, None))
+
+    outcome = Host(tmp_path).run()
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert sent == []
+
+
+JUNK_HEADS = [
+    pytest.param("a" * 39, id="39 characters"), pytest.param("a" * 41, id="41 characters"),
+    pytest.param("g" * 40, id="not hexadecimal"), pytest.param("A" * 40, id="uppercase"),
+    pytest.param(" " + "a" * 39, id="leading space"), pytest.param("a" * 40 + "\n", id="trailing newline"),
+    pytest.param("é" * 40, id="multibyte"), pytest.param("a" * 39 + "\x00", id="NUL"),
+    pytest.param("refs/heads/main", id="a ref"), pytest.param("a" * 20 + " " + "a" * 19, id="inner space"),
+]
+
+
+@pytest.mark.parametrize("junk", JUNK_HEADS)
+def test_pull_request_runs_a_head_that_is_not_40_lowercase_hexadecimal_gives_unknown_and_makes_no_call(
+        tmp_path, junk):
+    """Points 11 and 14: an old head that the runs listing would refuse is no read the item may make: unknown
+    with no GitHub call."""
+    make_board()
+    waiting(650, pr_head=junk)
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert runs.calls == []
+
+
+TRANSPORT_ERRORS = [
+    pytest.param(github.GitHubTransportError("app_key_unavailable"), id="app key unavailable"),
+    pytest.param(github.GitHubTransportError("token_request_failed"), id="token request failed"),
+    pytest.param(github.GitHubTransportError("token_scope_mismatch"), id="token scope mismatch"),
+    pytest.param(github.GitHubTransportError("network_error"), id="network error"),
+    pytest.param(github.GitHubTransportError("endpoint_not_allowed"), id="endpoint not allowed"),
+    pytest.param(RuntimeError("boom"), id="RuntimeError"), pytest.param(OSError(101, "no route"), id="OSError"),
+    pytest.param(ValueError("bad value"), id="ValueError"), pytest.param(KeyError("key"), id="KeyError"),
+    pytest.param(TimeoutError("slow"), id="TimeoutError"),
+]
+
+
+@pytest.mark.parametrize("error", TRANSPORT_ERRORS)
+def test_pull_request_runs_a_transport_that_cannot_be_made_gives_unknown(tmp_path, error):
+    """Points 14 and 17c: the transport (and with it the token call) fails before a request: unknown, a first
+    run gives no message."""
+    make_board()
+    waiting(650)
+    runs = Runs(factory_error=error)
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([PR_REPO], [])
+
+
+@pytest.mark.parametrize("error", TRANSPORT_ERRORS)
+def test_pull_request_runs_a_runs_read_that_raises_gives_unknown(tmp_path, error):
+    """Points 14 and 17c: the runs read (and with it the token call) raises: unknown, after one request."""
+    make_board()
+    pr_head = waiting(650)
+    runs = Runs(default=error)
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert runs.calls == [runs_call(pr_head)]
+
+
+VALID_DATA = {"total_count": 0, "workflow_runs": []}
+
+
+def answered(data, status=200):
+    return {"status": status, "data": data}
+
+
+MALFORMED_REPLIES = [
+    pytest.param(None, id="none"), pytest.param([], id="list"), pytest.param("ok", id="text"),
+    pytest.param({}, id="empty mapping"), pytest.param({"status": 200}, id="no data"),
+    pytest.param({"data": VALID_DATA}, id="no status"),
+    pytest.param(answered(None, 404), id="404 with no data"), pytest.param(answered(VALID_DATA, 404), id="404 with data"),
+    pytest.param(answered(VALID_DATA, 500), id="500 with data"),
+    pytest.param(answered(VALID_DATA, "200"), id="text status"),
+    pytest.param(answered(None), id="data none"), pytest.param(answered([]), id="data list"),
+    pytest.param(answered("text"), id="data text"), pytest.param(answered({}), id="data empty mapping"),
+    pytest.param(answered({"workflow_runs": []}), id="no total_count"),
+    pytest.param(answered({"total_count": "0", "workflow_runs": []}), id="text total_count"),
+    pytest.param(answered({"total_count": 0.0, "workflow_runs": []}), id="float total_count"),
+    pytest.param(answered({"total_count": None, "workflow_runs": []}), id="null total_count"),
+    pytest.param(answered({"total_count": False, "workflow_runs": []}), id="false total_count"),
+    pytest.param(answered({"total_count": True, "workflow_runs": []}), id="true total_count"),
+    pytest.param(answered({"total_count": -1, "workflow_runs": []}), id="negative total_count"),
+    pytest.param(answered({"total_count": 0}), id="no workflow_runs"),
+    pytest.param(answered({"total_count": 0, "workflow_runs": None}), id="null workflow_runs"),
+    pytest.param(answered({"total_count": 1, "workflow_runs": {}}), id="mapping workflow_runs"),
+    pytest.param(answered({"total_count": 1, "workflow_runs": "[]"}), id="text workflow_runs"),
+    pytest.param(answered({"total_count": 1, "workflow_runs": ({"id": 1},)}), id="tuple workflow_runs"),
+]
+
+
+@pytest.mark.parametrize("reply", MALFORMED_REPLIES)
+def test_pull_request_runs_a_malformed_listing_gives_unknown(tmp_path, reply):
+    """Points 14 and 17c: a reply that is no 200 answer with a mapping that holds an integer total_count and a
+    list workflow_runs gives no verdict: unknown after one request, never a pass and never a failure."""
+    make_board()
+    pr_head = waiting(650)
+    runs = Runs(default=reply)
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert runs.calls == [runs_call(pr_head)]
+
+
+def test_pull_request_runs_an_unknown_run_keeps_the_failing_state_says_nothing_and_the_recovery_counts_it(tmp_path):
+    """Points 3 and 14: an alert at 09:00; two runs with no verdict (10:00 and 11:00) say nothing and keep the
+    failing state and its start; a run that finds a run for the head at 12:00 gives the one recovery, which
+    counts the failure from 09:00; the run after it is silent."""
+    make_board()
+    pr_head = waiting(650, age=timedelta(hours=7))
+    host = Host(tmp_path)
+
+    alert = host.run(transport=Runs())
+    assert alert.kind == "alert"
+    for _ in range(2):
+        quiet = host.run(transport=Runs(default=github.GitHubTransportError("network_error")))
+        assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+        assert (quiet.code, quiet.kind, quiet.text) == (0, None, "")
+        assert (saved()["state"], saved()["failing"], saved()["since"]) == (
+            watch.FAILING, ["pull_request_runs"], START.isoformat())
+    recovery = host.run(transport=Runs({pr_head: listing(1, "completed")}))
+    silent = host.run(transport=Runs({pr_head: listing(1, "completed")}))
+
+    assert (recovery.code, recovery.kind) == (0, "recovery")
+    assert recovery.text == ("Owner actions check: all checks pass again. The failure lasted 3 h "
+                             "(2026-10-05 09:00 UTC to 2026-10-05 12:00 UTC).")
+    assert (silent.code, silent.kind, silent.text) == (0, None, "")
+    assert (saved()["state"], saved()["failing"], saved()["since"]) == (watch.OK, [], None)
+
+
+def test_pull_request_runs_an_unknown_run_keeps_the_ok_state_and_a_later_failure_alerts_once(tmp_path):
+    """Points 3 and 14: a passing run (09:00), a run with no verdict (10:00: no message, state ok), then the
+    head has no run (11:00): one alert whose line gives the age of that run, and silence after it."""
+    make_board()
+    pr_head = waiting(650, age=timedelta(hours=7))
+    host = Host(tmp_path)
+
+    first = host.run(transport=Runs({pr_head: listing(1, "queued")}))
+    assert first.kind == "active"
+    unknown = host.run(transport=Runs(default=github.GitHubTransportError("token_request_failed")))
+    assert (unknown.code, unknown.kind, unknown.text) == (0, None, "")
+    assert (saved()["state"], saved()["failing"]) == (watch.OK, [])
+    failure = host.run(transport=Runs())
+    again = host.run(transport=Runs())
+
+    assert (failure.code, failure.kind) == (0, "alert")
+    assert failure.text == (f"Owner actions check: 1 failing since 2026-10-05 11:00 UTC.\n"
+                            f"- {PR_LABEL}: {pr_detail(pr_clause(650, 9))}")
+    assert (again.code, again.kind, again.text) == (0, None, "")
+
+
+def test_pull_request_runs_a_first_run_with_no_verdict_says_nothing_and_the_next_run_with_one_is_the_first_message(
+        tmp_path):
+    """Point 14: with nothing recorded, a run whose item has no verdict records the state unknown and says
+    nothing; the next passing run is the first message, which counts the new item among the checks."""
+    make_board()
+    pr_head = waiting(650)
+    host = Host(tmp_path)
+
+    first = host.run(transport=Runs(default=RuntimeError("boom")))
+    assert (first.code, first.kind, first.text) == (0, None, "")
+    assert (saved()["state"], saved()["failing"], saved()["announced"]) == (watch.UNKNOWN, [], None)
+    second = host.run(transport=Runs({pr_head: listing(1, "completed")}))
+
+    assert (second.code, second.kind) == (0, "active")
+    assert second.text == (f"Owner actions hourly check is now active for profile default: all {len(PR_NAMES)} "
+                           "checks pass. One message follows when a check fails and one when it is fixed.")
+
+
+def test_pull_request_runs_a_confirmed_head_without_a_run_fails_although_another_read_failed(tmp_path):
+    """Where the facts are silent: an old head confirmed without a run fails the item, naming only the
+    confirmed pull requests, although the read of another old head failed in the same pass."""
+    make_board()
+    waiting(650, age=timedelta(hours=7))
+    broken = waiting(651, age=timedelta(hours=9))
+    runs = Runs({broken: github.GitHubTransportError("network_error")})
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert (outcome.code, outcome.kind) == (0, "alert")
+    assert sorted(runs.heads()) == [head(650), head(651)]
+
+
+def test_pull_request_runs_a_confirmed_head_without_a_run_fails_although_a_board_cannot_be_read(tmp_path):
+    """Where the facts are silent: an old head confirmed without a run on one board fails the item although
+    another board cannot be read."""
+    make_board()
+    make_board("alpha")
+    pr_head = waiting(650)
+    corrupt_board("alpha")
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert (outcome.code, outcome.kind) == (0, "alert")
+    assert runs.calls == [runs_call(pr_head)]
+
+
+def test_pull_request_runs_with_no_head_confirmed_a_failed_read_is_unknown_and_never_a_pass(tmp_path):
+    """Where the facts are silent: when no old head is confirmed without a run and one read failed, the item is
+    unknown even though the other old head has a run."""
+    make_board()
+    with_run = waiting(650, age=timedelta(hours=7))
+    broken = waiting(651, age=timedelta(hours=9))
+    runs = Runs({with_run: listing(1, "queued"), broken: github.GitHubTransportError("token_request_failed")})
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert sorted(runs.heads()) == [head(650), head(651)]
+
+
+def test_pull_request_runs_a_board_and_a_runs_failure_together_give_the_board_text(tmp_path):
+    """Where the facts are silent: with no confirmed head, a board that cannot be read and a failed read in one
+    pass give the one unknown detail, the board's first."""
+    make_board()
+    make_board("alpha")
+    broken = waiting(650)
+    corrupt_board("alpha")
+    runs = Runs({broken: github.GitHubTransportError("network_error")})
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert runs.calls == [runs_call(broken)]
+
+
+# The order, the five names, the 20 reads, the shared reads and the boards that are read (points 12 and 15).
+
+
+def test_pull_request_runs_the_detail_names_the_oldest_first_by_age_and_then_by_number(tmp_path):
+    """Point 12: the pull requests are named oldest first by their ages (not by the hours alone, nor by number
+    or board); the same age is named by ascending number; the hours are whole hours."""
+    make_board()
+    make_board("alpha")
+    waiting(650, age=timedelta(hours=7))
+    waiting(651, slug="alpha", age=timedelta(hours=30))
+    waiting(671, age=timedelta(hours=11, minutes=30))
+    waiting(670, age=timedelta(hours=11, minutes=10))
+    waiting(660, age=timedelta(hours=8))
+    waiting(655, slug="alpha", age=timedelta(hours=8))
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert pr_check()["detail"] == pr_detail(
+        pr_clause(651, 30), pr_clause(671, 11), pr_clause(670, 11), pr_clause(655, 8), pr_clause(660, 8),
+        "and 1 more")
+    assert sorted(runs.heads()) == sorted(head(number) for number in (650, 651, 655, 660, 670, 671))
+
+
+@pytest.mark.parametrize("count, more", [(1, None), (5, None), (6, "and 1 more"), (7, "and 2 more"),
+                                         (12, "and 7 more")])
+def test_pull_request_runs_the_detail_names_at_most_five_and_then_says_how_many_more(tmp_path, count, more):
+    """Point 12: five names at most, oldest first, then ``and N more`` for the rest, and the hint last."""
+    make_board()
+    for index in reversed(range(count)):
+        waiting(700 + index, age=timedelta(hours=40 - index))
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    clauses = [pr_clause(700 + index, 40 - index) for index in range(min(count, 5))]
+    assert pr_check()["detail"] == pr_detail(*clauses, *([more] if more else []))
+    assert len(runs.calls) == count
+
+
+@pytest.mark.parametrize("count", [20, 21, 25])
+def test_pull_request_runs_reads_at_most_20_heads_and_the_20_oldest(tmp_path, count):
+    """Point 15: with 20 old waiting rows or more, 20 calls are made, for the 20 oldest rows; the rows that are
+    not read are not named."""
+    make_board()
+    for index in reversed(range(count)):
+        waiting(800 + index, age=timedelta(hours=60 - index))
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert len(runs.calls) == 20
+    assert sorted(runs.heads()) == sorted(head(800 + index) for index in range(20))
+    assert pr_check()["detail"] == pr_detail(*[pr_clause(800 + index, 60 - index) for index in range(5)],
+                                             "and 15 more")
+
+
+def test_pull_request_runs_22_old_rows_whose_20_oldest_have_runs_pass_with_20_calls(tmp_path):
+    """Point 15: the two rows beyond the 20 oldest are not read, so nothing is known against them: the item
+    passes and makes 20 calls."""
+    make_board()
+    answers = {}
+    for index in reversed(range(22)):
+        pr_head = waiting(900 + index, age=timedelta(hours=60 - index))
+        if index < 20:
+            answers[pr_head] = listing(1, "completed")
+    runs = Runs(answers)
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert sorted(runs.heads()) == sorted(head(900 + index) for index in range(20))
+
+
+def test_pull_request_runs_each_old_row_with_a_run_is_read_once_and_the_item_passes(tmp_path):
+    """Points 11, 13 and 15: three old rows, each with a run in some status: three calls, one for each, and a
+    pass."""
+    make_board()
+    answers = {waiting(650 + index, age=timedelta(hours=7 + index)): listing(1, status)
+               for index, status in enumerate(("queued", "in_progress", "completed"))}
+    runs = Runs(answers)
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert sorted(runs.heads()) == sorted(answers)
+
+
+def test_pull_request_runs_rows_of_one_repository_and_head_share_one_read(tmp_path):
+    """Where the facts are silent: rows (of one board or of several) that share a repository and a head share
+    one read; each old one is named; a young row of that head is not named."""
+    make_board()
+    make_board("alpha")
+    shared = waiting(650, age=timedelta(hours=9))
+    waiting(651, pr_head=shared, age=timedelta(hours=8))
+    waiting(652, slug="alpha", pr_head=shared, age=timedelta(hours=7))
+    waiting(653, pr_head=shared, age=timedelta(hours=2))
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert runs.calls == [runs_call(shared)]
+    assert pr_check()["detail"] == pr_detail(pr_clause(650, 9), pr_clause(651, 8), pr_clause(652, 7))
+
+
+def test_pull_request_runs_a_run_of_a_shared_head_passes_every_row_that_has_it(tmp_path):
+    """Where the facts are silent: the one read of a shared head gives its verdict to each of its rows."""
+    make_board()
+    shared = waiting(650, age=timedelta(hours=9))
+    waiting(651, pr_head=shared, age=timedelta(hours=8))
+    runs = Runs({shared: listing(2, "queued", "completed")})
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.PASS, "")
+    assert (outcome.code, outcome.kind) == (0, "active")
+    assert runs.calls == [runs_call(shared)]
+
+
+def test_pull_request_runs_the_same_head_in_two_repositories_is_read_in_each(tmp_path):
+    """Where the facts are silent: the read is of a repository and a head: the same head of two repositories is
+    read in each, and only the repository whose listing has no run is named."""
+    make_board()
+    shared = waiting(650, age=timedelta(hours=9), repository=PR_REPO)
+    waiting(651, pr_head=shared, age=timedelta(hours=7), repository="other/repo")
+    runs = Runs({("other/repo", shared): listing(1, "completed")})
+
+    Host(tmp_path).run(transport=runs)
+
+    assert sorted(runs.calls, key=lambda call: call[0]) == [runs_call(shared, PR_REPO), runs_call(shared, "other/repo")]
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 9)))
+
+
+def test_pull_request_runs_rows_of_every_board_are_read_and_the_archived_boards_too(tmp_path):
+    """Point 14: every board of the kanban home is read: the default board, a named board and an archived
+    one; the repository of each row is its own receipt's."""
+    make_board()
+    make_board("alpha")
+    make_board("gamma")
+    kanban_db.write_board_metadata("gamma", archived=True)
+    waiting(650, age=timedelta(hours=7))
+    waiting(651, slug="alpha", age=timedelta(hours=8), repository="other/repo")
+    waiting(652, slug="gamma", age=timedelta(hours=9))
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert pr_check()["detail"] == pr_detail(pr_clause(652, 9), pr_clause(651, 8), pr_clause(650, 7))
+    assert sorted(runs.calls, key=lambda call: call[3]["head_sha"]) == [
+        runs_call(head(650)), runs_call(head(651), "other/repo"), runs_call(head(652))]
+
+
+# --- no write, no token, and the real transport -------------------------------------------------------
+
+def board_bytes():
+    """The bytes of every kanban database file (side files too) and board record under the kanban home."""
+    root = kanban_db.kanban_home()
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*"))
+            if path.is_file() and (path.name.startswith("kanban.db") or path.name == "board.json")}
+
+
+def written_texts(tmp_path):
+    """The text of every file under the test's home and under its temporary folder, read loosely."""
+    return {str(path): path.read_bytes().decode("utf-8", "replace")
+            for folder in {get_hermes_home(), tmp_path} for path in folder.rglob("*") if path.is_file()}
+
+
+def test_pull_request_runs_opens_each_board_read_only_runs_only_reads_and_sends_only_gets(tmp_path):
+    """Points 16 and 19e: every board database the item opens is opened read-only and gets only reads; the
+    listed board with no file is no problem; every request is a GET of the runs listing with the head alone;
+    no byte of a board changes, and the only files the run adds are the watch's own state and reports."""
+    from urllib.parse import unquote, urlsplit
+
+    a_listed_board_with_no_database_file()
+    make_board("alpha")
+    waiting(650)
+    waiting(651, slug="alpha", age=timedelta(hours=9))
+    home = get_hermes_home()
+    files, listed = board_bytes(), set(tree(home))
+    opened, connect = [], sqlite3.connect
+
+    def spy(database, *args, **options):
+        connection = connect(database, *args, **options)
+        opened.append({"database": str(database), "options": options, "statements": []})
+        connection.set_trace_callback(opened[-1]["statements"].append)
+        return connection
+
+    runs = Runs({head(650): listing(1, "completed")})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sqlite3, "connect", spy)
+        Host(tmp_path).run(transport=runs)
+
+    boards = [entry for entry in opened if "kanban.db" in entry["database"]]
+    paths = {Path(unquote(urlsplit(entry["database"]).path)).resolve() for entry in boards}
+    assert {board_file("default").resolve(), board_file("alpha").resolve()} <= paths
+    assert paths <= {board_file(slug).resolve() for slug in ("default", "alpha", "ghost")}
+    assert all(entry["database"].endswith("?mode=ro") and entry["options"].get("uri") is True for entry in boards)
+    statements = [statement for entry in boards for statement in entry["statements"]]
+    assert statements
+    assert all(statement.split()[:1] in (["SELECT"], ["PRAGMA"], ["WITH"]) for statement in statements)
+    assert sorted(runs.calls, key=lambda call: call[3]["head_sha"]) == [runs_call(head(650)), runs_call(head(651))]
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(651, 9)))
+    assert board_bytes() == files
+    created = set(tree(home)) - listed
+    assert {watch.STATE_FILE, watch.REPORT_FILE} <= created <= {
+        watch.STATE_FILE, watch.REPORT_FILE, watch.LAST_FAILURE_FILE}
+
+
+def test_pull_request_runs_a_write_on_the_connection_the_item_reads_with_fails_and_changes_no_verdict(
+        tmp_path, monkeypatch):
+    """Points 16 and 19e: a write on the item's own board connection fails after a successful open, and the
+    item reads on as before, with every board byte as it was."""
+    make_board()
+    waiting(650)
+    files, refusals, opener = board_bytes(), [], watch._read_only
+
+    def probing(path):
+        connection = opener(path)
+        try:
+            connection.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at)"
+                               " VALUES ('t_650', NULL, 'delivery_published', '{}', 1)")
+        except sqlite3.OperationalError as error:
+            refusals.append(str(error))
+        else:
+            refusals.append("written")
+        return connection
+
+    monkeypatch.setattr(watch, "_read_only", probing)
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert refusals and all("readonly" in refusal for refusal in refusals)
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert runs.calls == [runs_call(head(650))]
+    assert board_bytes() == files
+
+
+SECRET_TEXT = f"Bearer {FAKE_TOKEN} read from {FAKE_KEY_PATH}"
+SECRETS = (FAKE_TOKEN, FAKE_KEY_PATH, "app-private-key.pem")
+LEAKS = [
+    pytest.param(lambda: Runs(factory_error=RuntimeError(SECRET_TEXT)), id="the transport cannot be made"),
+    pytest.param(lambda: Runs(default=RuntimeError(SECRET_TEXT)), id="the read raises"),
+    pytest.param(lambda: Runs(default=github.GitHubTransportError(SECRET_TEXT)), id="the transport refuses"),
+    pytest.param(lambda: Runs(default=answered({"total_count": SECRET_TEXT, "workflow_runs": [SECRET_TEXT]})),
+                 id="a listing of the wrong types"),
+    pytest.param(lambda: Runs(default=answered({"message": SECRET_TEXT, "token": FAKE_TOKEN}, 401)),
+                 id="a refusal with a body"),
+    pytest.param(lambda: Runs(default=SECRET_TEXT), id="a reply that is text"),
+    pytest.param(lambda: Runs(default=answered({"total_count": 0, "workflow_runs": [], "token": FAKE_TOKEN,
+                                                "key_path": FAKE_KEY_PATH, "message": SECRET_TEXT})),
+                 id="no run, and secrets beside the listing"),
+    pytest.param(lambda: Runs({head(650): NO_RUN}, default=RuntimeError(SECRET_TEXT)),
+                 id="a head with no run and a read that raises"),
+]
+
+
+@pytest.mark.parametrize("make_runs", LEAKS)
+def test_pull_request_runs_prints_logs_and_stores_no_token_no_key_path_and_no_response_body(
+        tmp_path, capsys, caplog, make_runs):
+    """Points 16 and 19e: whatever the transport raises or answers, with a token, a key path and a body in it,
+    none of them is in the message, the report, the state file, any file of the home, the output or the log."""
+    make_board()
+    waiting(650)
+    waiting(651, age=timedelta(hours=9))
+    caplog.set_level(logging.DEBUG)
+
+    outcome = Host(tmp_path).run(transport=make_runs())
+
+    out, err = capsys.readouterr()
+    assert pr_check()["outcome"] in (watch.FAIL, watch.UNKNOWN)
+    assert pr_check()["detail"] != ""
+    everywhere = {"message": outcome.text, "stdout": out, "stderr": err, "log": caplog.text,
+                  **written_texts(tmp_path)}
+    assert {where for where, text in everywhere.items() if any(secret in text for secret in SECRETS)} == set()
+
+
+def github_reply(statuses):
+    """What GitHub answers to the runs listing, as the transport's network layer returns it: one run for each
+    status, with fields the transport drops."""
+    runs = [{"id": 26000000000 + index, "name": "CI", "event": "pull_request", "status": status,
+             "conclusion": "success" if status == "completed" else None,
+             "html_url": f"https://github.com/{PR_REPO}/actions/runs/{26000000000 + index}"}
+            for index, status in enumerate(statuses)]
+    return 200, {"total_count": len(runs), "workflow_runs": runs}, False
+
+
+def real_network(monkeypatch, read, mint=None):
+    """The real read-only GitHub transport over a synthetic network: ``read`` answers each runs listing
+    (given its target), the token call is answered with ``mint`` (default: a token for the one repository
+    and the step's own permissions), the App's key is never read, and each exchange is recorded."""
+    sent = []
+
+    def exchange(method, target, authorization, payload=None):
+        sent.append((method, target, authorization, payload))
+        if method == "POST":
+            return mint or (201, {"token": FAKE_TOKEN, "expires_at": "2026-10-05T10:00:00Z",
+                                  "permissions": dict(github.STEP_PERMISSIONS["read_checks"]),
+                                  "repositories": [{"full_name": PR_REPO}]}, None)
+        reply = read(target)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(github, "_exchange", exchange)
+    monkeypatch.setattr(github, "_app_jwt", lambda key_path: "fake.app.jwt")
+    return sent
+
+
+def test_pull_request_runs_with_no_synthetic_transport_reads_through_the_real_read_checks_transport(
+        tmp_path, monkeypatch):
+    """Points 6, 11 and 16: by default the item makes the real read-only transport for the receipt's repository
+    (one for the pass, so one token call), and its allowlist admits the item's one request, the runs listing
+    of a head with nothing else; the listing's count and runs reach the item through the transport's own
+    projection."""
+    make_board()
+    waiting(650)
+    waiting(651, age=timedelta(hours=9))
+    made = []
+
+    class Spy(github.GitHubTransport):
+        def __init__(self, step, repository, **options):
+            made.append((step, repository, options))
+            super().__init__(step, repository, **options)
+
+    monkeypatch.setattr(github, "GitHubTransport", Spy)
+    replies = {head(650): github_reply(["queued", "completed"]), head(651): github_reply([])}
+    sent = real_network(monkeypatch, lambda target: replies[target.rsplit("head_sha=", 1)[1]])
+
+    Host(tmp_path).run()
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(651, 9)))
+    assert made == [("read_checks", PR_REPO, {})]
+    assert [call for call in sent if call[0] == "POST"] == [
+        ("POST", f"/app/installations/{github.INSTALLATION_ID}/access_tokens", "Bearer fake.app.jwt",
+         {"repositories": ["hermes-agent"], "permissions": dict(github.STEP_PERMISSIONS["read_checks"])})]
+    assert sorted(call for call in sent if call[0] == "GET") == [
+        ("GET", f"/repos/{PR_REPO}/actions/runs?head_sha={head(number)}", f"Bearer {FAKE_TOKEN}", None)
+        for number in (650, 651)]
+
+
+def test_pull_request_runs_a_failed_token_call_gives_unknown_after_the_token_request_alone(
+        tmp_path, monkeypatch, capsys, caplog):
+    """Points 14 and 17c: through the real transport, a token call that GitHub refuses gives unknown, no read
+    follows it, and the refusal's body is shown nowhere."""
+    make_board()
+    waiting(650)
+    caplog.set_level(logging.DEBUG)
+    sent = real_network(monkeypatch, lambda target: github_reply([]),
+                        mint=(401, {"message": f"Bad credentials {SECRET_TEXT}", "token": FAKE_TOKEN}, None))
+
+    outcome = Host(tmp_path).run()
+
+    out, err = capsys.readouterr()
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert [(call[0], call[1]) for call in sent] == [
+        ("POST", f"/app/installations/{github.INSTALLATION_ID}/access_tokens")]
+    everywhere = {"message": outcome.text, "stdout": out, "stderr": err, "log": caplog.text,
+                  **written_texts(tmp_path)}
+    assert {where for where, text in everywhere.items() if any(secret in text for secret in SECRETS)} == set()
+
+
+def test_pull_request_runs_a_missing_app_key_gives_unknown_and_shows_neither_the_key_path_nor_its_name(
+        tmp_path, monkeypatch, capsys, caplog):
+    """Points 14 and 16: through the real transport with no key file, the item is unknown, nothing is sent,
+    and the path of the key and its file name are in no output."""
+    from hermes_constants import get_default_hermes_root
+
+    make_board()
+    waiting(650)
+    key = get_default_hermes_root() / "secrets" / "github-app" / "raphael-agent-factory.pem"
+    assert not key.exists()
+    sent = []
+    monkeypatch.setattr(github, "_exchange", lambda *args, **options: sent.append(args) or (500, None, None))
+    caplog.set_level(logging.DEBUG)
+
+    outcome = Host(tmp_path).run()
+
+    out, err = capsys.readouterr()
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert sent == []
+    everywhere = {"message": outcome.text, "stdout": out, "stderr": err, "log": caplog.text,
+                  **written_texts(tmp_path)}
+    assert {where for where, text in everywhere.items() if str(key) in text or key.name in text} == set()
