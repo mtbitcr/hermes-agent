@@ -816,3 +816,56 @@ def test_a_count_1_annotation_with_a_blank_message_names_no_failed_test(red, bla
 
     item = _returned_once(kb, tid, f"failed jobs: {CHECK}, {SLICE}", [])
     assert item["body"].endswith(UNNAMED) and "CI named" not in item["body"]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Round 3 finding 1: the optional cause record never costs the red check its events or its continuation
+
+
+def _the_cause_world(red, fault=None):
+    """The red world with the cause reader on: H's one run is complete and the pull request has its base, so the
+    reader gives a cause (any) to record. With ``fault`` a trigger makes the insert of the ci_cause event raise that
+    SQLite error, for the statement alone (ABORT, FAIL) or for the whole transaction (ROLLBACK)."""
+    from tests.hermes_cli.test_kanban_delivery_ci_facts import BASE, mode
+
+    kb, root, repo, gh = red
+    tid, head = _ready(red)
+    gh["pull"] = {"base": {"sha": BASE}, "changed_files": 2, "mergeable": True}
+    gh["run"] = {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+    mode(root, "record")
+    if fault is not None:
+        _raw(kb.kanban_db_path(), "CREATE TRIGGER no_cause BEFORE INSERT ON task_events WHEN NEW.kind = "
+             "'delivery_review_waiting' AND json_extract(NEW.payload, '$.code') = 'ci_cause' "
+             f"BEGIN SELECT RAISE({fault}, 'disk I/O error'); END")
+    return kb, tid, gh
+
+
+def _codes(kb, tid):
+    return [payload["code"] for kind, payload in _events(kb, tid) if kind == "delivery_review_waiting"]
+
+
+def test_a_red_head_records_its_cause_between_the_legacy_waiting_and_returned_events(red):
+    """The precondition of the fault tests below: with no fault the pass writes the cause once for the head."""
+    kb, tid, gh = _the_cause_world(red)
+
+    _tick(kb)
+
+    assert _codes(kb, tid) == ["red_check_waiting", "ci_cause", "red_check_returned"]
+    assert len(_raw(kb.kanban_db_path(), CONTINUED, tid)) == 1
+
+
+@pytest.mark.parametrize("fault", ["ABORT", "FAIL", "ROLLBACK"])
+def test_a_cause_insert_fault_leaves_the_legacy_red_events_and_the_one_continuation(red, fault):
+    """Finding 1: an error of the ci_cause insert that SQLite takes for the whole transaction (ROLLBACK) used to undo
+    the legacy red_check_waiting and the return with it, as the statement-level faults (ABORT, FAIL) did not. The
+    legacy events and the one continuation stand whatever the fault; a pass without it adds no second return."""
+    kb, tid, gh = _the_cause_world(red, fault)
+
+    _tick(kb)
+
+    assert _codes(kb, tid) == ["red_check_waiting", "red_check_returned"]
+    (item,) = _raw(kb.kanban_db_path(), CONTINUED, tid)
+    _raw(kb.kanban_db_path(), "DROP TRIGGER no_cause")
+    _tick(kb)
+    assert [code for code in _codes(kb, tid) if code != "ci_cause"] == ["red_check_waiting", "red_check_returned"]
+    assert [card["id"] for card in _raw(kb.kanban_db_path(), CONTINUED, tid)] == [item["id"]]
