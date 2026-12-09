@@ -2644,3 +2644,124 @@ def test_the_file_directive_check_agrees_with_the_media_extraction_of_the_real_s
                                   'Notes MEDIA:"~\0" guide'])    # a NUL after a home mark: the sender cannot expand it, so it skips it
 def test_the_file_directive_check_finds_nothing_in_an_empty_missing_or_unquoted_name(name):
     assert release_cmd._names_a_file(name) is False
+
+
+# ── Review finding: the composed notice is checked at the extraction boundary, through the real `hermes send` ──
+
+# Two names that are harmless alone: only the notice that joins them, "a (changed), b", holds a file directive.
+COMPOSED_PAIRS = [
+    ('Notes MEDIA:"a', 'b" guide'), ("Notes MEDIA:'a", "b' guide"), ('Notes MEDIA:"日本', '語" guide'),
+    ('Notes MEDIA:"a\0', 'b" guide'), ('Notes ME*DIA:"a', 'b" guide'),
+]
+
+
+def _extraction_leaves(text: str) -> bool:
+    media, cleaned = BasePlatformAdapter.extract_media(text)
+    return not media and cleaned == text
+
+
+def _one_line(batch_id: int, saved: bool = True) -> str:
+    return " ".join([f"Team skills after release {batch_id}: many roles changed, see the release record.", DONE,
+                     *([] if saved else [UNSAVED])])
+
+
+@pytest.mark.parametrize("first, second", COMPOSED_PAIRS)
+def test_a_directive_made_by_the_composition_is_sent_as_the_text_only_form_on_the_real_send_command(
+        conn, served, real_send, telegram, monkeypatch, first, second):
+    released = _released(conn, "released")
+    answers = {str(served.root): _result(kept=[(first, "changed"), (second, "changed")],
+                                         refused=[(first, "link"), (second, "link")])}
+    _children(monkeypatch, answers)
+    composed = release_cmd._skills_message(released, [
+        {"role": "default", "status": "refreshed", "updated": 0, "not_seeded_by_marker": 0, "reason": "",
+         "kept": [{"name": first, "reason": "changed"}, {"name": second, "reason": "changed"}], "refused": []}], True)
+    assert not _extraction_leaves(composed)  # the finding: each name is clean, the notice is not
+
+    release_cmd._deliver_skills(released, _Actions([served.root]))
+
+    text = _message(released,
+                    f"Raphael CEO: kept as it is: {TECHNICAL} (changed), {TECHNICAL} (changed).",
+                    f"Raphael CEO: not updated: {TECHNICAL} (link), {TECHNICAL} (link).")
+    _the_owner_read_one_message(real_send, telegram, text)
+    assert _extraction_leaves(text)
+    roles = ledger.last_skill_delivery(conn)["roles"]
+    assert roles[0]["kept"] == [{"name": first, "reason": "changed"}, {"name": second, "reason": "changed"}]
+    assert roles[0]["refused"] == [{"name": first, "reason": "link"}, {"name": second, "reason": "link"}]
+
+
+def test_a_directive_in_a_reason_is_sent_as_the_one_line_form_on_the_real_send_command(
+        conn, served, real_send, telegram, monkeypatch):
+    released = _released(conn, "released")
+    reason = 'old MEDIA:"r.pdf" copy'
+    monkeypatch.setattr(release_cmd, "_PLAIN_REASONS", release_cmd._PLAIN_REASONS | {reason})
+    _children(monkeypatch, {str(served.root): _result(kept=[("alpha", reason)])})
+
+    release_cmd._deliver_skills(released, _Actions([served.root]))
+
+    assert real_send.codes == [0]
+    assert real_send.texts() == [telegram.formatted(_one_line(released)), _one_line(released)]
+    assert _extraction_leaves(_one_line(released))
+    assert ledger.last_skill_delivery(conn)["roles"][0]["kept"] == [{"name": "alpha", "reason": reason}]
+
+
+def test_a_directive_in_a_fixed_part_is_sent_as_the_one_line_form_on_the_real_send_command(
+        conn, served, real_send, telegram, monkeypatch):
+    released = _released(conn, "released")
+    coder = served.home("coder")
+    monkeypatch.setattr(release_cmd, "_OTHER_ROLE", 'Role MEDIA:"x.pdf" team')
+    _children(monkeypatch, {str(served.root): _result(), str(coder): _result(kept=[("alpha", "changed")])})
+
+    release_cmd._deliver_skills(released, _Actions([served.root, coder]))
+
+    assert real_send.texts() == [telegram.formatted(_one_line(released)), _one_line(released)]
+    assert ledger.last_skill_delivery(conn)["roles"][1]["kept"] == [{"name": "alpha", "reason": "changed"}]
+
+
+def test_a_notice_that_the_extraction_leaves_untouched_is_sent_unchanged_on_the_real_send_command(
+        conn, served, real_send, telegram, monkeypatch):
+    released = _released(conn, "released")
+    _children(monkeypatch, {str(served.root): _result(updated=["u"], kept=[("alpha", "changed"), ("Media kit", "link")])})
+
+    release_cmd._deliver_skills(released, _Actions([served.root]))
+
+    text = _message(released, "Raphael CEO: 1 skill updated.", f"Raphael CEO: kept as it is: alpha (changed), Media kit (link).")
+    assert _extraction_leaves(text)
+    _the_owner_read_one_message(real_send, telegram, text)
+
+
+def _entry(**fields):
+    return {"role": "default", "status": "refreshed", "updated": 0, "kept": [], "refused": [],
+            "not_seeded_by_marker": 0, "reason": "", **fields}
+
+
+def test_the_text_only_form_is_checked_too_and_an_unsaved_record_keeps_its_sentence(monkeypatch):
+    roles = [_entry(kept=[{"name": 'Notes MEDIA:"a', "reason": "changed"}, {"name": 'b" guide', "reason": "changed"}])]
+    full = release_cmd._skills_message(7, roles, False)
+
+    sent = release_cmd._skills_to_send(7, roles, False, full)
+
+    assert sent == _message(7, f"Raphael CEO: kept as it is: {TECHNICAL} (changed), {TECHNICAL} (changed).",
+                            UNSAVED)
+    assert _extraction_leaves(sent)
+    monkeypatch.setattr(release_cmd, "_TECHNICAL_SKILL", 'a MEDIA:"x.pdf" skill')
+    assert release_cmd._skills_to_send(7, roles, False, full) == _one_line(7, saved=False)
+
+
+def test_an_extraction_that_raises_sends_the_one_line_form(monkeypatch):
+    roles = [_entry(kept=[{"name": "alpha", "reason": "changed"}])]
+    full = release_cmd._skills_message(7, roles, True)
+
+    def raising(text):
+        raise ValueError("boom")
+
+    monkeypatch.setattr(BasePlatformAdapter, "extract_media", staticmethod(raising))
+
+    assert release_cmd._skills_to_send(7, roles, True, full) == _one_line(7)
+
+
+def test_an_empty_notice_stays_empty_and_a_clean_one_that_is_too_long_still_gets_the_short_form(telegram):
+    assert release_cmd._skills_to_send(7, [], True, "") == ""
+    names = [{"name": f"skill-{n}-{'x' * 40}", "reason": "changed"} for n in range(200)]
+    roles = [_entry(kept=names)]
+    short = release_cmd._skills_to_send(7, roles, True, release_cmd._skills_message(7, roles, True))
+    assert short == _message(7, "Raphael CEO: 0 skills updated, 200 kept, 0 not updated.")

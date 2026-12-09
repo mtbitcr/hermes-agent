@@ -851,10 +851,11 @@ def _fits_one_telegram_message(text: str) -> bool:
     return len(chunks) <= 1
 
 
-def _skills_parts(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> tuple[str, list[str], list[str], list[str]]:
+def _skills_parts(batch_id: int, roles: list[dict[str, Any]], saved: bool,
+                  show_names: bool = True) -> tuple[str, list[str], list[str], list[str]]:
     """The pieces of the owner's skills text, from the entries alone, with plain role names and no
     technical skill name and no formatting mark in a skill name: its first line, the full lines, the count lines of the short form, and the
-    last lines. The count the marker holds back is never shown."""
+    last lines. The count the marker holds back is never shown. Without ``show_names`` every skill is the technical-name phrase."""
     identifiers = {name.casefold() for name in (*_ROLE_NAMES, *(entry["role"] for entry in roles)) if name}
     lines, counts = [], []
     unfinished = False
@@ -875,7 +876,7 @@ def _skills_parts(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> tu
         for key, phrase in (("kept", "kept as it is"), ("refused", "not updated")):
             if entry[key]:
                 named = ", ".join(
-                    f"{_TECHNICAL_SKILL if _technical(item['name'], identifiers) or _technical(plain, identifiers) else plain}"
+                    f"{_TECHNICAL_SKILL if not show_names or _technical(item['name'], identifiers) or _technical(plain, identifiers) else plain}"
                     f" ({item['reason'] if item['reason'] in _PLAIN_REASONS else _TECHNICAL_REASON})"
                     for item in entry[key] for plain in [_plain_skill_name(item["name"])])
                 lines.append(f"{name}: {phrase}: {named}.")
@@ -897,6 +898,12 @@ def _skills_message(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> 
     return "\n".join([head, *lines, *ending])
 
 
+def _text_only_skills_message(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> str:
+    """The full text with no skill name: the form the owner gets when the composed text is not safe to send as it is."""
+    head, lines, _, ending = _skills_parts(batch_id, roles, saved, show_names=False)
+    return "\n".join([head, *lines, *ending])
+
+
 def _short_skills_message(batch_id: int, roles: list[dict[str, Any]], saved: bool) -> str:
     """The short form of the skills text: a count line for each role that has something to say and no
     skill name; built only when the full text does not fit in one Telegram message."""
@@ -904,15 +911,41 @@ def _short_skills_message(batch_id: int, roles: list[dict[str, Any]], saved: boo
     return "\n".join([head, *counts, *ending])
 
 
+def _extraction_leaves_alone(text: str) -> bool:
+    """Whether the send command's own extraction (``BasePlatformAdapter.extract_media``, the one ``send_message_tool``
+    runs on the text) finds no file and leaves ``text`` as it is. An extraction that raises is not safe."""
+    try:
+        media, cleaned = BasePlatformAdapter.extract_media(text)
+    except Exception:
+        return False
+    return not media and cleaned == text
+
+
 def _skills_to_send(batch_id: int, roles: list[dict[str, Any]], saved: bool, full: str) -> str:
     """Right before the send, the text of the one message: the built ``full`` text when the real
-    Telegram formatter and splitter keep it in one message; else the short per-role form when that
-    fits; else one line that sends the owner to the release record."""
-    if not full or _fits_one_telegram_message(full):
+    Telegram formatter and splitter keep it in one message and the send command's extraction leaves it
+    as it is; else, when only the extraction objects, the same text with no skill name when that is
+    safe too and fits (when it is not safe: the one line); else the short per-role form when that is
+    safe and fits; else one line that sends the owner to the release record."""
+    if not full:
         return full
+    if _extraction_leaves_alone(full):
+        if _fits_one_telegram_message(full):
+            return full
+    else:
+        text_only = _text_only_skills_message(batch_id, roles, saved)
+        if _extraction_leaves_alone(text_only):
+            if _fits_one_telegram_message(text_only):
+                return text_only
+        else:
+            return _one_line_skills_message(batch_id, saved)
     short = _short_skills_message(batch_id, roles, saved)
-    if _fits_one_telegram_message(short):
+    if _extraction_leaves_alone(short) and _fits_one_telegram_message(short):
         return short
+    return _one_line_skills_message(batch_id, saved)
+
+
+def _one_line_skills_message(batch_id: int, saved: bool) -> str:
     return " ".join([f"Team skills after release {batch_id}: many roles changed, see the release record.",
                      "The release itself is done.", *([] if saved else [_RECORD_NOT_SAVED])])
 
