@@ -21,7 +21,8 @@ runs three checks on it, cheapest first:
    effort; a practice run's probe is as it was. A probe of a candidate that
    rests on an agreed set must also end in a confirmed completed response (the
    stream's first terminal frame is a ``response.completed`` whose response has
-   an id and no error or incomplete details), so that what is written as
+   an id, no error or incomplete details, the object 'response' if it names
+   one, and the id any lifecycle frame announced), so that what is written as
    learned rests on a finished answer; the probe of a practice, of a name-rule
    candidate and of an Anthropic one is as it was.
 
@@ -52,6 +53,7 @@ memory, and an error is recorded by its type, never its text.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -638,17 +640,23 @@ class _CompletionWatch:
     on the probe client's own ``responses`` resource (the one the adapter calls),
     passes the SDK's stream on as it is and keeps only the verdict on its first
     terminal frame: a ``response.completed`` whose response is a clean
-    envelope (``_completed``). A reply that already is a completed response must
-    be one too, with the status exactly 'completed'. A read that raises while
-    one is checked leaves the watch unconfirmed for good. Nothing of a frame is
-    kept, so no frame, status or error text can reach a receipt or log.
+    envelope (``_completed``) that names no object but 'response' and has the
+    id any lifecycle frame announced (an id that differs from it, or between
+    two such frames, leaves the watch unconfirmed; no such frame is required).
+    A reply that already is a completed response must be one too, with the
+    status exactly 'completed'. A read that raises while one is checked leaves
+    the watch unconfirmed for good. Nothing of a frame is kept but a digest of
+    the announced id, so no frame, status, id or error text can reach a receipt
+    or log.
     """
 
     _TERMINAL = ("response.completed", "response.incomplete", "response.failed")
+    _LIFECYCLE = ("response.created", "response.in_progress", "response.queued")
 
     def __init__(self, client: Any) -> None:
         self.confirmed = False
         self._settled = False
+        self._announced = None
         responses = client.responses
         create = responses.create
 
@@ -671,13 +679,19 @@ class _CompletionWatch:
 
         return _event_field(event, name)
 
+    @staticmethod
+    def _digest(identifier: str) -> str:
+        # surrogatepass: an id with a lone surrogate still compares (equal ids stay equal) instead of raising.
+        return hashlib.sha256(identifier.encode("utf-8", "surrogatepass")).hexdigest()
+
     @classmethod
     def _completed(cls, response: Any, *, exact: bool = False) -> bool:
         """Whether ``response`` is a response object that shows a completed reply and no contradiction.
 
         It needs an id (a string with a character that is no whitespace), a status that is absent or
         'completed' (only 'completed' when ``exact``), and an error and incomplete details that are absent
-        or null: a false value, 0, "", {} or [] contradicts as an error object does. The adapter takes no
+        or null: a false value, 0, "", {} or [] contradicts as an error object does. An object that is
+        named must be exactly 'response' (absent or null is no contradiction). The adapter takes no
         notice of any of it, so this is the one place that does.
         """
         if response is None or isinstance(response, (str, bytes, int, float, list, tuple)):
@@ -689,11 +703,26 @@ class _CompletionWatch:
             and (status == "completed" if exact else status in (None, "completed"))
             and cls._field(response, "error") is None
             and cls._field(response, "incomplete_details") is None
+            and cls._field(response, "object") in (None, "response")
         )
 
     def _settle(self, confirmed: bool) -> None:
         if not self._settled:
             self._settled, self.confirmed = True, confirmed
+
+    def _announce(self, event: Any) -> None:
+        """Remember the first id a lifecycle frame announces; a bad id, or a later one that differs, refuses."""
+        identifier = self._field(self._field(event, "response"), "id")
+        if identifier is None:
+            return
+        if not (isinstance(identifier, str) and identifier.strip()):
+            self._settle(False)
+            return
+        digest = self._digest(identifier)
+        if self._announced is None:
+            self._announced = digest
+        elif digest != self._announced:
+            self._settle(False)
 
     def see(self, event: Any) -> None:
         """Note ``event``; only the first terminal frame decides, as it does for the assembler."""
@@ -701,9 +730,17 @@ class _CompletionWatch:
             return
         try:
             kind = self._field(event, "type")
+            if kind in self._LIFECYCLE:
+                self._announce(event)
+                return
             if kind not in self._TERMINAL:
                 return
-            self._settle(kind == "response.completed" and self._completed(self._field(event, "response")))
+            response = self._field(event, "response")
+            self._settle(
+                kind == "response.completed"
+                and self._completed(response)
+                and (self._announced is None or self._digest(self._field(response, "id")) == self._announced)
+            )
         except Exception:
             self._settle(False)
 

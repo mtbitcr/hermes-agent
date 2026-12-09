@@ -5463,6 +5463,20 @@ def _completed(**changes):
     return build
 
 
+# The lifecycle frames a stream sends before any output: each announces, by id, the response the stream is about.
+_KINDS = {"created": "response.created", "in-progress": "response.in_progress", "queued": "response.queued"}
+_OTHER_ID = "resp_announced_elsewhere"
+
+
+def _announced(kind, reply, **changes):
+    """The lifecycle frame of ``kind`` that announces the response of ``reply``; ``changes`` apply to that response.
+
+    ``_GONE`` leaves a key of it out.
+    """
+    response = {**reply, "status": "in_progress", "output": [], **changes}
+    return {"type": kind, "response": {key: value for key, value in response.items() if value is not _GONE}}
+
+
 # A response.completed frame is no confirmed completion without a Response object that has an id, and with any
 # error or incomplete-details value that is not null (a false value, zero, "", {} and [] included).
 _MALFORMED = {
@@ -5496,7 +5510,12 @@ _FRAMES = {**_MALFORMED, **_SUPPORTED}
 
 
 def _ending(how, item, reply, text):
-    """The body of the one /responses answer that follows the output ``item`` (the text 45) the way ``how`` says."""
+    """The body of the one /responses answer around the output ``item`` (the text 45), as ``how`` says.
+
+    The terminal frame follows the item; the lifecycle frames of a ``how`` that has them come before it, as in a
+    real stream, and ``text`` is the error text of a failure (the id a lifecycle frame announces, for the one that
+    carries it).
+    """
     if how in _FRAMES:
         return _sse(item, _FRAMES[how](reply))
     error = {"code": "server_error", "message": text}
@@ -5517,18 +5536,37 @@ def _ending(how, item, reply, text):
         "g-failed-frame-then-completed-frame": lambda: _sse(item, failed, completed),
         "h-read-error-after-the-item": lambda: _broken_after(_sse(item, done=False)),
         "i-no-event": lambda: "",
+        "j-terminal-object-names-another-type": lambda: _sse(
+            item, _terminal("response.completed", reply, object="thread")),
+        "j-terminal-object-is-an-array": lambda: _sse(
+            item, _terminal("response.completed", reply, object=["response"])),
+        **{f"k-{short}-announces-another-id": lambda kind=kind: _sse(
+            _announced(kind, reply, id=_OTHER_ID), item, completed) for short, kind in _KINDS.items()},
+        "l-all-three-lifecycle-frames-announce-the-terminal-id": lambda: _sse(
+            *(_announced(kind, reply) for kind in _KINDS.values()), item, completed),
+        "l-terminal-object-is-response": lambda: _sse(item, _terminal("response.completed", reply, object="response")),
+        "m-both-contradictions": lambda: _sse(
+            _announced("response.created", reply, id=_OTHER_ID), item,
+            _terminal("response.completed", reply, object="thread")),
+        "n-lifecycle-id-carries-the-text": lambda: _sse(
+            _announced("response.created", reply, id=text), item, completed),
         "completed": lambda: _sse(item, completed),
     }[how]()
 
 
 # The answers that do not end in a confirmed completed reply; the three whose stream raises while it is read
 # (or delivers an error frame, or nothing) fail the probe already without this requirement.
+# The terminal frame whose response names another object type (the Responses API labels a response 'response'),
+# and the terminal frame whose id is not the one a lifecycle frame announced, each lifecycle kind in turn.
+_CONTRADICTIONS = ["j-terminal-object-names-another-type", "j-terminal-object-is-an-array",
+                   *(f"k-{short}-announces-another-id" for short in _KINDS)]
 _FAULTS = ["a-failed-frame", "b-incomplete-frame", "c-stream-ends-after-the-item", "d-done-right-after-the-item",
            "e-completed-frame-with-status-failed", "e-completed-frame-with-status-incomplete",
            "e-completed-frame-with-an-error", "f-error-frame", "g-failed-frame-then-completed-frame",
-           "h-read-error-after-the-item", "i-no-event", *_MALFORMED]
+           "h-read-error-after-the-item", "i-no-event", *_MALFORMED, *_CONTRADICTIONS]
 _ALREADY_RAISING = {"f-error-frame", "h-read-error-after-the-item", "i-no-event"}
-_CONFIRMING = ["completed", *_SUPPORTED]
+_CONFIRMING = ["completed", *_SUPPORTED, "l-all-three-lifecycle-frames-announce-the-terminal-id",
+               "l-terminal-object-is-response"]
 _FAILED_FRAME = "a-failed-frame"
 
 
@@ -5616,8 +5654,10 @@ def test_a_probe_of_an_agreed_candidate_that_ends_in_a_confirmed_completed_reply
     assert _learned(world)["models"] == {"openai-codex:" + SOL_NEW: _entry(ALL_LEVELS, ("none",), fake.when)}
 
 
-def test_a_malformed_completed_frame_leaves_a_record_stored_by_the_previous_version_as_it_was(world, monkeypatch):
-    _wire_ending(monkeypatch, "response-null")
+@pytest.mark.parametrize("how", ["response-null", *_CONTRADICTIONS])
+def test_a_malformed_completed_frame_leaves_a_record_stored_by_the_previous_version_as_it_was(
+        world, monkeypatch, how):
+    _wire_ending(monkeypatch, how)
     kept = _bytes(EARLIER)
     (world.root / RECORD).write_bytes(kept)
 
@@ -5629,7 +5669,7 @@ def test_a_malformed_completed_frame_leaves_a_record_stored_by_the_previous_vers
     assert _suggestions(world) == []
 
 
-@pytest.mark.parametrize("how", [_FAILED_FRAME, "e-completed-frame-with-an-error"])
+@pytest.mark.parametrize("how", [_FAILED_FRAME, "e-completed-frame-with-an-error", "n-lifecycle-id-carries-the-text"])
 def test_a_frames_error_text_reaches_neither_the_receipt_nor_a_log_when_a_completed_reply_is_required(
         world, monkeypatch, caplog, how):
     text = f"{LEAK} error-text-marker café 日本語 \U0001f600 \x00 end"
@@ -5668,7 +5708,7 @@ def test_two_proven_accounts_whose_second_probe_does_not_end_in_a_completed_repl
 
 
 @pytest.mark.parametrize("how", ["completed", "a-failed-frame", "b-incomplete-frame", "c-stream-ends-after-the-item",
-                                 "response-null"])
+                                 "response-null", "m-both-contradictions"])
 @pytest.mark.parametrize("path", ["a-practice-run", "a-candidate-without-level-data"])
 def test_a_practice_run_and_a_candidate_without_level_data_need_no_completed_reply_and_end_as_before(
         world, monkeypatch, path, how):
@@ -5763,6 +5803,31 @@ _NOT_AN_ID = (("missing", _GONE), ("null", None), ("empty", ""), ("spaces", "  \
               ("an-object", {"id": "resp"}))
 _NOT_NULL = (("false", False), ("zero", 0), ("empty-string", ""), ("empty-object", {}), ("empty-list", []),
              ("true", True), ("negative", -1), ("text", "failed"), ("a-list", ["x"]))
+# What the object of a response must not be: the Responses API labels every response 'response'. A response with
+# no object, or a null one, is no contradiction and stays supported.
+_NOT_A_RESPONSE = (("thread", "thread"), ("chat-completion", "chat.completion"), ("capitalized", "Response"),
+                   ("trailing-space", "response "), ("trailing-newline", "response\n"), ("empty", ""),
+                   ("trailing-nul", "response\x00"), ("multibyte-text", "réponse_日本語_\U0001f600"),
+                   ("an-array", ["response"]), ("an-empty-object", {}),
+                   ("an-object-named-response", {"object": "response"}),
+                   ("zero", 0), ("negative", -1), ("a-number", 7), ("false", False), ("true", True))
+# What a lifecycle frame may carry without announcing an id: no response, a response that is no object, no id.
+_NO_ANNOUNCEMENT = (
+    ("without-a-response", lambda kind: {"type": kind}),
+    ("with-a-null-response", lambda kind: {"type": kind, "response": None}),
+    ("with-an-empty-response", lambda kind: {"type": kind, "response": {}}),
+    ("with-a-response-without-id", lambda kind: _announced(kind, _REPLY, id=_GONE)),
+    ("with-a-null-id", lambda kind: _announced(kind, _REPLY, id=None)),
+    ("with-a-string-for-its-response", lambda kind: {"type": kind, "response": "resp-other"}),
+    ("with-a-list-for-its-response", lambda kind: {"type": kind, "response": [{"id": "resp-other"}]}),
+    ("with-a-number-for-its-response", lambda kind: {"type": kind, "response": 7}),
+)
+# Announced ids that differ from the terminal frame's 'resp', and by how little.
+_OTHER_IDS = (("another-id", "resp-other"), ("a-different-case", "RESP"), ("a-trailing-space", "resp "),
+              ("one-multibyte-character-more", "resp\u00e9"), ("a-nul-more", "resp\x00"))
+# Ids that a lifecycle frame and the terminal frame may carry alike.
+_ODD_IDS = (("multibyte-text", "resp_café_日本語_\U0001f600"), ("a-nul", "resp\x00_id"),
+            ("a-lone-surrogate", "resp_\ud800_id"))
 # After the output item: the frames the stream delivers, and whether the watcher confirms the reply.
 _WATCHED = {
     "completed": ([_DONE], True),
@@ -5787,6 +5852,60 @@ _WATCHED = {
     **{f"id-{name}": ([_completed(id=value)(_REPLY)], False) for name, value in _NOT_AN_ID},
     **{f"{field}-{name}": ([_completed(**{field: value})(_REPLY)], False)
        for field in ("error", "incomplete_details") for name, value in _NOT_NULL},
+    # The object of the terminal frame's response: absent, null or exactly 'response', or no confirmed completion.
+    "object-response": ([_completed(object="response")(_REPLY)], True),
+    "object-null": ([_completed(object=None)(_REPLY)], True),
+    "object-missing": ([_completed(object=_GONE)(_REPLY)], True),
+    **{f"object-{name}": ([_completed(object=value)(_REPLY)], False) for name, value in _NOT_A_RESPONSE},
+    # The lifecycle frames announce which response the stream is about; the terminal frame must be that one.
+    **{f"lifecycle-{short}-announcing-the-terminal-id": ([_announced(kind, _REPLY), _DONE], True)
+       for short, kind in _KINDS.items()},
+    "lifecycle-all-three-kinds-announcing-the-terminal-id": (
+        [*(_announced(kind, _REPLY) for kind in _KINDS.values()), _DONE], True),
+    # Never required, and no contradiction when a frame announces no id at all.
+    **{f"lifecycle-{short}-{name}": ([build(kind), _DONE], True)
+       for short, kind in _KINDS.items() for name, build in _NO_ANNOUNCEMENT},
+    "lifecycle-frames-without-an-id-around-one-announcing-the-terminal-id": ([
+        _announced("response.created", _REPLY, id=None), _announced("response.in_progress", _REPLY),
+        {"type": "response.queued"}, _DONE], True),
+    "frames-of-other-types-announce-nothing": ([
+        {"type": "response.output_text.delta", "response": {"id": "resp-other"}},
+        {"type": "response.output_item.added", "response": {"id": "resp-other"}},
+        {"type": "Response.Created", "response": {"id": "resp-other"}},
+        {"type": "response.created ", "response": {"id": "resp-other"}}, _DONE], True),
+    **{f"lifecycle-{short}-after-the-first-terminal-frame-is-not-read": (
+        [_DONE, _announced(kind, _REPLY, id="resp-other")], True) for short, kind in _KINDS.items()},
+    **{f"lifecycle-and-terminal-id-equal-with-{name}": (
+        [_announced("response.created", _REPLY, id=value), _completed(id=value)(_REPLY)], True)
+       for name, value in _ODD_IDS},
+    **{f"lifecycle-{short}-announcing-{name}": ([_announced(kind, _REPLY, id=value), _DONE], False)
+       for short, kind in _KINDS.items() for name, value in _OTHER_IDS},
+    "lifecycle-id-differing-from-the-terminal-id-only-by-unicode-normalization": ([
+        _announced("response.created", _REPLY, id="resp_cafe\u0301"), _completed(id="resp_caf\u00e9")(_REPLY)], False),
+    **{f"lifecycle-{short}-announcing-an-id-that-is-{name}": ([_announced(kind, _REPLY, id=value), _DONE], False)
+       for short, kind in _KINDS.items() for name, value in _NOT_AN_ID if value is not _GONE and value is not None},
+    "lifecycle-id-that-is-no-id-after-one-announcing-the-terminal-id": ([
+        _announced("response.created", _REPLY), _announced("response.queued", _REPLY, id=7), _DONE], False),
+    "lifecycle-id-that-is-no-id-before-one-announcing-the-terminal-id": ([
+        _announced("response.created", _REPLY, id=""), _announced("response.queued", _REPLY), _DONE], False),
+    # Two lifecycle frames that disagree refuse the reply, whichever of the two the terminal frame is about.
+    **{f"lifecycle-{first}-then-{second}-disagree-the-terminal-id-is-the-{which}": ([
+        _announced(_KINDS[first], _REPLY, id="resp_a"), _announced(_KINDS[second], _REPLY, id="resp_b"),
+        _completed(id=identifier)(_REPLY)], False)
+       for first in _KINDS for second in _KINDS for which, identifier in (("first", "resp_a"), ("second", "resp_b"))},
+    "lifecycle-frames-agreeing-twice-and-one-differing": ([
+        _announced("response.created", _REPLY), _announced("response.queued", _REPLY),
+        _announced("response.in_progress", _REPLY, id="resp-other"), _DONE], False),
+    "lifecycle-frame-differing-after-a-frame-without-an-id": ([
+        _announced("response.created", _REPLY), {"type": "response.in_progress"},
+        _announced("response.queued", _REPLY, id="resp-other"), _DONE], False),
+    # Both contradictions, and each alone beside a lifecycle frame that agrees.
+    "object-another-type-and-a-lifecycle-id-that-differs": ([
+        _announced("response.created", _REPLY, id="resp-other"), _completed(object="thread")(_REPLY)], False),
+    "object-another-type-beside-a-lifecycle-id-that-agrees": ([
+        _announced("response.created", _REPLY), _completed(object="thread")(_REPLY)], False),
+    "object-response-beside-a-lifecycle-id-that-agrees": ([
+        _announced("response.created", _REPLY), _completed(object="response")(_REPLY)], True),
 }
 
 
@@ -5826,6 +5945,11 @@ _RESPONSES = {
     **{f"with-id-{name}": ({"id": value}, False) for name, value in _NOT_AN_ID},
     **{f"with-{field}-{name}": ({field: value}, False)
        for field in ("error", "incomplete_details") for name, value in _NOT_NULL},
+    # The object of the completed response: absent, null or exactly 'response', as for a terminal frame's response.
+    "with-object-response": ({"object": "response"}, True),
+    "with-a-null-object": ({"object": None}, True),
+    "without-object": ({"object": _GONE}, True),
+    **{f"with-object-{name}": ({"object": value}, False) for name, value in _NOT_A_RESPONSE},
 }
 
 
@@ -5868,7 +5992,7 @@ def _keeps_only_primitives(watch):
     assert LEAK not in repr(kept)
 
 
-@pytest.mark.parametrize("field", ["type", "response", "id", "status", "error", "incomplete_details"])
+@pytest.mark.parametrize("field", ["type", "response", "id", "status", "error", "incomplete_details", "object"])
 def test_a_read_that_raises_while_a_frame_is_checked_leaves_the_watch_unconfirmed_for_good(field):
     events = [_ITEM, _unreadable_frame(field), _DONE]
     watch, wrapped, calls = _watched(_FakeStream(events))
@@ -5887,7 +6011,39 @@ def test_a_frame_after_the_first_terminal_frame_is_not_read_at_all():
     assert len(list(wrapped)) == len(events) and watch.confirmed is True
 
 
-@pytest.mark.parametrize("field", ["status", "id", "error", "incomplete_details"])
+def _unreadable_lifecycle(field, kind):
+    """A lifecycle frame of ``kind`` that announces the terminal frame's id, but whose ``field`` raises when read."""
+    if field == "type":
+        return _unreadable("type", response=SimpleNamespace(id=_REPLY["id"]))
+    if field == "response":
+        return _unreadable("response", type=kind)
+    return SimpleNamespace(type=kind, response=_unreadable("id"))
+
+
+_UNREADABLE_LIFECYCLE = [("type", _KINDS["created"]),
+                         *((field, kind) for field in ("response", "id") for kind in _KINDS.values())]
+
+
+@pytest.mark.parametrize(("field", "kind"), _UNREADABLE_LIFECYCLE)
+def test_a_read_that_raises_while_a_lifecycle_frame_is_checked_leaves_the_watch_unconfirmed_for_good(field, kind):
+    events = [_unreadable_lifecycle(field, kind), _ITEM, _DONE]
+    watch, wrapped, calls = _watched(_FakeStream(events))
+
+    seen = list(wrapped)  # the error does not escape into the adapter's reading of the stream
+
+    assert watch.confirmed is False  # and the clean terminal frame that follows cannot confirm what could not be read
+    assert len(seen) == len(events) and all(one is other for one, other in zip(seen, events))
+    _keeps_only_primitives(watch)
+
+
+def test_a_lifecycle_frame_after_the_first_terminal_frame_is_not_read_at_all():
+    events = [_ITEM, _DONE, *(_unreadable_lifecycle(field, kind) for field, kind in _UNREADABLE_LIFECYCLE)]
+    watch, wrapped, calls = _watched(_FakeStream(events))
+
+    assert len(list(wrapped)) == len(events) and watch.confirmed is True
+
+
+@pytest.mark.parametrize("field", ["status", "id", "error", "incomplete_details", "object"])
 def test_a_read_that_raises_while_an_already_completed_object_is_checked_leaves_the_watch_unconfirmed(field):
     reply = _unreadable(field, **_clean_fields())
 
@@ -5932,6 +6088,37 @@ def test_the_completion_watcher_keeps_only_primitives_of_the_first_terminal_fram
     list(wrapped)
 
     _keeps_only_primitives(watch)
+
+
+_TEXT_PARTS = ("café", "日本語", "\U0001f600")
+_TEXT = f"{LEAK} {' '.join(_TEXT_PARTS)} \x00 end"
+
+
+@pytest.mark.parametrize("shape", ["dict-events", "attribute-events"])
+@pytest.mark.parametrize(("frames", "confirmed"), [
+    ([_announced("response.created", _REPLY, id=_TEXT), _completed(id=_TEXT)(_REPLY)], True),
+    ([_announced("response.created", _REPLY, id=_TEXT), _DONE], False),
+    ([_announced("response.created", _REPLY, id=_TEXT),
+      _announced("response.queued", _REPLY, id=_TEXT + "!"), _completed(id=_TEXT)(_REPLY)], False),
+    ([_announced("response.in_progress", _REPLY, id=[_TEXT]), _DONE], False),
+    ([_announced("response.queued", _REPLY, id={"id": _TEXT}), _DONE], False),
+    ([_announced("response.created", _REPLY, id=_TEXT),
+      _completed(id=_TEXT, error={"message": _TEXT})(_REPLY)], False),
+], ids=["an-id-announced-and-carried-by-the-terminal-frame", "an-id-the-terminal-frame-does-not-carry",
+        "two-ids-that-disagree", "a-list-for-the-id", "an-object-for-the-id",
+        "an-id-and-a-terminal-frame-with-an-error"])
+def test_the_completion_watcher_keeps_only_primitives_of_the_lifecycle_frames(frames, confirmed, shape):
+    events = [_ITEM, *frames]
+    if shape == "attribute-events":
+        events = [_as_objects(event) for event in events]
+    watch, wrapped, calls = _watched(_FakeStream(events))
+
+    list(wrapped)
+
+    assert watch.confirmed is confirmed
+    _keeps_only_primitives(watch)  # nothing of the announced id's text is kept, whatever is derived from it
+    kept = repr(vars(watch))
+    assert not any(part in kept for part in (*_TEXT_PARTS, "\x00", "\\x00", "\\u0000"))
 
 
 class _Stop(BaseException):
