@@ -13,16 +13,28 @@ runs three checks on it, cheapest first:
    can pass, and one decision per new version, across the visible rows of
    every proven account of its predecessors (also of one that another,
    unproven role keeps out), is reused for each of them. Lists that disagree,
-   or one that could not be read, refuse it; an agreed set must hold each
+   or one that could not be read, refuse it; an agreed set, on the Codex
+   effort vocabulary, is the new version's effort evidence and must hold each
    role's effort; with no advertised level the route's name rule decides.
 3. Probe: one short coding question per distinct sign-in, with fallbacks
-   disabled.
+   disabled. On Codex the final request of a real run must carry the selected
+   effort; a practice run's probe is as it was. A probe of a candidate that
+   rests on an agreed set must also end in a confirmed completed response (the
+   stream's first terminal frame is a ``response.completed`` whose response has
+   an id, no error or incomplete details, the object 'response' if it names
+   one, and the id any lifecycle frame announced), so that what is written as
+   learned rests on a finished answer; the probe of a practice, of a name-rule
+   candidate and of an Anthropic one is as it was.
 
 The first ranked candidate that passes all three is filed as one suggestion
 through Decisions (a ``provider_model_policy`` recommendation on the board of
 the planning card's project) and the run writes one receipt, the task event
 ``model_update_checked``, on that card. One suggestion covers one new version
-of one model for every role that uses it.
+of one model for every role that uses it. A candidate that rests on an agreed
+set, and so passed its probes with a confirmed completed response, first writes
+it to the learned effort record (``model_efforts.json`` at the shared root),
+inside the filing step and before the board insert; when that write fails the
+run stops and files nothing.
 
 Proposal-only on purpose: the check never calls the route batch, never writes
 configuration and never writes the approved update record. Only the Update
@@ -41,21 +53,24 @@ memory, and an error is recorded by its type, never its text.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from hermes_cli import fallback_config
 from hermes_cli import kanban_db as kb
-from hermes_cli.sqlite_util import cross_process_init_lock
+from hermes_cli.sqlite_util import InitLockUnavailable, cross_process_init_lock
 from plugins.dashboard_auth.raphael_workspace import model_policy
 
 logger = logging.getLogger(__name__)
@@ -571,13 +586,32 @@ def _probe_call(provider: str, model: str, sign_in, effort: str, question: str) 
     raise LookupError("the check has no probe for this provider")
 
 
-def _one_request(client: Any) -> None:
+# A real run's Codex probe must send its selected effort exactly; a practice run's probe is as it was.
+_EXACT_EFFORT: ContextVar = ContextVar("model_update_check_exact_effort", default=True)
+# The probe of a real run's candidate that rests on agreed effort levels must end in a confirmed completed
+# response (``_CompletionWatch``); any other probe is as it was.
+_COMPLETION_REQUIRED: ContextVar = ContextVar("model_update_check_completion_required", default=False)
+
+
+def _wire_effort(request: Any) -> Optional[str]:
+    """The reasoning effort a Responses request body carries; None when it carries none or is no JSON object."""
+    try:
+        reasoning = json.loads(request.content).get("reasoning")
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return None
+    return effort if isinstance(effort, str) else None
+
+
+def _one_request(client: Any, effort: Optional[str] = None) -> None:
     """Bind the probe client's own HTTP client to one request: no redirect, nothing sent again.
 
     The SDKs' HTTP clients follow redirects. Here a redirect answer comes back
     as it is, and the SDK raises on any answer that is no success. Any second
     request through this client (a redirect hop, a retry, a repeat) is refused
     before it is sent. A client whose HTTP client cannot be bound sends nothing.
+    With a selected positive ``effort`` the one request must carry exactly that
+    effort in its final body, or it is refused before it is sent.
     """
     import httpx
 
@@ -586,13 +620,149 @@ def _one_request(client: Any) -> None:
         raise LookupError("the probe's HTTP client cannot be bound to one request")
     sent = []
 
-    def once(_request) -> None:
+    def once(request) -> None:
         if sent:
             raise LookupError("the probe sends one request")
         sent.append(True)
+        if effort is not None and _wire_effort(request) != effort:
+            raise LookupError("the request does not carry the selected effort")
 
     http.follow_redirects = False
     http.event_hooks = {**http.event_hooks, "request": [*http.event_hooks["request"], once]}
+
+
+class _CompletionWatch:
+    """Whether the probe's one Responses call ended in a confirmed completed response.
+
+    The Codex adapter builds its reply from the event stream and never looks at
+    how the stream ended, so a failed or incomplete response, or a stream that
+    just stops after some output, reads as a good answer. This sets ``create``
+    on the probe client's own ``responses`` resource (the one the adapter calls),
+    passes the SDK's stream on as it is and keeps only the verdict on its first
+    terminal frame: a ``response.completed`` whose response is a clean
+    envelope (``_completed``) that names no object but 'response' and has the
+    id any lifecycle frame announced (an id that differs from it, or between
+    two such frames, leaves the watch unconfirmed; no such frame is required).
+    A reply that already is a completed response must be one too, with the
+    status exactly 'completed'. A read that raises while one is checked leaves
+    the watch unconfirmed for good. Nothing of a frame is kept but a digest of
+    the announced id, so no frame, status, id or error text can reach a receipt
+    or log.
+    """
+
+    _TERMINAL = ("response.completed", "response.incomplete", "response.failed")
+    _LIFECYCLE = ("response.created", "response.in_progress", "response.queued")
+
+    def __init__(self, client: Any) -> None:
+        self.confirmed = False
+        self._settled = False
+        self._announced = None
+        responses = client.responses
+        create = responses.create
+
+        def watched(*args: Any, **kwargs: Any) -> Any:
+            reply = create(*args, **kwargs)
+            if hasattr(reply, "output"):
+                try:
+                    self._settle(self._completed(reply, exact=True))
+                except Exception:
+                    self._settle(False)
+                return reply
+            return _WatchedStream(reply, self)
+
+        responses.create = watched
+
+    @staticmethod
+    def _field(event: Any, name: str) -> Any:
+        # As the adapter's own assembler reads an event: attribute first, then dict key.
+        from agent.codex_runtime import _event_field
+
+        return _event_field(event, name)
+
+    @staticmethod
+    def _digest(identifier: str) -> str:
+        # surrogatepass: an id with a lone surrogate still compares (equal ids stay equal) instead of raising.
+        return hashlib.sha256(identifier.encode("utf-8", "surrogatepass")).hexdigest()
+
+    @classmethod
+    def _completed(cls, response: Any, *, exact: bool = False) -> bool:
+        """Whether ``response`` is a response object that shows a completed reply and no contradiction.
+
+        It needs an id (a string with a character that is no whitespace), a status that is absent or
+        'completed' (only 'completed' when ``exact``), and an error and incomplete details that are absent
+        or null: a false value, 0, "", {} or [] contradicts as an error object does. An object that is
+        named must be exactly 'response' (absent or null is no contradiction). The adapter takes no
+        notice of any of it, so this is the one place that does.
+        """
+        if response is None or isinstance(response, (str, bytes, int, float, list, tuple)):
+            return False
+        identifier, status = cls._field(response, "id"), cls._field(response, "status")
+        return (
+            isinstance(identifier, str)
+            and bool(identifier.strip())
+            and (status == "completed" if exact else status in (None, "completed"))
+            and cls._field(response, "error") is None
+            and cls._field(response, "incomplete_details") is None
+            and cls._field(response, "object") in (None, "response")
+        )
+
+    def _settle(self, confirmed: bool) -> None:
+        if not self._settled:
+            self._settled, self.confirmed = True, confirmed
+
+    def _announce(self, event: Any) -> None:
+        """Remember the first id a lifecycle frame announces; a bad id, or a later one that differs, refuses."""
+        identifier = self._field(self._field(event, "response"), "id")
+        if identifier is None:
+            return
+        if not (isinstance(identifier, str) and identifier.strip()):
+            self._settle(False)
+            return
+        digest = self._digest(identifier)
+        if self._announced is None:
+            self._announced = digest
+        elif digest != self._announced:
+            self._settle(False)
+
+    def see(self, event: Any) -> None:
+        """Note ``event``; only the first terminal frame decides, as it does for the assembler."""
+        if self._settled:
+            return
+        try:
+            kind = self._field(event, "type")
+            if kind in self._LIFECYCLE:
+                self._announce(event)
+                return
+            if kind not in self._TERMINAL:
+                return
+            response = self._field(event, "response")
+            self._settle(
+                kind == "response.completed"
+                and self._completed(response)
+                and (self._announced is None or self._digest(self._field(response, "id")) == self._announced)
+            )
+        except Exception:
+            self._settle(False)
+
+
+class _WatchedStream:
+    """The SDK's event stream, passed on as it is while the watch sees each frame.
+
+    It has no ``output``: the adapter takes an object that has one for an
+    already completed response and would not read the stream.
+    """
+
+    def __init__(self, stream: Any, watch: _CompletionWatch) -> None:
+        self._stream = stream
+        self._watch = watch
+
+    def __iter__(self):
+        for event in self._stream:
+            self._watch.see(event)
+            yield event
+
+    def close(self) -> None:
+        self._stream.close()
 
 
 def _anthropic_probe(model: str, value: str, messages: list, reasoning: Optional[dict]) -> ProbeReply:
@@ -640,7 +810,12 @@ def _codex_probe(model: str, value: str, messages: list, reasoning: Optional[dic
     """One streamed Responses request through the Codex client: no retry, no redirect, 120 s in total.
 
     The service refuses an output cap field, so the bound is the client's
-    total timeout and the check's own clock (``_probe``).
+    total timeout and the check's own clock (``_probe``). Where the check
+    requires it (``_COMPLETION_REQUIRED``: the candidate rests on agreed effort
+    levels) the reply must also have ended in a confirmed completed response
+    (``_CompletionWatch``), or the probe fails: the adapter never looks at how
+    the stream ended, and a failed or cut-off answer must not become what is
+    learned.
     """
     from agent import auxiliary_client as aux
 
@@ -651,7 +826,8 @@ def _codex_probe(model: str, value: str, messages: list, reasoning: Optional[dic
         max_retries=0,
     )
     try:
-        _one_request(client)
+        _one_request(client, reasoning["effort"] if reasoning is not None and _EXACT_EFFORT.get() else None)
+        watch = _CompletionWatch(client) if _COMPLETION_REQUIRED.get() else None
         kwargs = aux._build_call_kwargs(
             "openai-codex",
             model,
@@ -667,6 +843,8 @@ def _codex_probe(model: str, value: str, messages: list, reasoning: Optional[dic
         sent = _clock()
         response = completions.create(**kwargs)
         seconds = _clock() - sent
+        if watch is not None and not watch.confirmed:
+            raise LookupError("the reply did not end in a confirmed completed response")
     finally:
         client.close()
     usage = getattr(response, "usage", None)
@@ -1042,16 +1220,23 @@ def _answered(text: Optional[str]) -> bool:
     return _ANSWER_RE.fullmatch(text or "") is not None
 
 
-def _probe(seams: Seams, provider: str, model: str, sign_in, effort: str, label: str) -> dict:
+def _probe(seams: Seams, provider: str, model: str, sign_in, effort: str, label: str,
+           require_completion: bool = False) -> dict:
     """One probe's result; a reply after ``_PROBE_TIMEOUT_SECONDS`` by the check's clock fails.
 
     The clock runs from the send to the reply when the probe times its own
     send (``ProbeReply.seconds``), so a slow first build of a client is no
     late reply; otherwise it runs over the whole call.
+
+    With ``require_completion`` a Codex probe fails unless its reply ended in a
+    confirmed completed response (``_codex_probe``). It reaches the probe through
+    ``_COMPLETION_REQUIRED``, set only around ``seams.probe``, so that the
+    ``Seams.probe`` signature stays as it is.
     """
     started = _clock()
     result = {"sign_in": label, "passed": False, "input_tokens": 0, "output_tokens": 0}
     reply = None
+    token = _COMPLETION_REQUIRED.set(require_completion)
     try:
         with _fallbacks_disabled():
             reply = seams.probe(provider, model, sign_in, effort, PROBE_QUESTION)
@@ -1065,6 +1250,8 @@ def _probe(seams: Seams, provider: str, model: str, sign_in, effort: str, label:
             input_tokens=int(reply.input_tokens),
             output_tokens=int(reply.output_tokens),
         )
+    finally:
+        _COMPLETION_REQUIRED.reset(token)
     seconds = _clock() - started
     if reply is not None and reply.seconds is not None:
         seconds = reply.seconds
@@ -1135,31 +1322,54 @@ def _agreement(facts: list) -> tuple:
     return "unadvertised", None
 
 
+def _projection(agreement: Optional[tuple]) -> tuple:
+    """The agreed advertised efforts on the Codex effort vocabulary, in its order; ``()`` without an agreed set.
+
+    A level the vocabulary lacks (``minimal``, ``ultra``) is no evidence and is
+    dropped, so it never reaches the learned record's ``efforts`` or ``refused``.
+    """
+    from agent.reasoning_effort import CODEX_GPT56_EFFORTS
+
+    if agreement is None or agreement[0] != "agreed":
+        return ()
+    return tuple(effort for effort in CODEX_GPT56_EFFORTS if effort in agreement[1])
+
+
 def _effort_refusal(model: _Model, agreement: Optional[tuple]) -> Optional[dict]:
     """The compatibility record when the lists' agreement refuses the candidate, else None.
 
     It only ever refuses: a candidate it lets through still needs the capability row's check.
+    An agreed set counts through its projection (``_projection``); one that projects to no
+    effort the route can send supplies no effort evidence, so it refuses the candidate.
     """
     if agreement is None:
         return None
-    outcome, agreed = agreement
+    outcome, _agreed = agreement
     needed = _needed_efforts(model)
     if outcome in _EFFORT_REFUSALS:
         return {"effort": None, "context": None, "efforts": needed, "result": outcome,
                 "reason": _EFFORT_REFUSALS[outcome]}
-    missing = [effort for effort in needed if outcome == "agreed" and effort not in agreed]
+    if outcome != "agreed":
+        return None
+    projection = _projection(agreement)
+    if not projection:
+        return {"effort": False, "context": None, "efforts": needed, "result": "effort_not_offered",
+                "reason": "The account lists advertise no effort level the new version can be sent."}
+    missing = [effort for effort in needed if effort not in projection]
     if not missing:
         return None
     return {"effort": False, "context": None, "efforts": needed, "result": "effort_not_offered",
             "reason": "The account lists do not offer the effort a role uses: " + ", ".join(missing) + "."}
 
 
-def _compatibility(model: _Model, new: Capability, old: Capability) -> dict:
+def _compatibility(model: _Model, new: Capability, old: Capability, projection: tuple = ()) -> dict:
     """The local check: True, False or None (unknown) per property, and why it stops.
 
     Every exact effort an affected role runs this model at must be one the
     candidate's route accepts, and the candidate's context window must be
-    known and not smaller than the current model's known one.
+    known and not smaller than the current model's known one. A nonempty
+    ``projection`` (``_projection``) is the candidate's effort evidence in
+    place of the name rule, but only for a row that is known to reason.
     """
     needed = _needed_efforts(model)
     found = {"effort": None, "context": None, "efforts": needed, "result": "compatible", "reason": ""}
@@ -1167,11 +1377,12 @@ def _compatibility(model: _Model, new: Capability, old: Capability) -> dict:
         found.update(result="capability_unknown",
                      reason="The catalog has no capability row for the new version.")
         return found
-    if needed and new.efforts is None:
+    efforts = frozenset(projection) if projection and new.reasoning else new.efforts
+    if needed and efforts is None:
         found.update(result="effort_unknown",
                      reason="The catalog does not show which efforts the new version accepts.")
         return found
-    missing = [effort for effort in needed if effort not in (new.efforts or ())]
+    missing = [effort for effort in needed if effort not in (efforts or ())]
     found["effort"] = not missing
     if missing:
         found.update(result="effort_unsupported",
@@ -1197,6 +1408,11 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
     never lets it skip the capability row's check. None when the run's one
     catalog refresh, made before its first capability read, failed: no
     candidate is judged from an old copy of the catalog.
+
+    A candidate that rests on an agreed set (``_projection`` not empty: the case
+    where the run writes the learned record) has each account's probe also
+    required to end in a confirmed completed response, so that nothing is
+    learned from an answer that failed or was cut off.
     """
     provider = model.provider
     checked = {
@@ -1226,8 +1442,9 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
         catalog["refreshed"] = seams.refresh_catalog() is True
     if not catalog["refreshed"]:
         return None
+    projection = _projection(agreement)
     compatibility = _compatibility(model, seams.capabilities(provider, to_model),
-                                   seams.capabilities(provider, model.model))
+                                   seams.capabilities(provider, model.model), projection)
     checked["compatibility"] = compatibility
     if compatibility["result"] != "compatible":
         # Unknown is not a pass: every property must be proven before the probe.
@@ -1235,7 +1452,8 @@ def _check(seams: Seams, model: _Model, to_model: str, accounts: list, listed: d
         return checked
     compatibility.pop("result")
     for label, sign_in, roles in accounts:
-        probed = _probe(seams, provider, to_model, sign_in, model.efforts[roles[0]][0], label)
+        probed = _probe(seams, provider, to_model, sign_in, model.efforts[roles[0]][0], label,
+                        require_completion=bool(projection))
         checked["probe"].append(probed)
         if not probed["passed"]:
             checked["result"] = "probe_failed"
@@ -1345,8 +1563,159 @@ def _held_now(card: _Card, pair: tuple, month: str, proved: frozenset) -> Option
     return blocked
 
 
+def _learned_key(provider: str, model: str) -> str:
+    """The key the effort record reader looks ``model`` up by: lower-case bare slug, no ``-900k`` suffix."""
+    bare = model.strip().lower().rsplit("/", 1)[-1]
+    if bare.endswith("-900k"):
+        bare = bare[: -len("-900k")]
+    return f"{provider}:{bare}"
+
+
+def _learned_entry(projection: tuple, moment: datetime) -> dict:
+    """One record entry: the projection accepted, the vocabulary's other levels refused, no thinking proof."""
+    from agent.reasoning_effort import CODEX_GPT56_EFFORTS
+
+    stamp = moment if moment.tzinfo is not None else moment.replace(tzinfo=timezone.utc)
+    return {
+        "efforts": list(projection),
+        "refused": [effort for effort in CODEX_GPT56_EFFORTS if effort not in projection],
+        "thinking": {"adaptive": None, "manual": None, "disable": None},
+        "source": "account_list",
+        "observed_at": int(stamp.timestamp()),
+    }
+
+
+def _refuse_constant(name: str) -> Any:
+    raise ValueError("not a JSON value")
+
+
+# The record is read as strictly as it is written: no NaN or Infinity, and a number keeps its text as a
+# 1-tuple, so no float or digit limit can change or refuse a member this code never looks at.
+_RECORD_JSON = json.JSONDecoder(
+    parse_constant=_refuse_constant, parse_int=lambda text: (text,), parse_float=lambda text: (text,),
+)
+_SPACE = re.compile(r"[ \t\n\r]*")
+# A missing record starts as an empty version 1 record, laid out as ``json.dumps(..., indent=2)`` lays it out.
+_NO_RECORD = '{\n  "schema_version": 1,\n  "models": {\n  }\n}\n'
+
+
+def _members(text: str, start: int) -> list:
+    """(key, value start, value end) of each member of the object that opens at ``start`` in valid JSON ``text``."""
+    def skip(at: int) -> int:
+        return _SPACE.match(text, at).end()
+
+    found, at = [], skip(start + 1)
+    while text[at] != "}":
+        key, at = _RECORD_JSON.raw_decode(text, at)
+        begin = skip(skip(at) + 1)
+        end = _RECORD_JSON.raw_decode(text, begin)[1]
+        found.append((key, begin, end))
+        at = skip(end)
+        if text[at] == ",":
+            at = skip(at + 1)
+    return found
+
+
+def _with_entry(text: str, key: str, body: str) -> str:
+    """``text`` with the entry ``body`` of ``key`` where the reader finds it (the last); no other character moves."""
+    opening = [begin for name, begin, _end in _members(text, _SPACE.match(text, 0).end()) if name == "models"][-1]
+    members = _members(text, opening)
+    body = body.replace("\n", "\n    ")
+    for name, begin, end in reversed(members):
+        if name == key:
+            return text[:begin] + body + text[end:]
+    at = members[-1][2] if members else opening + 1
+    added = ("," if members else "") + "\n    " + json.dumps(key, ensure_ascii=False) + ": " + body
+    return text[:at] + added + text[at:]
+
+
+@contextmanager
+def _bounded_lock(path: Any, seconds: float):
+    """``cross_process_init_lock`` that also refuses a lock taken after its deadline.
+
+    The helper checks the time only after a failed try, so a poll that outlasts
+    the bound can end in a lock it never measured. A bound of zero or less is
+    one try there, and cannot be late here. Only the learned-record lock uses
+    this: the filing guard keeps the shared helper's own bound on purpose, so a
+    competing filing never stops an otherwise eligible offer on a path this
+    card leaves unchanged.
+    """
+    started = time.monotonic()
+    with cross_process_init_lock(path, timeout_seconds=seconds, required=True):
+        if seconds > 0 and time.monotonic() >= started + seconds:
+            raise InitLockUnavailable("the lock was taken only after its deadline")
+        yield
+
+
+def _replace_strictly(target: Any, payload: bytes, expected: Any) -> None:
+    """Put ``payload`` at ``target`` by staging a whole file beside it and one ``os.replace``.
+
+    The staged file is written, flushed, synchronized and closed, then read
+    back: it must parse strictly (``_RECORD_JSON``) as ``expected``. Only then
+    is it replaced. A failure at any step removes the staged file and
+    re-raises, with the former bytes (or no file) still at ``target``. No
+    copy, truncation, in-place write, second replace or fresh resolution of
+    the path follows a refused replace: this is not ``utils.atomic_replace``.
+    """
+    descriptor, staged = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        with open(staged, "rb") as handle:
+            if _RECORD_JSON.decode(handle.read().decode("utf-8")) != expected:
+                raise ValueError("the staged record is not the former record with only the destination replaced")
+        os.replace(staged, target)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(staged)
+        raise
+
+
+def _write_learned(provider: str, model: str, projection: tuple, moment: datetime) -> bool:
+    """Write ``model``'s agreed levels to the learned effort record; False when they could not be saved.
+
+    The reader's path is resolved once, with a missing leaf allowed, and that
+    one path is the lock key, the read path and the replacement target. The
+    required sibling lock must be held within ``_FILING_GUARD_SECONDS`` of the
+    attempt, or nothing is read or written. Under it a missing record starts
+    as an empty version 1 record; an existing one must be strict JSON (no NaN
+    or Infinity) in UTF-8, an object with the integer ``schema_version`` 1 and
+    an object at ``models``, or nothing is written. Only the destination's own
+    entry is spliced into the record's text: every other member keeps the
+    exact text it was written in. The staged file is read back and must be
+    the former record with only that entry replaced. Nothing but the
+    failure's type is logged.
+    """
+    from agent import model_effort_record
+
+    try:
+        target = model_effort_record.record_path().resolve()
+        entry = _learned_entry(projection, moment)
+        if not 0 <= entry["observed_at"] <= 253_402_300_799:
+            raise ValueError("the filing moment is outside the record's range")
+        with _bounded_lock(target, _FILING_GUARD_SECONDS):
+            try:
+                text = target.read_bytes().decode("utf-8")
+            except FileNotFoundError:
+                text = _NO_RECORD
+            record = _RECORD_JSON.decode(text)
+            if not isinstance(record, dict) or record.get("schema_version") != ("1",) \
+                    or not isinstance(record.get("models"), dict):
+                raise ValueError("the record is not a version 1 record")
+            key = _learned_key(provider, model)
+            body = json.dumps(entry, ensure_ascii=False, indent=2, allow_nan=False)
+            record["models"][key] = _RECORD_JSON.decode(body)
+            _replace_strictly(target, _with_entry(text, key, body).encode("utf-8"), record)
+    except Exception as exc:
+        logger.warning("model update check: the learned effort record could not be saved (%s)", type(exc).__name__)
+        return False
+    return True
+
+
 def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[[], datetime],
-          proved: frozenset = frozenset()) -> Optional[dict | str]:
+          proved: frozenset = frozenset(), projection: tuple = ()) -> Optional[dict | str | bool]:
     """File the one suggestion, or None when this planning card already filed one.
 
     The budget check and the new row share one write transaction on the
@@ -1364,7 +1733,10 @@ def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[
     UTC month, never on ``month``, the month its run started in; practice
     keeps ``month``. The result of a hold that stands now is returned
     instead, and nothing is filed; a record that cannot be read then raises,
-    as at the first read.
+    as at the first read. A nonempty ``projection`` (the agreed efforts the
+    candidate rests on) is written to the learned effort record after the
+    last hold check and before the insert, still under the guard; False is
+    returned, and nothing is filed, when that write fails.
     """
     pair = (checked["provider"], checked["from_model"], checked["to_model"])
     evidence = dict(_PRACTICE_EVIDENCE if practice else _EVIDENCE)
@@ -1392,6 +1764,8 @@ def _file(card: _Card, checked: dict, month: str, practice: bool, now: Callable[
         held = None if practice else _held_now(card, pair, month, proved)
         if held is not None:
             return held
+        if projection and not practice and not _write_learned(pair[0], pair[2], projection, moment):
+            return False
         subject = SUBJECT_PREFIX + ":".join((*pair, month))
         task_id = kb.create_recommendation(
             conn,
@@ -1516,7 +1890,7 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                     undone for _month, _decision, undone in past.get((model.provider, model.model, to_model), [])
                     if undone)
                 try:
-                    filed = _file(card, checked, month, practice, seams.now, proved)
+                    filed = _file(card, checked, month, practice, seams.now, proved, _projection(agreement))
                 except model_policy.EnrollmentUnavailable:
                     # As at the first read: nothing is filed, and no hold is named.
                     receipt["reason"] = "The approved update record could not be read."
@@ -1524,6 +1898,11 @@ def _run(seams: Seams, card: _Card, practice_role: Optional[str], receipt: dict)
                 if filed is None:
                     checked["result"] = "budget_spent"
                     receipt["reason"] = "Another run of this planning card filed its one suggestion first."
+                    return
+                if filed is False:
+                    # The agreed levels could not be written: the prior record stands and nothing is offered.
+                    checked["result"] = "effort_record_unsaved"
+                    receipt["reason"] = "The learned effort record could not be saved."
                     return
                 if isinstance(filed, str):
                     # A hold recorded while the checks ran: the candidate takes its result, as if read first.
@@ -1576,6 +1955,7 @@ def run_update_check(*, practice_role: Optional[str] = None,
         "budget": {"planning_card": card.task_id, "filed_before": []},
         "error": None,
     }
+    exact = _EXACT_EFFORT.set(practice_role is None)
     try:
         _run(seams, card, practice_role, receipt)
     except Exception as exc:
@@ -1584,5 +1964,7 @@ def run_update_check(*, practice_role: Optional[str] = None,
         receipt["reason"] = "The check stopped on an unexpected error."
         _write_receipt(card, receipt)
         raise
+    finally:
+        _EXACT_EFFORT.reset(exact)
     _write_receipt(card, receipt)
     return receipt
