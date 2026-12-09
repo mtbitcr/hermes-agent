@@ -544,7 +544,7 @@ def test_path_outside_the_allowlist_is_refused_before_any_socket(monkeypatch, tm
     outside = [
         *ADMIN_CALLS,
         ("GET", f"/repos/{SIBLING}/pulls/7"),
-        ("GET", f"/repos/{REPO}/pulls/7/files"),
+        ("GET", f"/repos/{REPO}/pulls/7/comments"),
         ("GET", f"/repos/{REPO}/pulls/07"),
         ("GET", f"/repos/{REPO}/pulls/7/"),
         ("GET", f"/repos/{REPO}//pulls/7"),
@@ -1094,7 +1094,7 @@ def test_the_annotations_read_is_the_one_new_call_and_the_unused_review_post_is_
     outside = [("POST", f"/repos/{REPO}/pulls/7/reviews"),
                ("GET", f"/repos/{SIBLING}/check-runs/9/annotations"), ("GET", f"/repos/{REPO}/check-runs/09/annotations"),
                ("GET", f"/repos/{REPO}/check-runs/x/annotations"), ("GET", f"{path}/1"), ("GET", f"{path}/"),
-               ("GET", f"/repos/{REPO}/check-runs/9"), ("GET", f"/repos/{REPO}/check-suites/9/annotations"),
+               ("GET", f"/repos/{REPO}/check-runs/9/"), ("GET", f"/repos/{REPO}/check-suites/9/annotations"),
                *((method, path) for method in ("POST", "PUT", "PATCH", "DELETE", "get"))]
     for step, permissions in mod.STEP_PERMISSIONS.items():
         transport = mod.GitHubTransport(step, REPO, key_path=github["key_file"])
@@ -1309,3 +1309,351 @@ def test_the_reviews_read_says_only_whether_github_names_a_next_page(github, mon
 
     assert answers == [{"status": 200, "data": [{"user": {"login": "b"}, "state": "APPROVED", "commit_id": HEAD,
                                                  "body": ""}], "next_page": more} for more in (True, False, False, None)]
+
+
+# ---- The two fact reads and the classification projection (outside-cause card) ----
+
+FILES = "/repos/{repo}/pulls/{number}/files"
+CHECK_RUN = "/repos/{repo}/check-runs/{id}"
+
+
+def _answering(monkeypatch, answers):
+    """The transport with its one network function replaced: ``answers`` maps a request target (path and query) to
+    ``(status, value, next_page)``; every request is kept. The token is the stand-in's, set where production sets it."""
+    mod = _module()
+    sent = []
+
+    def exchange(method, target, authorization, payload=None):
+        sent.append((method, target))
+        return answers[target] if target in answers else (404, None, False)
+
+    monkeypatch.setattr(mod, "_exchange", exchange)
+    monkeypatch.setattr(mod.GitHubTransport, "_installation_token", lambda self: setattr(self, "_token", TOKEN) or TOKEN)
+    return mod, sent
+
+
+def test_the_check_run_and_pull_files_reads_are_the_read_checks_step_alone(monkeypatch, tmp_path):
+    mod = _module()
+    entries = {(e.method, e.template): e for e in mod.REST_ALLOWLIST}
+    assert entries[("GET", CHECK_RUN)].steps == ("read_checks",) and entries[("GET", FILES)].steps == ("read_checks",)
+    assert [e.template for e in mod.REST_ALLOWLIST if e.steps is not None] == [CHECK_RUN, FILES]
+    opened = []
+    monkeypatch.setattr(socket, "socket", lambda *a, **k: opened.append(a) or pytest.fail("a socket was created"))
+    monkeypatch.setattr(socket, "create_connection", lambda *a, **k: opened.append(a) or pytest.fail("a socket was created"))
+    missing_key = tmp_path / "no-such-key.pem"
+    for step in mod.STEP_PERMISSIONS:
+        if step == "read_checks":
+            continue
+        transport = mod.GitHubTransport(step, REPO, key_path=missing_key)
+        for path in (f"/repos/{REPO}/check-runs/9", f"/repos/{REPO}/pulls/7/files"):
+            with pytest.raises(mod.GitHubTransportError) as refused:
+                transport.request("GET", path)
+            assert refused.value.reason == "step_not_permitted", (step, path)
+    transport = mod.GitHubTransport("read_checks", REPO, key_path=missing_key)
+    for method, path in [("GET", f"/repos/{SIBLING}/check-runs/9"), ("GET", f"/repos/{SIBLING}/pulls/7/files"),
+                         ("GET", f"/repos/{REPO}/check-runs/09"), ("GET", f"/repos/{REPO}/pulls/0/files"),
+                         ("GET", f"/repos/{REPO}/pulls/7/files/"), ("POST", f"/repos/{REPO}/check-runs/9"),
+                         ("PATCH", f"/repos/{REPO}/check-runs/9"), ("PUT", f"/repos/{REPO}/pulls/7/files"),
+                         ("DELETE", f"/repos/{REPO}/pulls/7/files"), ("GET", f"/repos/{REPO}/check-runs/9/rerequest")]:
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request(method, path)
+        assert refused.value.reason == "endpoint_not_allowed", (method, path)
+    for query in ({"per_page": "101"}, {"filter": "latest"}, {"page": "0"}, {"per_page": "0"}):
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request("GET", f"/repos/{REPO}/pulls/7/files", query=query)
+        assert refused.value.reason == "query_not_allowed", query
+    assert opened == []
+
+
+def test_the_classification_projection_is_for_the_read_checks_step_and_its_fact_endpoints_only(monkeypatch):
+    mod, sent = _answering(monkeypatch, {})
+    for step in mod.STEP_PERMISSIONS:
+        if step == "read_checks":
+            continue
+        transport = mod.GitHubTransport(step, REPO)
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request("GET", f"/repos/{REPO}/pulls/7", facts=True)
+        assert refused.value.reason == "step_not_permitted", step
+    transport = mod.GitHubTransport("read_checks", REPO)
+    for method, path, body in [("GET", f"/repos/{REPO}/actions/jobs/9/logs", None),
+                               ("GET", f"/repos/{REPO}/pulls/7/reviews", None), ("GET", f"/repos/{REPO}/pulls", None),
+                               ("PATCH", f"/repos/{REPO}/pulls/7", {"state": "closed"})]:
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            transport.request(method, path, body=body, facts=True)
+        assert refused.value.reason == "step_not_permitted", path
+    assert sent == []
+
+
+def test_the_projection_for_classification_keeps_only_validated_fields_and_tells_the_next_page(monkeypatch):
+    run = {"id": 31, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "cancelled",
+           "check_suite": {"id": 7, "url": TOKEN, "app": {"slug": TOKEN}}, "output": {"annotations_count": 0, "title": TOKEN},
+           "html_url": TOKEN, "details_url": TOKEN}
+    path = f"/repos/{REPO}/commits/{HEAD}/check-runs"
+    target = f"{path}?filter=latest&check_name=quality&per_page=100"
+    mod, sent = _answering(monkeypatch, {target: (200, {"total_count": 1, "check_runs": [run, "x", None]}, True)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"filter": "latest", "check_name": "quality", "per_page": 100}, facts=True)
+    assert answer == {"status": 200, "next_page": True, "data": {"total_count": 1, "check_runs": [
+        {"id": 31, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "cancelled",
+         "check_suite": {"id": 7}, "output": {"annotations_count": 0}}, None, None]}}
+    assert TOKEN not in repr(answer) and sent == [("GET", target)]
+
+
+@pytest.mark.parametrize("value", [TOKEN, "ghs_Zq81Lw0Xp3Tn", "t" * 257, "t" * 5000])
+def test_a_string_the_standard_projection_would_change_is_unavailable_whole_and_never_passed_on(monkeypatch, value):
+    path = f"/repos/{REPO}/check-runs/9/annotations"
+    mod, _ = _answering(monkeypatch, {path: (200, [{"title": "Failed test", "message": value, "annotation_level": "failure"}], False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request("GET", path, facts=True)
+    assert answer["data"] == [{"title": "Failed test", "message": None, "level": "failure"}]
+    assert TOKEN not in repr(answer) and "ghs_" not in repr(answer) and "t" * 257 not in repr(answer)
+
+
+def test_a_string_at_the_size_limit_passes_whole_and_one_character_more_does_not(monkeypatch):
+    whole, longer = "tests/a.py::test_" + "t" * (256 - len("tests/a.py::test_")), "t" * 257
+    path = f"/repos/{REPO}/check-runs/9/annotations"
+    mod, _ = _answering(monkeypatch, {path: (200, [
+        {"title": "Failed test", "message": whole, "annotation_level": "failure"},
+        {"title": "Failed test", "message": longer, "annotation_level": "failure"}], False)})
+    messages = [n["message"] for n in mod.GitHubTransport("read_checks", REPO).request("GET", path, facts=True)["data"]]
+    assert len(whole) == 256 and messages == [whole, None]
+
+
+def test_a_field_of_the_wrong_type_or_absent_is_none_and_an_unreadable_answer_gives_no_data(monkeypatch):
+    path = f"/repos/{REPO}/pulls/7"
+    mod, _ = _answering(monkeypatch, {
+        path: (200, {"number": "7", "state": 5, "mergeable": "true", "changed_files": True, "head": [], "base": {"sha": 1}}, False),
+        f"/repos/{REPO}/pulls/8": (500, None, False), f"/repos/{REPO}/pulls/9": (200, [], False)})
+    transport = mod.GitHubTransport("read_checks", REPO)
+    assert transport.request("GET", path, facts=True)["data"] == {
+        "number": None, "state": None, "mergeable": None, "changed_files": None,
+        "head": {"sha": None}, "base": {"sha": None}}
+    assert transport.request("GET", f"/repos/{REPO}/pulls/8", facts=True) == {"status": 500, "data": None, "next_page": False}
+    assert transport.request("GET", f"/repos/{REPO}/pulls/9", facts=True)["data"] is None
+
+
+def test_a_job_row_whose_check_run_url_names_another_repository_or_thing_is_unavailable(monkeypatch):
+    path = f"/repos/{REPO}/actions/runs/5/jobs"
+    row = {"id": 31, "run_id": 5, "run_attempt": 1, "head_sha": HEAD, "name": "quality", "status": "completed",
+           "conclusion": "cancelled", "steps": [{"number": 1, "name": "Run npm ci", "status": "completed", "conclusion": "cancelled"}]}
+    ok = f"https://api.github.com/repos/{REPO}/check-runs/31"
+    rows = [dict(row, check_run_url=ok), dict(row, check_run_url=f"https://api.github.com/repos/{SIBLING}/check-runs/31"),
+            dict(row, check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/31/annotations"),
+            dict(row, check_run_url=f"https://evil.example/repos/{REPO}/check-runs/31"), dict(row, check_run_url=5), dict(row)]
+    mod, _ = _answering(monkeypatch, {path + "?filter=latest&per_page=100": (200, {"total_count": 6, "jobs": rows}, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"filter": "latest", "per_page": 100}, facts=True)
+    jobs = answer["data"]["jobs"]
+    assert [job["check_run_id"] if job else "unavailable" for job in jobs] == [31, "unavailable", "unavailable", "unavailable", "unavailable", None]
+    assert jobs[0]["steps"] == [{"number": 1, "name": "Run npm ci", "status": "completed", "conclusion": "cancelled"}]
+    assert jobs[0]["run_attempt"] == 1
+
+
+@pytest.mark.parametrize("attempt", [True, False, "1", "", 1.0, 1.5, [1], {"n": 1}, "2"],
+                         ids=["true", "false", "text_1", "empty", "float_1", "float_1_5", "list", "map", "text_2"])
+def test_a_job_row_that_supplies_a_run_attempt_that_is_not_an_integer_is_unavailable_not_absent(monkeypatch, attempt):
+    """Round 3 finding 8: the run attempt is optional, so an absent or null one is no evidence (None); a supplied one
+    that is not an integer is never the same None. The row is unavailable, as one with a bad check run url is, and
+    a supplied integer is kept for the reader to compare with its run."""
+    path = f"/repos/{REPO}/actions/runs/5/jobs"
+    row = {"id": 31, "run_id": 5, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "cancelled",
+           "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/31",
+           "steps": [{"number": 1, "name": "Run npm ci", "status": "completed", "conclusion": "cancelled"}]}
+    rows = [dict(row, run_attempt=attempt), dict(row), dict(row, run_attempt=None), dict(row, run_attempt=2),
+            dict(row, run_attempt=0)]
+    mod, _ = _answering(monkeypatch, {path + "?filter=latest&per_page=100": (200, {"total_count": 5, "jobs": rows}, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"filter": "latest", "per_page": 100}, facts=True)
+    jobs = answer["data"]["jobs"]
+
+    assert [job["run_attempt"] if job else "unavailable" for job in jobs] == ["unavailable", None, None, 2, 0]
+
+
+def _run_listing(monkeypatch, rows, **option):
+    """The workflow runs listing of ``rows`` as the transport answers it: ``option`` is ``facts=True`` for the
+    classification projection and nothing for the standard one."""
+    path = f"/repos/{REPO}/actions/runs"
+    target = f"{path}?head_sha={HEAD}&per_page=100&page=1"
+    mod, sent = _answering(monkeypatch, {target: (200, {"total_count": len(rows), "workflow_runs": rows}, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request(
+        "GET", path, query={"head_sha": HEAD, "per_page": 100, "page": 1}, **option)
+    assert answer["status"] == 200 and sent == [("GET", target)]
+    return answer
+
+
+ACTIVE_RUN = {"id": 9, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1}
+UNUSABLE_CONCLUSIONS = [5, 0, -1, True, False, 1.5, ["success"], {"v": "success"}, "c" * 257, "c" * 5000, TOKEN,
+                        "ghs_Zq81Lw0Xp3Tn"]
+
+
+@pytest.mark.parametrize("conclusion", UNUSABLE_CONCLUSIONS,
+                         ids=["int", "zero", "negative", "true", "false", "float", "list", "dict", "text_257", "text_5000",
+                              "credential", "credential_shaped"])
+def test_a_workflow_run_conclusion_the_projection_cannot_pass_on_whole_is_left_out_not_made_the_null_of_an_active_run(
+        monkeypatch, conclusion):
+    """Round 4 finding 1 (points 12, 14 and 27(b,d)): an explicit JSON null is the one value that says a run has no
+    conclusion yet; a conclusion that is of the wrong type, past the size limit or one the standard projection
+    would change is unavailable evidence, and the row says so by carrying no conclusion at all."""
+    (row,) = _run_listing(monkeypatch, [dict(ACTIVE_RUN, conclusion=conclusion)], facts=True)["data"]["workflow_runs"]
+    assert row == {"id": 9, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1}
+
+
+def test_a_workflow_run_row_without_a_conclusion_key_carries_none_and_an_explicit_null_carries_it_as_none(monkeypatch):
+    rows = _run_listing(monkeypatch, [dict(ACTIVE_RUN), dict(ACTIVE_RUN, id=10, conclusion=None)],
+                        facts=True)["data"]["workflow_runs"]
+    assert rows == [{"id": 9, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1},
+                    {"id": 10, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1, "conclusion": None}]
+    assert "conclusion" not in rows[0] and "conclusion" in rows[1]
+
+
+@pytest.mark.parametrize("conclusion", ["success", "cancelled", "failure", "", "concluded_" + "x" * 246, "ü日本"],
+                         ids=["success", "cancelled", "failure", "empty", "text_256", "multibyte"])
+def test_a_workflow_run_conclusion_that_is_text_the_projection_keeps_whole_stays_exactly_as_sent(monkeypatch, conclusion):
+    assert len(conclusion) <= 256
+    (row,) = _run_listing(monkeypatch, [dict(ACTIVE_RUN, status="completed", conclusion=conclusion)],
+                          facts=True)["data"]["workflow_runs"]
+    assert row == {"id": 9, "head_sha": HEAD, "status": "completed", "run_attempt": 1, "conclusion": conclusion}
+
+
+def test_a_workflow_run_conclusion_with_a_nul_is_never_an_explicit_null(monkeypatch):
+    (row,) = _run_listing(monkeypatch, [dict(ACTIVE_RUN, conclusion="suc\x00cess")], facts=True)["data"]["workflow_runs"]
+    assert row.get("conclusion", "left out") == "suc\x00cess" or "conclusion" not in row
+
+
+def test_each_workflow_run_row_of_a_listing_is_projected_on_its_own_conclusion(monkeypatch):
+    rows = [dict(ACTIVE_RUN, id=1, conclusion=None), dict(ACTIVE_RUN, id=2), dict(ACTIVE_RUN, id=3, conclusion=7), "x",
+            dict(ACTIVE_RUN, id=4, status="completed", conclusion="cancelled"), None,
+            dict(ACTIVE_RUN, id=5, conclusion="c" * 300), dict(ACTIVE_RUN, id=6, conclusion=None)]
+    shaped = _run_listing(monkeypatch, rows, facts=True)["data"]["workflow_runs"]
+    assert [None if row is None else (row["id"], row.get("conclusion", "left out")) for row in shaped] == [
+        (1, None), (2, "left out"), (3, "left out"), None, (4, "cancelled"), None, (5, "left out"), (6, None)]
+
+
+def test_the_standard_projection_of_a_workflow_runs_listing_is_what_it_was_without_the_option(monkeypatch):
+    """The option changes nothing for a caller that does not give it: a missing conclusion stays missing, an integer
+    one stays an integer, a long one is cut and a credential is redacted, byte for byte as before round 4."""
+    base = {"head_sha": HEAD, "run_attempt": 1, "html_url": TOKEN}
+    rows = [dict(base, id=1, status="completed", conclusion="cancelled"), dict(base, id=2, status="in_progress", conclusion=None),
+            dict(base, id=3, status="in_progress"), dict(base, id=4, status="in_progress", conclusion=5),
+            dict(base, id=5, status="in_progress", conclusion="c" * 300), dict(base, id=6, status="in_progress", conclusion=TOKEN)]
+    answer = _run_listing(monkeypatch, rows)
+    assert answer == {"status": 200, "data": {"total_count": 6, "workflow_runs": [
+        {"id": 1, "head_sha": HEAD, "status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+        {"id": 2, "head_sha": HEAD, "status": "in_progress", "conclusion": None, "run_attempt": 1},
+        {"id": 3, "head_sha": HEAD, "status": "in_progress", "run_attempt": 1},
+        {"id": 4, "head_sha": HEAD, "status": "in_progress", "conclusion": 5, "run_attempt": 1},
+        {"id": 5, "head_sha": HEAD, "status": "in_progress", "conclusion": "c" * 256, "run_attempt": 1},
+        {"id": 6, "head_sha": HEAD, "status": "in_progress", "conclusion": "[redacted]", "run_attempt": 1}]}}
+    assert "next_page" not in answer and TOKEN not in repr(answer)
+
+
+def test_the_pull_files_and_check_run_answers_carry_names_and_counts_only(monkeypatch):
+    files, run = f"/repos/{REPO}/pulls/7/files", f"/repos/{REPO}/check-runs/31"
+    mod, sent = _answering(monkeypatch, {
+        files + "?per_page=100&page=2": (200, [{"filename": "a/ü日本.py", "previous_filename": "b.py", "patch": TOKEN, "sha": TOKEN},
+                                              {"filename": "c.py", "status": "added", "blob_url": TOKEN}], True),
+        run: (200, {"id": 31, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "failure",
+                    "output": {"annotations_count": 0, "summary": TOKEN}, "check_suite": {"id": 1}}, False)})
+    transport = mod.GitHubTransport("read_checks", REPO)
+    listed = transport.request("GET", files, query={"per_page": 100, "page": 2}, facts=True)
+    assert listed == {"status": 200, "next_page": True, "data": [
+        {"filename": "a/ü日本.py", "previous_filename": "b.py"}, {"filename": "c.py"}]}
+    one = transport.request("GET", run, facts=True)["data"]
+    assert one["output"] == {"annotations_count": 0} and one["id"] == 31 and TOKEN not in repr((listed, one))
+
+
+def _listed_files(monkeypatch, rows):
+    """The classification read of a pull request's files, for the page ``rows`` that GitHub answers."""
+    path = f"/repos/{REPO}/pulls/7/files"
+    mod, sent = _answering(monkeypatch, {path: (200, rows, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request("GET", path, facts=True)
+    assert answer["status"] == 200 and answer["next_page"] is False and sent == [("GET", path)]
+    return answer["data"]
+
+
+def test_a_renamed_file_row_without_previous_filename_projects_it_as_none_and_keeps_the_filename(monkeypatch):
+    row = {"filename": "src/new.py", "status": "renamed", "additions": 0, "changes": 0, "sha": HEAD}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": "src/new.py", "previous_filename": None}]
+
+
+@pytest.mark.parametrize("previous, current", [
+    ("src/old.py", "src/new.py"), ("src/ü/é.py", "src/ü/é2.py"), ("a/ü日本.py", "b/日本ü.py"),
+    ("ü" * 256, "é" * 256)], ids=["ascii", "latin", "cjk", "256_multibyte_characters"])
+def test_a_renamed_file_row_with_both_paths_projects_both_exactly(monkeypatch, previous, current):
+    row = {"filename": current, "previous_filename": previous, "status": "renamed"}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": current, "previous_filename": previous}]
+
+
+def test_a_renamed_file_row_path_at_the_size_limit_passes_whole_and_one_character_more_does_not(monkeypatch):
+    whole, longer = "p/" + "a" * 254, "p/" + "a" * 255
+    assert (len(whole), len(longer)) == (256, 257)
+    rows = _listed_files(monkeypatch, [
+        {"filename": whole, "previous_filename": whole, "status": "renamed"},
+        {"filename": "n.py", "previous_filename": longer, "status": "renamed"},
+        {"filename": longer, "previous_filename": "o.py", "status": "renamed"}])
+    assert rows == [{"filename": whole, "previous_filename": whole}, {"filename": "n.py", "previous_filename": None},
+                    {"filename": None, "previous_filename": "o.py"}]
+    assert longer not in repr(rows)
+
+
+@pytest.mark.parametrize("previous", [None, 5, True, 1.5, ["old.py"], {"path": "old.py"}, "p" * 257, "p" * 5000],
+                         ids=["null", "int", "bool", "float", "list", "dict", "257_chars", "5000_chars"])
+def test_a_renamed_file_row_whose_previous_filename_is_not_a_usable_string_projects_it_as_none(monkeypatch, previous):
+    row = {"filename": "new.py", "previous_filename": previous, "status": "renamed"}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": "new.py", "previous_filename": None}]
+
+
+@pytest.mark.parametrize("secret", [TOKEN, BASIC, STRAY], ids=["token", "basic_form", "stray_token"])
+def test_a_renamed_file_row_whose_previous_filename_holds_a_credential_projects_it_as_none_and_leaks_nothing(
+        monkeypatch, secret):
+    row = {"filename": "src/new.py", "previous_filename": f"src/{secret}.py", "status": "renamed"}
+    rows = _listed_files(monkeypatch, [row])
+    assert rows == [{"filename": "src/new.py", "previous_filename": None}]
+    assert secret not in repr(rows) and "[redacted]" not in repr(rows) and "ghs_" not in repr(rows)
+
+
+@pytest.mark.parametrize("previous", ["", "src/a\x00b.py"], ids=["empty", "nul"])
+def test_a_renamed_file_row_previous_filename_the_standard_projection_leaves_whole_passes_unchanged(
+        monkeypatch, previous):
+    row = {"filename": "src/new.py", "previous_filename": previous, "status": "renamed"}
+    assert _listed_files(monkeypatch, [row]) == [{"filename": "src/new.py", "previous_filename": previous}]
+
+
+@pytest.mark.parametrize("extra", [{}, {"status": "modified"}, {"status": "added"}, {"status": "removed"},
+                                   {"status": "copied"}, {"status": "changed"}, {"status": "unchanged"}],
+                         ids=["no_status", "modified", "added", "removed", "copied", "changed", "unchanged"])
+def test_a_file_row_that_is_not_a_rename_has_no_previous_filename_unless_github_sent_the_key(monkeypatch, extra):
+    rows = _listed_files(monkeypatch, [
+        {"filename": "a.py", **extra}, {"filename": "b.py", "previous_filename": "a.py", **extra},
+        {"filename": "c.py", "previous_filename": 5, **extra}])
+    assert rows == [{"filename": "a.py"}, {"filename": "b.py", "previous_filename": "a.py"},
+                    {"filename": "c.py", "previous_filename": None}]
+
+
+@pytest.mark.parametrize("status", ["Renamed", "RENAMED", "renamed ", " renamed", "renamed\n", "rename", "", None, 1,
+                                    True, 1.5, ["renamed"], {"renamed": True}],
+                         ids=["capitalised", "upper", "trailing_space", "leading_space", "newline", "stem", "empty",
+                              "null", "int", "bool", "float", "list", "dict"])
+def test_a_status_that_is_not_exactly_renamed_does_not_force_the_previous_filename(monkeypatch, status):
+    rows = _listed_files(monkeypatch, [{"filename": "a.py", "status": status},
+                                       {"filename": "b.py", "previous_filename": "a.py", "status": status}])
+    assert rows == [{"filename": "a.py"}, {"filename": "b.py", "previous_filename": "a.py"}]
+
+
+def test_each_file_row_of_a_page_is_projected_on_its_own_status_and_never_carries_it(monkeypatch):
+    rows = [{"filename": "a.py", "status": "renamed"}, "x",
+            {"filename": "b.py", "previous_filename": "a0.py", "status": "renamed"},
+            {"filename": "c.py", "status": "modified"}, None,
+            {"filename": "d.py", "previous_filename": TOKEN, "status": "renamed"}, {"status": "renamed"}]
+    assert _listed_files(monkeypatch, rows) == [
+        {"filename": "a.py", "previous_filename": None}, None, {"filename": "b.py", "previous_filename": "a0.py"},
+        {"filename": "c.py"}, None, {"filename": "d.py", "previous_filename": None},
+        {"filename": None, "previous_filename": None}]
+
+
+def test_the_existing_projection_of_every_endpoint_is_what_it_was_without_the_option(github, monkeypatch):
+    mod = _transport_module(monkeypatch, github)
+    read = mod.GitHubTransport("read_checks", REPO, key_path=github["key_file"])
+    annotations = read.request("GET", f"/repos/{REPO}/check-runs/9/annotations")
+    assert [sorted(note) for note in annotations["data"]] == [["message", "title"]] * 2 and "next_page" not in annotations
+    pull = read.request("GET", f"/repos/{REPO}/pulls/7")
+    assert "next_page" not in pull and pull["data"]["head"] == {"sha": HEAD, "ref": "[redacted]"}

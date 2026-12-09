@@ -58,7 +58,10 @@ ADDITION_D_PARAGRAPH = (
     "a programmer, with what stopped the work; at most four choices, each one line "
     "that says what happens next; no file path, no card id and no model name in the "
     "question or in a choice. The call holds the card for the owner, so end the turn "
-    "after it. Use `kanban_block` only for a stop that is not a question to the owner."
+    "after it. Use `kanban_block` only for a stop that is not a question to the owner. "
+    "When a card that a delivery sent back must change one or two files outside its "
+    "owned paths, call `kanban_ask_owner` once with the stop `files` and those exact "
+    "files in `paths`, never in the question."
 )
 
 LAST_ITEM_BEFORE_ADDITIONS = (
