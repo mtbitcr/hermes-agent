@@ -231,7 +231,9 @@ def test_the_allowlist_holds_exactly_the_three_new_entries_and_refuses_every_oth
         # unused ones the owner removed on 2026-10-04 and the rerun removed on 2026-10-20, card 5's three, and
         # the red check's annotations read:
         ("GET", "/repos/{repo}/pulls/{number}/reviews"), ("PATCH", "/repos/{repo}/pulls/{number}"),
-        ("PUT", "/repos/{repo}/pulls/{number}/merge"), ("GET", "/repos/{repo}/check-runs/{id}/annotations")}
+        ("PUT", "/repos/{repo}/pulls/{number}/merge"), ("GET", "/repos/{repo}/check-runs/{id}/annotations"),
+        # the outside-cause fact reader's two reads, for the read_checks step alone:
+        ("GET", "/repos/{repo}/check-runs/{id}"), ("GET", "/repos/{repo}/pulls/{number}/files")}
     refused = [
         ("PATCH", f"/repos/{REPO}/pulls/41", {"state": "closed", "title": "replaced"}),
         ("PATCH", f"/repos/{REPO}/pulls/41", {"state": "open"}),

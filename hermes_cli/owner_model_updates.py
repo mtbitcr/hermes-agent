@@ -150,19 +150,45 @@ _ACCOUNT_MODEL_LISTS = {
 
 
 def roles_on(provider: str, model: str) -> dict[str, str]:
-    """Each role whose configured route runs ``model`` now, with its revision."""
-    from hermes_cli.config import profile_route_revision
+    """Each role whose configured route runs ``model`` now, with its revision; fails closed.
+
+    The strict role read of the Update and of the undo. A role whose route or
+    authority cannot be read is unknown, not absent, and raises
+    :class:`Unavailable` before anything is written. Only a role with no live
+    profile home, or one that the strict read of its route
+    (:func:`_strict_route`) shows on another version, is outside the set. A
+    role on ``model`` is in it only when the native authority reader admits
+    that route; any error of that reader is a 503, never an absence
+    (``configured_assignment_for`` raises the same error for both).
+    """
+    from hermes_cli import config as hermes_config
     from hermes_cli.profiles import get_profile_dir
+    from hermes_constants import assert_named_profile_home_live
     from plugins.dashboard_auth.raphael_workspace import model_policy
 
+    wanted = (provider, model)
     roles: dict[str, str] = {}
-    for profile in model_policy.admitted_profile_ids():
-        try:
-            route = model_policy.configured_assignment_for(profile)
-        except Exception:
-            continue  # A role without a readable approved route runs no model.
-        if (route.provider, route.model) == (provider, model):
-            roles[profile] = profile_route_revision(get_profile_dir(profile))
+    try:
+        for profile in model_policy.admitted_profile_ids():
+            try:
+                assert_named_profile_home_live(get_profile_dir(profile))
+            except FileNotFoundError:
+                continue  # Missing or deleted, so the role runs no model.
+            if _strict_route(profile) != wanted:
+                continue  # Read whole, and on another version.
+            # Accepted limit (round-three sheet, points 9-10): the authority reads the user file leniently, so with
+            # an administrator file that pins this same route a read fault of the user file here is admitted, and the
+            # Update answers "not applied" after its decision with no file changed, not a refusal before it.
+            token = hermes_config._UNCACHED_LOAD.set(True)  # Reads the file itself; the caches stay as they were.
+            try:
+                route = model_policy.strict_configured_assignment_for(profile)
+            finally:
+                hermes_config._UNCACHED_LOAD.reset(token)
+            if (route.provider, route.model) != wanted:
+                raise Unavailable()
+            roles[profile] = hermes_config.profile_route_revision(get_profile_dir(profile))
+    except Exception as exc:
+        raise Unavailable() from exc
     return roles
 
 
@@ -190,7 +216,12 @@ def apply_model_update(ctx: OwnerContext, *, decision_ref: Any, reason: Any) -> 
         raise OwnerWorkspaceError("model_update_undo_pending", NOT_APPLIED) from exc
 
     board_slug, suggestion_id, version, update = _pending_update(ctx, decision_ref)
-    roles = roles_on(update.provider, update.from_model)
+    try:
+        roles = roles_on(update.provider, update.from_model)
+    except Unavailable as exc:
+        # A role that cannot be read stops the Update before the decision; not
+        # a refusal of the Update route, so it answers 503.
+        raise OwnerWorkspaceError("model_update_roles_unreadable", NOT_APPLIED) from exc
     if not roles or not model_available(update.provider, update.to_model):
         # The click that took this decision meanwhile may be what moved the
         # routes; then the choice is gone, not unavailable.
@@ -297,7 +328,7 @@ def _apply_routes(update: ModelUpdate, decision_ref: str, roles: dict[str, str])
                 "decision_ref": decision_ref,
                 "approved_at": int(time.time()),
                 "state": "active",
-            })
+            }, exact=True)
         except Exception as exc:
             raise _NotApplied() from exc
         try:
@@ -309,25 +340,31 @@ def _apply_routes(update: ModelUpdate, decision_ref: str, roles: dict[str, str])
         except Exception as exc:
             if committed:
                 return committed  # Rolled forward: the new routes are live.
-            model_policy.restore_model_update_record(prior)
+            model_policy.restore_model_update_record(prior, exact=True)
             raise _NotApplied() from exc
 
 
 def _write_model(model: str, profile: str, expected_revision: str) -> str:
-    """One role's guarded write: ``model`` on its own provider and effort, by CAS."""
-    from hermes_cli.config import load_config, save_config
+    """One role's guarded write: ``model`` on its own provider and effort, by CAS.
+
+    It loads and saves strictly: a read or parse error of the role's file saves
+    nothing for that role and raises :class:`Unavailable`.
+    """
+    from hermes_cli.config import StrictConfigReadError, load_config, save_config
     from hermes_cli.profiles import get_profile_dir
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     token = set_hermes_home_override(str(get_profile_dir(profile)))
     try:
-        cfg = load_config()
+        cfg = load_config(strict=True)
         route = cfg.get("model")
         route = dict(route) if isinstance(route, dict) else {}
         route["default"] = model
         route.pop("context_length", None)
         cfg["model"] = route
-        return save_config(cfg, expected_revision=expected_revision)
+        return save_config(cfg, expected_revision=expected_revision, strict=True)
+    except StrictConfigReadError as exc:
+        raise Unavailable() from exc
     finally:
         reset_hermes_home_override(token)
 
@@ -426,79 +463,39 @@ def _undone(state: dict) -> dict:
 def _undo_roles(entry: dict) -> dict[str, str]:
     """Each role on the newer version of ``entry`` now, with its revision; fails closed.
 
-    Unlike :func:`roles_on`, a role whose route or authority cannot be read
-    is unknown, not absent, and raises :class:`Unavailable` before anything
-    is written. Only a role with no live profile home, or one that the strict
-    read of its route (:func:`_strict_route`) shows on another version, is
-    outside the set. A role on the newer version is in it only when the
-    native authority reader admits that route; any error of that reader is a
-    503, never an absence (``configured_assignment_for`` raises the same
-    error for both).
+    The strict role read of :func:`roles_on`, shared with the Update.
     """
-    from hermes_cli import config as hermes_config
-    from hermes_cli.profiles import get_profile_dir
-    from hermes_constants import assert_named_profile_home_live
-    from plugins.dashboard_auth.raphael_workspace import model_policy
-
-    newer = (entry["provider"], entry["to_model"])
-    roles: dict[str, str] = {}
-    try:
-        for profile in model_policy.admitted_profile_ids():
-            try:
-                assert_named_profile_home_live(get_profile_dir(profile))
-            except FileNotFoundError:
-                continue  # Missing or deleted, so the role runs no model.
-            if _strict_route(profile) != newer:
-                continue  # Read whole, and on another version.
-            # The native loader keeps the defaults it served for a read error
-            # as the file's cached copy; read the file again, not that copy.
-            config_key = str(get_profile_dir(profile) / "config.yaml")
-            hermes_config._LOAD_CONFIG_CACHE.pop(config_key, None)
-            hermes_config._LAST_EXPANDED_CONFIG_BY_PATH.pop(config_key, None)
-            route = model_policy.configured_assignment_for(profile)
-            if (route.provider, route.model) != newer:
-                raise Unavailable()
-            roles[profile] = hermes_config.profile_route_revision(get_profile_dir(profile))
-    except Exception as exc:
-        raise Unavailable() from exc
-    return roles
+    return roles_on(entry["provider"], entry["to_model"])
 
 
 def _strict_route(profile: str) -> tuple[str, str]:
     """``(provider, model)`` of the role's native config from one strict read.
 
     The native loader answers a read or parse error with its last good copy
-    or the defaults, so it cannot prove a version. This reads the file once
-    and merges it as that loader does, with no fallback and no cache: only a
-    missing file reads as the defaults, and any other error raises. A file
-    read whole with no model block shows no version: ``("", "")``.
+    or the defaults, so only its strict load can prove a version: no fallback
+    and no cache, a missing file reads as the defaults, and any other error
+    raises. A file read whole with no model block shows no version:
+    ``("", "")``.
     """
-    import copy
     from collections.abc import Mapping
 
     from hermes_cli import config as hermes_config
     from hermes_cli.profiles import get_profile_dir
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from plugins.dashboard_auth.raphael_workspace import model_policy
 
-    home = get_profile_dir(profile)
+    token = set_hermes_home_override(str(get_profile_dir(profile)))
     try:
-        with open(home / "config.yaml", encoding="utf-8") as handle:
-            user = hermes_config.fast_safe_load(handle) or {}
-    except FileNotFoundError:
-        user = {}
-    if not isinstance(user, Mapping):
-        raise Unavailable()
-    token = set_hermes_home_override(str(home))
-    try:
-        merged = hermes_config._deep_merge(copy.deepcopy(hermes_config.DEFAULT_CONFIG), dict(user))
-        config, _managed = hermes_config._merge_managed_overlay(
-            hermes_config._expand_env_vars(hermes_config._canonicalize_config(merged)))
+        config = hermes_config._load_config_impl(want_deepcopy=False, strict=True)
     finally:
         reset_hermes_home_override(token)
     route = config.get("model")
     if not isinstance(route, Mapping):
         return "", ""  # Read whole, and no route of any version.
-    return str(route.get("provider") or ""), str(route.get("default") or route.get("model") or "")
+    # In the form the native authority compares, after its own whitespace normalisation.
+    return model_policy._normalized_lock_parts(
+        "", route.get("provider"), route.get("default") or route.get("model"), "", ""
+    )[1:3]
 
 
 def _begin_audit(state: dict, roles: set) -> Any:
