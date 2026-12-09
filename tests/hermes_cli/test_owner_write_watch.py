@@ -1936,3 +1936,630 @@ def test_fallback_the_first_try_without_a_pipe_starts_only_before_the_deadline(t
     assert launches == [subprocess.PIPE] + ([subprocess.DEVNULL] if fallback else [])
     assert [try_["outcome"] for try_ in entry["page_tries"]] == [watch.FAIL if fallback else watch.UNKNOWN]
     assert fake_time.slept == []
+
+
+# The Claude organization sign-in check (card 3959, facts points 12 to 17 and 24 to 26). Here the
+# provider request is the run's ``claude_login`` seam, one verdict per run; the request itself, on the
+# pinned SDK over a synthetic network with a real credential selection, is pinned in the gateway probes file.
+
+REFUSED_TEXT = "The Claude organization is refusing Raphael's sign-in, so please check the payment."
+RECOVERED_TEXT = "Raphael can sign in to Claude again."
+V1_FIELDS = {"version", "profile", "state", "failing", "since", "last_run", "announced"}
+# Point 4: the state Server 1 holds, written by the watch before the Claude check existed.
+# As the previous version writes an ok state: no since, the settled recovery as the announcement.
+SERVER_1_STATE = {
+    "version": 1, "profile": "default", "state": "ok", "failing": [],
+    "since": None, "last_run": "2026-12-06T17:00:00+00:00",
+    "announced": {"text": "Owner actions check: all checks pass again. The failure lasted 1 h "
+                          "(2026-12-04 21:00 UTC to 2026-12-04 22:00 UTC).",
+                  "at": "2026-12-04T22:00:00+00:00", "settled": True},
+}
+
+
+@pytest.fixture(autouse=True)
+def no_provider_request(monkeypatch):
+    """No test in this file reaches the provider: the check's own request gives no verdict."""
+    monkeypatch.setattr(watch, "_claude_login", lambda: watch.UNKNOWN)
+
+
+def claude_run(host, verdict, **overrides):
+    """One hourly run of the default watch job, with its job id, whose sign-in check gives ``verdict``."""
+    options = dict(job_id=WATCH_JOB, claude_login=lambda: verdict)
+    options.update(overrides)
+    return host.run(**options)
+
+
+def claude_texts(host, verdicts, **overrides):
+    """The watch job's first run with no verdict, then one run per verdict: each later run's text."""
+    assert claude_run(host, watch.UNKNOWN, **overrides).kind == "active"
+    return [claude_run(host, verdict, **overrides).text for verdict in verdicts]
+
+
+def scripted(host, steps, **overrides):
+    """The first run, then one run per ``(decisions refused, verdict)`` step: each later outcome."""
+    claude_run(host, watch.UNKNOWN, **overrides)
+    outcomes = []
+    for refused, verdict in steps:
+        if refused:
+            host.refuse(decisions_probe(), 403, "route_not_allowed")
+        else:
+            host.heal(decisions_probe())
+        outcomes.append(claude_run(host, verdict, **overrides))
+    return outcomes
+
+
+@contextmanager
+def another_home(tmp_path):
+    """A second, empty home for a twin job given the same inputs."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    home = tmp_path / "twin-home"
+    home.mkdir()
+    token = set_hermes_home_override(home)
+    try:
+        yield home
+    finally:
+        reset_hermes_home_override(token)
+
+
+def without_the_check(tmp_path, steps):
+    """The same steps by the job as it was before the check (no Claude verdict), in a second home."""
+    with another_home(tmp_path):
+        return scripted(Host(tmp_path), steps, job_id=None)
+
+
+def saved():
+    return json.loads(watch.state_path().read_text(encoding="utf-8"))
+
+
+def reported():
+    return json.loads(watch.report_path().read_text(encoding="utf-8"))
+
+
+def claude_failed(announced):
+    """A delivery record in which each Claude sentence failed and every other text was delivered."""
+    return "failed" if announced["text"] in (REFUSED_TEXT, RECOVERED_TEXT) else "delivered"
+
+
+def provider_error(status=403, body=None, response=None):
+    """An error as the SDK raises it for an answer that is no success: its status, the body it parsed
+    and the response it read, whose bytes are by default that body as JSON (text as itself)."""
+    if response is None:
+        raw = body if isinstance(body, str) else "" if body is None else json.dumps(body)
+        response = SimpleNamespace(content=raw.encode())
+    return SimpleNamespace(status_code=status, body=body, response=response)
+
+
+def oauth_refusal(**error):
+    """The provider's structured refusal envelope, with ``error`` fields changed or, as None, removed."""
+    body = {"type": "error", "request_id": "req_011CZ8",
+            "error": {"type": "permission_error",
+                      "message": "OAuth authentication is currently not allowed for this organization.",
+                      "details": {"error_code": "oauth_not_allowed_for_organization"}}}
+    for name, value in error.items():
+        if value is None:
+            body["error"].pop(name)
+        else:
+            body["error"][name] = value
+    return body
+
+
+def reply(**changes):
+    """A complete Messages reply as the SDK hands it over: attributes, not a dict."""
+    fields = dict(id="msg_01XFDUDYJgAACzvnptvVoYEL", type="message", role="assistant",
+                  model=watch.CLAUDE_MODEL, content=[SimpleNamespace(type="text", text="OK")],
+                  stop_reason="end_turn", stop_sequence=None,
+                  usage=SimpleNamespace(input_tokens=21, output_tokens=2))
+    fields.update(changes)
+    return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize("message", [
+    "OAuth authentication is currently not allowed for this organization.", "", "Payment failed",
+    "請確認付款 \x00",
+])
+def test_claude_the_exact_structured_403_is_a_refusal_whatever_its_message(message):
+    """Point 12: HTTP 403, error.type permission_error and error.details.error_code
+    oauth_not_allowed_for_organization; the message text is never read."""
+    assert watch._claude_refused(provider_error(403, oauth_refusal(message=message))) is True
+
+
+def test_claude_the_envelope_is_read_from_the_response_when_the_error_holds_no_parsed_body():
+    """Point 12: the structured envelope is read off the response's own bytes, whatever the SDK parsed."""
+    response = SimpleNamespace(content=json.dumps(oauth_refusal()).encode())
+    assert watch._claude_refused(provider_error(403, "unparsed", response)) is True
+
+
+@pytest.mark.parametrize("raw", [
+    json.dumps(oauth_refusal(message="請確認付款 \x00"), ensure_ascii=False).encode(),
+    b"\n " + json.dumps(oauth_refusal()).encode() + b" \n",
+])
+def test_claude_the_exact_refusal_in_raw_multibyte_text_or_with_blank_space_is_a_refusal(raw):
+    """Round 3, finding 2 (point 12): valid JSON in UTF-8, with multibyte and NUL text in the unread
+    message or blank space around it, still refuses."""
+    assert watch._claude_refused(provider_error(403, None, SimpleNamespace(content=raw))) is True
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("where", ["beside the envelope", "in error", "in error.details"])
+def test_claude_a_refusal_body_holding_a_non_json_constant_is_no_refusal(constant, where):
+    """Round 3, finding 2 (points 12, 13 and 31): the SDK's decoder reads NaN and the infinities, which
+    are no JSON; the exact fields beside one of them, wherever it stands, are no refusal, even with the
+    SDK's own parse of the body naming them exactly."""
+    body = oauth_refusal()
+    spot = {"beside the envelope": body, "in error": body["error"],
+            "in error.details": body["error"]["details"]}[where]
+    spot["seconds"] = float(constant.replace("Infinity", "inf"))
+    raw = json.dumps(body).encode()
+    assert constant.encode() in raw
+    assert watch._claude_refused(provider_error(403, oauth_refusal(), SimpleNamespace(content=raw))) is False
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b" ", b"\x00", b"null", b"\xff\xfe" + json.dumps(oauth_refusal()).encode("utf-16-le"),
+    b"\xef\xbb\xbf" + json.dumps(oauth_refusal()).encode(), json.dumps(oauth_refusal()).encode()[:-1],
+    json.dumps(oauth_refusal()).encode() + b"{}", json.dumps(oauth_refusal()).encode().replace(b'"', b"'"),
+    b'{"error": {"type": "authentication_error"}, ' + json.dumps(oauth_refusal()).encode()[1:],
+    json.dumps(oauth_refusal()).encode()[:-1] + b', "error": {"type": "authentication_error"}}',
+])
+def test_claude_a_refusal_whose_raw_body_is_no_unambiguous_json_object_is_no_refusal(raw):
+    """Round 3, finding 2 (points 12, 13 and 31): the error's parsed body is not what is read. Raw bytes
+    that are empty, blank, NUL, not UTF-8, behind a byte order mark, cut short, followed by more,
+    single-quoted, or naming ``error`` twice give no refusal, though the SDK parsed the exact envelope."""
+    assert watch._claude_refused(provider_error(403, oauth_refusal(), SimpleNamespace(content=raw))) is False
+
+
+@pytest.mark.parametrize("response", [None, SimpleNamespace(), SimpleNamespace(content=None),
+                                      SimpleNamespace(content=json.dumps(oauth_refusal()))])
+def test_claude_a_refusal_without_raw_response_bytes_is_no_refusal(response):
+    """Round 3, finding 2: an error with no response, or one whose content is no bytes, gives no refusal."""
+    error = provider_error(403, oauth_refusal())
+    error.response = response
+    assert watch._claude_refused(error) is False
+
+
+@pytest.mark.parametrize("status", [200, 400, 401, 404, 429, 500, 503, 529, 0, -403, "403", None])
+def test_claude_the_refusal_body_with_any_other_status_is_no_refusal(status):
+    """Points 12 and 13: only HTTP 403 can refuse; 401, 429, an overload or any other status cannot."""
+    assert watch._claude_refused(provider_error(status, oauth_refusal())) is False
+
+
+@pytest.mark.parametrize("change", [
+    {"type": "authentication_error"}, {"type": "Permission_error"}, {"type": "permission_error\x00"},
+    {"type": "permissión_error"}, {"type": ""}, {"type": 0}, {"type": None},
+    {"details": {"error_code": "OAUTH_NOT_ALLOWED_FOR_ORGANIZATION"}},
+    {"details": {"error_code": "oauth_not_allowed_for_organization\x00"}},
+    {"details": {"error_code": "oauth_not_allowed_for_organizatión"}},
+    {"details": {"error_code": "oauth_not_allowed"}}, {"details": {"error_code": ""}},
+    {"details": {"error_code": 0}}, {"details": {"error_code": -1}},
+    {"details": {"error_code": ["oauth_not_allowed_for_organization"]}}, {"details": {}},
+    {"details": "oauth_not_allowed_for_organization"}, {"details": None},
+])
+def test_claude_each_wrong_or_absent_structured_field_is_no_refusal(change):
+    """Point 24: each wrong, changed or absent field of the envelope gives no refusal."""
+    assert watch._claude_refused(provider_error(403, oauth_refusal(**change))) is False
+
+
+@pytest.mark.parametrize("body", [
+    None, "", "permission_error oauth_not_allowed_for_organization", [], 0, -1,
+    {"error": "permission_error"},
+    {"type": "permission_error", "details": {"error_code": "oauth_not_allowed_for_organization"}},
+    {"error": {"type": "permission_error", "error_code": "oauth_not_allowed_for_organization"}},
+    {"error": {"type": "permission_error", "message": "oauth_not_allowed_for_organization"}},
+    {"error": {"type": "permission_error"}, "details": {"error_code": "oauth_not_allowed_for_organization"}},
+])
+def test_claude_text_or_a_field_at_another_location_is_no_refusal(body):
+    """Point 12: no match on text and no field read at another location."""
+    assert watch._claude_refused(provider_error(403, body)) is False
+
+
+def test_claude_a_complete_message_is_a_sign_in():
+    """Point 13: a complete, valid Messages success is a confirmed sign-in."""
+    assert watch._claude_signed_in(reply()) is True
+
+
+@pytest.mark.parametrize("change", [
+    {"type": "error"}, {"type": None}, {"role": "user"}, {"id": ""}, {"id": None}, {"model": ""},
+    {"content": None}, {"content": "OK"}, {"stop_reason": None}, {"stop_reason": ""}, {"usage": None},
+])
+def test_claude_an_incomplete_reply_is_no_sign_in(change):
+    """Point 13: an HTTP success alone gives no verdict; each missing part of the reply leaves it unknown."""
+    assert watch._claude_signed_in(reply(**change)) is False
+
+
+@pytest.mark.parametrize("value", [None, "", "OK", "{\"type\": \"message\"}", {"type": "message"}, [], 0, -1])
+def test_claude_a_reply_that_is_no_message_is_no_sign_in(value):
+    """Point 13: missing JSON, plain text or a bare dict is no Messages success."""
+    assert watch._claude_signed_in(value) is False
+
+
+def test_claude_a_first_success_sends_nothing_and_is_recorded(tmp_path):
+    """Point 14: a successful first check sends no Claude message; the report records the verdict and
+    the entry holds no known refusal."""
+    first = claude_run(Host(tmp_path), watch.OK)
+    with another_home(tmp_path):
+        plain = Host(tmp_path).run(job_id=None)
+
+    assert (first.code, first.kind, first.text) == (0, "active", plain.text)
+    assert saved()["claude_org_login"] == {"state": watch.OK, "announced": None}
+    assert reported()["claude_org_login"] == watch.OK
+
+
+def test_claude_one_refusal_and_one_recovery_sentence_per_episode(tmp_path):
+    """Points 15 and 25: healthy, refusal, repeated refusals, one unknown, success then success give
+    exactly one refusal sentence and one recovery sentence, each alone and exact."""
+    texts = claude_texts(Host(tmp_path), [watch.OK, watch.REFUSED, watch.REFUSED, watch.UNKNOWN,
+                                          watch.REFUSED, watch.OK, watch.OK])
+    assert texts == ["", REFUSED_TEXT, "", "", "", RECOVERED_TEXT, ""]
+
+
+def test_claude_a_restart_between_runs_neither_resends_nor_loses_a_sentence(tmp_path):
+    """Point 25: each run in a new process, with only the state file carried over, gives the same
+    sentences once each."""
+    texts = []
+    for hour, verdict in enumerate([watch.UNKNOWN, watch.OK, watch.REFUSED, watch.REFUSED,
+                                    watch.UNKNOWN, watch.OK, watch.OK]):
+        host = Host(tmp_path)
+        host.clock = START + hour * HOUR
+        texts.append(claude_run(host, verdict).text)
+    assert texts[1:] == ["", REFUSED_TEXT, "", "", RECOVERED_TEXT, ""]
+
+
+def test_claude_a_state_file_of_the_previous_version_starts_with_no_known_refusal(tmp_path):
+    """Points 4, 14 and 25: Server 1's v1 file, with no entry, is read; a first success sends nothing
+    and keeps every v1 field; a refusal then sends its sentence."""
+    watch.state_path().write_text(json.dumps(SERVER_1_STATE), encoding="utf-8")
+    host = Host(tmp_path)
+    host.clock = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)
+
+    first = claude_run(host, watch.OK)
+    after_first = saved()
+    second = claude_run(host, watch.REFUSED)
+
+    assert (first.code, first.kind, first.text) == (0, None, "")
+    assert (second.code, second.kind, second.text) == (0, None, REFUSED_TEXT)
+    assert set(after_first) == V1_FIELDS | {"claude_org_login"}
+    assert {name: after_first[name] for name in V1_FIELDS - {"last_run"}} == {
+        name: SERVER_1_STATE[name] for name in V1_FIELDS - {"last_run"}}
+    assert after_first["claude_org_login"] == {"state": watch.OK, "announced": None}
+
+
+def test_claude_no_verdict_keeps_the_entry_and_sends_nothing(tmp_path):
+    """Points 13 and 25: unknown before any verdict writes no entry; unknown during a refusal keeps
+    the entry as it was and sends nothing."""
+    host = Host(tmp_path)
+    assert claude_texts(host, [watch.UNKNOWN, watch.UNKNOWN]) == ["", ""]
+    assert "claude_org_login" not in saved()
+    assert reported()["claude_org_login"] == watch.UNKNOWN
+
+    assert claude_run(host, watch.REFUSED).text == REFUSED_TEXT
+    entry = saved()["claude_org_login"]
+    assert [claude_run(host, watch.UNKNOWN).text for _ in range(3)] == ["", "", ""]
+    assert saved()["claude_org_login"] == entry
+    assert entry["state"] == watch.REFUSED
+
+
+@pytest.mark.parametrize("verdict", ["fail", "pass", "", None, 0, -1, "ok\x00", "réfused", ["ok"]])
+def test_claude_a_seam_value_that_is_no_verdict_counts_as_unknown(tmp_path, verdict):
+    """Point 13: anything but a refusal or a confirmed success is unknown, in state and report."""
+    host = Host(tmp_path)
+    assert claude_texts(host, [watch.REFUSED, verdict]) == [REFUSED_TEXT, ""]
+    assert saved()["claude_org_login"]["state"] == watch.REFUSED
+    assert reported()["claude_org_login"] == watch.UNKNOWN
+
+
+def test_claude_a_check_that_raises_counts_as_unknown_and_the_watch_runs_on(tmp_path):
+    """Points 13 and 31: a fault inside the check is no verdict and changes no other check."""
+    def broken():
+        raise RuntimeError("sk-ant-oat01-SYNTHETIC-MARKER")
+
+    host = Host(tmp_path)
+    assert claude_texts(host, [watch.REFUSED]) == [REFUSED_TEXT]
+    outcome = claude_run(host, None, claude_login=broken)
+    assert (outcome.code, outcome.text) == (0, "")
+    assert saved()["claude_org_login"]["state"] == watch.REFUSED
+    assert "SYNTHETIC-MARKER" not in watch.state_path().read_text() + watch.report_path().read_text()
+
+
+def test_claude_a_later_refusal_starts_a_new_episode(tmp_path):
+    """Points 15 and 25: a second episode sends both sentences again, once each."""
+    texts = claude_texts(Host(tmp_path), [watch.REFUSED, watch.OK, watch.REFUSED, watch.REFUSED, watch.OK])
+    assert texts == [REFUSED_TEXT, RECOVERED_TEXT, REFUSED_TEXT, "", RECOVERED_TEXT]
+
+
+def test_claude_a_run_that_skips_the_check_keeps_the_entry(tmp_path):
+    """Points 9 and 14: a run without the job id skips the check and keeps the entry; the refusal it
+    knew is still known, so the later success sends the recovery and no second refusal."""
+    host = Host(tmp_path)
+    assert claude_texts(host, [watch.REFUSED]) == [REFUSED_TEXT]
+    entry = saved()["claude_org_login"]
+
+    skipped = host.run(job_id=None, claude_login=lambda: pytest.fail("the check ran without a job id"))
+
+    assert (skipped.code, skipped.text) == (0, "")
+    assert saved()["claude_org_login"] == entry
+    assert "claude_org_login" not in reported()
+    assert [claude_run(host, verdict).text for verdict in (watch.REFUSED, watch.OK)] == ["", RECOVERED_TEXT]
+
+
+@pytest.mark.parametrize("profile, job_id", [("raphael-planner", WATCH_JOB), ("default", None), ("default", "")])
+def test_claude_the_check_runs_only_in_the_default_watch_with_its_job_id(tmp_path, profile, job_id):
+    """Point 9: the planner's watch and a run outside the scheduler never call the check."""
+    calls = []
+    host = Host(tmp_path, profile=profile)
+    outcomes = [host.run(job_id=job_id, claude_login=lambda: calls.append(1) or watch.REFUSED) for _ in range(2)]
+
+    assert calls == []
+    assert [outcome.code for outcome in outcomes] == [0, 0]
+    assert all(REFUSED_TEXT not in outcome.text for outcome in outcomes)
+    assert "claude_org_login" not in saved() and "claude_org_login" not in reported()
+
+
+def test_claude_a_refusal_leaves_the_failing_set_the_checks_and_the_last_failure_report(tmp_path):
+    """Points 14 and 16: the provider result is no check of the failing set, no report check and no
+    trigger for the last failed report."""
+    host = Host(tmp_path)
+    assert claude_texts(host, [watch.REFUSED]) == [REFUSED_TEXT]
+    state, report = saved(), reported()
+
+    assert (state["state"], state["failing"]) == (watch.OK, [])
+    assert (report["state"], report["claude_org_login"]) == (watch.OK, watch.REFUSED)
+    assert "claude_org_login" not in {check["name"] for check in report["checks"]}
+    assert not last_failure_path().exists()
+
+
+def test_claude_a_sentence_on_a_run_with_a_watch_message_comes_last_on_its_own_line(tmp_path):
+    """Points 16 and 26: an alert and a refusal in one run, then a recovery and the sign-in's recovery
+    in one run: one output each, the watch's own text and kind unchanged, the sentence on its own
+    last line."""
+    steps = [(True, watch.REFUSED), (True, watch.REFUSED), (False, watch.OK)]
+    outcomes = scripted(Host(tmp_path), steps)
+    plain = without_the_check(tmp_path, steps)
+
+    assert [outcome.kind for outcome in outcomes] == [outcome.kind for outcome in plain] == ["alert", None, "recovery"]
+    assert [outcome.text for outcome in outcomes] == [
+        plain[0].text + "\n" + REFUSED_TEXT, "", plain[2].text + "\n" + RECOVERED_TEXT]
+
+
+def test_claude_a_refusal_at_the_first_run_follows_the_activation_message(tmp_path):
+    """Point 16: the activation message stays as it is; the sentence follows on its own line."""
+    first = claude_run(Host(tmp_path), watch.REFUSED)
+    with another_home(tmp_path):
+        plain = Host(tmp_path).run(job_id=None)
+    assert (first.kind, first.text) == (plain.kind, plain.text + "\n" + REFUSED_TEXT)
+
+
+def test_claude_the_recovery_comes_while_another_check_still_fails(tmp_path):
+    """Points 16 and 25: the sign-in recovers while the decisions route still fails: the recovery
+    sentence alone, and the failing set as it was."""
+    steps = [(False, watch.REFUSED), (True, watch.REFUSED), (True, watch.OK), (True, watch.OK)]
+    outcomes = scripted(Host(tmp_path), steps)
+    plain = without_the_check(tmp_path, steps)
+
+    assert [outcome.text for outcome in plain] == ["", plain[1].text, "", ""] and plain[1].kind == "alert"
+    assert [outcome.text for outcome in outcomes] == [REFUSED_TEXT, plain[1].text, RECOVERED_TEXT, ""]
+    assert (saved()["state"], saved()["failing"]) == ("failing", [decisions_probe().name])
+
+
+def test_claude_another_check_changing_during_a_refusal_neither_repeats_nor_blocks_the_sentences(tmp_path):
+    """Points 16 and 25: another check's alert and recovery during a continuing refusal keep their
+    own texts; the refusal is not sent again and its recovery still comes."""
+    steps = [(False, watch.REFUSED), (True, watch.REFUSED), (False, watch.REFUSED), (False, watch.OK)]
+    outcomes = scripted(Host(tmp_path), steps)
+    plain = without_the_check(tmp_path, steps)
+
+    assert [outcome.kind for outcome in plain] == [None, "alert", "recovery", None]
+    assert [outcome.text for outcome in outcomes] == [REFUSED_TEXT, plain[1].text, plain[2].text, RECOVERED_TEXT]
+
+
+@pytest.mark.parametrize("delivery, repeated", [("failed", True), ("delivered", False), ("unknown", False)])
+def test_claude_the_refusal_repeats_only_after_a_confirmed_failed_send(tmp_path, delivery, repeated):
+    """Points 17 and 26: a later refusal repeats the sentence only when its send is recorded as failed."""
+    def reader(announced):
+        return delivery if announced["text"] == REFUSED_TEXT else "delivered"
+
+    texts = claude_texts(Host(tmp_path), [watch.REFUSED] * 3, delivery_state=reader)
+    assert texts == [REFUSED_TEXT] + ([REFUSED_TEXT] * 2 if repeated else ["", ""])
+
+
+@pytest.mark.parametrize("delivery, repeated", [("failed", True), ("delivered", False), ("unknown", False)])
+def test_claude_the_recovery_repeats_only_after_a_confirmed_failed_send(tmp_path, delivery, repeated):
+    """Points 17 and 26: a later success repeats the recovery only when its send is recorded as failed."""
+    def reader(announced):
+        return delivery if announced["text"] == RECOVERED_TEXT else "delivered"
+
+    texts = claude_texts(Host(tmp_path), [watch.REFUSED, watch.OK, watch.OK], delivery_state=reader)
+    assert texts == [REFUSED_TEXT, RECOVERED_TEXT, RECOVERED_TEXT if repeated else ""]
+
+
+def test_claude_the_repeat_waits_for_the_threshold_of_50_minutes(tmp_path):
+    """Point 17: the watch's own repeat threshold applies to the sentence."""
+    host = Host(tmp_path)
+    claude_run(host, watch.UNKNOWN)
+    sent = host.clock
+    assert claude_run(host, watch.REFUSED, delivery_state=claude_failed).text == REFUSED_TEXT
+    host.clock = sent + 49 * MINUTE
+    assert claude_run(host, watch.REFUSED, delivery_state=claude_failed).text == ""
+    host.clock = sent + 50 * MINUTE
+    assert claude_run(host, watch.REFUSED, delivery_state=claude_failed).text == REFUSED_TEXT
+
+
+def test_claude_an_unknown_run_never_repeats_and_the_next_conclusive_run_does(tmp_path):
+    """Points 13 and 17: an unknown verdict repeats nothing; the next refusal repeats a failed send."""
+    texts = claude_texts(Host(tmp_path), [watch.REFUSED, watch.UNKNOWN, watch.REFUSED], delivery_state=claude_failed)
+    assert texts == [REFUSED_TEXT, "", REFUSED_TEXT]
+
+
+def test_claude_a_new_transition_takes_precedence_over_a_pending_repeat(tmp_path):
+    """Points 17 and 26: a failed refusal followed by a success sends the recovery, not the refusal."""
+    reads = []
+
+    def reader(announced):
+        reads.append(announced["text"])
+        return claude_failed(announced)
+
+    texts = claude_texts(Host(tmp_path), [watch.REFUSED, watch.OK, watch.REFUSED], delivery_state=reader)
+    assert texts == [REFUSED_TEXT, RECOVERED_TEXT, REFUSED_TEXT]
+    assert REFUSED_TEXT not in reads and RECOVERED_TEXT not in reads
+
+
+def test_claude_the_repeat_reads_the_latest_claude_marker_though_another_check_had_its_message(tmp_path):
+    """Point 17: the sentence's own marker is read, though another check announced in between; both
+    messages of one run share one output."""
+    reads = []
+
+    def reader(announced):
+        reads.append((announced["text"], announced["at"]))
+        return claude_failed(announced)
+
+    steps = [(False, watch.REFUSED), (True, watch.REFUSED), (True, watch.REFUSED)]
+    outcomes = scripted(Host(tmp_path), steps, delivery_state=reader)
+    plain = without_the_check(tmp_path, steps)
+
+    assert [outcome.text for outcome in outcomes] == [REFUSED_TEXT, plain[1].text + "\n" + REFUSED_TEXT, REFUSED_TEXT]
+    assert [read for read in reads if read[0] == REFUSED_TEXT] == [
+        (REFUSED_TEXT, (START + HOUR).isoformat()), (REFUSED_TEXT, (START + 2 * HOUR).isoformat())]
+
+
+@pytest.mark.parametrize("entry", [
+    "refused", [], 0, -1, {}, {"state": watch.UNKNOWN, "announced": None}, {"state": "", "announced": None},
+    {"state": "refused\x00", "announced": None}, {"state": "réfused", "announced": None},
+    {"state": watch.REFUSED}, {"state": watch.REFUSED, "announced": "sent"},
+    {"state": watch.REFUSED, "announced": {"at": "2026-10-05T10:00:00+00:00"}},
+    {"state": watch.REFUSED, "announced": {"text": REFUSED_TEXT}},
+    {"state": watch.REFUSED, "announced": {"text": REFUSED_TEXT, "at": ""}},
+    {"state": watch.REFUSED, "announced": {"text": REFUSED_TEXT, "at": "2026-10-05T10:00:00+00:00é"}},
+    {"state": watch.REFUSED, "announced": {"text": 0, "at": "2026-10-05T10:00:00+00:00"}},
+])
+def test_claude_an_unusable_entry_keeps_the_state_file_error_path(tmp_path, entry):
+    """Point 30: an entry the watch did not write stops the run on the existing state-file error
+    path, before any check; the file stays as it was."""
+    host = Host(tmp_path)
+    claude_run(host, watch.UNKNOWN)
+    watch.state_path().write_text(json.dumps({**saved(), "claude_org_login": entry}), encoding="utf-8")
+    before = watch.state_path().read_bytes()
+    calls = []
+
+    outcome = claude_run(host, watch.REFUSED, claude_login=lambda: calls.append(1) or watch.REFUSED)
+
+    assert (outcome.code, outcome.text, calls) == (1, "", [])
+    assert watch.state_path().read_bytes() == before
+
+
+def test_claude_a_state_write_that_fails_after_its_open_exits_non_zero_and_loses_no_sentence(
+        tmp_path, monkeypatch):
+    """Points 14 and 30: the state write fails once its file is open: the run exits non-zero with its
+    text, the earlier state stays whole, and the next run sends the sentence again."""
+    import utils
+
+    host = Host(tmp_path)
+    claude_run(host, watch.OK)
+    before = watch.state_path().read_bytes()
+    dump = utils.json.dump
+
+    def failing_dump(data, handle, **kwargs):
+        if isinstance(data, dict) and data.get("version") == 1:
+            raise OSError("disk full")
+        return dump(data, handle, **kwargs)
+
+    monkeypatch.setattr(utils.json, "dump", failing_dump)
+    lost = claude_run(host, watch.REFUSED)
+    monkeypatch.setattr(utils.json, "dump", dump)
+
+    assert (lost.code, lost.text) == (1, REFUSED_TEXT)
+    assert watch.state_path().read_bytes() == before
+    assert sorted(path.name for path in watch.state_path().parent.glob(f".{watch.state_path().stem}_*")) == []
+    assert claude_run(host, watch.REFUSED).text == REFUSED_TEXT
+
+
+def claude_refusal(tmp_path, monkeypatch):
+    """The watch job's runs up to its refusal sentence with the real delivery store; returns the host
+    and the refusal's own execution."""
+    host = Host(tmp_path)
+    assert claude_run(host, watch.UNKNOWN, delivery_state=None).kind == "active"
+    own = execution(monkeypatch, WATCH_JOB, host.clock - MINUTE)
+    assert claude_run(host, watch.REFUSED, delivery_state=None).text == REFUSED_TEXT
+    return host, own
+
+
+def next_claude_run(host, monkeypatch, verdict):
+    execution(monkeypatch, WATCH_JOB, host.clock - MINUTE, finished=False)
+    return claude_run(host, verdict, delivery_state=None)
+
+
+@pytest.mark.parametrize("states, repeated", [
+    (("failed",), True), (("failed", "failed"), True), (("delivered",), False), (("timeout",), False),
+    (("failed", "delivered"), False), ((), False),
+])
+def test_claude_store_the_refusal_repeats_only_when_its_own_execution_records_it_failed(
+        tmp_path, monkeypatch, states, repeated):
+    """Points 17 and 26: with the real delivery store, a refusal sentence repeats an hour later only when
+    each of its own execution's targets failed; delivered, unknown, partly delivered or no record at all
+    gives no repeat."""
+    host, own = claude_refusal(tmp_path, monkeypatch)
+    if states:
+        deliver(own, WATCH_JOB, REFUSED_TEXT, *states)
+
+    again = next_claude_run(host, monkeypatch, watch.REFUSED)
+
+    assert (again.code, again.text) == (0, REFUSED_TEXT if repeated else "")
+
+
+@pytest.mark.parametrize("state, repeated", [("failed", True), ("delivered", False), ("timeout", False)])
+def test_claude_store_the_recovery_repeats_only_when_its_own_execution_records_it_failed(
+        tmp_path, monkeypatch, state, repeated):
+    """Points 17 and 26: a recovery sentence whose own send failed repeats at the next success."""
+    host, own = claude_refusal(tmp_path, monkeypatch)
+    deliver(own, WATCH_JOB, REFUSED_TEXT, "delivered")
+    recovery_execution = execution(monkeypatch, WATCH_JOB, host.clock - MINUTE)
+    assert claude_run(host, watch.OK, delivery_state=None).text == RECOVERED_TEXT
+    deliver(recovery_execution, WATCH_JOB, RECOVERED_TEXT, state)
+
+    again = next_claude_run(host, monkeypatch, watch.OK)
+
+    assert again.text == (RECOVERED_TEXT if repeated else "")
+
+
+def test_claude_store_another_jobs_failed_receipt_of_the_sentence_gives_no_repeat(tmp_path, monkeypatch):
+    """Point 26: another job's failed output quoting the sentence is not this job's receipt."""
+    host, own = claude_refusal(tmp_path, monkeypatch)
+    deliver(own, WATCH_JOB, REFUSED_TEXT, "delivered")
+    other = execution(monkeypatch, OTHER_JOB, host.clock - 30 * MINUTE)
+    deliver(other, OTHER_JOB, "Forwarded from the owner chat:\n" + REFUSED_TEXT, "failed")
+
+    assert next_claude_run(host, monkeypatch, watch.REFUSED).text == ""
+
+
+def test_claude_store_no_repeat_on_an_unknown_verdict_and_one_at_the_next_refusal(tmp_path, monkeypatch):
+    """Points 17 and 26: a failed refusal is not repeated by an unknown run, and is by the next refusal."""
+    host, own = claude_refusal(tmp_path, monkeypatch)
+    deliver(own, WATCH_JOB, REFUSED_TEXT, "failed")
+
+    texts = [next_claude_run(host, monkeypatch, verdict).text for verdict in (watch.UNKNOWN, watch.REFUSED)]
+
+    assert texts == ["", REFUSED_TEXT]
+
+
+def test_claude_store_a_superseding_success_sends_the_recovery_not_the_failed_refusal(tmp_path, monkeypatch):
+    """Points 17 and 26: a new transition takes precedence over a pending repeat."""
+    host, own = claude_refusal(tmp_path, monkeypatch)
+    deliver(own, WATCH_JOB, REFUSED_TEXT, "failed")
+
+    assert next_claude_run(host, monkeypatch, watch.OK).text == RECOVERED_TEXT
+
+
+def test_claude_store_one_output_holds_the_alert_and_the_sentence_and_a_failed_send_repeats_both(
+        tmp_path, monkeypatch):
+    """Points 16, 17 and 26: an alert and a refusal in one run are one output; its failed send repeats
+    both, in the same order, at the next run."""
+    host = Host(tmp_path)
+    assert claude_run(host, watch.UNKNOWN, delivery_state=None).kind == "active"
+    host.refuse(decisions_probe(), 403, "route_not_allowed")
+    own = execution(monkeypatch, WATCH_JOB, host.clock - MINUTE)
+    both = claude_run(host, watch.REFUSED, delivery_state=None)
+    assert both.kind == "alert" and both.text.endswith("\n" + REFUSED_TEXT)
+    deliver(own, WATCH_JOB, both.text, "failed")
+
+    again = next_claude_run(host, monkeypatch, watch.REFUSED)
+
+    assert (again.kind, again.text) == ("repeat", both.text)
