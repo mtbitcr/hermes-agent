@@ -11,6 +11,13 @@ runs the page check and asks the deployed route policy whether each Automations,
 Models route the owner app calls is still registered for its key (indirect signals: those keys stay
 with the owner app, and no request is sent to those routes).
 
+That job, when the scheduler runs it with its own job id, also checks the Claude organization sign-in
+(owner decision 238(b)): one ``Reply OK.`` request on the OAuth sign-in the raphael-claude-worker
+role's own runtime selects, read-only, 15 s in all. Only the exact structured refusal (403
+permission_error, oauth_not_allowed_for_organization) reads refused and only a complete reply reads
+ok; anything else keeps the last known state and prints nothing. One sentence follows the first
+refusal and one the first sign-in after it, on its own line after any other message.
+
 Printed output is the job's message: nothing while the state stays the same, one alert when checks
 start to fail, one update when the failing set changes, one recovery message. A message whose
 delivery failed prints again hourly when HERMES_CRON_JOB_ID gives the job's own id; without it
@@ -22,13 +29,17 @@ logged or written.
 
 from __future__ import annotations
 
+import contextvars
+import copy
 import json
 import os
+import platform
 import re
 import selectors
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -63,6 +74,20 @@ INDIRECT_PROFILE = "default"
 # equal): the port when the root listener section gives none, and the address every request goes to.
 DEFAULT_PORT = 8642
 DEFAULT_HOST = "127.0.0.1"
+# The Claude sign-in check: its state entry, the role whose sign-in it uses, its one request and the
+# deadline of the whole check, the credential selection included.
+CLAUDE_LOGIN = "claude_org_login"
+REFUSED = "refused"
+CLAUDE_ROLE = "raphael-claude-worker"
+CLAUDE_MODEL = "claude-haiku-5-5"
+CLAUDE_PROMPT = "Reply OK."
+CLAUDE_MAX_TOKENS = 8
+CLAUDE_LOGIN_SECONDS = 15.0
+# The credential pool refreshes an Anthropic grant this close to its recorded expiry.
+_CLAUDE_REFRESH_MARGIN_MS = 120_000
+CLAUDE_REFUSED_TEXT = "The Claude organization is refusing Raphael's sign-in, so please check the payment."
+CLAUDE_RECOVERED_TEXT = "Raphael can sign in to Claude again."
+_CLAUDE_TEXTS = {REFUSED: CLAUDE_REFUSED_TEXT, OK: CLAUDE_RECOVERED_TEXT}
 
 
 class Inconclusive(Exception):
@@ -279,10 +304,13 @@ def run(
     route_policy: Optional[Callable[[str, str], Any]] = None,
     now: Optional[Callable[[], datetime]] = None,
     job_id: Optional[str] = None,
+    claude_login: Optional[Callable[[], str]] = None,
 ) -> Outcome:
     """One hourly run. Every argument after ``page_check`` defaults to the production one.
     ``job_id`` is the watch job's own cron job id, which main() reads from HERMES_CRON_JOB_ID:
-    without it no delivery can be read, so every announcement reads unknown and never prints again."""
+    without it no delivery can be read, so every announcement reads unknown and never prints again.
+    ``claude_login`` is the Claude sign-in check (``refused``, ``ok`` or ``unknown``); only the
+    default profile's run with its job id calls it, and any other run keeps the stored entry."""
     clock = now or (lambda: datetime.now(timezone.utc))
     if profile is None:
         from hermes_cli.profiles import get_active_profile_name
@@ -315,10 +343,20 @@ def run(
         results.append(_journeys(moment, clock))
     reader = delivery_state or (lambda announced: _previous_delivery(announced, job_id))
     state, kind, text = _decide(previous, results, moment, profile, reader)
+    # The sign-in check is no check of the failing set: its sentence goes on its own last line and
+    # leaves the watch's own text, kind and state as they are.
+    claude = _claude_verdict(claude_login or _claude_login) if indirect and job_id else None
+    entry, claude_text = _decide_claude(previous, claude, moment, reader)
+    if entry is not None:
+        state[CLAUDE_LOGIN] = entry
+    if claude_text:
+        text = f"{text}\n{claude_text}" if text else claude_text
     try:
         report = {"profile": profile, "run_at": moment.isoformat(), "state": state["state"],
                   "checks": [{k: v for k, v in asdict(result).items() if k not in ("page_lines", "page_tries") or v is not None}
                              for result in results]}
+        if claude is not None:
+            report[CLAUDE_LOGIN] = claude
         _write(report_path(), report)
         _write(state_path(), state)
     except OSError as exc:
@@ -500,6 +538,28 @@ def _failing_lines(results: List[Result], failing: set) -> str:
     return "\n".join(lines)
 
 
+def _decide_claude(previous, verdict, moment, delivery_state):
+    """The Claude sign-in entry and its sentence: ``(entry, text)``. Only refused or ok is a verdict;
+    without one the entry stays as stored and nothing prints. A state file without the entry knows no
+    refusal, so a first ok prints nothing. The entry has its own announcement, repeated by the same
+    rule as the watch's own: on a later run in the same state, after a send read as failed."""
+    entry = previous.get(CLAUDE_LOGIN) if previous else None
+    if verdict not in _CLAUDE_TEXTS:
+        return entry, ""
+    before = entry["state"] if entry else OK
+    announced = entry["announced"] if entry else None
+    sentence, text = _CLAUDE_TEXTS[verdict], ""
+    if verdict != before:
+        text, announced = sentence, {"text": sentence, "at": moment.isoformat()}
+    elif announced and not announced.get("settled") and announced["text"] == sentence \
+            and _repeat_due(announced, moment):
+        if delivery_state(announced) == "failed":
+            text, announced = sentence, {"text": sentence, "at": moment.isoformat()}
+        else:
+            announced = dict(announced, settled=True)
+    return {"state": verdict, "announced": announced}, text
+
+
 def _repeat_due(announced: Dict[str, Any], moment: datetime) -> bool:
     at = _moment(announced.get("at"))
     return isinstance(announced.get("text"), str) and at is not None and moment - at >= REPEAT_AFTER
@@ -529,6 +589,15 @@ def _read_state(path: Path) -> Optional[Dict[str, Any]]:
         announced = state.get("announced")
         if announced is not None and not isinstance(announced, dict):
             raise ValueError("unexpected shape")
+        # The Claude sign-in entry is optional: a file written before it has none.
+        entry = state.get(CLAUDE_LOGIN)
+        if entry is not None:
+            if not isinstance(entry, dict) or entry.get("state") not in _CLAUDE_TEXTS:
+                raise ValueError("unexpected shape")
+            marker = entry["announced"]
+            if marker is not None and (not isinstance(marker, dict) or not isinstance(marker.get("text"), str)
+                                       or _moment(marker.get("at")) is None):
+                raise ValueError("unexpected shape")
     except (KeyError, TypeError, ValueError) as exc:
         raise StateUnreadable(type(exc).__name__) from None
     return state
@@ -675,6 +744,517 @@ def _deployed_route_policy(method: str, path: str):
         register_models_machine_routes()
         _ROUTE_POLICIES_LOADED = True
     return get_token_route_policy(method, path)
+
+
+def _claude_verdict(check: Callable[[], str]) -> str:
+    """The sign-in check's verdict: anything but refused or ok, a raised error included, is unknown."""
+    try:
+        verdict = check()
+    except Exception:
+        return UNKNOWN
+    return verdict if isinstance(verdict, str) and verdict in _CLAUDE_TEXTS else UNKNOWN
+
+
+def _claude_login() -> str:
+    """The Claude sign-in check: ``refused``, ``ok`` or ``unknown``. The attempt runs on its own thread,
+    in this context (the profile home override is a context variable), so the wait ends at the
+    deadline whatever the attempt is doing; a client still open then is closed, and a late answer
+    changes nothing. The multiplexing switch the attempt's read turns on (``_claude_multiplexed``) is
+    off again before this thread goes on: the attempt sets it back when its read ends, and at the
+    deadline this thread does, after which the attempt cannot turn it on."""
+    deadline = time.monotonic() + CLAUDE_LOGIN_SECONDS
+    held: Dict[str, Any] = {}
+    done = threading.Event()
+
+    def attempt() -> None:
+        try:
+            held["verdict"] = _claude_attempt(deadline, held)
+        except Exception:
+            held["verdict"] = UNKNOWN
+        finally:
+            done.set()
+
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(attempt,), name="claude-org-login", daemon=True).start()
+    if done.wait(max(0.0, deadline - time.monotonic())):
+        return held.get("verdict", UNKNOWN)
+    held["over"] = True
+    _claude_multiplexed(held, False)
+    try:
+        if held.get("client") is not None:
+            held["client"].close()
+    except Exception:
+        pass
+    return UNKNOWN
+
+
+# Held while the multiplexing switch is turned on for a read of the sign-in check, or set back.
+_CLAUDE_SWITCH = threading.Lock()
+
+
+def _claude_multiplexed(held: Dict[str, Any], on: bool) -> bool:
+    """The gateway's multiplexing switch (``agent.secret_scope``) around one read of the sign-in
+    check's attempt ``held``. ``on`` turns it on, keeping what it was, unless the check's main thread
+    has gone on (``held["over"]``), and says whether it did; otherwise it is set back to what it was
+    if this attempt turned it on. A process-wide switch: the main thread waits while it is on."""
+    from agent.secret_scope import is_multiplex_active, set_multiplex_active
+
+    with _CLAUDE_SWITCH:
+        if on:
+            if held.get("over"):
+                return False
+            held["prior"] = is_multiplex_active()
+            set_multiplex_active(True)
+            return True
+        if "prior" in held:
+            set_multiplex_active(held.pop("prior"))
+        return False
+
+
+def _claude_grant(held: Dict[str, Any]) -> str:
+    """The OAuth grant raphael-claude-worker's runtime would use now, or "" when that is not proven.
+
+    Run in the role's scope by ``model_update_check._role_value``, for the attempt ``held``. It reads
+    as the multiplexing gateway reads for the role: with the multiplexing switch on
+    (``_claude_multiplexed``) a name the role's scope lacks is missing, never this process's value or
+    a blank (a secret read gives its default, and a config reference stays as written), and a global
+    setting reads this process's environment; once the check's main thread has gone on nothing is
+    read. The preview copies a malformed store aside, and the config
+    loader a malformed config, so it reads nothing until both stores and the role's config read
+    cleanly (the role's runtime refuses a config that is no mapping). The config must then load and
+    normalize as the runtime loads it, with no fallback, the machine's managed overlay apply in full
+    and anthropic be enabled. Nothing from outside may fill the role's environment first
+    (``_claude_nothing_filled``), each rung the role's resolver tries before its credential pool must
+    decline (``_claude_rungs_decline``), and each other file a sign-in is read from be absent or read
+    cleanly (``_claude_sources_read``). The grant must be OAuth, its recorded expiry (if any) outside the
+    runtime's refresh margin, and the pool rung's own runtime for it must be the native Messages
+    endpoint, compared as the adapter normalizes a base URL. Nothing is healed, stored, refreshed,
+    written or printed: every config read would first set up the home it reads (its folders, a default
+    SOUL.md), so the role's own home is taken as set up while this runs, and a config version the
+    loader cannot load is taken as already reported, so it copies nothing aside and warns nowhere.
+    """
+    from agent import anthropic_adapter
+    from agent.anthropic_credentials import claude_code_credentials_path
+    from agent.credential_pool import AUTH_TYPE_OAUTH, preview_runtime_selection
+    from agent.secret_scope import current_secret_scope, reset_secret_scope, set_secret_scope
+    from hermes_cli import managed_scope, runtime_provider
+    from hermes_cli.config import (_CONFIG_PARSE_WARNED, _HERMES_HOME_ENSURED, get_active_config_parse_failure,
+                                   get_config_path, load_config)
+    from hermes_cli.owner_retry_route import _auth_stores, _store_is_well_formed, _writer_holds
+    from hermes_constants import get_hermes_home
+    from utils import fast_safe_load
+
+    home = str(get_hermes_home())
+    adopted = home not in _HERMES_HOME_ENSURED
+    _HERMES_HOME_ENSURED.add(home)
+    # The key the loader reports a failed config version under (config._warn_config_parse_failure).
+    path = get_config_path()
+    try:
+        status = path.stat()
+        version = (str(path), status.st_mtime_ns, status.st_size)
+    except OSError:
+        version = (str(path), 0, 0)
+    reported = version in _CONFIG_PARSE_WARNED
+    _CONFIG_PARSE_WARNED.add(version)
+    token = set_secret_scope(current_secret_scope() or {})
+    try:
+        if not _claude_multiplexed(held, True):
+            return ""
+        if not all(not _writer_holds(store) and _store_is_well_formed(store) for store in _auth_stores()):
+            return ""
+        try:
+            with open(path, encoding="utf-8") as f:
+                config = fast_safe_load(f)
+        except FileNotFoundError:
+            config = None
+        except Exception:
+            return ""
+        if config is not None and not isinstance(config, dict):
+            return ""
+        # A failure inside the loader leaves the defaults or the last good config in place and is
+        # recorded as this version's parse failure. One in normalization raises, as do the managed
+        # overlay the loader skips with a warning, applied strictly, and the runtime's refusal of a
+        # provider its config disables.
+        try:
+            loaded = load_config()
+            managed_scope.apply_managed_overlay(copy.deepcopy(loaded), strict=True)
+            runtime_provider._raise_if_provider_disabled("anthropic")
+        except Exception:
+            return ""
+        if get_active_config_parse_failure() is not None:
+            return ""
+        if not _claude_nothing_filled(config, loaded):
+            return ""
+        model_cfg = _claude_model_section(loaded)
+        if not _claude_rungs_decline(model_cfg):
+            return ""
+        if not _claude_sources_read():
+            return ""
+        if _writer_holds(claude_code_credentials_path()):
+            return ""
+        entry, _borrowed = preview_runtime_selection("anthropic")
+        if entry is None or entry.auth_type != AUTH_TYPE_OAUTH:
+            return ""
+        # A grant the runtime would refresh first is unusable here: this check refreshes nothing.
+        expiry = entry.expires_at_ms
+        now_ms = datetime.now(timezone.utc).timestamp() * 1000
+        if expiry is not None and (type(expiry) not in (int, float)
+                                   or not now_ms + _CLAUDE_REFRESH_MARGIN_MS < expiry < float("inf")):
+            return ""
+        # The pool rung (runtime_provider._resolve_from_pool) takes the grant only with a key and for
+        # the pool's own provider, then builds its runtime on it.
+        base_url = runtime_provider._pool_entry_base_url(entry)
+        if not (runtime_provider._pool_entry_api_key(entry) and isinstance(base_url, str)
+                and runtime_provider.credential_pool_matches_provider("anthropic", "anthropic", base_url=base_url)):
+            return ""
+        runtime = runtime_provider._resolve_runtime_from_pool_entry(
+            provider="anthropic", entry=entry, requested_provider="anthropic", model_cfg=model_cfg)
+        endpoint = runtime["base_url"]
+        # Compared as the adapter builds its client on it: blanks, a trailing slash and /v1 go.
+        if (runtime["provider"], runtime["api_mode"]) != ("anthropic", "anthropic_messages") \
+                or not isinstance(endpoint, str) \
+                or anthropic_adapter._base_client_kwargs(endpoint, None)[0] != runtime_provider._ANTHROPIC_DEFAULT_BASE_URL:
+            return ""
+        return str(runtime["api_key"] or "").strip()
+    finally:
+        _claude_multiplexed(held, False)
+        reset_secret_scope(token)
+        if adopted:
+            _HERMES_HOME_ENSURED.discard(home)
+        if not reported:
+            _CONFIG_PARSE_WARNED.discard(version)
+
+
+def _claude_sources_read() -> bool:
+    """Each file the anthropic preview reads a sign-in from, beside the stores and the config, is absent
+    or reads cleanly: the role's .env as UTF-8 text, the Hermes-managed OAuth file and Claude Code's
+    credentials file as JSON objects. Their loaders take a failed read for absence (or drop it), so
+    another sign-in would stand in; a file that is not there, or under a path that cannot hold it, is
+    absent. On macOS the preview first reads Claude Code's keychain entry, whose reader cannot tell a
+    failed read from none: not proven there."""
+    from agent.anthropic_credentials import _get_hermes_oauth_file, claude_code_credentials_path
+    from hermes_cli.config import get_env_path
+
+    if platform.system() == "Darwin":
+        return False
+    for path, as_json in ((get_env_path(), False), (_get_hermes_oauth_file(), True),
+                          (claude_code_credentials_path(), True)):
+        try:
+            text = path.read_text(encoding="utf-8" if as_json else "utf-8-sig")
+            if as_json and not isinstance(json.loads(text), dict):
+                return False
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except Exception:
+            return False
+    return True
+
+
+def _claude_nothing_filled(written: Optional[Dict[str, Any]], loaded: Dict[str, Any]) -> bool:
+    """Nothing from outside fills the role's environment before its runtime selects a sign-in: its
+    config, as written and as loaded, enables no external secret source, and the machine's managed
+    .env assigns no name but global settings. The runtime fills both first; filling them here is no read
+    (it contacts the source), so either leaves the selection unproven. A ``secrets`` value that is no
+    mapping counts; a registered source counts as its own rule decides, one whose rule raises
+    included; an entry no source registers in this process counts unless it disables itself; and a
+    managed .env that is there must read cleanly. Nothing is fetched, sanitized or written."""
+    from io import StringIO
+
+    from dotenv import dotenv_values
+
+    from agent.secret_scope import _is_global_env
+    from agent.secret_sources.registry import _section, list_sources
+    from hermes_cli import managed_scope
+    from hermes_constants import get_hermes_home, hermes_home_key
+
+    sources = list_sources(scope=hermes_home_key(get_hermes_home()))
+    names = {source.name for source in sources}
+    for secrets in ((written or {}).get("secrets") or {}, loaded.get("secrets") or {}):
+        if not isinstance(secrets, dict):
+            return False
+        if not secrets:
+            continue  # an empty section fills nothing
+        for source in sources:
+            try:
+                if source.is_enabled(_section(secrets, source.name)):
+                    return False
+            except Exception:
+                return False
+        if any(name not in names and name not in ("sources", "preserve_existing", "profile_alias")
+               and not (isinstance(section, dict) and section.get("enabled") is False)
+               for name, section in secrets.items()):
+            return False
+    managed = managed_scope.get_managed_dir()
+    if managed is None:
+        return True
+    try:
+        text = (managed / ".env").read_text(encoding="utf-8-sig")
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except Exception:
+        return False
+    # Parsed as the runtime applies it (python-dotenv): a name with no "=" sets nothing.
+    assigned = dotenv_values(stream=StringIO(text), interpolate=False)
+    return all(_is_global_env(name) for name, value in assigned.items() if value is not None)
+
+
+def _claude_model_section(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``model`` section of ``config`` as the role's resolver reads it
+    (``runtime_provider._get_model_config``), but for the model name the resolver asks a local server
+    for when ``default`` is empty: no rung up to the credential pool reads that name for anthropic,
+    and this check asks nothing."""
+    from hermes_cli.config import split_model_config_default
+
+    model_cfg = config.get("model")
+    if isinstance(model_cfg, str) and model_cfg.strip():
+        return {"default": model_cfg.strip()}
+    if not isinstance(model_cfg, dict):
+        return {}
+    cfg = dict(model_cfg)
+    if not cfg.get("default") and cfg.get("model"):
+        cfg["default"] = cfg["model"]
+    if isinstance(cfg.get("default"), dict):
+        cfg_model, cfg_provider = split_model_config_default(cfg["default"])
+        cfg_provider = cfg_provider or str(model_cfg.get("provider") or "")
+        cfg["default"] = cfg_model
+        if cfg_provider and not cfg.get("provider"):
+            cfg["provider"] = cfg_provider
+    # The resolver strips the base URL next: one that cannot be stripped fails it, and fails here.
+    (cfg.get("base_url") or "").strip()
+    return cfg
+
+
+def _claude_rungs_decline(model_cfg: Dict[str, Any]) -> bool:
+    """Each rung the role's resolver tries before its credential pool declines, asked for anthropic
+    with no explicit key or base URL (``runtime_provider.resolve_runtime_provider``), each read as
+    that rung reads it: no requested-name shortcut, no named custom provider, no automatic route
+    (provider auto or unset) to a configured base URL on no cloud host, which the resolver takes
+    before resolving the provider, anthropic resolving to itself, and no OpenCode free tier or
+    explicit runtime. ``model_cfg`` is the role's ``_claude_model_section``; nothing is asked."""
+    from hermes_cli import runtime_provider
+
+    base_url = str(model_cfg.get("base_url") or "").strip()
+    automatic = bool(base_url) and runtime_provider._cfg_provider(model_cfg) in ("auto", "") and not any(
+        runtime_provider.base_url_host_matches(base_url, host) for host in runtime_provider._LOCAL_BYPASS_CLOUD_HOSTS)
+    return not (runtime_provider._resolve_requested_shortcuts("anthropic", None, None, None)
+                or runtime_provider._get_named_custom_provider("anthropic")
+                or automatic
+                or runtime_provider.resolve_provider("anthropic", explicit_api_key=None,
+                                                     explicit_base_url=None) != "anthropic"
+                or runtime_provider._opencode_free_runtime("anthropic", "anthropic", model_cfg, None)
+                or runtime_provider._resolve_explicit_runtime(provider="anthropic", requested_provider="anthropic",
+                                                              model_cfg=model_cfg))
+
+
+class _DeadlineStream:
+    """One connection of the sign-in check: no read or write starts after the deadline, and none
+    may wait past it."""
+
+    def __init__(self, stream: Any, deadline: float) -> None:
+        self._stream, self._deadline = stream, deadline
+
+    def _left(self, timeout: Optional[float], fault: Callable[[str], Exception]) -> float:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise fault("the check's deadline has passed")
+        return left if timeout is None else min(timeout, left)
+
+    def read(self, max_bytes: int, timeout: Optional[float] = None) -> bytes:
+        import httpcore
+
+        return self._stream.read(max_bytes, self._left(timeout, httpcore.ReadTimeout))
+
+    def write(self, buffer: bytes, timeout: Optional[float] = None) -> None:
+        import httpcore
+
+        self._stream.write(buffer, self._left(timeout, httpcore.WriteTimeout))
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def start_tls(self, ssl_context: Any, server_hostname: Optional[str] = None,
+                  timeout: Optional[float] = None) -> "_DeadlineStream":
+        import httpcore
+
+        stream = self._stream.start_tls(ssl_context, server_hostname=server_hostname,
+                                        timeout=self._left(timeout, httpcore.ConnectTimeout))
+        return _DeadlineBackend.made(stream, self._deadline)
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._stream.get_extra_info(info)
+
+
+class _DeadlineBackend:
+    """The network under the sign-in check's client: each connection, TLS included, waits no longer
+    than the deadline, and one made after it is closed before anything is written."""
+
+    def __init__(self, backend: Any, deadline: float) -> None:
+        self._backend, self._deadline = backend, deadline
+
+    @staticmethod
+    def made(stream: Any, deadline: float) -> _DeadlineStream:
+        import httpcore
+
+        if time.monotonic() >= deadline:
+            stream.close()
+            raise httpcore.ConnectTimeout("the check's deadline has passed")
+        return _DeadlineStream(stream, deadline)
+
+    def _left(self, timeout: Optional[float]) -> float:
+        import httpcore
+
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise httpcore.ConnectTimeout("the check's deadline has passed")
+        return left if timeout is None else min(timeout, left)
+
+    def connect_tcp(self, host: str, port: int, timeout: Optional[float] = None, local_address: Any = None,
+                    socket_options: Any = None) -> _DeadlineStream:
+        stream = self._backend.connect_tcp(host, port, timeout=self._left(timeout), local_address=local_address,
+                                           socket_options=socket_options)
+        return self.made(stream, self._deadline)
+
+    def connect_unix_socket(self, path: str, timeout: Optional[float] = None,
+                            socket_options: Any = None) -> _DeadlineStream:
+        stream = self._backend.connect_unix_socket(path, timeout=self._left(timeout), socket_options=socket_options)
+        return self.made(stream, self._deadline)
+
+    def sleep(self, seconds: float) -> None:
+        self._backend.sleep(seconds)
+
+
+def _claude_bound(http: Any, deadline: float) -> None:
+    """Every transport of the check's HTTP client connects through the deadline; one whose network
+    cannot be reached raises, so nothing is sent."""
+    for transport in (http._transport, *http._mounts.values()):
+        if transport is None:
+            continue
+        pool = getattr(transport, "_pool", None)
+        if getattr(pool, "_network_backend", None) is None:
+            raise LookupError("a transport the check's deadline cannot reach")
+        pool._network_backend = _DeadlineBackend(pool._network_backend, deadline)
+
+
+def _claude_json(raw: Any) -> Any:
+    """An answer's own bytes read as JSON, strictly: UTF-8, no NaN or infinity (no JSON, though
+    Python's decoder, and so the SDK's, reads them) and no name twice in one object, whose reading
+    would depend on the decoder. Anything else raises."""
+    def constant(name: str) -> Any:
+        raise ValueError(f"{name} is no JSON value")
+
+    def unique(pairs: List[Any]) -> Dict[str, Any]:
+        if len({name for name, _ in pairs}) != len(pairs):
+            raise ValueError("a name stands twice in one object")
+        return dict(pairs)
+
+    if not isinstance(raw, bytes):
+        raise TypeError("no answer bytes")
+    return json.loads(raw.decode("utf-8"), parse_constant=constant, object_pairs_hook=unique)
+
+
+def _claude_complete(answers: List[Any]) -> bool:
+    """The one answer is HTTP 200, its bytes are strict JSON (``_claude_json``) and pass the pinned
+    SDK's Message schema in strict mode, with no field's type coerced (the SDK itself checks nothing),
+    and it reads as signed in."""
+    from anthropic.types import Message
+
+    if len(answers) != 1 or answers[0].status_code != 200:
+        return False
+    _claude_json(answers[0].content)
+    return _claude_signed_in(Message.model_validate_json(answers[0].content, strict=True))
+
+
+def _claude_attempt(deadline: float, held: Dict[str, Any]) -> str:
+    """One sign-in on the OAuth grant raphael-claude-worker's own runtime selects (``_claude_grant``),
+    read in that role's scope as model_update_check reads it: it heals, stores, leases and refreshes
+    nothing, and no other sign-in stands in. One plain ``messages.create`` on the native endpoint,
+    with no install, retry, redirect or fallback, every connection behind the deadline, and no log
+    record while the sign-in is held. Nothing from the sign-in or the answer is kept: only the
+    verdict leaves."""
+    from hermes_cli import model_update_check
+    from tools import lazy_deps
+
+    with model_update_check._no_log_records():
+        value = model_update_check._role_value(CLAUDE_ROLE, lambda: _claude_grant(held))
+        from agent import anthropic_adapter
+        from agent.anthropic_credentials import _is_oauth_token
+        from agent.auxiliary_client import _ANTHROPIC_DEFAULT_BASE_URL
+
+        # No proven OAuth selection, a read the deadline cut short, or no SDK already installed:
+        # nothing is sent and nothing installed.
+        if held.get("over") or not _is_oauth_token(value) or not lazy_deps.is_available("provider.anthropic"):
+            return UNKNOWN
+        kwargs = anthropic_adapter.build_anthropic_kwargs(
+            model=CLAUDE_MODEL,
+            messages=[{"role": "user", "content": CLAUDE_PROMPT}],
+            tools=None,
+            max_tokens=CLAUDE_MAX_TOKENS,
+            reasoning_config={"enabled": False},
+            is_oauth=True,
+            base_url=_ANTHROPIC_DEFAULT_BASE_URL,
+        )
+        # Exactly this model, prompt, cap and no thinking; beside them only the sign-in's system block.
+        request = {"model": CLAUDE_MODEL, "messages": [{"role": "user", "content": CLAUDE_PROMPT}],
+                   "max_tokens": CLAUDE_MAX_TOKENS, "thinking": {"type": "disabled"}}
+        if {k: v for k, v in kwargs.items() if k != "system"} != request \
+                or "cache_control" in json.dumps(kwargs.get("system")):
+            return UNKNOWN
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return UNKNOWN
+        # max_retries=0, and the timeout bounds read, write and pool (connect: 10 s).
+        client = anthropic_adapter.build_anthropic_client(value, _ANTHROPIC_DEFAULT_BASE_URL, timeout=left)
+        held["client"] = client
+        try:
+            model_update_check._one_request(client)
+            http = client._client
+            _claude_bound(http, deadline)
+            answers: List[Any] = []
+
+            def in_time(_request) -> None:
+                if time.monotonic() >= deadline:
+                    raise LookupError("the check's deadline has passed")
+
+            http.event_hooks = {"request": [*http.event_hooks["request"], in_time],
+                                "response": [*http.event_hooks["response"], answers.append]}
+            anthropic_adapter.create_anthropic_message(client, kwargs, prefer_stream=False)
+            verdict = OK if _claude_complete(answers) else UNKNOWN
+        except Exception as exc:
+            verdict = REFUSED if _claude_refused(exc) else UNKNOWN
+        finally:
+            client.close()
+    # An answer after the deadline is no verdict.
+    return UNKNOWN if time.monotonic() > deadline else verdict
+
+
+def _claude_refused(exc: BaseException) -> bool:
+    """The organization's exact refusal of the sign-in, read only from the structured error envelope:
+    HTTP 403, ``error.type`` permission_error and ``error.details.error_code``
+    oauth_not_allowed_for_organization. The envelope is the response's own bytes as strict JSON
+    (``_claude_json``), never the body the SDK's permissive decoder parsed. No message text is read."""
+    status = getattr(exc, "status_code", None)
+    if type(status) is not int or status != 403:
+        return False
+    try:
+        body = _claude_json(getattr(getattr(exc, "response", None), "content", None))
+    except Exception:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return isinstance(details, dict) and error.get("type") == "permission_error" \
+        and details.get("error_code") == "oauth_not_allowed_for_organization"
+
+
+def _claude_signed_in(reply: Any) -> bool:
+    """A complete Messages answer: a message from the assistant with its id, model, content list, stop
+    reason and usage. Text, an error body or a partial message proves no sign-in."""
+    def named(field: str) -> bool:
+        value = getattr(reply, field, None)
+        return isinstance(value, str) and value != ""
+
+    return getattr(reply, "type", None) == "message" and getattr(reply, "role", None) == "assistant" \
+        and named("id") and named("model") and named("stop_reason") \
+        and isinstance(getattr(reply, "content", None), list) and getattr(reply, "usage", None) is not None
 
 
 def _previous_delivery(announced: Dict[str, Any], job_id: Optional[str]) -> str:
