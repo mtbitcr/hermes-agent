@@ -1,0 +1,172 @@
+{
+  "body": {
+    "data": {
+      "attachments": [],
+      "board": {
+        "counts": {
+          "archived": 0,
+          "blocked": 0,
+          "done": 0,
+          "ready": 1,
+          "review": 0,
+          "running": 0,
+          "scheduled": 0,
+          "todo": 0,
+          "triage": 0
+        },
+        "name": "Board Setup",
+        "project_id": "p_6a3c324d0dcc72b9259a6323",
+        "slug": "board-setup",
+        "total": 1
+      },
+      "columns": [
+        {
+          "name": "triage",
+          "tasks": []
+        },
+        {
+          "name": "todo",
+          "tasks": []
+        },
+        {
+          "name": "scheduled",
+          "tasks": []
+        },
+        {
+          "name": "ready",
+          "tasks": [
+            {
+              "assignee_name": "default",
+              "child_ids": [],
+              "event_revision": 6,
+              "id": "t_09dfb269",
+              "parent_ids": [],
+              "responsibility": null,
+              "review_state": "none",
+              "risk_tier": 0,
+              "risk_tier_raised": false,
+              "stopped_work": "none",
+              "title": "Book the room",
+              "updated_at": "2026-11-09T07:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "running",
+          "tasks": []
+        },
+        {
+          "name": "blocked",
+          "tasks": []
+        },
+        {
+          "name": "review",
+          "tasks": []
+        },
+        {
+          "name": "done",
+          "tasks": []
+        }
+      ],
+      "planning_context": {
+        "actionable_count": 1,
+        "actionable_truncated": false,
+        "omitted_terminal_count": 0,
+        "relations_truncated": false,
+        "schema_version": 2,
+        "tasks": [
+          {
+            "assignee_name": "default",
+            "child_ids": [],
+            "event_revision": 6,
+            "id": "t_09dfb269",
+            "omitted_child_count": 0,
+            "omitted_parent_count": 0,
+            "owned_paths": [],
+            "parent_ids": [],
+            "responsibility": null,
+            "status": "ready",
+            "title": "Book the room",
+            "updated_at": "2026-11-09T07:00:00Z"
+          }
+        ]
+      },
+      "project": {
+        "archived": false,
+        "board": "board-setup",
+        "description": null,
+        "id": "p_6a3c324d0dcc72b9259a6323",
+        "name": "Board Setup",
+        "slug": "board-setup"
+      },
+      "raphael_review_advice": {
+        "proposal": {
+          "changes": [
+            {
+              "action": "postpone",
+              "reason": "The venue is not confirmed.",
+              "target": {
+                "expected_revision": 6,
+                "expected_status": "ready",
+                "task_id": "t_09dfb269"
+              }
+            }
+          ],
+          "current_milestone": "Confirm the venue.",
+          "later_milestones": [],
+          "owner_visible_result": "The room work waits for the venue confirmation.",
+          "request_title": "Wait for the venue confirmation",
+          "specification": "Keep the room work and postpone it until the venue is confirmed.",
+          "summary": "Postpone the room work until the venue is confirmed."
+        },
+        "review_date": "2026-11-10"
+      },
+      "runs": [],
+      "steward": {
+        "active_work": [
+          {
+            "state": "Ready",
+            "title": "Book the room"
+          }
+        ],
+        "counts": {
+          "awaiting_review": 0,
+          "completed_in_window": 0,
+          "needs_attention": 0,
+          "open": 1
+        },
+        "decisions_needed": [],
+        "execution": {
+          "paused": false,
+          "state": "working",
+          "summary": "Raphael is coordinating the approved milestone."
+        },
+        "generated_at": "2026-09-21T14:13:20Z",
+        "lookback_days": 7,
+        "needs_attention": [],
+        "progress": [],
+        "project": {
+          "name": "Board Setup"
+        },
+        "schema_version": 2,
+        "stale_candidates": [],
+        "truncated": {
+          "active_work": false,
+          "decisions_needed": false,
+          "needs_attention": false,
+          "progress": false,
+          "stale_candidates": false
+        }
+      },
+      "truncated": {
+        "attachments": false,
+        "runs": false,
+        "tasks": false,
+        "workers": false
+      },
+      "workers": []
+    },
+    "object": "hermes.owner_workspace.project_snapshot"
+  },
+  "status": 200
+}
