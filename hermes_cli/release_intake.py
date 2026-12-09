@@ -16,12 +16,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from hermes_cli import release_ledger
+from hermes_cli import release_ledger, release_website_ledger
 
 # The release record keeps merges of the platform repository only, compared byte for byte:
 # a release run takes NEW, the last change's merge commit, in the platform checkout
 # (release_cmd), which holds no commit of another repository.
 _PLATFORM_REPOSITORY = "mtbitcr/hermes-agent"
+# A merge of the website repository goes to the website release store, never to the release
+# record; compared byte for byte too.
+_WEBSITE_REPOSITORY = "mtbitcr/raphael-first-project"
 
 
 def record_merged_change(
@@ -39,12 +42,24 @@ def record_merged_change(
 ) -> dict[str, Any]:
     """Add the merge of pull request ``number`` of ``repository`` to the waiting release
     decision. Called only after the caller's GitHub read showed it merged into main,
-    which is the ``on_main`` confirmation. Returns :func:`release_ledger.record_merge`'s
-    answer; ``recorded`` is False for a repeat. Any failure raises, and nothing is written.
+    which is the ``on_main`` confirmation. Returns the answer of the store that took the
+    merge, :func:`release_ledger.record_merge`'s or, for the website,
+    :func:`release_website_ledger.record_website_merge`'s; ``recorded`` is False for a
+    repeat. Any failure raises, and nothing is written.
 
-    Only a platform merge is recorded: a merge of any other repository writes nothing
-    and answers ``recorded`` False, with no member and no batch, since the owner app
-    deploy releases it."""
+    Only a platform merge is recorded in the release record and only a website merge in
+    the website release store: a merge of any other repository writes nothing and
+    answers ``recorded`` False, with no member and no batch, since the owner app deploy
+    releases it."""
+    if repository == _WEBSITE_REPOSITORY:
+        return release_website_ledger.record_website_merge(
+            repository=repository,
+            number=number,
+            merge_commit=merge_commit,
+            reviewed_base=reviewed_base,
+            reviewed_head=reviewed_head,
+            reviewed_tree=reviewed_tree,
+        )
     if repository != _PLATFORM_REPOSITORY:
         return {"recorded": False, "member": None, "batch": None}
     conn = release_ledger.connect()
