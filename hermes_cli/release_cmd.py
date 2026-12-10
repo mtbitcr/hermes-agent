@@ -532,8 +532,9 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
 
     A batch with an owner app part runs it after its platform part released, under the same
     pause; with no platform part, after the begin commit and with no pause (card 9, points 35 and
-    36). Only a batch with a platform part fetches NEW, pauses, sends a route line or delivers
-    skills."""
+    36). An owner app part refused or restored after it takes the released platform part back to
+    PREV before the outcome (card 10). Only a batch with a platform part fetches NEW, pauses, sends
+    a route line or delivers skills."""
     batch, merges, pins, _reader, actions, _settings, app = inputs
     batch_id, reason = batch["batch_id"], f"release {batch['batch_id']}"
     try:
@@ -553,9 +554,13 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
             else:
                 outcome = _app_part(batch_id, app, host)
         else:
-            outcome = _platform_part(inputs, host, token)
+            outcome, job_script = _platform_part(inputs, host, token)
             if outcome == "released" and app is not None:  # under the platform part's pause
-                outcome = "released" if _app_part(batch_id, app, host) == "released" else "failed"
+                part = _app_part(batch_id, app, host)
+                if part in ("refused", "restored"):
+                    outcome = _take_back(host, pins, job_script, part)
+                elif part != "released":  # failed: the recovery reads both parts
+                    outcome = "failed"
         release_ledger.finish_release(conn, batch_id, outcome=outcome)
         paused = " The platform stays paused." if outcome == "failed" and merges else ""
         _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused}")
@@ -595,9 +600,12 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
     return 0
 
 
-def _platform_part(inputs: tuple[Any, ...], host: _Host, token: str) -> str:
+def _platform_part(
+    inputs: tuple[Any, ...], host: _Host, token: str
+) -> tuple[str, release_job_script.JobScriptMove | None]:
     """The platform part of a run, the steps of before card 9: from the fetch of NEW to the
-    platform runner's result, under the release's own pause once published; returns its outcome."""
+    platform runner's result, under the release's own pause once published; returns its outcome,
+    and the job script move the runner was given, which a take-back is given too (card 10)."""
     batch, merges, pins, reader, actions, settings, _app = inputs
     reason = f"release {batch['batch_id']}"
     refusals, result, job_script = [], None, None
@@ -653,7 +661,7 @@ def _platform_part(inputs: tuple[Any, ...], host: _Host, token: str) -> str:
             print(f"The release failed after the cutover ({result.error}).")
             for error in result.restore_errors:
                 print(f"    Going back, a step failed too: {error}")
-    return outcome
+    return outcome, job_script
 
 
 def _app_part(batch_id: int, app: _OwnerApp, host: _Host) -> str:
@@ -739,6 +747,22 @@ def _move_back(commit: str) -> None:
         print(f"The hourly page check was not moved back ({error.reason}).")
     except Exception as error:  # its text could name a path: its type only
         print(f"The hourly page check was not moved back ({type(error).__name__}).")
+
+
+def _take_back(
+    host: _Host, pins: Pins, job_script: release_job_script.JobScriptMove | None, part: str
+) -> str:
+    """Take the released platform part back to PREV, once, after the owner app part was ``part``,
+    refused or restored (card 10): on the host and with the pins and job script move of the
+    platform part, or of its recovery. Returns restored or failed. Its readback of PREV prints as
+    the runner's do; a restore error prints its type only, or the runner's own reason, as its text
+    can name a path or an address."""
+    print(f"The owner app part was {part}: the platform goes back to PREV {pins.prev}.")
+    result = release_runner.take_back(host, pins, job_script=job_script)
+    _print_readbacks(result.readbacks)
+    for error in result.restore_errors:
+        print(f"    Going back, a step failed too: {error.partition(':')[0]}")
+    return result.outcome
 
 
 def _bytes(value: int | None) -> str:
@@ -1301,7 +1325,8 @@ def _recover(batch_id: int) -> int:
     """``recover`` under the host lock, which ``run`` holds too when it recovers a batch.
 
     A batch with an owner app part recovers it with its stored pair: alone, or after the platform
-    part's recovery, whatever that gave (card 9, points 39 and 40). Only a batch with a platform
+    part's recovery, whatever that gave (card 9, points 39 and 40). A platform part proved at NEW
+    goes back to PREV when the owner app part is restored (card 10). Only a batch with a platform
     part keeps the platform paused when it fails, or delivers skills."""
     found = _root_settings()
     if isinstance(found, int):
@@ -1353,13 +1378,18 @@ def _recover(batch_id: int) -> int:
             f" {_RECOVERY_ATTEMPTS}, PREV {pins.prev}, NEW {pins.new}"
         )
         reader, actions = _adapters(root, settings, pins.new)
-        outcome = _platform_recovery(root, settings, reader, actions, pins) if platform else None
+        outcome, host, job_script = None, None, None
+        if platform:
+            outcome, host, job_script = _platform_recovery(root, settings, reader, actions, pins)
         if app_pins is not None:
             container = OwnerAppHost(container=settings["workspace_container"], label=REVISION_LABEL)
             app_outcome = _app_recovery(batch_id, _OwnerAppPart(container, actions), app_pins)
-            # Both parts released or both restored; each other pair fails (decision Q3).
+            # Both parts released or both restored; each other pair fails (decision Q3), but NEW
+            # proved with the owner app restored takes the platform back to PREV (card 10).
             if outcome is None:
                 outcome = app_outcome
+            elif (outcome, app_outcome) == ("released", "restored"):
+                outcome = _take_back(host, pins, job_script, app_outcome)
             elif outcome != app_outcome or outcome not in ("released", "restored"):
                 outcome = "failed"
         release_ledger.finish_release(conn, batch_id, outcome=outcome)
@@ -1398,8 +1428,9 @@ def _recover(batch_id: int) -> int:
 
 def _platform_recovery(
     root: Path, settings: dict[str, Any], reader: LiveHostReader, actions: ReleaseHostActions, pins: Pins
-) -> str:
-    """The platform part of a recovery, the steps of before card 9; returns its outcome."""
+) -> tuple[str, _Host, release_job_script.JobScriptMove | None]:
+    """The platform part of a recovery, the steps of before card 9; returns its outcome, with
+    the host it read and the job script move it rebuilt, which a take-back is given (card 10)."""
     actions.config_snapshot = pins.new  # the configuration snapshot the release saved (S-C)
     actions.environment_snapshot = pins.new  # and the environment snapshot it took
     host = _Host(reader, actions, "")
@@ -1414,7 +1445,7 @@ def _platform_recovery(
             "The route plan could not be read from the snapshot"
             f" ({type(error).__name__}: {error})."
         )
-        return "failed"
+        return "failed", host, None
     # The trees decide the batch's job script move. A move needs the default snapshot root, as its
     # release did, and its own record, where it stopped.
     try:
@@ -1424,7 +1455,7 @@ def _platform_recovery(
     except (Exception, KeyboardInterrupt) as error:
         # its prior or published file is not identified: it is kept, a person decides
         print(f"The job script record could not be read ({type(error).__name__}: {error}).")
-        return "failed"
+        return "failed", host, None
     moved = {} if job_script is None else {"job_script": job_script}
     result = release_runner.recover(host, pins, saved=saved, **moved)
     _print_readbacks(result.readbacks)
@@ -1432,7 +1463,7 @@ def _platform_recovery(
         print(f"The checked-out version did not read back ({result.error}).")
         for error in result.restore_errors:
             print(f"    Going back, a step failed too: {error}")
-    return result.outcome
+    return result.outcome, host, job_script
 
 
 def _app_recovery(batch_id: int, part: _OwnerAppPart, pins: Pins) -> str:

@@ -316,6 +316,30 @@ def recover(
     return ReleaseResult(outcome, tuple(steps), (), tuple(readbacks))
 
 
+def take_back(host: ReleaseHost, pins: Pins, *, job_script: JobScriptMove | None = None) -> ReleaseResult:
+    """Take a released platform part back to PREV: its batch's owner app part was refused or
+    restored after it, in the release or in its recovery (owner app release plan, card 10).
+
+    The way back is the failure rule's: every step of BACK_STEPS, even after one fails, then the
+    readback of PREV, with the batch's job script move, the one the release was given, when it has
+    one. The outcome is restored when PREV reads back and the job script's rollback and its proof
+    held, and failed otherwise. Nothing here asks a guard, fetches, syncs forward, takes a snapshot
+    or restores a database.
+    """
+    steps = ["restore"]
+    readbacks: list[Readback] = []
+    host, reads = _with_job_script(host, job_script, READBACKS)
+    restore_errors, started, script_restored = _restore(host, pins)
+    restored = _read_back(host, pins.prev, steps, readbacks, reads, started=started).ok
+    return ReleaseResult(
+        "restored" if restored and script_restored else "failed",
+        tuple(steps),
+        (),
+        tuple(readbacks),
+        restore_errors=restore_errors,
+    )
+
+
 def _snapshot(host: ReleaseHost, pins: Pins) -> None:
     # The older state snapshots go before the copy, so it needs room beside the newest one only,
     # as G8 checked. Once the copy is made, only this release's own snapshot is kept. The
