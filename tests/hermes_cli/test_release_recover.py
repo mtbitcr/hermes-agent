@@ -659,6 +659,31 @@ def test_recover_imports_nothing(root, monkeypatch):
     assert set(sys.modules) - host.modules_at_stop == set()
 
 
+def test_recover_takes_the_stored_pins_of_a_batch_recorded_against_its_merge_order(root, monkeypatch, capsys):
+    """A record stored by the previous version: a change that merged on top of NEW was recorded
+    before it, and the release began from NEW, the change recorded last, then stopped midway.
+    Recovery takes the stored PREV and NEW and reads no chain (member-order facts, point 7)."""
+    from hermes_cli import release_cmd
+
+    later = _commit("merged on top of NEW, recorded before it")
+    with contextlib.closing(ledger.connect()) as conn:
+        ledger.record_merge(
+            conn, merge_commit=later, pr_url="https://github.com/mtbitcr/hermes-agent/pull/2",
+            reviewed_base=PREV, reviewed_head=FEATURE, reviewed_tree=TREE, tier=1,
+            card_id=f"t_{later[:8]}", on_main=True,
+        )
+    batch_id, host = _stopped_midway(), _midway(NEW)
+    assert [member["merge_commit"] for member in _batch(batch_id)["members"]] == [later, NEW]
+    _snapshots(root, f"config/{NEW}")
+    read = []
+    monkeypatch.setattr(release_cmd, "_chain_order", lambda *args: read.append(args))
+
+    assert _command(monkeypatch, host, "recover", str(batch_id)) == release_unit.RESTORED_EXIT_STATUS
+    out = capsys.readouterr().out
+    assert f"Batch {batch_id} stopped midway: recovery attempt 1 of 3, PREV {PREV}, NEW {NEW}" in out
+    assert (host.calls, read, _sentinel()) == (RESTORE, [], None)
+
+
 @pytest.mark.parametrize(("first", "second"), [("run", "recover"), ("recover", "run")])
 def test_two_processes_never_count_past_three(root, first, second):
     """Owner rule 443, test 1 (finding 1 of the card review). On a temporary record at attempt

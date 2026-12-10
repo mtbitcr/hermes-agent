@@ -1578,6 +1578,18 @@ def _builder_route(conn: sqlite3.Connection, source: str, builder: Optional[str]
     return {"provider_override": provider, "model_override": model, "reasoning_effort": effort}
 
 
+def _copy_owner_added_files(conn: sqlite3.Connection, source: str, item: str) -> None:
+    """Copy each owned_path_added event of ``source`` to ``item`` in id order, by SQL, stored payload as it is."""
+    from hermes_cli.kanban_added_test_file import OWNED_PATH_ADDED_EVENT_KIND
+
+    events = conn.execute("SELECT id FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+                          (source, OWNED_PATH_ADDED_EVENT_KIND)).fetchall()
+    for (event,) in events:
+        conn.execute("INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
+                     "SELECT ?, NULL, kind, payload, ? FROM task_events WHERE id = ?",
+                     (item, int(time.time()), event))
+
+
 def _continuation(conn: sqlite3.Connection, db_path: Path, row: dict, body: str, branch: Optional[tuple]) -> dict:
     """H's one continuation card, for a review or a red check return: a task_links child of the source for
     its builder, with its owned paths, tiers, route and review requirement, the route the builder's own where the
@@ -1625,6 +1637,7 @@ def _continuation(conn: sqlite3.Connection, db_path: Path, row: dict, body: str,
         workspace_kind="worktree", project_id=task.project_id, branch_name=name, owned_paths=task.owned_paths,
         risk_tier=task.risk_tier, requires_review=task.requires_review, model_policy_lock=lock,
         receipt_owned=bool(governed["owner_receipt_bound"]), board=_board_slug(db_path), **({} if parked else route))
+    _copy_owner_added_files(conn, source, item)
     conn.execute("UPDATE tasks SET base_commit = ? WHERE id = ?", (head, item))  # the claim keeps it
     if Path(kb.get_task(conn, item).workspace_path or "") != root / ".worktrees" / item:
         raise PublishRefused("no_repository", f"the project of {source} no longer anchors its cards in {root}")

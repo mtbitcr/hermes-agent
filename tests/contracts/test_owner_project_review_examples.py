@@ -8,6 +8,14 @@ from tests.gateway.test_api_server_owner_review_brief import (
     closed_suggestion,  # noqa: F401 (fixture)
     project_review,  # noqa: F401 (fixture)
 )
+from tests.gateway.test_api_server_owner_review_advice import (
+    CAPABILITY as ADVICE_CAPABILITY,
+    accepted_advice,  # noqa: F401 (fixture)
+    app as advice_app,
+    ctx,  # noqa: F401 (fixture)
+    root,  # noqa: F401 (fixture)
+    stable,
+)
 
 
 @pytest.mark.asyncio
@@ -28,6 +36,27 @@ async def test_the_saved_brief_keeps_the_existing_summary(project_review, owner_
         assert data["raphael_review"]["history"][0]["headline"] == "The room is booked."
     assert current["data"]["raphael_summary"] == old["data"]["raphael_summary"]
     assert set(current["data"]) - set(old["data"]) == {"raphael_review"}
+
+
+@pytest.mark.asyncio
+async def test_the_saved_planning_read_carries_the_accepted_review_plan(accepted_advice, owner_payload_example):
+    data = accepted_advice
+    path = f"/v1/owner-workspace/projects/{data['project'].slug}/snapshot"
+    planning = "planning_context_v1,planning_context_v2"
+    async with TestClient(TestServer(advice_app())) as client:
+        old_response = await client.get(f"{path}?capabilities={planning}")
+        response = await client.get(f"{path}?capabilities={planning},{ADVICE_CAPABILITY}")
+        assert old_response.status == response.status == 200
+        old, current = await old_response.json(), await response.json()
+
+    saved = owner_payload_example("owner_snapshot", "project_review_advice", {
+        "status": response.status, "body": current,
+    })
+    assert saved["status"] == 200
+    for body in (current, saved["body"]):
+        assert body["data"]["raphael_review_advice"] == {"review_date": "2026-11-10", "proposal": data["proposal"]}
+    assert "raphael_review_advice" not in old["data"]
+    assert stable({key: value for key, value in current["data"].items() if key != "raphael_review_advice"}) == stable(old["data"])
 
 
 @pytest.mark.asyncio
