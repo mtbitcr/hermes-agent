@@ -444,6 +444,9 @@ def test_drain_uses_the_merged_guard_and_no_time_limit(root, monkeypatch):
 )
 def test_run_reads_the_tier_from_the_batch(root, monkeypatch, tiers, steps):
     _accepted(*tiers)
+    # Both changes are on the first-parent chain from PREV to NEW, newest first, as the
+    # merge-chain check must see them (member-order facts, point 9).
+    monkeypatch.setitem(ANSWERS, "first_parent_chain", [NEW, _commit("change 1")])
     host = FakeHost()
 
     assert _run(monkeypatch, host) == 0
@@ -2397,6 +2400,9 @@ def test_a_tier_2_release_prints_each_readback_with_its_environment_check(
     root, monkeypatch, capsys
 ):
     batch_id = _accepted(0, 2)["batch_id"]
+    # Both changes are on the first-parent chain from PREV to NEW, newest first, as the
+    # merge-chain check must see them (member-order facts, point 9).
+    monkeypatch.setitem(ANSWERS, "first_parent_chain", [NEW, _commit("change 1")])
 
     assert _run(monkeypatch, FakeHost()) == 0
 

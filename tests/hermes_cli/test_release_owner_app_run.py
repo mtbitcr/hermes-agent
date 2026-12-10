@@ -553,7 +553,13 @@ def test_a_platform_only_batch_takes_exactly_the_steps_of_today(
     root, monkeypatch, capsys, sent, delivered, journeys
 ):
     versions = _versions(monkeypatch)
-    batch_id, code, host, app = _app_run(monkeypatch, root, "platform", "platform")
+    host = PlatformHost()
+    # Both platform changes are on the first-parent chain from PREV to NEW, newest first, as the
+    # merge-chain check must see them (member-order facts, point 9).
+    host.first_parent_chain = lambda prev, new: [
+        member["merge_commit"] for member in reversed(_batches()[0]["members"])
+    ]
+    batch_id, code, host, app = _app_run(monkeypatch, root, "platform", "platform", host=host)
 
     assert code == 0
     assert host.journal == BEFORE_PAUSE + [

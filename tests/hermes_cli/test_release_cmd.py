@@ -174,6 +174,8 @@ class FakeHost:
     routes: RoutePlan | Exception = RoutePlan((), ())
     built: list[dict] = field(default_factory=list)
     chains: list[tuple[str, str]] = field(default_factory=list)
+    # The changes on the first-parent chain below a NEW, newest first (member-order facts, point 9).
+    below: dict[str, list[str]] = field(default_factory=dict)
     asked: list[str] = field(default_factory=list)
 
     def build(self, **settings):
@@ -194,7 +196,7 @@ class FakeHost:
 
     def first_parent_chain(self, prev, new):
         self.chains.append((prev, new))
-        return [new]
+        return [new, *self.below.get(new, [])]
 
     def commit_parents(self, commit):
         return (PREV, FEATURE)
@@ -604,7 +606,8 @@ def test_prepare_runs_every_guard_and_writes_nothing(root, tmp_path, monkeypatch
 
 
 def test_pins_come_from_the_last_released_batch_or_the_checkout(root, monkeypatch, capsys):
-    host = FakeHost(head=_commit("checkout"))
+    # Each batch's two changes are on its first-parent chain, as the merge-chain check must see them.
+    host = FakeHost(head=_commit("checkout"), below={NEW: [_commit("a")], _commit("c"): [_commit("b")]})
     release_cmd = _command(monkeypatch, host)
     first = _accepted_batch(_commit("a"), NEW)
 
@@ -618,9 +621,9 @@ def test_pins_come_from_the_last_released_batch_or_the_checkout(root, monkeypatc
     out = capsys.readouterr().out
     assert f"PREV {_commit('checkout')}, NEW {NEW}" in out
     assert f"PREV {NEW}, NEW {_commit('c')}" in out
-    # NEW is the merge commit of the accepted batch's last member, and the guards ask about
-    # exactly these pins.
-    assert host.chains == [(_commit("checkout"), NEW), (NEW, _commit("c"))]
+    # NEW is the merge commit of the accepted batch's last member, also last on its chain, and the
+    # merge-chain check, then the guards, ask about exactly these pins.
+    assert host.chains == [(_commit("checkout"), NEW)] * 2 + [(NEW, _commit("c"))] * 2
 
 
 def test_refusal_after_a_rollback_says_a_new_change_is_needed(root, monkeypatch, capsys):

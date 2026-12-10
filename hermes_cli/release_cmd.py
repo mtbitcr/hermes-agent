@@ -255,9 +255,11 @@ def _inputs(batch_id: int | None = None) -> int | tuple[
     a platform-only batch; or, once a refusal is printed, its exit code. Given ``batch_id``, a
     batch that is not the accepted batch taken first refuses.
 
-    The parts are the record's own (card 9, point 27). NEW is the merge commit of the last
-    platform change, or PREV for a batch with no platform change, so NEW is never an owner app
-    commit (point 29)."""
+    The parts are the record's own (card 9, point 27). The platform part's changes are in the
+    order of main's first-parent chain from PREV, and a platform change off that chain, or a
+    platform change last on it that was not recorded last, refuses the release (see
+    _chain_order). NEW is the merge commit of the last platform change, or PREV for a batch with
+    no platform change, so NEW is never an owner app commit (point 29)."""
     found = _root_settings()
     if isinstance(found, int):
         return found
@@ -299,6 +301,9 @@ def _inputs(batch_id: int | None = None) -> int | tuple[
             f"the checkout's head could not be read, so PREV is unknown"
             f" ({type(error).__name__}: {error})"
         )
+    merges, refusals = _chain_order(reader, prev, merges, platform)
+    if refusals:
+        return _refuse(*refusals)
     if new is None:  # no platform change, and no batch released yet: NEW is the head just read
         new = prev
         reader, actions = _adapters(root, settings, new)
@@ -1853,8 +1858,9 @@ def _batch(conn: sqlite3.Connection, batch_id: int) -> dict[str, Any]:
 
 
 def _merges(batch: dict[str, Any]) -> list[RecordedMerge]:
-    """The accepted batch's changes in merge order, as the guards read them. A batch without
-    changes, or a change without one of its four commits, cannot be read."""
+    """The accepted batch's changes in the order they were recorded, as the guards read them;
+    _chain_order puts the platform part's changes in the order of main's first-parent chain. A
+    batch without changes, or a change without one of its four commits, cannot be read."""
     if not batch["members"]:
         raise _unreadable(f"accepted batch {batch['batch_id']} has no changes")
     missing = f"a change in batch {batch['batch_id']} has no"
@@ -1863,6 +1869,77 @@ def _merges(batch: dict[str, Any]) -> list[RecordedMerge]:
         RecordedMerge(*(_text(member.get(name), f"{missing} {name}") for name in names))
         for member in batch["members"]
     ]
+
+
+def _chain_order(
+    reader: LiveHostReader, prev: str, merges: list[RecordedMerge], members: list[dict[str, Any]],
+) -> tuple[list[RecordedMerge], list[str]]:
+    """The platform part's recorded ``merges``, those of ``members``, in the order of main's
+    first-parent chain from ``prev``, as ``reader`` answers it (first_parent_chain), so the last
+    is NEW (member-order facts, point 5); or, when the release must refuse, no merges and its
+    reasons: one for each change whose merge is not on that chain, naming its pull request (point
+    6), then, when the change last on the chain is not the change recorded last, one naming both,
+    since the record begins a release only from the change recorded last (owner decision of
+    2026-12-09). The record's positions stay as they are: the order is read again by each
+    release, and nothing of it is stored.
+
+    A part of one change reads nothing: its merge is its NEW, the head of its chain. Otherwise the
+    chain to the change recorded last is read and, when it does not hold every change, the chain to
+    each other change too; the one holding the most changes is the part's chain, the later
+    recorded on a tie. A merge reached only through a second parent is never on a chain. A read
+    that raises, or answers no list, refuses by its type only: its text could name a path."""
+    if len(merges) < 2:
+        return merges, []
+    commits = [merge.commit for merge in merges]
+    chains = []
+    for commit in reversed(commits):
+        try:
+            chains.append((commit, list(reader.first_parent_chain(prev, commit))))
+        except Exception as error:
+            return [], [
+                f"the first-parent chain from PREV {prev} to {_shown(commit)} could not be read"
+                f" ({type(error).__name__})"
+            ]
+        if all(other in chains[-1][1] for other in commits):
+            break
+    new, chain = max(chains, key=lambda pair: sum(commit in pair[1] for commit in commits))
+    refusals = [
+        f"{_pull_request(member)} (merge {_shown(merge.commit)}) is not on the first-parent chain"
+        f" from PREV {prev} to NEW {_shown(new)}"
+        for merge, member in zip(merges, members)
+        if merge.commit not in chain
+    ]
+    on_chain = sorted(
+        (pair for pair in zip(merges, members) if pair[0].commit in chain),
+        key=lambda pair: chain.index(pair[0].commit), reverse=True,
+    )
+    if on_chain and on_chain[-1][0].commit != commits[-1]:
+        (last, member), recorded = on_chain[-1], members[-1]
+        refusals.append(
+            f"{_pull_request(member)} (merge {_shown(last.commit)}) is last on the first-parent chain"
+            f" from PREV {prev}, but {_pull_request(recorded)} (merge {_shown(commits[-1])}) was"
+            " recorded last; a release can begin only from the change recorded last, so the batch"
+            " waits for a repair by hand"
+        )
+    if refusals:
+        return [], refusals
+    return [merge for merge, _member in on_chain], []
+
+
+def _pull_request(member: dict[str, Any]) -> str:
+    """A change as a refusal names it: by its pull request's number, read from a URL the record
+    takes (release_ledger._PR_URL_RE), or, without one, as a change whose pull request cannot be
+    read."""
+    url = member.get("pr_url")
+    if not isinstance(url, str) or not release_ledger._PR_URL_RE.fullmatch(url):
+        return "a change whose pull request cannot be read"
+    return f"pull request {url.rpartition('/')[2]}"
+
+
+def _shown(commit: str) -> str:
+    """A commit as a refusal prints it: as it is when it is a full commit name, otherwise quoted
+    with every character that is not printable escaped."""
+    return commit if re.fullmatch(r"[0-9a-f]{40}", commit) else repr(commit)
 
 
 def _change(batch: dict[str, Any], member: dict[str, Any]) -> str:
