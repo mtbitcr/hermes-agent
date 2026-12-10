@@ -11,6 +11,11 @@ runs the page check and asks the deployed route policy whether each Automations,
 Models route the owner app calls is still registered for its key (indirect signals: those keys stay
 with the owner app, and no request is sent to those routes).
 
+That job also reads each kanban board database read-only and, for the head of each waiting delivery
+published 6 hours ago or more, asks GitHub (one read-only ``read_checks`` request, at most 20 in a run)
+whether the head has a workflow run: a head with no run fails the pull_request_runs item, and anything
+that cannot be read keeps the item's last known state.
+
 That job, when the scheduler runs it with its own job id, also checks the Claude organization sign-in
 (owner decision 238(b)): one ``Reply OK.`` request on the OAuth sign-in the raphael-claude-worker
 role's own runtime selects, read-only, 15 s in all. Only the exact structured refusal (403
@@ -251,6 +256,20 @@ _JOURNEYS_LABEL = "Owner journeys run"
 JOURNEYS_STUCK_AFTER = timedelta(minutes=130)
 _JOURNEYS_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)")
 _JOURNEYS_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+_PULL_REQUEST_RUNS = "pull_request_runs"
+_PULL_REQUEST_RUNS_LABEL = "Checks of waiting pull requests"
+# A waiting delivery's head with no workflow run for this long fails the item; at most this many
+# heads are read in one run, and at most this many pull requests are named.
+_PULL_REQUEST_RUNS_AFTER = timedelta(hours=6)
+_PULL_REQUEST_RUNS_READS = 20
+_PULL_REQUEST_RUNS_NAMED = 5
+_PULL_REQUEST_HEAD = re.compile(r"[0-9a-f]{40}")
+_PULL_REQUEST_RUNS_HINT = "GitHub may have turned off this repository's workflows"
+# The fixed details of an item without a verdict: never a response body, an error text or a path.
+_PULL_REQUEST_BOARD_UNREAD = "a board database could not be read"
+_PULL_REQUEST_RUNS_UNREAD = "the workflow runs of a waiting pull request could not be read"
+_PULL_REQUEST_INCOMPLETE = "the check of waiting pull requests could not be completed"
+_DELIVERY_COLUMNS = {"source_task_id", "pull_request_number", "pull_request_head", "pull_request_state"}
 
 
 def state_path() -> Path:
@@ -305,12 +324,15 @@ def run(
     now: Optional[Callable[[], datetime]] = None,
     job_id: Optional[str] = None,
     claude_login: Optional[Callable[[], str]] = None,
+    transport: Optional[Callable[[str], Any]] = None,
 ) -> Outcome:
     """One hourly run. Every argument after ``page_check`` defaults to the production one.
     ``job_id`` is the watch job's own cron job id, which main() reads from HERMES_CRON_JOB_ID:
     without it no delivery can be read, so every announcement reads unknown and never prints again.
     ``claude_login`` is the Claude sign-in check (``refused``, ``ok`` or ``unknown``); only the
-    default profile's run with its job id calls it, and any other run keeps the stored entry."""
+    default profile's run with its job id calls it, and any other run keeps the stored entry.
+    ``transport`` is the pull request runs check's GitHub access: a factory from a repository to the
+    transport that reads that repository's workflow runs (``GitHubTransport("read_checks", repository)``)."""
     clock = now or (lambda: datetime.now(timezone.utc))
     if profile is None:
         from hermes_cli.profiles import get_active_profile_name
@@ -341,6 +363,7 @@ def run(
         results.append(_page_check(page_check, run_page_check, clock))
         results.extend(_wiring(route_policy or _deployed_route_policy, clock))
         results.append(_journeys(moment, clock))
+        results.append(_pull_request_runs(moment, clock, transport))
     reader = delivery_state or (lambda announced: _previous_delivery(announced, job_id))
     state, kind, text = _decide(previous, results, moment, profile, reader)
     # The sign-in check is no check of the failing set: its sentence goes on its own last line and
@@ -463,6 +486,150 @@ def _wiring(route_policy: Callable[[str, str], Any], clock) -> List[Result]:
         results.append(Result(group, label, FAIL if missing else PASS, detail=detail if missing else "",
                               method="policy", at=clock().isoformat()))
     return results
+
+
+def _pull_request_runs(moment: datetime, clock, transport: Optional[Callable[[str], Any]]) -> Result:
+    try:
+        outcome, detail = _pull_request_runs_verdict(moment, transport or _github_transport)
+    except Exception:
+        outcome, detail = UNKNOWN, _PULL_REQUEST_INCOMPLETE
+    return Result(_PULL_REQUEST_RUNS, _PULL_REQUEST_RUNS_LABEL, outcome, detail=detail, method="read",
+                  at=clock().isoformat())
+
+
+def _pull_request_runs_verdict(moment: datetime, transport: Callable[[str], Any]):
+    """``(outcome, detail)``: FAIL when the head of a waiting delivery published 6 hours ago or more has no
+    workflow run on GitHub. Without such a head, UNKNOWN when a board or a read failed, else PASS."""
+    from hermes_cli import kanban_db as kb, kanban_delivery
+
+    finished = (kanban_delivery._MERGED, kanban_delivery._UPDATED, kanban_delivery._REPLACED,
+                "returned_for_changes", kanban_delivery._CLOSED_OUTSIDE)
+    old, board_unread = [], False
+    try:
+        slugs = [board["slug"] for board in kb.list_boards()]
+    except Exception:
+        slugs, board_unread = [], True
+    for slug in slugs:
+        try:
+            # Never kanban_db_path(): a worker's HERMES_KANBAN_DB pins every board to the worker's own file.
+            path = (kb.kanban_home() if slug == kb.DEFAULT_BOARD else kb.board_dir(slug)) / "kanban.db"
+            rows, unreadable = _old_waiting_rows(path, finished, moment)
+        except Exception:
+            board_unread = True
+            continue
+        old.extend(rows)
+        board_unread = board_unread or unreadable
+    old.sort(key=lambda row: (-row[0], row[1]))  # oldest first, then by number; a tie keeps the board's order
+    transports, has_run, runs_unread = {}, {}, False
+    for _, _, pr_head, repository in old:
+        key = (repository, pr_head)
+        if key not in has_run and len(has_run) < _PULL_REQUEST_RUNS_READS:
+            has_run[key] = _head_has_run(transport, transports, repository, pr_head)
+            runs_unread = runs_unread or has_run[key] is None
+    missing = [row for row in old if has_run.get((row[3], row[2])) is False]
+    if missing:
+        clauses = [f"pull request {number} has had no workflow run for {age // 3600} h"
+                   for age, number, _, _ in missing[:_PULL_REQUEST_RUNS_NAMED]]
+        if len(missing) > _PULL_REQUEST_RUNS_NAMED:
+            clauses.append(f"and {len(missing) - _PULL_REQUEST_RUNS_NAMED} more")
+        return FAIL, "; ".join([*clauses, _PULL_REQUEST_RUNS_HINT])
+    if board_unread:
+        return UNKNOWN, _PULL_REQUEST_BOARD_UNREAD
+    return (UNKNOWN, _PULL_REQUEST_RUNS_UNREAD) if runs_unread else (PASS, "")
+
+
+def _old_waiting_rows(path: Path, finished: tuple, moment: datetime):
+    """``(rows, unreadable)`` of one board file: each waiting delivery whose head was published 6 hours ago or
+    more as ``(age in seconds, pull request number, head, repository)``, and whether a waiting row's events
+    could not be read. A file that is not there, a board with no deliveries table or one from before the pull
+    request columns has no waiting row; any other failure to read the board raises."""
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return [], False
+    now, rows, unreadable = int(moment.timestamp()), [], False
+    with closing(_read_only(path)) as conn:
+        if not _DELIVERY_COLUMNS <= {column[1] for column in conn.execute("PRAGMA table_info(kanban_deliveries)")}:
+            return [], False
+        deliveries = conn.execute("SELECT source_task_id, pull_request_number, pull_request_head, "
+                                  "pull_request_state FROM kanban_deliveries ORDER BY id").fetchall()
+        for task, number, pr_head, state in deliveries:
+            if type(number) is not int or number < 1 or not isinstance(pr_head, str) or not pr_head \
+                    or state in finished:
+                continue
+            try:
+                published = _publication(conn, task, number, pr_head)
+            except ValueError:
+                unreadable = True
+                continue
+            if published is not None and now - published[0] >= _PULL_REQUEST_RUNS_AFTER.total_seconds():
+                rows.append((now - published[0], number, pr_head, published[1]))
+    return rows, unreadable
+
+
+def _publication(conn: sqlite3.Connection, task: Any, number: int, pr_head: str):
+    """``(time, repository)`` of a waiting row from its source card's ``delivery_published`` events, read
+    newest first: the time of the newest event that names ``pr_head``, the repository of the newest that also
+    names ``number`` (the delivery code's receipt). None when no event names the head. ValueError when an
+    event on the way, or the one that decides, cannot be read; an older event is never reached."""
+    stamp = None
+    cursor = conn.execute("SELECT payload, created_at FROM task_events "
+                          "WHERE task_id = ? AND kind = 'delivery_published' ORDER BY id DESC", (task,))
+    try:
+        for payload, created_at in cursor:
+            if payload is None:
+                continue
+            if not isinstance(payload, str):
+                raise ValueError("event payload")
+            event = json.loads(payload)
+            if not isinstance(event, dict) or event.get("head") != pr_head:
+                continue
+            if stamp is None:
+                if type(created_at) is not int:
+                    raise ValueError("event time")
+                stamp = created_at
+            if type(event.get("pull_request_number")) is int and event["pull_request_number"] == number:
+                repository = event.get("repository")
+                if not isinstance(repository, str) or not repository:
+                    raise ValueError("receipt repository")
+                return stamp, repository
+    finally:
+        cursor.close()
+    if stamp is not None:
+        raise ValueError("receipt")
+    return None
+
+
+def _head_has_run(transport: Callable[[str], Any], transports: Dict[str, Any], repository: str,
+                  pr_head: str) -> Optional[bool]:
+    """Whether GitHub lists a workflow run of ``pr_head`` in ``repository``: one GET of the runs listing, first
+    page, whose ``total_count`` says it. None when that cannot be read, whatever the reason (the reasons are
+    not told apart); the transport of a repository is made once for the run."""
+    if not _PULL_REQUEST_HEAD.fullmatch(pr_head):
+        return None
+    if repository not in transports:
+        try:
+            transports[repository] = transport(repository)
+        except Exception:
+            transports[repository] = None
+    if transports[repository] is None:
+        return None
+    try:
+        reply = transports[repository].request("GET", f"/repos/{repository}/actions/runs",
+                                               query={"head_sha": pr_head})
+    except Exception:
+        return None
+    data = reply.get("data") if isinstance(reply, dict) and reply.get("status") == 200 else None
+    total = data.get("total_count") if isinstance(data, dict) else None
+    if type(total) is not int or total < 0 or not isinstance(data.get("workflow_runs"), list):
+        return None
+    return total > 0
+
+
+def _github_transport(repository: str):
+    from hermes_cli import kanban_delivery_github as github
+
+    return github.GitHubTransport("read_checks", repository)
 
 
 def _decide(previous, results, moment, profile, delivery_state):
