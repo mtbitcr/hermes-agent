@@ -640,9 +640,10 @@ def test_a_hard_kill_in_the_owner_app_part_is_recovered_by_the_next_start(
     batch_id, code, app = _app_recovery(monkeypatch, root, host, *kinds, command="run", running=running)
 
     mixed = "platform" in kinds
-    outcome = part if not mixed or part == "released" else "failed"
+    outcome = part  # a mixed batch's platform goes back to PREV after a restored owner app (card 10)
     assert code == EXIT[outcome]
-    assert host.calls == calls  # the platform at NEW reads back with no step
+    # The platform at NEW reads back with no step, and is then taken back after a restored owner app.
+    assert host.calls == calls + (RESTORE if mixed and part == "restored" else [])
     assert [pins for (_part, pins), _kw in app.calls["recover"]] == [Pins(new=APP_NEW, prev=APP_PREV)]
     assert "cleanup" not in app.calls  # a recovery removes no old image (limit 47 d)
     batch = _batch(batch_id)
@@ -972,27 +973,32 @@ def test_r6_of_an_owner_app_only_release_holds_with_no_pause_in_place(root, monk
     ("result", "outcome", "after"),
     [
         (_result("released"), "released", ["app cleanup"]),
-        (_result("refused"), "failed", ["app move back"]),
-        (_result("restored"), "failed", ["app move back"]),
+        (_result("refused"), "restored", ["app move back"]),
+        (_result("restored"), "restored", ["app move back"]),
         (_result("failed"), "failed", []),
         (RuntimeError("lost"), "failed", []),
     ],
     ids=["released", "refused", "restored", "failed", "raises"],
 )
 def test_the_outcome_of_a_mixed_run(root, monkeypatch, sent, delivered, journeys, result, outcome, after):
-    """Point 36 e (decision Q3): released only when the owner app part is released."""
+    """Point 36 e (decision Q3): released only when the owner app part is released. A refused or
+    restored owner app part takes the platform back to PREV (card 10)."""
     batch_id, code, host, app = _app_run(monkeypatch, root, "platform", "app", result=result)
 
     assert code == EXIT[outcome]
     paused = f"pause 'release {batch_id}' at {root / 'ESTOP'}"
     assert host.journal == [
         "app label", *BEFORE_PAUSE, paused, *PLATFORM_STEPS, *APP_STEPS[:4], *after, f"outcome {outcome}",
-        *(["resume"] if outcome == "released" else []),
+        *(["resume"] if outcome != "failed" else []),
     ]
+    assert (host.stops, host.head) == ((3, PREV) if outcome == "restored" else (2, NEW))  # the take-back's stop
     assert _batch(batch_id)["outcome"] == outcome
     if outcome == "released":
         assert sent == [RELEASED.format(batch_id)] and _sentinel() is None
         assert delivered == [batch_id] and journeys == [1]
+    elif outcome == "restored":
+        assert sent == [RESTORED.format(batch_id)] and _sentinel() is None
+        assert delivered == [] and journeys == []
     else:
         assert sent == [FAILED.format(batch_id) + STAYS_PAUSED]
         assert _reason(_sentinel()) == f"release {batch_id}"  # the platform stays paused
@@ -1045,8 +1051,9 @@ def test_the_outcome_of_a_mixed_recovery(
     host = make_host()
     batch_id, code, app = _app_recovery(monkeypatch, root, host, "platform", "app", **app_state)
 
-    outcome = platform if platform == part else "failed"
-    assert host.calls == platform_calls + app_calls
+    taken_back = (platform, part) == ("released", "restored")  # NEW goes back to PREV (card 10)
+    outcome = "restored" if taken_back else platform if platform == part else "failed"
+    assert host.calls == platform_calls + app_calls + (RESTORE if taken_back else [])
     assert [pins for (_part, pins), _kw in app.calls["recover"]] == [Pins(new=APP_NEW, prev=APP_PREV)]
     assert code == EXIT[outcome]
     assert _batch(batch_id)["outcome"] == outcome
@@ -1151,7 +1158,7 @@ def test_nothing_is_imported_after_the_first_unit_stop_or_the_first_container_mo
 def test_nothing_is_imported_after_the_first_container_move_of_a_recovery(root, monkeypatch, kinds):
     _batch_id, code, app = _app_recovery(monkeypatch, root, RecoverHost(), *kinds, running=APP_OTHER)
 
-    assert code == (release_unit.RESTORED_EXIT_STATUS if kinds == ("app",) else 1)
+    assert code == release_unit.RESTORED_EXIT_STATUS  # a mixed batch's platform is taken back (card 10)
     assert app.modules_at_move is not None
     assert set(sys.modules) - app.modules_at_move == set()
 
@@ -1730,13 +1737,13 @@ def test_a_hard_kill_in_the_fetch_or_the_build_leaves_the_private_build_folder(
     code = _command(monkeypatch, recovering, "run", str(batch_id))
 
     mixed = "platform" in kinds
-    outcome = "failed" if mixed else "restored"  # decision Q3 for a mixed batch
+    outcome = "restored"  # a mixed batch's platform at NEW is taken back too (card 10)
     assert code == EXIT[outcome]
-    assert recovering.calls == ["app recover", "app move back"]
+    assert recovering.calls == ["app recover", "app move back", *(RESTORE if mixed else [])]
     assert [pins for (_part, pins), _kw in app.calls["recover"]] == [Pins(new=APP_NEW, prev=APP_PREV)]
     assert "cleanup" not in app.calls
     assert _batch(batch_id)["outcome"] == outcome
-    assert sent == [OWNER_LINES[outcome].format(batch_id) + (STAYS_PAUSED if mixed else "")]
+    assert sent == [OWNER_LINES[outcome].format(batch_id)]
     assert delivered == [] and journeys == []
     assert folder.is_dir()  # the recovery removes no build folder
 
