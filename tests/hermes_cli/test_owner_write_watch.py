@@ -8,7 +8,6 @@ tests use a real HTTP server on 127.0.0.1 and the real execution and delivery st
 temporary HERMES_HOME: nothing here reaches another host or a production service.
 """
 
-import ast
 import asyncio
 import http.server
 import json
@@ -2667,9 +2666,9 @@ class Runs:
     ``made`` holds the repository of each transport made, ``calls`` each request as
     (repository, method, path, query, body, facts)."""
 
-    def __init__(self, answers=None, default=None, factory_error=None):
+    def __init__(self, answers=None, default=UNSET, factory_error=None):
         self.answers = dict(answers or {})
-        self.default = NO_RUN if default is None else default
+        self.default = NO_RUN if default is UNSET else default
         self.factory_error = factory_error
         self.made = []
         self.calls = []
@@ -3889,3 +3888,287 @@ def test_pull_request_runs_a_missing_app_key_gives_unknown_and_shows_neither_the
     everywhere = {"message": outcome.text, "stdout": out, "stderr": err, "log": caplog.text,
                   **written_texts(tmp_path)}
     assert {where for where, text in everywhere.items() if str(key) in text or key.name in text} == set()
+
+
+@pytest.mark.parametrize("count, asked", [(1, 1), (2, 2), (20, 20), (22, 20)])
+def test_pull_request_runs_a_failed_token_call_is_made_again_by_each_next_read_of_the_repository_up_to_20(
+        tmp_path, monkeypatch, count, asked):
+    """Points 14 and 15: through the real transport, a token call that GitHub refuses is not kept: each further
+    read of the repository asks for the token again, so there is one token call for each read and at most 20
+    in a run, no runs listing is ever requested, and the item is unknown."""
+    make_board()
+    for number in range(650, 650 + count):
+        waiting(number)
+    sent = real_network(monkeypatch, lambda target: github_reply([]),
+                        mint=(401, {"message": "Bad credentials"}, None))
+
+    outcome = Host(tmp_path).run()
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_RUNS_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert [call[0] for call in sent] == ["POST"] * asked
+
+
+# More inputs of the item, its hourly sequence, the state file of the previous version, a fault inside the item
+# and a worker's environment (points 3, 10, 14, 16, 17 and 22).
+
+
+@pytest.mark.parametrize("ensure_ascii", [True, False], ids=["escaped", "raw"])
+def test_pull_request_runs_multibyte_and_nul_text_in_other_fields_of_an_event_is_read_as_usual(
+        tmp_path, ensure_ascii):
+    """Point 10: the head's event carries multibyte text and an escaped NUL in fields the item does not read,
+    written escaped or raw: the row is read as usual and the detail holds nothing of that text."""
+    make_board()
+    pr_head = waiting(650, event=False)
+    payload = {"repository": PR_REPO, "branch": "livraison/é650\u0000", "title": "Mise à jour 請確認",
+               "pull_request_number": 650, "head": pr_head, "state": "open"}
+    insert_event("default", "t_650", json.dumps(payload, ensure_ascii=ensure_ascii), START - timedelta(hours=7))
+    runs = Runs()
+
+    Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(pr_clause(650, 7)))
+    assert runs.calls == [runs_call(pr_head)]
+
+
+@pytest.mark.parametrize("stored", ["x'7b7d'", "x'ff'", "CAST(x'fffe' AS TEXT)"],
+                         ids=["a BLOB of valid text", "a BLOB that is no text", "text that is no UTF-8"])
+def test_pull_request_runs_an_event_payload_that_is_no_readable_text_gives_unknown_and_makes_no_call(
+        tmp_path, stored):
+    """Point 14: a payload stored as a BLOB, or as text that is no UTF-8, is an event that cannot be read:
+    unknown, whether or not an older event names the head."""
+    make_board()
+    waiting(650)
+    raw_sql("default", "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES "
+                       f"('t_650', NULL, 'delivery_published', {stored}, {epoch(START - HOUR)})")
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.UNKNOWN, PR_BOARD_UNREAD)
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert (runs.made, runs.calls) == ([], [])
+
+
+def test_pull_request_runs_hourly_runs_give_one_alert_no_repeat_and_one_recovery_when_a_run_appears(tmp_path):
+    """Points 3, 17a and 22: the head of a waiting row published 7 hours before the first run has no run. The
+    run at 09:00 gives the one alert; the three after it (10:00 to 12:00) say nothing although the age in the
+    detail grows, because the failing set stays and the message was delivered. A run appears for the head: the
+    run at 13:00 gives the one recovery (4 h), the run at 14:00 says nothing. Each run reads the head once."""
+    make_board()
+    pr_head = waiting(650, age=timedelta(hours=7))
+    runs, host = Runs(), Host(tmp_path)
+    outcomes, details = [], []
+
+    for _ in range(4):
+        outcomes.append(host.run(transport=runs))
+        details.append(pr_check()["detail"])
+    runs.answers[pr_head] = listing(1, "queued")
+    outcomes += [host.run(transport=runs), host.run(transport=runs)]
+
+    assert [outcome.code for outcome in outcomes] == [0] * 6
+    assert [outcome.kind for outcome in outcomes] == ["alert", None, None, None, "recovery", None]
+    assert messages(outcomes) == [
+        f"Owner actions check: 1 failing since 2026-10-05 09:00 UTC.\n- {PR_LABEL}: {pr_detail(pr_clause(650, 7))}",
+        "Owner actions check: all checks pass again. The failure lasted 4 h "
+        "(2026-10-05 09:00 UTC to 2026-10-05 13:00 UTC)."]
+    assert details == [pr_detail(pr_clause(650, hours)) for hours in (7, 8, 9, 10)]
+    assert (saved()["state"], saved()["failing"], saved()["since"]) == (watch.OK, [], None)
+    assert (runs.heads(), runs.made) == ([pr_head] * 6, [PR_REPO] * 6)
+
+
+@pytest.mark.parametrize("state", PR_FINISHED)
+def test_pull_request_runs_a_row_that_moves_to_a_finished_state_between_two_runs_stops_counting(tmp_path, state):
+    """Point 17e: two waiting rows have no run at 09:00: one alert names both. Between two runs the older row
+    moves to a finished state: the run at 10:00 names the other row alone, says nothing and reads only that
+    head. When the other row finishes too, the run at 11:00 gives the one recovery (2 h) and reads nothing;
+    the run after it is silent."""
+    make_board()
+    older, younger = waiting(651, age=timedelta(hours=8)), waiting(650, age=timedelta(hours=7))
+    runs, host = Runs(), Host(tmp_path)
+    outcomes, details = [], []
+
+    for finished in (None, 651, 650, None):
+        if finished is not None:
+            raw_sql("default", f"UPDATE kanban_deliveries SET pull_request_state = '{state}'"
+                               f" WHERE pull_request_number = {finished}")
+        outcomes.append(host.run(transport=runs))
+        details.append(pr_check()["detail"])
+
+    assert [outcome.kind for outcome in outcomes] == ["alert", None, "recovery", None]
+    assert messages(outcomes) == [
+        f"Owner actions check: 1 failing since 2026-10-05 09:00 UTC.\n"
+        f"- {PR_LABEL}: {pr_detail(pr_clause(651, 8), pr_clause(650, 7))}",
+        "Owner actions check: all checks pass again. The failure lasted 2 h "
+        "(2026-10-05 09:00 UTC to 2026-10-05 11:00 UTC)."]
+    assert details == [pr_detail(pr_clause(651, 8), pr_clause(650, 7)), pr_detail(pr_clause(650, 8)), "", ""]
+    assert runs.heads() == [older, younger, younger]
+    assert (saved()["state"], saved()["failing"], saved()["since"]) == (watch.OK, [], None)
+
+
+PREVIOUS_VERSION_STATE = dict(SERVER_1_STATE, last_run=(START - HOUR).isoformat())
+
+
+def store_previous_version_state(**changes):
+    """The state file as the watch wrote it before this item, with ``changes``; returns what was written."""
+    state = dict(PREVIOUS_VERSION_STATE, **changes)
+    watch.state_path().write_text(json.dumps(state), encoding="utf-8")
+    return state
+
+
+def test_pull_request_runs_the_state_file_of_the_previous_version_is_read_and_a_run_with_nothing_waiting_is_silent(
+        tmp_path):
+    """Points 3 and 16: the state file written before this item (an ok state with a settled recovery) is read as
+    it is: a run with no waiting row says nothing, adds the one passing result to the report, and leaves every
+    state field as it was but the time of the run."""
+    before = store_previous_version_state()
+    make_board()
+    runs = Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert saved() == dict(before, last_run=START.isoformat())
+    assert [check["name"] for check in reported()["checks"]] == PR_NAMES
+    assert (pr_check()["outcome"], runs.made, runs.calls) == (watch.PASS, [], [])
+
+
+def test_pull_request_runs_the_state_file_of_the_previous_version_gets_the_item_by_one_alert_and_no_repeat(tmp_path):
+    """Points 3 and 17a: the same state file and an old head with no run: the item joins the failing set by
+    the one alert, the next run says nothing, and the state keeps the fields of the previous version."""
+    store_previous_version_state()
+    make_board()
+    waiting(650)
+    host = Host(tmp_path)
+
+    first, second = host.run(transport=Runs()), host.run(transport=Runs())
+
+    assert (first.code, first.kind) == (0, "alert")
+    assert first.text == (f"Owner actions check: 1 failing since 2026-10-05 09:00 UTC.\n"
+                          f"- {PR_LABEL}: {pr_detail(pr_clause(650, 7))}")
+    assert (second.code, second.kind, second.text) == (0, None, "")
+    assert set(saved()) == V1_FIELDS
+    assert (saved()["state"], saved()["failing"], saved()["since"]) == (
+        watch.FAILING, ["pull_request_runs"], START.isoformat())
+
+
+def test_pull_request_runs_a_failing_state_of_the_previous_version_gets_one_update_when_the_item_joins_and_leaves(
+        tmp_path):
+    """Points 3 and 17: the previous version's state has the decisions check failing since 06:00. The item fails
+    too: the failing set changes, so one update names both checks. A run appears for the head: one update
+    names the decisions check alone and says the item is fixed. No alert and no recovery."""
+    began = START - 3 * HOUR
+    store_previous_version_state(
+        state=watch.FAILING, failing=["decisions"], since=began.isoformat(),
+        announced={"text": "Owner actions check: 1 failing since 2026-10-05 06:00 UTC.", "at": began.isoformat(),
+                   "settled": True})
+    make_board()
+    pr_head = waiting(650)
+    host = Host(tmp_path)
+    host.refuse(decisions_probe(), 403, "route_not_allowed")
+
+    joined = host.run(transport=Runs())
+    left = host.run(transport=Runs({pr_head: listing(1, "completed")}))
+
+    lines = joined.text.splitlines()
+    assert (joined.code, joined.kind) == (0, "update")
+    assert len(lines) == 3
+    assert lines[0] == "Owner actions check update: 2 failing (since 2026-10-05 06:00 UTC)."
+    assert lines[1].startswith(f"- {decisions_probe().label}: ")
+    assert lines[2] == f"- {PR_LABEL}: {pr_detail(pr_clause(650, 7))}"
+    assert (left.code, left.kind) == (0, "update")
+    assert left.text.startswith("Owner actions check update: 1 failing (since 2026-10-05 06:00 UTC).\n"
+                                f"- {decisions_probe().label}: ")
+    assert left.text.endswith(f"\nFixed: {PR_LABEL}")
+    assert (saved()["state"], saved()["failing"]) == (watch.FAILING, ["decisions"])
+
+
+@pytest.mark.parametrize("fault_in", ["_pull_request_runs_verdict", "_head_has_run"])
+@pytest.mark.parametrize("error", [
+    pytest.param(RuntimeError("boom"), id="RuntimeError"), pytest.param(KeyError("slug"), id="KeyError"),
+    pytest.param(TypeError("bad type"), id="TypeError"), pytest.param(ImportError("no module"), id="ImportError"),
+    pytest.param(RuntimeError(SECRET_TEXT), id="secrets in the text")])
+def test_pull_request_runs_a_fault_the_item_does_not_foresee_gives_unknown_and_changes_no_other_check(
+        tmp_path, monkeypatch, capsys, caplog, fault_in, error):
+    """Points 14 and 16: whatever else goes wrong inside the item, the run still ends: the item is unknown with
+    a fixed text that shows nothing of the fault, no other check changes, nothing is said and the stored state
+    is kept."""
+    make_board()
+    pr_head = waiting(650)
+    caplog.set_level(logging.DEBUG)
+    host = Host(tmp_path)
+    assert host.run(transport=Runs({pr_head: listing(1, "queued")})).kind == "active"
+
+    def raising(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(watch, fault_in, raising)
+    outcome = host.run(transport=Runs())
+
+    out, err = capsys.readouterr()
+    assert (outcome.code, outcome.kind, outcome.text) == (0, None, "")
+    assert pr_check() == {"name": "pull_request_runs", "label": PR_LABEL, "outcome": watch.UNKNOWN,
+                          "detail": PR_INCOMPLETE, "method": "read", "path": "", "status": None, "code": None,
+                          "at": (START + HOUR).isoformat()}
+    assert [check["outcome"] for check in reported()["checks"][:-1]] == [watch.PASS] * (len(PR_NAMES) - 1)
+    assert (saved()["state"], saved()["failing"]) == (watch.OK, [])
+    everywhere = {"stdout": out, "stderr": err, "log": caplog.text, **written_texts(tmp_path)}
+    assert {where for where, text in everywhere.items() if any(secret in text for secret in SECRETS)} == set()
+
+
+INDEPENDENT_OLD_WAITING = (
+    "SELECT d.pull_request_number, d.pull_request_head FROM kanban_deliveries AS d"
+    " WHERE d.pull_request_number >= 1 AND d.pull_request_head != ''"
+    " AND COALESCE(d.pull_request_state, '') NOT IN (?, ?, ?, ?, ?)"
+    " AND (SELECT e.created_at FROM task_events AS e WHERE e.task_id = d.source_task_id"
+    " AND e.kind = 'delivery_published' AND json_extract(e.payload, '$.head') = d.pull_request_head"
+    " ORDER BY e.id DESC LIMIT 1) <= ? ORDER BY d.pull_request_number")
+
+
+def test_pull_request_runs_a_worker_pinned_to_its_own_board_still_reads_every_board_of_the_root(
+        tmp_path, monkeypatch):
+    """Points 14 and 16: under the environment the dispatcher gives a worker (its own board pinned by
+    HERMES_KANBAN_DB and HERMES_KANBAN_BOARD, its task named by HERMES_KANBAN_TASK, HERMES_HOME the worker's
+    profile home under the root), the item still reads the file of each board of the root, the archived one
+    too, and the heads it reads are exactly those that an independent plain sqlite3 count finds in each file."""
+    root = tmp_path / "hermes_root"
+    profile_home = root / "profiles" / "worker"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    kanban_db._INITIALIZED_PATHS.clear()
+    for slug in ("default", "alpha", "beta", "gamma"):
+        make_board(slug)
+    kanban_db.write_board_metadata("gamma", archived=True)
+    waiting(650, age=timedelta(hours=7))
+    waiting(651, slug="alpha", age=timedelta(hours=8))
+    waiting(655, slug="alpha", state="merged", age=timedelta(hours=30))
+    waiting(652, slug="beta", age=timedelta(hours=9))
+    waiting(656, slug="beta", age=timedelta(hours=5))
+    waiting(653, slug="gamma", age=timedelta(hours=10), repository="other/repo")
+    own = board_file("alpha")
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(own))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "alpha")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_651")
+    assert kanban_db.kanban_db_path() == own and kanban_db.kanban_db_path("beta") == own
+    files = {slug: root / "kanban.db" if slug == "default" else root / "kanban" / "boards" / slug / "kanban.db"
+             for slug in ("default", "alpha", "beta", "gamma")}
+    assert files["alpha"] == own
+    expected = {}
+    for slug, path in files.items():
+        with closing(sqlite3.connect(path)) as raw:
+            expected[slug] = raw.execute(INDEPENDENT_OLD_WAITING, (*PR_FINISHED, epoch(START) - 6 * 3600)).fetchall()
+    assert expected == {"default": [(650, head(650))], "alpha": [(651, head(651))], "beta": [(652, head(652))],
+                        "gamma": [(653, head(653))]}
+    before, runs = board_bytes(), Runs()
+
+    outcome = Host(tmp_path).run(transport=runs)
+
+    assert (outcome.code, outcome.kind) == (0, "alert")
+    assert (pr_check()["outcome"], pr_check()["detail"]) == (watch.FAIL, pr_detail(
+        pr_clause(653, 10), pr_clause(652, 9), pr_clause(651, 8), pr_clause(650, 7)))
+    assert sorted(runs.heads()) == sorted(pr_head for rows in expected.values() for _, pr_head in rows)
+    assert sorted(call[0] for call in runs.calls) == [PR_REPO] * 3 + ["other/repo"]
+    assert board_bytes() == before
+    assert watch.state_path().parent == profile_home
