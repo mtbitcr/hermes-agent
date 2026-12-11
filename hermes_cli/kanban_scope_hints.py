@@ -3,8 +3,9 @@
 Owned paths cannot change after a card exists, so the proposer needs to see what pins
 or reads them before the card is created. Given a repository root, the owned paths and
 optionally the keys the card will change, ``find_hints`` lists the files outside the
-owned paths that match one of rules 1 to 7 (rule 7 only for each ``symbols`` name given), and, by
-rules 8 and 9, the owned files that are on a dormant list or have a line ceiling:
+owned paths that match one of rules 1 to 7 (rule 7 only for each ``symbols`` name given), by
+rules 8 and 9, the owned files that are on a dormant list or have a line ceiling, and, by rule 10, the
+check lanes that run each owned or listed test file:
 
 1. a Python file under ``tests/`` that imports a module in the owned paths; one step
    further, a test that imports a module of a test file listed by this rule (it has no
@@ -73,6 +74,18 @@ rules 8 and 9, the owned files that are on a dormant list or have a line ceiling
    in ``Report.unreadable`` and gives no row; so is an owned key file that is missing, refused or cannot be read. The
    ratchet is read only when a file is owned by name, with the same no-link read as the dormant lists. Nothing is
    written. The count of rule 9 counts these rows.
+10. check lanes: each candidate, a distinct existing regular ``test_*.py`` file below ``tests/`` (no link or redirect on its path,
+   repository-relative POSIX name) that is an owned file (a folder's files included) or has any other row, gets one row of its
+   own, after its older rows, naming the lanes whose file selection includes it, in this order: ``Linux test slices`` (the default
+   slice discovery: not on ``tests/fork_dormant_skips.txt`` and no folder named ``integration``, ``e2e`` or ``docker`` on its path),
+   ``macOS-only lane`` and ``Windows-only lane`` (``find_marked_files`` of ``scripts/ci/list_os_marked_tests.py``, loaded by path from
+   the source tree of this module, never from the checkout, with no interpreter cache file; its results are used as they are, and
+   it is called for ``macos_only`` and ``windows_only`` with the ``tests`` folder of the checkout). A candidate with no lane has no
+   row. The labels describe file selection only; they do not predict the pytest items that run. A skip list that is refused or cannot
+   be read gives no rows and is listed in ``Report.unreadable``; a missing one has no entries. The two OS labels are left out, and the
+   Linux label stays, when a test file name below ``tests/`` is a link, a redirect or a special file (the helper would open it), when
+   the trusted helper is missing, cannot be loaded or raises. The skip list is read only when there is a candidate. Nothing is
+   written. The count of rule 10 counts these rows; whole ownership of the checkout gives 0.
 
 An owned folder owns every file in it, for every rule; ``.`` owns the whole repository
 (nothing is listed). The search only reads. It never follows a path outside the repository
@@ -97,10 +110,11 @@ import mmap
 import os
 import re
 import stat
+import types
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
+from fnmatch import fnmatch, fnmatchcase
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Iterable, Iterator, Sequence
 
@@ -117,6 +131,7 @@ RULE_NAMES = {
     7: "calls a named function",
     8: "dormant list",
     9: "line ceiling",
+    10: "check lanes",
 }
 SKIP_LIST = "tests/fork_dormant_skips.txt"
 MODULE_LIST = "tests/fork_freeze/dormant_modules.json"
@@ -125,6 +140,12 @@ EXAMPLES_DIR = "tests/contracts/owner_payloads"
 EXAMPLE_CALL = "owner_payload_example"
 EVERY_EXAMPLE = "every example of the family"
 NOT_RESOLVED = "saved example not resolved"
+LANE_LINUX = "Linux test slices"
+LANE_MACOS = "macOS-only lane"
+LANE_WINDOWS = "Windows-only lane"
+LINUX_SKIP_PARTS = frozenset({"integration", "e2e", "docker"})
+OS_LANE_MARKERS = (("macos_only", LANE_MACOS), ("windows_only", LANE_WINDOWS))
+_OS_HELPER = Path(__file__).resolve().parent.parent / "scripts" / "ci" / "list_os_marked_tests.py"
 
 
 @dataclass(frozen=True)
@@ -134,7 +155,8 @@ class Hint:
     ``unresolved_line``: a rule 5 row for a test file, for the call at that line whose family
     was not resolved; a rule 6 row for a test file, for the comparison at that line; a rule 7 row,
     for the call of ``symbol`` at that line; a rule 8 row, ``lists``: the dormant lists that name the file;
-    a rule 9 row, ``ceiling`` and ``line_count``: the ceiling of the file in the line ratchet and its lines)."""
+    a rule 9 row, ``ceiling`` and ``line_count``: the ceiling of the file in the line ratchet and its lines;
+    a rule 10 row, ``lanes``: the labels of the check lanes that select the file)."""
 
     path: str
     rules: tuple[int, ...]
@@ -146,6 +168,7 @@ class Hint:
     lists: tuple[str, ...] = ()
     ceiling: int = 0
     line_count: int = 0
+    lanes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -352,6 +375,94 @@ def _dormant_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[s
         if lists:
             rows.append(Hint(rel, (8,), lists=lists))
     return rows, [name for name, ok in ((SKIP_LIST, skip_ok), (MODULE_LIST, modules_ok)) if not ok]
+
+
+def _is_plain_test_file(root: Path, rel: str) -> bool:
+    """Whether *rel* is an existing regular ``test_*.py`` file below ``tests/`` with no link or redirect on its path."""
+    parts = PurePosixPath(rel).parts
+    if len(parts) < 2 or parts[0] != "tests" or not fnmatchcase(parts[-1], "test_*.py"):
+        return False
+    path = root
+    try:
+        for part in parts:
+            path = path / part
+            st = os.lstat(path)
+            if _is_redirect(st):
+                return False
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _os_scan_is_safe(root: Path) -> bool:
+    """Whether the helper can read ``tests/`` of *root*: no ``test_*.py`` name below it is a redirect or a special file
+    (the helper opens each), nothing is followed, and every name can be examined."""
+    tests = root / "tests"
+    try:
+        if _is_redirect(os.lstat(tests)):
+            return False
+        for dirpath, dirnames, filenames in os.walk(tests, followlinks=False):
+            for name in (*dirnames, *filenames):
+                if fnmatch(name, "test_*.py"):
+                    st = os.lstat(os.path.join(dirpath, name))
+                    if _is_redirect(st) or not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                        return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _load_os_helper():
+    """``find_marked_files`` from the trusted helper source of this tool, or ``None`` when it is missing or cannot be loaded.
+    The source is compiled and run as a module that is not ``__main__``, so its command line entry point stays idle and
+    no interpreter cache file is written."""
+    try:
+        source = _OS_HELPER.read_bytes()
+        module = types.ModuleType("_kanban_scope_os_marked")
+        module.__file__ = str(_OS_HELPER)
+        exec(compile(source, str(_OS_HELPER), "exec", dont_inherit=True), module.__dict__)  # trusted: the tool's own tree
+    except (Exception, SystemExit):
+        return None
+    function = getattr(module, "find_marked_files", None)
+    return function if callable(function) else None
+
+
+def _os_lane_members(root: Path) -> dict[str, frozenset[str]]:
+    """For each OS lane label the repository paths the shared selector returns for the ``tests`` folder of *root*; empty when
+    the tree cannot be read safely, the helper is missing or cannot be loaded, or it fails."""
+    if not _os_scan_is_safe(root):
+        return {}
+    find = _load_os_helper()
+    if find is None:
+        return {}
+    tests = root / "tests"
+    try:
+        return {label: frozenset(Path(p).relative_to(root).as_posix() for p in find(marker, tests)) for marker, label in OS_LANE_MARKERS}
+    except (OSError, ValueError, RuntimeError):
+        return {}
+
+
+def _lane_hints(root: Path, paths: Iterable[str]) -> tuple[list[Hint], list[str]]:
+    """The rule 10 rows for the candidates among *paths*, and the lists that could not be read."""
+    candidates = sorted({rel for rel in paths if _is_plain_test_file(root, rel)})
+    if not candidates:
+        return [], []
+    skipped, skip_ok = _load_list(root, SKIP_LIST, lambda text: _skip_list_files(root, text))
+    if not skip_ok:
+        return [], [SKIP_LIST]
+    members = _os_lane_members(root)
+    rows = []
+    for rel in candidates:
+        linux = rel not in skipped and not LINUX_SKIP_PARTS.intersection(rel.split("/")[:-1])
+        lanes = tuple(
+            label for label, on in (
+                (LANE_LINUX, linux),
+                (LANE_MACOS, rel in members.get(LANE_MACOS, ())),
+                (LANE_WINDOWS, rel in members.get(LANE_WINDOWS, ())),
+            ) if on)
+        if lanes:
+            rows.append(Hint(rel, (10,), lanes=lanes))
+    return rows, []
 
 
 def _line_count(data: bytes) -> int:
@@ -763,9 +874,12 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
     hints.extend(call_hints)
     hints.extend(dormant_rows)
     hints.extend(ceiling_rows)
+    lane_rows, unreadable_lane_lists = _lane_hints(root, {*owned_files, *(h.path for h in hints)})
+    hints.extend(lane_rows)
+    unreadable_lists = [*unreadable_lists, *unreadable_lane_lists]
     keyed = {h.path for h in hints if 4 in h.rules}
     hints.sort(key=lambda h: (
-        h.path not in keyed, h.path, h.rules == (7,), h.imports_pinning_test or h.rules == (6,), h.rules in ((5,), (6,))))
+        h.path not in keyed, h.path, h.rules == (10,), h.rules == (7,), h.imports_pinning_test or h.rules == (6,), h.rules in ((5,), (6,))))
     counts = {rule: sum(rule in h.rules for h in hints) for rule in RULE_NAMES}
     return Report(tuple(hints), counts, tuple(sorted({*unreadable, *unlistable, *unreadable_lists, *unreadable_ceilings})))
 
@@ -773,7 +887,7 @@ def find_hints(root: Path | str, owned: Sequence[str], keys: Sequence[str] = (),
 def format_report(report: Report) -> list[str]:
     """One ``path<TAB>rules`` line per hint, one ``unreadable<TAB>path`` line per file that
     could not be read or folder (``path/``) that could not be listed, then one
-    ``# rule N (...): count`` line per rule (1 to 9) and, only when some path was unreadable, a
+    ``# rule N (...): count`` line per rule (1 to 10) and, only when some path was unreadable, a
     ``# unreadable: N`` line."""
     lines = []
     for hint in report.hints:
@@ -788,6 +902,8 @@ def format_report(report: Report) -> list[str]:
             elif rule == 9:
                 labels.append(
                     f"rule 9 ({RULE_NAMES[9]}: ceiling {hint.ceiling}, lines {hint.line_count}, headroom {hint.ceiling - hint.line_count})")
+            elif rule == 10:
+                labels.append(f"rule 10 ({RULE_NAMES[10]}: {', '.join(hint.lanes)})")
             elif rule in (5, 6) and hint.unresolved_line:
                 labels.append(f"rule {rule} ({NOT_RESOLVED if rule == 5 else RULE_NAMES[6]}): line {hint.unresolved_line}")
             else:
