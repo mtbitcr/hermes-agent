@@ -64,15 +64,15 @@ def repo(tmp_path):
 
 
 def _paths(report) -> list[str]:
-    return [h.path for h in report.hints]
+    return [h.path for h in report.hints if h.rules != (10,)]
 
 
 def _rules(report) -> dict[str, tuple[int, ...]]:
-    return {h.path: h.rules for h in report.hints}
+    return {h.path: h.rules for h in report.hints if h.rules != (10,)}
 
 
 def _output_paths(stdout: str) -> list[str]:
-    return [line.split("\t")[0] for line in stdout.splitlines() if line and not line.startswith("#")]
+    return [line.split("\t")[0] for line in stdout.splitlines() if line and not line.startswith("#") and "\trule 10 (check lanes" not in line]
 
 
 def _load_script():
@@ -145,7 +145,7 @@ def helper_repo(tmp_path):
 
 
 def _lines(report) -> dict[str, str]:
-    return {line.split("\t")[0]: line.split("\t")[1] for line in hints.format_report(report) if "\t" in line}
+    return {line.split("\t")[0]: line.split("\t")[1] for line in hints.format_report(report) if "\t" in line and "\trule 10 (" not in line}
 
 
 def test_test_importing_a_pinning_test_is_listed_with_its_own_label(helper_repo):
@@ -170,7 +170,7 @@ def test_output_without_a_test_helper_is_unchanged(repo):
     report = hints.find_hints(repo, [OWNED], [KEY])
     assert HELPER_LABEL not in "\n".join(hints.format_report(report))
     assert not any(getattr(h, "imports_pinning_test", False) for h in report.hints)
-    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 3, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 3, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 2}
     assert _lines(report)["tests/test_pin_plain.py"] == "rule 1 (test imports owned module)"
 
 
@@ -233,7 +233,7 @@ def test_key_lists_exactly_the_files_with_that_quoted_key_first_and_prints_count
         "scripts/tool.py": (2, 3),
         "tests/test_pin_plain.py": (1,),
     }
-    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 4, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 2, 2: 2, 3: 2, 4: 4, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 2}
 
     # Through the script: same order, every rule on the line, one count per rule.
     script = _load_script()
@@ -241,17 +241,17 @@ def test_key_lists_exactly_the_files_with_that_quoted_key_first_and_prints_count
     assert code == 0
     out = capsys.readouterr().out.splitlines()
     assert _output_paths("\n".join(out)) == _paths(report)
-    by_path = {line.split("\t")[0]: line.split("\t")[1] for line in out if line and not line.startswith("#")}
+    by_path = {line.split("\t")[0]: line.split("\t")[1] for line in out if line and not line.startswith("#") and "\trule 10 (check lanes" not in line}
     assert "rule 1" in by_path["tests/test_pin_key.py"] and "rule 4" in by_path["tests/test_pin_key.py"]
     counts = [line for line in out if line.startswith("#")]
-    assert len(counts) == 9
-    assert [line.split(":")[-1].strip() for line in counts] == ["2", "2", "2", "4", "0", "0", "0", "0", "0"]
-    assert all(f"rule {n}" in line for n, line in zip((1, 2, 3, 4, 5, 6, 7, 8, 9), counts))
+    assert len(counts) == 10
+    assert [line.split(":")[-1].strip() for line in counts] == ["2", "2", "2", "4", "0", "0", "0", "0", "0", "2"]
+    assert all(f"rule {n}" in line for n, line in zip((1, 2, 3, 4, 5, 6, 7, 8, 9, 10), counts))
 
-    # Without a key all nine counts are still printed, rule 4 at zero.
+    # Without a key all ten counts are still printed, rule 4 at zero.
     assert script.main(["--root", str(repo), OWNED]) == 0
     counts = [line for line in capsys.readouterr().out.splitlines() if line.startswith("#")]
-    assert len(counts) == 9 and counts[3].endswith(": 0")
+    assert len(counts) == 10 and counts[3].endswith(": 0")
 
 
 def test_search_writes_nothing(repo, capsys):
@@ -315,7 +315,7 @@ def test_owned_folder_is_read_like_an_owned_file_by_each_rule(tmp_path, capsys):
 
     by_file = hints.find_hints(root, ["pkg/widget.py", "pkg/__init__.py"], [KEY])
     assert _rules(by_file) == expected
-    assert by_file.counts == {1: 1, 2: 1, 3: 1, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert by_file.counts == {1: 1, 2: 1, 3: 1, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 1}
     for folder in ("pkg", "pkg/", str(root / "pkg")):
         by_folder = hints.find_hints(root, [folder], [KEY])
         assert _paths(by_folder) == _paths(by_file)
@@ -325,12 +325,12 @@ def test_owned_folder_is_read_like_an_owned_file_by_each_rule(tmp_path, capsys):
     # The whole repository as the owned scope owns every file: nothing to list, all counts zero.
     for whole in (".", "./", str(root)):
         report = hints.find_hints(root, [whole], [KEY])
-        assert report.hints == () and report.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+        assert report.hints == () and report.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
     script = _load_script()
     assert script.main(["--root", str(root), "--owned", ".", "--key", KEY]) == 0
     out = capsys.readouterr().out.splitlines()
     assert _output_paths("\n".join(out)) == []
-    assert [line.split(":")[-1].strip() for line in out] == ["0"] * 9
+    assert [line.split(":")[-1].strip() for line in out] == ["0"] * 10
 
 
 def test_file_the_search_cannot_read_is_named_and_counted(repo, capsys):
@@ -347,9 +347,9 @@ def test_file_the_search_cannot_read_is_named_and_counted(repo, capsys):
     out = capsys.readouterr().out.splitlines()
     assert [line for line in out if "bad.txt" in line] == ["unreadable\tdata/bad.txt"]
     assert [line for line in out if line.startswith("# unreadable")] == ["# unreadable: 1"]
-    # The key matches are still first, and the nine rule counts are still printed.
+    # The key matches are still first, and the ten rule counts are still printed.
     assert _output_paths("\n".join(out))[:3] == ["config/settings.json", "docs/notes.md", "tests/test_pin_key.py"]
-    assert len([line for line in out if line.startswith("# rule")]) == 9
+    assert len([line for line in out if line.startswith("# rule")]) == 10
 
 
 def _run_cli_unprivileged(args: list[str], build, locked: dict[str, int]) -> subprocess.CompletedProcess:
@@ -428,7 +428,7 @@ def test_helper_with_a_key_hit_keeps_its_rule_4_row_and_the_counts(helper_repo):
     rows = [line for line in hints.format_report(report) if line.startswith("tests/b.py\t")]
     assert rows == [f'tests/b.py\trule 4 (quoted key: "{KEY}")', f"tests/b.py\t{HELPER_LABEL}"]
     assert [h.rules for h in report.hints if h.path == "tests/b.py"] == [(4,), ()]
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
 
 
 def test_helper_naming_the_owned_path_keeps_its_rule_3_row_and_the_counts(helper_repo):
@@ -437,7 +437,7 @@ def test_helper_naming_the_owned_path_keeps_its_rule_3_row_and_the_counts(helper
     rows = [line for line in hints.format_report(report) if line.startswith("tests/b.py\t")]
     assert rows == ["tests/b.py\trule 3 (names owned path)", f"tests/b.py\t{HELPER_LABEL}"]
     assert [h.rules for h in report.hints if h.path == "tests/b.py"] == [(3,), ()]
-    assert report.counts == {1: 2, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
 
 
 SAVED = "tests/contracts/owner_payloads"
@@ -594,7 +594,7 @@ def test_saved_example_with_its_own_rule_4_row_keeps_it_and_gets_a_separate_rule
     plain = hints.find_hints(saved_repo, [OWNED], ["unit_running"])
     plain_lines = hints.format_report(plain)
     own = f'{SAVED}/fam/one.json\trule 4 (quoted key: "unit_running")'
-    assert plain_lines[0] == own and plain.counts == {1: 0, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert plain_lines[0] == own and plain.counts == {1: 0, 2: 0, 3: 0, 4: 1, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
 
     _write(saved_repo / "tests" / "test_lit.py",
            "import hermes_cli.widget\n\n"
@@ -604,7 +604,7 @@ def test_saved_example_with_its_own_rule_4_row_keeps_it_and_gets_a_separate_rule
     assert lines[:2] == [own, f"{SAVED}/fam/one.json\t{SAVED_LABEL}"]
     assert [h.rules for h in report.hints[:2]] == [(4,), (5,)]
     assert [h.keys for h in report.hints[:2]] == [("unit_running",), ()]
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 1, 5: 1, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 1, 5: 1, 6: 0, 7: 0, 8: 0, 9: 0, 10: 1}
     # Besides the rule 5 row and its count line, the new test file's own row is the only change.
     rest = [line for line in lines if SAVED_LABEL not in line and not line.startswith("# rule 5")]
     assert [line for line in rest if "test_lit.py" not in line and not line.startswith("# rule 1")] == [
@@ -619,7 +619,7 @@ def test_helper_row_that_calls_owner_payload_example_is_read_too(helper_repo):
     report = hints.find_hints(helper_repo, [OWNED])
     assert _lines(report)["tests/b.py"] == HELPER_LABEL
     assert _lines(report)[f"{SAVED}/fam/one.json"] == SAVED_LABEL
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 1, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 1, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
 
 
 def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
@@ -629,7 +629,7 @@ def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
            "    owner_payload_example('other', 'three', {})\n"
            "    return {k: owner_payload_example('fam', k, a) for k, a in answers.items()}\n")
     report = hints.find_hints(saved_repo, [OWNED])
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 3, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 3, 6: 0, 7: 0, 8: 0, 9: 0, 10: 1}
     assert hints.RULE_NAMES[5] == "saved example"
     counts = [line for line in hints.format_report(report) if line.startswith("#")]
     assert counts == [
@@ -642,8 +642,9 @@ def test_rule_5_has_its_own_count_line_after_the_four_of_today(saved_repo):
         "# rule 7 (calls a named function): 0",
         "# rule 8 (dormant list): 0",
         "# rule 9 (line ceiling): 0",
+        "# rule 10 (check lanes): 1",
     ]
-    assert hints.find_hints(saved_repo, ["."]).counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert hints.find_hints(saved_repo, ["."]).counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
 
 
 def _one_row(saved_repo, source: str) -> dict[str, str]:
@@ -985,9 +986,9 @@ def test_an_unresolved_call_gives_one_row_for_the_test_file_with_the_line_of_the
     report, lines = _rule_5_rows(saved_repo, source)
     assert _not_resolved(lines) == [f"{TEST_SCOPE}\t{NOT_RESOLVED}: line 6", f"{TEST_SCOPE}\t{NOT_RESOLVED}: line 8"]
     assert _saved_only(lines) == {f"{SAVED}/fam/two.json": SAVED_LABEL}
-    own = [line for line in hints.format_report(report) if line.startswith(TEST_SCOPE)]
+    own = [line for line in hints.format_report(report) if line.startswith(TEST_SCOPE) and "\trule 10 (check lanes" not in line]
     assert own[0] == f"{TEST_SCOPE}\trule 1 (test imports owned module)" and len(own) == 3
-    assert [h.rules for h in report.hints if h.path == TEST_SCOPE] == [(1,), (5,), (5,)]
+    assert [h.rules for h in report.hints if h.path == TEST_SCOPE and h.rules != (10,)] == [(1,), (5,), (5,)]
     assert not [h for h in report.hints if h.path.endswith("one.json") or h.path.endswith("three.json")]
 
 
@@ -1002,7 +1003,7 @@ def test_the_rule_5_count_line_equals_the_number_of_its_rows(saved_repo):
     rows = [line for line in out if not line.startswith("#") and "rule 5" in line]
     assert len(rows) == 4 and sum(1 for h in report.hints if 5 in h.rules) == 4
     assert [line for line in out if line.startswith("# rule 5")] == ["# rule 5 (saved example): 4"]
-    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 4, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert report.counts == {1: 1, 2: 0, 3: 0, 4: 0, 5: 4, 6: 0, 7: 0, 8: 0, 9: 0, 10: 1}
 
 
 def test_a_test_file_that_is_not_listed_gets_no_not_resolved_row(saved_repo):
@@ -1128,9 +1129,9 @@ def _six_hints(report) -> list:
 
 def test_rule_6_is_named_in_rule_names_and_has_its_count_line_before_rule_8():
     assert hints.RULE_NAMES[6] == "whole-answer comparison"
-    assert list(hints.RULE_NAMES) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert list(hints.RULE_NAMES) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-4] == "# rule 6 (whole-answer comparison): 0"
+    assert hints.format_report(report)[-5] == "# rule 6 (whole-answer comparison): 0"
 
 
 @pytest.mark.parametrize("op", ["==", "!="])
@@ -1141,7 +1142,7 @@ def test_each_form_on_either_side_with_either_operator_gives_one_row_with_its_li
     report, rows, expected = _six(saved_repo, f"def test_a(x):\n    assert {expr}  # hit\n")
     assert len(expected) == 1 and rows == expected
     assert report.counts[6] == 1
-    assert [h.rules for h in report.hints if h.path == WHOLE] == [(1,), (6,)]
+    assert [h.rules for h in report.hints if h.path == WHOLE and h.rules != (10,)] == [(1,), (6,)]
 
 
 @pytest.mark.parametrize("expr", [
@@ -1254,12 +1255,12 @@ def test_a_row_of_rule_6_has_the_shape_of_the_rule_5_row_that_holds_a_line(saved
               "    assert x == {'a': 1}\n")
     report, _, _ = _six(saved_repo, source)
     base = WHOLE_HEAD.count("\n")
-    assert [(h.path, h.rules) for h in report.hints if h.path == WHOLE] == [(WHOLE, (1,)), (WHOLE, (5,)), (WHOLE, (6,))]
-    five, six = [h for h in report.hints if h.path == WHOLE][1:]
+    assert [(h.path, h.rules) for h in report.hints if h.path == WHOLE and h.rules != (10,)] == [(WHOLE, (1,)), (WHOLE, (5,)), (WHOLE, (6,))]
+    five, six = [h for h in report.hints if h.path == WHOLE and h.rules != (10,)][1:]
     assert five == hints.Hint(WHOLE, (5,), unresolved_line=base + 2)
     assert six == hints.Hint(WHOLE, (6,), unresolved_line=base + 3)
     assert (six.keys, six.imports_pinning_test, six.every_example) == (five.keys, five.imports_pinning_test, five.every_example)
-    lines = [line for line in hints.format_report(report) if line.startswith(WHOLE)]
+    lines = [line for line in hints.format_report(report) if line.startswith(WHOLE) and "\trule 10 (" not in line]
     assert lines == [
         f"{WHOLE}\trule 1 (test imports owned module)",
         f"{WHOLE}\t{NOT_RESOLVED}: line {base + 2}",
@@ -1294,11 +1295,11 @@ def test_a_test_file_with_a_syntax_error_gives_no_rule_6_row_and_rules_1_to_5_ar
     _write(saved_repo / "tests" / "test_broken.py", broken)
     report, rows, expected = _six(saved_repo, good)
     assert rows == expected and len(rows) == 1 and report.counts[6] == 1
-    assert [h.rules for h in report.hints if h.path == "tests/test_broken.py"] == [(3,)]
-    assert report.counts == {1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 1, 7: 0, 8: 0, 9: 0}
+    assert [h.rules for h in report.hints if h.path == "tests/test_broken.py" and h.rules != (10,)] == [(3,)]
+    assert report.counts == {1: 1, 2: 0, 3: 1, 4: 0, 5: 1, 6: 1, 7: 0, 8: 0, 9: 0, 10: 2}
     only_broken = hints.find_hints(saved_repo, [OWNED, WHOLE])
     assert [h for h in only_broken.hints if 6 in h.rules] == []
-    assert only_broken.counts == {1: 0, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert only_broken.counts == {1: 0, 2: 0, 3: 1, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 2}
     assert "# rule 6 (whole-answer comparison): 0" in hints.format_report(only_broken)
 
 
@@ -1383,8 +1384,8 @@ def test_the_count_line_of_rule_6_equals_the_number_of_its_rows(saved_repo, caps
     all_rows = [line for line in out if RULE_6 in line and not line.startswith("#")]
     assert len(all_rows) == 4 == report.counts[6] == len(_six_hints(report))
     assert [line for line in out if line.startswith("# rule 6")] == ["# rule 6 (whole-answer comparison): 4"]
-    assert out[-4] == "# rule 6 (whole-answer comparison): 4"
-    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 2, 6: 4, 7: 0, 8: 0, 9: 0}
+    assert out[-5] == "# rule 6 (whole-answer comparison): 4"
+    assert report.counts == {1: 2, 2: 0, 3: 0, 4: 0, 5: 2, 6: 4, 7: 0, 8: 0, 9: 0, 10: 2}
     # The reader prints the same lines.
     script = _load_script()
     assert script.main(["--root", str(saved_repo), "--owned", OWNED]) == 0
@@ -1479,7 +1480,7 @@ def _calls(root, source: str, *, path: str = "lib/mod.py", symbols=(SYM,), owned
 def test_rule_7_is_named_and_has_its_count_line_before_rule_8():
     assert hints.RULE_NAMES[7] == "calls a named function"
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-3] == COUNT_7 + "0"
+    assert hints.format_report(report)[-4] == COUNT_7 + "0"
 
 
 @pytest.mark.parametrize("path", ["tests/test_calls.py", "lib/mod.py"])
@@ -1490,7 +1491,7 @@ def test_a_plain_call_and_two_attribute_calls_give_one_row_each_with_their_line(
     assert _call_rows(report) == _expected_rows(path, source) and len(_call_rows(report)) == 3
     assert report.counts[7] == 3 and _count_7(report) == COUNT_7 + "3"
     assert _paths(report) == [path, path, path]
-    assert all(h.rules == (7,) for h in report.hints)
+    assert all(h.rules == (7,) for h in report.hints if h.rules != (10,))
 
 
 def test_a_call_in_a_nested_function_a_class_a_lambda_and_a_comprehension_gives_a_row(calls_repo):
@@ -1588,7 +1589,7 @@ def test_a_call_in_an_owned_file_or_owned_folder_gives_no_row(calls_repo):
     assert _call_rows(report) == [_row_line("lib/mod.py", SYM, 1)] and report.counts[7] == 1
     assert _paths(report) == ["lib/mod.py"]
     whole = hints.find_hints(calls_repo, ["."], symbols=[SYM])
-    assert whole.hints == () and whole.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0}
+    assert whole.hints == () and whole.counts == {1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0, 7: 0, 8: 0, 9: 0, 10: 0}
 
 
 def test_a_file_with_a_syntax_error_gives_no_rule_7_row_and_rules_1_to_6_are_as_before(calls_repo):
@@ -1725,14 +1726,14 @@ def test_with_no_symbol_the_output_has_no_rule_7_row_and_the_count_line_zero(cal
     _write(calls_repo / "lib" / "mod.py", _src("NAME(1)\nmod.NAME(2)\n"))
     report = hints.find_hints(calls_repo, [OWNED])
     assert report.hints == () and report.counts[7] == 0
-    assert hints.format_report(report)[-3] == COUNT_7 + "0"
+    assert hints.format_report(report)[-4] == COUNT_7 + "0"
     assert hints.find_hints(calls_repo, [OWNED], ()).counts[7] == 0
     assert hints.find_hints(calls_repo, [OWNED]) == hints.find_hints(calls_repo, [OWNED], symbols=())
     script = _load_script()
     assert script.main(["--root", str(calls_repo), "--owned", OWNED]) == 0
     out = capsys.readouterr().out.splitlines()
     assert not [line for line in out if f"{RULE_7}: " in line]
-    assert out[-3] == COUNT_7 + "0"
+    assert out[-4] == COUNT_7 + "0"
 
 
 def _everything_repo(root: Path) -> None:
@@ -1789,8 +1790,11 @@ def test_a_file_that_only_rule_7_names_is_not_a_listed_file_for_rules_5_and_6(tm
     root = tmp_path / "only"
     _caller_only_repo(root, "")
     report = hints.find_hints(root, [OWNED], symbols=[SYM])
-    assert hints.format_report(report) == [_row_line(CALLER_ONLY, SYM, 4), *COUNT_LINES_0, COUNT_7 + "1", COUNT_8 + "0", COUNT_9 + "0"]
-    assert hints.format_report(hints.find_hints(root, [OWNED])) == [*COUNT_LINES_0, COUNT_7 + "0", COUNT_8 + "0", COUNT_9 + "0"]
+    assert hints.format_report(report) == [
+        _row_line(CALLER_ONLY, SYM, 4), f"{CALLER_ONLY}\t{LANES_LINUX}",
+        *COUNT_LINES_0, COUNT_7 + "1", COUNT_8 + "0", COUNT_9 + "0", COUNT_10 + "1"]
+    assert hints.format_report(hints.find_hints(root, [OWNED])) == [
+        *COUNT_LINES_0, COUNT_7 + "0", COUNT_8 + "0", COUNT_9 + "0", COUNT_10 + "0"]
 
 
 def test_the_same_test_file_listed_by_rule_3_gets_its_rule_5_and_6_rows_and_then_its_rule_7_row(tmp_path):
@@ -1802,10 +1806,12 @@ def test_the_same_test_file_listed_by_rule_3_gets_its_rule_5_and_6_rows_and_then
         f"{CALLER_ONLY}\trule 3 (names owned path)",
         f"{CALLER_ONLY}\t{RULE_6}: line 4",
         _row_line(CALLER_ONLY, SYM, 5),
+        f"{CALLER_ONLY}\t{LANES_LINUX}",
         *[f"# rule {n} ({hints.RULE_NAMES[n]}): {1 if n in (3, 5, 6) else 0}" for n in range(1, 7)],
         COUNT_7 + "1",
         COUNT_8 + "0",
         COUNT_9 + "0",
+        COUNT_10 + "1",
     ]
 
 
@@ -1827,7 +1833,7 @@ def test_the_rows_of_rule_7_of_a_file_come_after_each_other_row_of_that_file_in_
         _row_line("tests/b.py", SYM, 8),
     ]
     lines = [line for line in hints.format_report(report) if line.startswith(("tests/test_pin.py", "scripts/tool.py"))]
-    pin = [line for line in lines if line.startswith("tests/test_pin.py")]
+    pin = [line for line in lines if line.startswith("tests/test_pin.py") and "\trule 10 (check lanes" not in line]
     assert pin[-1].startswith("tests/test_pin.py\trule 7") and all("rule 7" not in line for line in pin[:-1])
     tool = [line for line in lines if line.startswith("scripts/tool.py")]
     assert tool[0] == f"scripts/tool.py\trule 2 (imports name from owned module); rule 3 (names owned path)"
@@ -1861,7 +1867,7 @@ def test_the_count_line_of_rule_7_equals_the_number_of_its_rows(tmp_path, capsys
     script = _load_script()
     assert script.main(["--root", str(root), "--owned", OWNED, "--symbol", SYM]) == 0
     printed = capsys.readouterr().out.splitlines()
-    assert printed == hints.format_report(report) and printed[-3] == COUNT_7 + "5"
+    assert printed == hints.format_report(report) and printed[-4] == COUNT_7 + "5"
     assert script.main(["--root", str(root), "--owned", OWNED, "--symbol", SYM, "--symbol", "other_name", "--symbol", SYM]) == 0
     assert capsys.readouterr().out.splitlines() == printed
 
@@ -1919,7 +1925,7 @@ def test_the_script_passes_each_symbol_and_writes_nothing_into_the_repository(ca
     assert script.main(["--root", str(calls_repo), "--owned", OWNED, "--symbol", "alpha_fn", "--symbol", "beta_fn"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[:2] == [_row_line("lib/mod.py", "alpha_fn", 1), _row_line("lib/mod.py", "beta_fn", 2)]
-    assert out[-3] == COUNT_7 + "2"
+    assert out[-4] == COUNT_7 + "2"
     assert _snapshot(calls_repo) == snapshot
 
 
@@ -1935,7 +1941,7 @@ def test_the_command_with_a_symbol_lists_a_synthetic_caller_with_its_line(tmp_pa
     )
     assert run.returncode == 0, run.stderr
     assert [line for line in run.stdout.splitlines() if not line.startswith("#")] == [_row_line("scripts/caller.py", SYM, 3)]
-    assert run.stdout.splitlines()[-3] == COUNT_7 + "1"
+    assert run.stdout.splitlines()[-4] == COUNT_7 + "1"
 
 
 # ---------------------------------------------------------------------------
@@ -1947,6 +1953,8 @@ MODULES = "tests/fork_freeze/dormant_modules.json"
 LABEL_8 = "rule 8 (dormant list: "
 COUNT_8 = "# rule 8 (dormant list): "
 COUNT_9 = "# rule 9 (line ceiling): "
+COUNT_10 = "# rule 10 (check lanes): "
+LANES_LINUX = "rule 10 (check lanes: Linux test slices)"
 SKIP_ROW = f"{LABEL_8}{SKIPS})"
 MODULE_ROW = f"{LABEL_8}{MODULES})"
 BOTH_ROW = f"{LABEL_8}{SKIPS}, {MODULES})"
@@ -2045,16 +2053,16 @@ def _raise_on_list_access(monkeypatch, name: str, error: Exception, after_open: 
 
 def test_rule_8_is_named_and_its_count_line_is_printed_before_rule_9_even_at_zero():
     assert hints.RULE_NAMES[8] == "dormant list"
-    assert list(hints.RULE_NAMES)[-2] == 8
+    assert list(hints.RULE_NAMES)[-3] == 8
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-2] == COUNT_8 + "0"
+    assert hints.format_report(report)[-3] == COUNT_8 + "0"
 
 
 def test_a_file_on_the_test_skip_list_only_gives_one_row_naming_that_list(dormant_repo):
     report = _rule_8(dormant_repo, "tests/test_skipped.py")
     assert _rows_8(report) == {"tests/test_skipped.py": (SKIPS,)}
     assert _lines_8(report) == [f"tests/test_skipped.py\t{SKIP_ROW}"]
-    assert report.counts[8] == 1 and hints.format_report(report)[-2] == COUNT_8 + "1"
+    assert report.counts[8] == 1 and hints.format_report(report)[-3] == COUNT_8 + "1"
 
 
 def test_a_file_on_the_dormant_module_list_only_gives_one_row_naming_that_list(dormant_repo):
@@ -2068,16 +2076,16 @@ def test_a_file_on_both_lists_gives_one_row_naming_both_and_counts_once(dormant_
     report = _rule_8(dormant_repo, "tests/test_both.py")
     assert _rows_8(report) == {"tests/test_both.py": (SKIPS, MODULES)}
     assert _lines_8(report) == [f"tests/test_both.py\t{BOTH_ROW}"]
-    assert report.counts[8] == 1 and hints.format_report(report)[-2] == COUNT_8 + "1"
+    assert report.counts[8] == 1 and hints.format_report(report)[-3] == COUNT_8 + "1"
 
 
 def test_a_file_on_neither_list_gives_no_row_and_the_count_line_zero(dormant_repo, capsys):
     report = _rule_8(dormant_repo, "tests/test_clean.py", "agent/live.py")
     assert _rows_8(report) == {} and _lines_8(report) == [] and report.counts[8] == 0
-    assert hints.format_report(report)[-2] == COUNT_8 + "0"
+    assert hints.format_report(report)[-3] == COUNT_8 + "0"
     script = _load_script()
     assert script.main(["--root", str(dormant_repo), "--owned", "tests/test_clean.py"]) == 0
-    assert capsys.readouterr().out.splitlines()[-2] == COUNT_8 + "0"
+    assert capsys.readouterr().out.splitlines()[-3] == COUNT_8 + "0"
 
 
 def test_each_supplied_file_gets_its_own_row_and_the_count_adds_them(dormant_repo):
@@ -2185,7 +2193,7 @@ def test_the_module_list_gives_the_same_rows_with_every_digest_changed_or_cut(do
 @pytest.mark.parametrize("owned", [["tests"], ["tests/"], ["tests/sub"], ["tests/test_dir.py"], ["agent/"], ["tests/nowhere/"]])
 def test_a_supplied_folder_gives_no_rule_8_result_even_when_a_list_names_it(dormant_repo, owned):
     report = hints.find_hints(dormant_repo, owned)
-    assert _rows_8(report) == {} and report.counts[8] == 0 and hints.format_report(report)[-2] == COUNT_8 + "0"
+    assert _rows_8(report) == {} and report.counts[8] == 0 and hints.format_report(report)[-3] == COUNT_8 + "0"
 
 
 def test_a_folder_gives_no_row_for_the_files_in_it_but_a_file_named_beside_it_does(dormant_repo):
@@ -2200,8 +2208,8 @@ def test_owned_dot_stays_empty_with_all_eight_counts_zero_and_reads_no_list(dorm
     monkeypatch.setattr(Path, "read_bytes", refuse)
     for owned in (["."], [".", "tests/test_skipped.py", "agent/dormant_mod.py"], ["./"]):
         report = hints.find_hints(dormant_repo, owned)
-        assert report.hints == () and report.counts == {n: 0 for n in range(1, 10)} and report.unreadable == ()
-        assert hints.format_report(report)[-2] == COUNT_8 + "0"
+        assert report.hints == () and report.counts == {n: 0 for n in range(1, 11)} and report.unreadable == ()
+        assert hints.format_report(report)[-3] == COUNT_8 + "0"
 
 
 def test_a_call_that_supplies_no_file_reads_no_list(dormant_repo, monkeypatch):
@@ -2245,6 +2253,7 @@ def test_rule_8_rows_come_in_the_report_path_order_and_rules_1_to_7_keep_rows_la
         "# rule 7 (calls a named function): 0",
         "# rule 8 (dormant list): 2",
         "# rule 9 (line ceiling): 0",
+        "# rule 10 (check lanes): 0",
     ]
 
 
@@ -2271,7 +2280,7 @@ def test_a_missing_list_has_no_entries_and_is_not_reported_unreadable(dormant_re
         shutil.rmtree(target) if target.is_dir() else target.unlink()
     report = _rule_8(dormant_repo, "tests/test_skipped.py", "agent/dormant_mod.py", "tests/test_both.py")
     assert _rows_8(report) == expected and report.unreadable == ()
-    assert hints.format_report(report)[-2] == COUNT_8 + str(len(expected))
+    assert hints.format_report(report)[-3] == COUNT_8 + str(len(expected))
     assert not [line for line in hints.format_report(report) if "unreadable" in line]
 
 
@@ -2300,7 +2309,7 @@ def test_a_present_list_that_is_not_a_file_is_named_as_unreadable_and_the_other_
     assert _rows_8(report) == survivors and report.unreadable == tuple(sorted(broken))
     lines = hints.format_report(report)
     assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{rel}" for rel in sorted(broken)]
-    assert lines[-1] == f"# unreadable: {len(broken)}" and lines[-3] == COUNT_8 + str(len(survivors))
+    assert lines[-1] == f"# unreadable: {len(broken)}" and lines[-4] == COUNT_8 + str(len(survivors))
     script = _load_script()
     assert script.main(["--root", str(dormant_repo), *[a for p in owned for a in ("--owned", p)]]) == 0
     assert capsys.readouterr().out.splitlines() == lines
@@ -2341,7 +2350,7 @@ def test_a_module_list_that_cannot_be_parsed_is_unreadable_while_the_skip_list_s
     assert _rows_8(report) == {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}
     assert report.unreadable == (MODULES,)
     lines = hints.format_report(report)
-    assert f"unreadable\t{MODULES}" in lines and lines[-1] == "# unreadable: 1" and lines[-3] == COUNT_8 + "2"
+    assert f"unreadable\t{MODULES}" in lines and lines[-1] == "# unreadable: 1" and lines[-4] == COUNT_8 + "2"
 
 
 def test_a_skip_list_that_is_not_utf_8_is_unreadable_and_the_module_list_still_gives_its_match(dormant_repo):
@@ -2436,7 +2445,7 @@ def test_a_list_that_is_a_link_is_unreadable_wherever_it_points_and_the_other_li
     report = _rule_8(dormant_repo, *OWNED_UNIT)
     assert _rows_8(report) == SURVIVORS[broken] and report.unreadable == (broken,)
     lines = hints.format_report(report)
-    assert f"unreadable\t{broken}" in lines and lines[-3] == COUNT_8 + str(len(SURVIVORS[broken]))
+    assert f"unreadable\t{broken}" in lines and lines[-4] == COUNT_8 + str(len(SURVIVORS[broken]))
 
 
 @LINUX
@@ -2621,7 +2630,7 @@ def test_the_script_prints_the_rule_8_row_and_count_and_the_command_exits_zero(d
     )
     assert run.returncode == 0, run.stderr
     assert f"tests/test_both.py\t{BOTH_ROW}" in run.stdout.splitlines()
-    assert run.stdout.splitlines()[-2] == COUNT_8 + "1"
+    assert run.stdout.splitlines()[-3] == COUNT_8 + "1"
 
 
 def test_the_script_help_describes_rule_8_and_the_file_input_and_keeps_its_arguments(capsys):
@@ -2630,7 +2639,7 @@ def test_the_script_help_describes_rule_8_and_the_file_input_and_keeps_its_argum
         script.main(["--help"])
     assert stop.value.code == 0
     text = " ".join(capsys.readouterr().out.split())
-    assert "rule 8" in text and "dormant list" in text and "rules 1 to 9" in text
+    assert "rule 8" in text and "dormant list" in text and "rules 1 to 10" in text
     assert "tests/fork_dormant_skips.txt" in text and "tests/fork_freeze/dormant_modules.json" in text
     for option in ("--owned PATH", "--key VALUE", "--symbol NAME", "--root ROOT"):
         assert option in text
@@ -2666,9 +2675,9 @@ def _assert_cli_report(run, rows: dict[str, tuple[str, ...]], unreadable: tuple[
     assert sorted(rule_8) == sorted(f"{path}\t{LABEL_8}{', '.join(lists)})" for path, lists in rows.items())
     assert [line for line in lines if line.startswith("unreadable\t")] == [f"unreadable\t{rel}" for rel in sorted(unreadable)]
     if unreadable:
-        assert lines[-1] == f"# unreadable: {len(unreadable)}" and lines[-3] == COUNT_8 + str(len(rows))
+        assert lines[-1] == f"# unreadable: {len(unreadable)}" and lines[-4] == COUNT_8 + str(len(rows))
     else:
-        assert lines[-2] == COUNT_8 + str(len(rows))
+        assert lines[-3] == COUNT_8 + str(len(rows))
 
 
 def _replace_with_link(root: Path, rel: str, target) -> None:
@@ -2842,10 +2851,10 @@ def _owned_9(root, *owned: str):
 
 def test_rule_9_is_named_and_its_count_line_is_printed_last_even_at_zero():
     assert hints.RULE_NAMES[9] == "line ceiling"
-    assert list(hints.RULE_NAMES)[-1] == 9
+    assert list(hints.RULE_NAMES)[-2] == 9
     report = hints.Report((), {rule: 0 for rule in hints.RULE_NAMES})
-    assert hints.format_report(report)[-1] == COUNT_9 + "0"
-    assert hints.format_report(hints.Report((), {**report.counts, 9: 4}, ("x",)))[-2:] == [COUNT_9 + "4", "# unreadable: 1"]
+    assert hints.format_report(report)[-2] == COUNT_9 + "0"
+    assert hints.format_report(hints.Report((), {**report.counts, 9: 4}, ("x",)))[-3:] == [COUNT_9 + "4", COUNT_10 + "0", "# unreadable: 1"]
 
 
 def test_a_headroom_above_zero_gives_one_row_with_the_ceiling_the_lines_and_the_headroom(ceiling_repo):
@@ -2853,7 +2862,7 @@ def test_a_headroom_above_zero_gives_one_row_with_the_ceiling_the_lines_and_the_
     assert _rows_9(report) == {"lib/a.py": (10, 3)} and report.counts[9] == 1 and report.unreadable == ()
     assert hints.format_report(report)[0] == f"lib/a.py\t{_label_9(10, 3)}"
     assert _label_9(10, 3) == "rule 9 (line ceiling: ceiling 10, lines 3, headroom 7)"
-    assert hints.format_report(report)[-1] == COUNT_9 + "1"
+    assert hints.format_report(report)[-2] == COUNT_9 + "1"
 
 
 def test_a_headroom_of_zero_gives_the_row_with_headroom_0(ceiling_repo):
@@ -2914,7 +2923,7 @@ def test_a_ceiling_of_zero_is_a_value_and_gives_a_row(ceiling_repo):
 def test_a_file_that_is_not_a_key_gives_no_row_and_the_count_line_zero(ceiling_repo, capsys):
     report = _owned_9(ceiling_repo, "lib/plain.py", RATCHET, ".git/config")
     assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == ()
-    assert hints.format_report(report)[-1] == COUNT_9 + "0"
+    assert hints.format_report(report)[-2] == COUNT_9 + "0"
     assert _lines_9(report) == []
 
 
@@ -2934,7 +2943,7 @@ def test_each_owned_key_file_gives_its_own_row_and_the_count_adds_them(ceiling_r
     report = _owned_9(ceiling_repo, "lib/b.py", "lib/a.py", "lib/plain.py")
     assert _rows_9(report) == {"lib/a.py": (10, 3), "lib/b.py": (3, 3)} and report.counts[9] == 2
     assert _lines_9(report) == [f"lib/a.py\t{_label_9(10, 3)}", f"lib/b.py\t{_label_9(3, 3)}"]
-    assert hints.format_report(report)[-1] == COUNT_9 + "2"
+    assert hints.format_report(report)[-2] == COUNT_9 + "2"
 
 
 def test_an_owned_folder_that_holds_a_key_file_gives_no_row(ceiling_repo):
@@ -2957,8 +2966,8 @@ def test_owned_dot_gives_no_row_all_counts_zero_and_reads_no_ratchet(ceiling_rep
     (ceiling_repo / RATCHET).write_bytes(b"{")
     for owned in (["."], [".", "lib/a.py"], ["lib/a.py", "./"]):
         report = hints.find_hints(ceiling_repo, owned)
-        assert report.hints == () and report.counts == {n: 0 for n in range(1, 10)} and report.unreadable == ()
-        assert hints.format_report(report)[-1] == COUNT_9 + "0"
+        assert report.hints == () and report.counts == {n: 0 for n in range(1, 11)} and report.unreadable == ()
+        assert hints.format_report(report)[-2] == COUNT_9 + "0"
 
 
 def test_the_reasons_key_owned_by_name_gives_no_row_and_its_value_is_not_read(ceiling_repo):
@@ -2985,7 +2994,7 @@ def test_a_missing_ratchet_gives_no_row_and_no_unreadable_line(ceiling_repo, cap
     report = _owned_9(ceiling_repo, "lib/a.py")
     assert _rows_9(report) == {} and report.unreadable == () and report.counts[9] == 0
     assert not [line for line in hints.format_report(report) if "unreadable" in line or "\trule 9" in line]
-    assert hints.format_report(report)[-1] == COUNT_9 + "0"
+    assert hints.format_report(report)[-2] == COUNT_9 + "0"
 
 
 @pytest.mark.parametrize("missing", ["tests/fork_freeze", "tests"])
@@ -3053,7 +3062,7 @@ def test_each_unreadable_form_of_the_ratchet_gives_the_unreadable_line_and_no_ru
     report = _owned_9(ceiling_repo, "lib/a.py", "lib/b.py")
     assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == (RATCHET,)
     lines = hints.format_report(report)
-    assert lines[-2:] == [COUNT_9 + "0", "# unreadable: 1"]
+    assert lines[-3:] == [COUNT_9 + "0", COUNT_10 + "0", "# unreadable: 1"]
     assert lines.count(UNREADABLE_RATCHET) == 1 and not _lines_9(report)
     script = _load_script()
     assert script.main(["--root", str(ceiling_repo), "--owned", "lib/a.py"]) == 0
@@ -3115,7 +3124,7 @@ def test_a_ratchet_key_below_a_folder_that_cannot_be_traversed_is_unreadable_and
     assert not [line for line in lines if line.startswith(("sealed/a.py\t", "sealed/deeper/c.py\t"))]
     unreadable = [line for line in lines if line.startswith("unreadable\t")]
     assert [line for line in lines if line.startswith("# unreadable")] == [f"# unreadable: {len(unreadable)}"]
-    assert COUNT_9 + "1" in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+    assert COUNT_9 + "1" in lines and len([line for line in lines if line.startswith("# rule")]) == 10
 
 
 @LINUX
@@ -3139,7 +3148,7 @@ def test_a_ratchet_key_below_a_folder_that_can_be_listed_but_not_traversed_is_un
     assert "unreadable\tsealed/other.py" in lines
     unreadable = [line for line in lines if line.startswith("unreadable\t")]
     assert [line for line in lines if line.startswith("# unreadable")] == [f"# unreadable: {len(unreadable)}"]
-    assert COUNT_9 + "1" in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+    assert COUNT_9 + "1" in lines and len([line for line in lines if line.startswith("# rule")]) == 10
 
 
 @LINUX
@@ -3153,7 +3162,7 @@ def test_a_named_ratchet_file_in_a_folder_that_can_be_listed_but_not_traversed_i
     assert run.returncode == 0, run.stderr
     lines = run.stdout.splitlines()
     assert lines.count(UNREADABLE_RATCHET) == 1 and not [line for line in lines if "\trule 9 (" in line]
-    assert COUNT_9 + "0" in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+    assert COUNT_9 + "0" in lines and len([line for line in lines if line.startswith("# rule")]) == 10
 
 
 @LINUX
@@ -3291,7 +3300,7 @@ def test_an_owned_key_file_that_is_missing_gives_the_unreadable_line_and_no_row(
     assert _rows_9(report) == {"lib/b.py": (3, 3)} and report.unreadable == ("lib/a.py",)
     lines = hints.format_report(report)
     assert "unreadable\tlib/a.py" in lines and UNREADABLE_RATCHET not in lines
-    assert lines[-2:] == [COUNT_9 + "1", "# unreadable: 1"]
+    assert lines[-3:] == [COUNT_9 + "1", COUNT_10 + "0", "# unreadable: 1"]
 
 
 def test_an_owned_key_file_below_a_missing_folder_or_a_file_is_unreadable(ceiling_repo):
@@ -3344,7 +3353,7 @@ def test_a_name_that_is_not_a_key_gives_no_row_for_the_key_file_it_leads_to(ceil
     for named in ("lib/alias.py", "linked/a.py", "lib/dangling.py", str(ceiling_repo / "linked" / "a.py")):
         report = _owned_9(ceiling_repo, named)
         assert _rows_9(report) == {} and report.counts[9] == 0 and report.unreadable == (), named
-    assert hints.format_report(_owned_9(ceiling_repo, "lib/alias.py"))[-1] == COUNT_9 + "0"
+    assert hints.format_report(_owned_9(ceiling_repo, "lib/alias.py"))[-2] == COUNT_9 + "0"
 
 
 def test_an_owned_path_that_resolves_outside_the_checkout_still_raises(ceiling_repo, tmp_path):
@@ -3358,7 +3367,7 @@ def _assert_cli_refused(run, unreadable: str, rows: dict[str, str] | None = None
     lines = run.stdout.splitlines()
     assert lines.count(f"unreadable\t{unreadable}") == 1
     assert sorted(line for line in lines if "\trule 9 (" in line) == sorted(f"{p}\t{label}" for p, label in (rows or {}).items())
-    assert COUNT_9 + str(len(rows or {})) in lines and len([line for line in lines if line.startswith("# rule")]) == 9
+    assert COUNT_9 + str(len(rows or {})) in lines and len([line for line in lines if line.startswith("# rule")]) == 10
 
 
 @pytest.mark.parametrize("form", ["leaf-loop", "leaf-outside", "leaf-dangling", "parent-loop", "parent-outside"])
@@ -3516,6 +3525,7 @@ def test_the_whole_report_lists_rule_9_rows_in_path_order_with_the_other_rows_an
         "# rule 7 (calls a named function): 0",
         "# rule 8 (dormant list): 0",
         "# rule 9 (line ceiling): 2",
+        "# rule 10 (check lanes): 0",
     ]
 
 
@@ -3547,16 +3557,16 @@ def test_the_script_prints_the_rule_9_row_and_count_and_the_command_exits_zero(c
     assert run.returncode == 0, run.stderr
     lines = run.stdout.splitlines()
     assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}", f"lib/b.py\t{_label_9(3, 3)}"]
-    assert lines[-1] == COUNT_9 + "2"
+    assert lines[-2] == COUNT_9 + "2"
     plain = _run_cli(ceiling_repo, "lib/plain.py")
-    assert plain.returncode == 0 and plain.stdout.splitlines()[-1] == COUNT_9 + "0"
+    assert plain.returncode == 0 and plain.stdout.splitlines()[-2] == COUNT_9 + "0"
 
 
 def test_the_script_exits_zero_and_names_the_ratchet_when_it_is_unreadable(ceiling_repo):
     (ceiling_repo / RATCHET).write_bytes(b"[]")
     run = _run_cli(ceiling_repo, "lib/a.py")
     assert run.returncode == 0, run.stderr
-    assert run.stdout.splitlines()[-3:] == [COUNT_8 + "0", COUNT_9 + "0", "# unreadable: 1"]
+    assert run.stdout.splitlines()[-4:] == [COUNT_8 + "0", COUNT_9 + "0", COUNT_10 + "0", "# unreadable: 1"]
     assert UNREADABLE_RATCHET in run.stdout.splitlines()
 
 
@@ -3566,7 +3576,7 @@ def test_the_script_help_describes_rule_9_for_the_text_path_and_owned_and_keeps_
         script.main(["--help"])
     assert stop.value.code == 0
     text = " ".join(capsys.readouterr().out.split())
-    assert "rules 1 to 9" in text and "rules 1 to 8" not in text
+    assert "rules 1 to 10" in text and "rules 1 to 9" not in text
     assert "line ceiling" in text and RATCHET in text
     assert text.lower().count("rule 9") >= 3
     for option in ("--owned PATH", "--key VALUE", "--symbol NAME", "--root ROOT"):
@@ -3585,13 +3595,13 @@ def test_the_real_repository_owning_kanban_db_gives_one_rule_9_row_with_the_real
     assert [h for h in report.hints if 9 in h.rules] == [hints.Hint("hermes_cli/kanban_db.py", (9,), ceiling=ceiling, line_count=expected)]
     assert report.counts[9] == 1 and expected > 0 and isinstance(ceiling, int)
     assert f"hermes_cli/kanban_db.py\t{_label_9(ceiling, expected)}" in hints.format_report(report)
-    assert hints.format_report(report)[-1] == COUNT_9 + "1"
+    assert hints.format_report(report)[-2] == COUNT_9 + "1"
 
 
 def test_the_real_repository_owning_the_module_of_this_card_gives_no_rule_9_row():
     report = hints.find_hints(REAL_ROOT, ["hermes_cli/kanban_scope_hints.py"])
     assert _rows_9(report) == {} and report.counts[9] == 0
-    assert hints.format_report(report)[-1] == COUNT_9 + "0"
+    assert hints.format_report(report)[-2] == COUNT_9 + "0"
 
 
 # ---------------------------------------------------------------------------
@@ -3646,7 +3656,7 @@ def test_an_exact_named_link_that_points_at_a_folder_or_the_checkout_gets_the_re
     lines = _cli_9(link_repo, name)
     assert f"unreadable\t{name}" in lines
     assert not [line for line in lines if "\trule 9 (" in line]
-    assert lines[-1] == "# unreadable: 1" and lines[-2] == COUNT_9 + "0"
+    assert lines[-1] == "# unreadable: 1" and lines[-3] == COUNT_9 + "0"
 
 
 @pytest.mark.parametrize("name, kind", LINK_KINDS)
@@ -3666,7 +3676,7 @@ def test_other_rule_9_inputs_still_give_their_rows_beside_a_named_link_to_a_fold
         lines = _cli_9(link_repo, *owned)
         assert [line for line in lines if "\trule 9 (" in line] == [
             f"lib/a.py\t{_label_9(10, 3)}", f"lib/b.py\t{_label_9(3, 3)}"]
-        assert f"unreadable\t{name}" in lines and lines[-2] == COUNT_9 + "2" and lines[-1] == "# unreadable: 1"
+        assert f"unreadable\t{name}" in lines and lines[-3] == COUNT_9 + "2" and lines[-1] == "# unreadable: 1"
 
 
 @pytest.mark.parametrize("name, kind", [("lib/dirlink", "dir"), ("rootlink", "root"), ("lib/dirlink", "file"),
@@ -3677,7 +3687,7 @@ def test_a_named_link_that_is_not_a_key_gives_no_row_and_no_unreadable_line_and_
     lines = _cli_9(link_repo, "lib/a.py", name)
     assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
     assert not [line for line in lines if line.startswith("unreadable\t")]
-    assert lines[-1] == COUNT_9 + "1"
+    assert lines[-2] == COUNT_9 + "1"
 
 
 def test_two_links_to_the_checkout_and_a_folder_beside_a_key_file_keep_its_row_and_name_each_refused_link_once(link_repo):
@@ -3710,7 +3720,7 @@ def test_an_owned_dot_still_owns_the_whole_checkout_and_lists_nothing_beside_a_l
     _keys_9(link_repo, "rootlink")
     lines = _cli_9(link_repo, ".", "rootlink", "lib/a.py")
     assert [line for line in lines if "\t" in line] == []
-    assert lines[-1] == COUNT_9 + "0"
+    assert lines[-2] == COUNT_9 + "0"
 
 
 def test_rules_1_to_8_for_a_link_to_a_folder_still_own_that_folder(link_repo):
@@ -3782,7 +3792,7 @@ def test_an_exact_key_below_a_linked_parent_is_refused_whatever_is_at_its_destin
     lines = _cli_9(link_repo, "alias/item.py", "lib/a.py")
     assert [line for line in lines if line.startswith("unreadable\t")] == ["unreadable\talias/item.py"]
     assert [line for line in lines if "\trule 9 (" in line] == [f"lib/a.py\t{_label_9(10, 3)}"]
-    assert lines[-2] == COUNT_9 + "1" and lines[-1] == "# unreadable: 1"
+    assert lines[-3] == COUNT_9 + "1" and lines[-1] == "# unreadable: 1"
 
 
 def test_an_exact_key_below_a_linked_parent_keeps_the_other_rows_in_any_order(link_repo):
@@ -3847,7 +3857,7 @@ def test_a_link_that_resolves_to_the_checkout_does_not_hide_a_directly_named_key
         rows = [line for line in lines if "\trule 9 (" in line]
         assert rows == [f"lib/a.py\t{_label_9(10, 3)}"] + ([f"lib/b.py\t{_label_9(3, 3)}"] if "lib/b.py" in owned else [])
         assert not [line for line in lines if line.startswith("unreadable\t")]
-        assert lines[-1] == COUNT_9 + str(len(rows))
+        assert lines[-2] == COUNT_9 + str(len(rows))
 
 
 @pytest.mark.parametrize("kind", ["outside", "below"])
@@ -3865,14 +3875,14 @@ def test_the_written_checkout_root_still_owns_the_whole_checkout_and_lists_nothi
     owned = str(link_repo) if spelling == "ABS" else spelling
     lines = _cli_9(link_repo, owned, "lib/a.py")
     assert [line for line in lines if "\t" in line] == []
-    assert lines[-1] == COUNT_9 + "0"
+    assert lines[-2] == COUNT_9 + "0"
 
 
 def test_a_written_dot_still_owns_everything_beside_a_link_alias_of_the_checkout(link_repo):
     alias = _root_alias_9(link_repo, "below")
     _keys_9(link_repo)
     lines = _cli_9(link_repo, ".", alias, "lib/a.py")
-    assert [line for line in lines if "\t" in line] == [] and lines[-1] == COUNT_9 + "0"
+    assert [line for line in lines if "\t" in line] == [] and lines[-2] == COUNT_9 + "0"
 
 
 def test_a_written_dot_still_owns_everything_when_the_root_option_is_itself_a_link(link_repo, tmp_path):
