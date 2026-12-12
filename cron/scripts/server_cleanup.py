@@ -20,12 +20,13 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
-from hermes_cli import release_cmd
-from hermes_cli.server_cleanup_room import DOCKER_ROOM_KIB, RoomMargin, docker_margin, g8_margin
 from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees
 from hermes_constants import get_default_hermes_root
+
+if TYPE_CHECKING:
+    from hermes_cli.server_cleanup_room import RoomMargin
 
 USAGE = "usage: server_cleanup.py (takes no arguments)\n"
 LOCK_LINE = "Server cleanup did not run: its job lock could not be opened or taken. No cleanup was done."
@@ -44,7 +45,7 @@ _DEFAULT_SCRIPTS_DIR = "/home/raphael-runner/raphael-journeys"
 
 # Exactly what prune_build_cache.sh prints on success (KiB, no leading zeros) and on a refusal.
 _NUMBER = r"(0|[1-9][0-9]{0,14}|unreadable)"
-_PRUNE_REPLY = re.compile(rf"before: {_NUMBER}\nafter: {_NUMBER}\nroom (?:ok|short)\n", re.ASCII)
+_PRUNE_REPLY = re.compile(rf"before: {_NUMBER}\nafter: {_NUMBER}\nroom (ok|short)\n", re.ASCII)
 _PRUNE_REFUSALS = {
     f"prune_build_cache: {reason}; nothing was changed\n": reason
     for reason in (
@@ -128,15 +129,57 @@ def _try_lock(path: Path, *, parents: bool) -> tuple[Optional[int], str]:
     return None, status
 
 
+def _do_nothing(*args, **kwargs) -> None:
+    return None
+
+
+@contextlib.contextmanager
+def _read_only_start():
+    """Quiet, with the platform config's home setup and config backup switched off while it loads."""
+    from hermes_cli import config_backups, config_home
+
+    kept = (config_home.initialize_home, config_backups.backup_config)
+    config_home.initialize_home = config_backups.backup_config = _do_nothing
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            yield
+    finally:
+        config_home.initialize_home, config_backups.backup_config = kept
+
+
+# Importing either module loads the platform config, which sets up the home, so only inside the window.
+def _release():
+    with _read_only_start():
+        from hermes_cli import release_cmd
+    return release_cmd
+
+
+def _room():
+    with _read_only_start():
+        from hermes_cli import server_cleanup_room
+    return server_cleanup_room
+
+
+def g8_margin(reader) -> RoomMargin:
+    with _read_only_start():
+        return _room().g8_margin(reader)
+
+
+def docker_margin(run) -> RoomMargin:
+    with _read_only_start():
+        return _room().docker_margin(run)
+
+
 def _g8_reader():
     """The release's own read-only host reader, built the way the release builds it; None if it cannot be."""
     try:
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            found = release_cmd._root_settings()
+        with _read_only_start():
+            release = _release()
+            found = release._root_settings()
             if isinstance(found, int):
                 return None
             root, settings = found
-            return release_cmd._adapters(root, settings, "")[0]
+            return release._adapters(root, settings, "")[0]
     except Exception:
         return None
 
@@ -144,7 +187,8 @@ def _g8_reader():
 def _runner_route(home: Path) -> Optional[tuple[str, str]]:
     """The runner's ssh alias and scripts directory from the journeys settings, or None if not usable."""
     try:
-        values = release_cmd._journey_settings(home / "journeys" / "settings")
+        with _read_only_start():
+            values = _release()._journey_settings(home / "journeys" / "settings")
     except Exception:
         return None
     if not values:
@@ -182,13 +226,13 @@ def _server_run(alias: str) -> Callable[..., str]:
 
 def _g8(reader) -> RoomMargin:
     if reader is None:
-        return RoomMargin(unit="bytes", unreadable="the release reader could not be built")
+        return _room().RoomMargin(unit="bytes", unreadable="the release reader could not be built")
     return g8_margin(reader)
 
 
 def _docker(server_run: Optional[Callable[..., str]]) -> RoomMargin:
     if server_run is None:
-        return RoomMargin(unit="KiB", unreadable="no usable runner route")
+        return _room().RoomMargin(unit="KiB", unreadable="no usable runner route")
     return docker_margin(server_run)
 
 
@@ -221,7 +265,10 @@ def _prune(route: Optional[tuple[str, str]], lock: str) -> Prune:
     found = _PRUNE_REPLY.fullmatch(done.stdout)
     if found is None:
         return Prune("malformed")
-    before, after = (None if part == "unreadable" else int(part) for part in found.groups())
+    before, after = (None if part == "unreadable" else int(part) for part in found.group(1, 2))
+    # prune_build_cache.sh says "ok" exactly when its final reading is readable and reaches the room target.
+    if (found.group(3) == "ok") != (after is not None and after >= _room().DOCKER_ROOM_KIB):
+        return Prune("malformed")
     return Prune("done", before, after)
 
 
@@ -400,7 +447,11 @@ def _title(now: datetime) -> str:
     return f"Server cleanup report, {now.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
 
 
-def _run(home: Path, now: datetime) -> str:
+def _decided(now: Optional[datetime]) -> datetime:
+    return datetime.now(timezone.utc) if now is None else now
+
+
+def _run(home: Path, now: Optional[datetime]) -> str:
     journeys_fd, journeys_lock = _try_lock(home / "journeys" / "run.lock", parents=False)
     try:
         route = _runner_route(home)
@@ -413,16 +464,28 @@ def _run(home: Path, now: datetime) -> str:
     finally:
         if journeys_fd is not None:
             os.close(journeys_fd)
+    if reader is None:
+        reader = _g8_reader()
+    if server_run is None:
+        again = _runner_route(home)
+        server_run = _server_run(again[0]) if again else None
     after_g8 = _g8(reader)
     after_docker = _docker(server_run)
 
+    decided = _decided(now)
+    before = {"g8": before_g8, "docker": before_docker}
     after = {"g8": after_g8, "docker": after_docker}
     short = {name: margin for name, margin in after.items() if margin.readable and margin.margin < 0}
-    now_ts = int(now.timestamp())
+    met = {
+        name
+        for name in _TARGETS
+        if any(sample.readable and sample.margin >= 0 for sample in (before[name], after[name]))
+    }
+    now_ts = int(decided.timestamp())
     state_path = home / "cron" / "server_cleanup_state.json"
     stored, state_error = _read_state(state_path, now_ts)
-    state = {name: stamp for name, stamp in stored.items() if not (after[name].readable and name not in short)}
-    due = any(name not in stored or now_ts - stored[name] >= REPEAT_SECONDS for name in short)
+    state = {name: stamp for name, stamp in stored.items() if name not in met}
+    due = any(name not in state or now_ts - state[name] >= REPEAT_SECONDS for name in short)
     margins = (before_g8, after_g8, before_docker, after_docker)
     speak = state_error or due or _speaks(cleanup, prune, margins)
     if speak:
@@ -432,11 +495,10 @@ def _run(home: Path, now: datetime) -> str:
     if not speak:
         return ""
 
-    gib = DOCKER_ROOM_KIB // (1024 * 1024)
-    docker_label = (
-        f"Docker room check for a journeys refresh, target {gib} GiB ({_gb(DOCKER_ROOM_KIB * 1024)})"
-    )
-    lines = [_title(now), ""]
+    target_kib = _room().DOCKER_ROOM_KIB
+    gib = target_kib // (1024 * 1024)
+    docker_label = f"Docker room check for a journeys refresh, target {gib} GiB ({_gb(target_kib * 1024)})"
+    lines = [_title(decided), ""]
     if short:
         lines.append("Short on room after cleanup:")
         if "g8" in short:
@@ -444,7 +506,7 @@ def _run(home: Path, now: datetime) -> str:
         if "docker" in short:
             lines.append(
                 f"- Server 2: {_gb(-_bytes(after_docker))} short of the {gib} GiB "
-                f"({_gb(DOCKER_ROOM_KIB * 1024)}) journeys refresh target."
+                f"({_gb(target_kib * 1024)}) journeys refresh target."
             )
         lines.append("")
     lines += ["Server 1 (platform host)", _room_line("Release room check (G8)", before_g8, after_g8)]
@@ -461,13 +523,12 @@ def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) ->
     if args:
         sys.stderr.write(USAGE)
         return 2
-    now = now or datetime.now(timezone.utc)
     home = get_default_hermes_root()
     job_fd, status = _try_lock(home / "cron" / "server_cleanup.lock", parents=True)
     if status == "busy":
         return 0
     if job_fd is None:
-        sys.stdout.write(f"{_title(now)}\n\n{LOCK_LINE}\n")
+        sys.stdout.write(f"{_title(_decided(now))}\n\n{LOCK_LINE}\n")
         sys.stdout.flush()
         return 0
     try:
