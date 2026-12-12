@@ -22,8 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
-from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees
-from hermes_constants import get_default_hermes_root
+# No import may write a .pyc: the checkout can sit in the home a release is snapshotting (lazy imports too).
+sys.dont_write_bytecode = True
+
+from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees  # noqa: E402
+from hermes_constants import get_default_hermes_root  # noqa: E402
 
 if TYPE_CHECKING:
     from hermes_cli.server_cleanup_room import RoomMargin
@@ -204,13 +207,13 @@ def _runner_route(home: Path) -> Optional[tuple[str, str]]:
 
 
 def _ssh(alias: str, command: str, timeout: float) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["ssh", alias, command],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
+    # Captured as bytes and decoded by hand: text mode would turn CR and CRLF into LF before any reply is checked.
+    done = subprocess.run(["ssh", alias, command], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    return subprocess.CompletedProcess(
+        done.args,
+        done.returncode,
+        done.stdout.decode("utf-8", "replace"),
+        done.stderr.decode("utf-8", "replace"),
     )
 
 
@@ -403,7 +406,7 @@ def _speaks(cleanup: Optional[CleanupResult], prune: Prune, margins: tuple[RoomM
     return not all(margin.readable for margin in margins)
 
 
-def _read_state(path: Path, now_ts: int) -> tuple[dict[str, int], bool]:
+def _read_state(path: Path, now_ts: float) -> tuple[dict[str, float], bool]:
     """The report time recorded for each short target, and whether the record could not be used."""
     try:
         with open(path, "rb") as handle:
@@ -421,13 +424,13 @@ def _read_state(path: Path, now_ts: int) -> tuple[dict[str, int], bool]:
     if (
         not isinstance(data, dict)
         or not set(data) <= set(_TARGETS)
-        or any(type(stamp) is not int or not 0 <= stamp <= now_ts for stamp in data.values())
+        or any(type(stamp) not in (int, float) or not 0 <= stamp <= now_ts for stamp in data.values())
     ):
         return {}, True
     return data, False
 
 
-def _write_state(path: Path, state: dict[str, int]) -> bool:
+def _write_state(path: Path, state: dict[str, float]) -> bool:
     temporary = path.with_name(path.name + ".tmp")
     try:
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -476,12 +479,16 @@ def _run(home: Path, now: Optional[datetime]) -> str:
     before = {"g8": before_g8, "docker": before_docker}
     after = {"g8": after_g8, "docker": after_docker}
     short = {name: margin for name, margin in after.items() if margin.readable and margin.margin < 0}
+    # Short before the cleanup, not measured after it: the report shows a measured shortfall, so its time is recorded.
+    short_before_only = {
+        name for name in _TARGETS if before[name].readable and before[name].margin < 0 and not after[name].readable
+    }
     met = {
         name
         for name in _TARGETS
         if any(sample.readable and sample.margin >= 0 for sample in (before[name], after[name]))
     }
-    now_ts = int(decided.timestamp())
+    now_ts = decided.timestamp()
     state_path = home / "cron" / "server_cleanup_state.json"
     stored, state_error = _read_state(state_path, now_ts)
     state = {name: stamp for name, stamp in stored.items() if name not in met}
@@ -489,7 +496,7 @@ def _run(home: Path, now: Optional[datetime]) -> str:
     margins = (before_g8, after_g8, before_docker, after_docker)
     speak = state_error or due or _speaks(cleanup, prune, margins)
     if speak:
-        state.update({name: now_ts for name in short})
+        state.update({name: now_ts for name in (*short, *short_before_only)})
     if (state_error or state != stored) and not _write_state(state_path, state):
         state_error = speak = True
     if not speak:

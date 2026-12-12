@@ -6,6 +6,7 @@ state are real files in the temporary home, so lock contention is real. No test 
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import errno
 import hashlib
@@ -216,6 +217,8 @@ class World:
 
     def _ssh(self, argv, **kwargs):
         self.ssh_calls.append((list(argv), dict(kwargs)))
+        if any(kwargs.get(name) for name in ("text", "encoding", "errors", "universal_newlines")):
+            self.violations.append("the ssh output was asked for as text, which translates its line endings")
         command = argv[-1] if argv else ""
         if command == DOCKER_DF_COMMAND:
             kind, queue = "df", self.df
@@ -227,8 +230,8 @@ class World:
         self._event(kind)
         item = self._next(queue, kind)
         if isinstance(item, Reply):
-            return subprocess.CompletedProcess(argv, item.code, item.out, item.err)
-        return subprocess.CompletedProcess(argv, 0, item, "")
+            return subprocess.CompletedProcess(argv, item.code, item.out.encode("utf-8"), item.err.encode("utf-8"))
+        return subprocess.CompletedProcess(argv, 0, item.encode("utf-8"), b"")
 
 
 @pytest.fixture
@@ -913,6 +916,7 @@ def test_unreadable_room_never_means_met_and_never_resets_a_short_record(world, 
     second = go(capsys, now=NOW + HOUR)
     assert DOCKER + "before 1.1 GB short, after could not be measured.\n" in second.out
     assert "Short on room" not in second.out and "(met)" not in second.out.split("Server 2")[1]
+    recorded = {"docker": int((NOW + HOUR).timestamp())}  # this report showed the measured shortfall: its time is the record
     assert world.state_json() == recorded
 
     world.fresh(df=[short, short])
@@ -1379,10 +1383,22 @@ ODD_STATES = {
     "null": b"null",
     "unknown key": b'{"other": 1}',
     "string stamp": b'{"g8": "1"}',
-    "float stamp": b'{"g8": 1.5}',
+    "string of a fractional stamp": b'{"g8": "1.5"}',
+    "null stamp": b'{"g8": null}',
+    "list stamp": b'{"g8": [1]}',
+    "NaN stamp": b'{"g8": NaN}',
+    "infinite stamp": b'{"docker": Infinity}',
+    "negative infinite stamp": b'{"g8": -Infinity}',
+    "overflowing float stamp": b'{"g8": 1e999}',
     "boolean stamp": b'{"g8": true}',
+    "false stamp": b'{"docker": false}',
     "negative stamp": b'{"g8": -1}',
+    "negative fractional stamp": b'{"docker": -0.5}',
+    "fractional stamp with a NUL": b'{"g8": 1796817600.5\x00}',
+    "full-width digits as a stamp": '{"g8": １７９６８１７６００}'.encode("utf-8"),
     "stamp in the future": f'{{"g8": {ts(NOW) + 1}}}'.encode(),
+    "fractional stamp in the future": f'{{"docker": {ts(NOW) + 0.5}}}'.encode(),
+    "stamp a microsecond after the decision": f'{{"g8": {(NOW + timedelta(microseconds=1)).timestamp()}}}'.encode(),
     "nested too deep": b"[" * 1000,
     "too long": b" " * 5000 + b"{}",
     "far too big": b"{" + b" " * 10**6 + b"}",
@@ -1588,10 +1604,70 @@ def populate_home(home, config, *, backups=False):
         (home / "config.yaml.bak.7").write_text("a copy from an older version\n", encoding="utf-8")
 
 
+PREFIX = "pycache-prefix"
+SCRIPT_ARGUMENT = SCRIPT.relative_to(REPO).as_posix()
+
+
+def new_bytecode(before, after):
+    """The compiled files and cache folders that `after` holds and `before` did not (both from `fingerprint`)."""
+    return sorted(name for name in after if name not in before and name.endswith((".pyc", "__pycache__")))
+
+
+def project_module(name):
+    root = name.split(".")[0]
+    return bool(root) and ((REPO / root).is_dir() or (REPO / f"{root}.py").is_file())
+
+
+def script_prelude():
+    """The script's statements before its first project import: all that runs before the script can set a flag."""
+    body = ast.parse(SCRIPT.read_text(encoding="utf-8")).body
+    for index, node in enumerate(body):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names]
+            if any(project_module(name) for name in names):
+                return ast.unparse(ast.Module(body=body[:index], type_ignores=[]))
+    raise AssertionError("the script imports no project module")
+
+
+def job_env(home, bindir=None):
+    """What the wrapper gives the job: the default bytecode behavior, with every bytecode write redirected into the home."""
+    return {
+        "PATH": os.pathsep.join([*([str(bindir)] if bindir else []), "/usr/bin", "/bin"]),
+        "HOME": str(home.parent / "user"),
+        "HERMES_HOME": str(home),
+        "PYTHONPATH": str(REPO),
+        "PYTHONPYCACHEPREFIX": str(home / PREFIX),
+        "PYTHONUTF8": "1",
+    }
+
+
+def child(home, *argv, bindir=None):
+    return subprocess.run(
+        [sys.executable, *argv],
+        env=job_env(home, bindir),
+        cwd=REPO,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+
+
+def warm_prefix(home):
+    """The interpreter's own start-up and the script's imports before its first project import write bytecode into any
+    empty prefix before a line of the script can set the flag. Load them once here; every project module stays cold."""
+    (home / PREFIX).mkdir()
+    done = child(home, "-c", script_prelude())
+    assert done.returncode == 0, done.stderr
+    assert fingerprint(home / PREFIX) and not Path(home, PREFIX, *REPO.parts[1:]).exists()
+
+
 def make_platform_home(tmp_path, config=VALID_CONFIG, *, backups=False, journeys=False):
     home = tmp_path / "platform"
     home.mkdir()
     (tmp_path / "user").mkdir()
+    warm_prefix(home)
     populate_home(home, config, backups=backups)
     if journeys:
         (home / "journeys").mkdir()
@@ -1600,19 +1676,33 @@ def make_platform_home(tmp_path, config=VALID_CONFIG, *, backups=False, journeys
     return home
 
 
-def fake_ssh(tmp_path, prune="before: 30000000\nafter: 30000000\nroom ok\n", during_prune=":"):
-    """An `ssh` on PATH that logs the command it is given and answers the room read and the prune."""
+def as_bytes(text):
+    return text if isinstance(text, bytes) else text.encode("utf-8")
+
+
+def fake_ssh(
+    tmp_path,
+    prune="before: 30000000\nafter: 30000000\nroom ok\n",
+    during_prune=":",
+    docker=None,
+    prune_stderr=b"",
+    prune_exit=0,
+):
+    """An `ssh` on PATH that logs the command it is given and answers the room read and the prune with exactly the
+    bytes given (it tells the two apart by the command text)."""
     folder = tmp_path / "bin"
     folder.mkdir()
-    (tmp_path / "df.reply").write_text(df(5 * 1024 * 1024), encoding="utf-8")
-    (tmp_path / "prune.reply").write_text(prune, encoding="utf-8")
+    (tmp_path / "df.reply").write_bytes(as_bytes(df(5 * 1024 * 1024) if docker is None else docker))
+    (tmp_path / "prune.reply").write_bytes(as_bytes(prune))
+    (tmp_path / "prune.stderr").write_bytes(as_bytes(prune_stderr))
     log = tmp_path / "ssh.log"
     program = folder / "ssh"
     program.write_text(
         "#!/bin/sh\n"
         f"printf '%s\\n' \"$2\" >> {shlex.quote(str(log))}\n"
         'case "$2" in\n'
-        f"  *prune_build_cache.sh*) {during_prune}; cat {shlex.quote(str(tmp_path / 'prune.reply'))} ;;\n"
+        f"  *prune_build_cache.sh*) {during_prune}; cat {shlex.quote(str(tmp_path / 'prune.reply'))}; "
+        f"cat {shlex.quote(str(tmp_path / 'prune.stderr'))} >&2; exit {prune_exit} ;;\n"
         f"  *) cat {shlex.quote(str(tmp_path / 'df.reply'))} ;;\n"
         "esac\n",
         encoding="utf-8",
@@ -1622,25 +1712,9 @@ def fake_ssh(tmp_path, prune="before: 30000000\nafter: 30000000\nroom ok\n", dur
 
 
 def run_job(home, *argv, bindir=None, python_flags=()):
-    """The job through its real file entry point, in a fresh interpreter with a minimal environment."""
-    env = {
-        "PATH": os.pathsep.join([*([str(bindir)] if bindir else []), "/usr/bin", "/bin"]),
-        "HOME": str(home.parent / "user"),
-        "HERMES_HOME": str(home),
-        "PYTHONPATH": str(REPO),
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONUTF8": "1",
-    }
-    done = subprocess.run(
-        [sys.executable, *python_flags, str(SCRIPT), *argv],
-        env=env,
-        cwd=home.parent,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300,
-    )
+    """The job through its real file entry point, started as the wrapper starts it: `python cron/scripts/server_cleanup.py`
+    from the checkout, in a fresh interpreter with an explicit environment."""
+    done = child(home, *python_flags, SCRIPT_ARGUMENT, *argv, bindir=bindir)
     return Run(done.returncode, done.stdout, done.stderr)
 
 
@@ -1685,6 +1759,29 @@ def test_early_exits_do_not_load_the_platform_config(tmp_path, how):
     assert "hermes_constants" in loaded
     assert loaded.isdisjoint(LOADERS)
     assert run.code == code and same_output(out, run.out)
+
+
+# --- review finding 1 of round 2: the job compiles its imports from source and writes no bytecode ---
+# The prefix is inside the home that is compared, so a bytecode file the job writes anywhere, the checkout included,
+# is a new file there. The project is cold: nothing of it is compiled before the job starts.
+
+
+@pytest.mark.parametrize("how", sorted(EARLY_EXITS))
+def test_early_exits_write_no_bytecode(tmp_path, how):
+    run, (code, out, err), before, after = early_exit(tmp_path, how)
+    assert run.code == code and run.err == err and same_output(out, run.out)
+    assert new_bytecode(before, after) == []
+    assert not Path(tmp_path, "platform", PREFIX, *REPO.parts[1:]).exists()
+    assert after == before
+
+
+def test_without_the_flag_a_project_import_writes_into_the_prefix(tmp_path):
+    home = make_platform_home(tmp_path)
+    before = fingerprint(home)
+    done = child(home, "-c", "import hermes_constants")
+    assert done.returncode == 0, done.stderr
+    written = f"{PREFIX}/{REPO.relative_to(REPO.anchor).as_posix()}/hermes_constants.{sys.implementation.cache_tag}.pyc"
+    assert written in new_bytecode(before, fingerprint(home))
 
 
 def full_run(tmp_path, config, prepare=None, **ssh):
@@ -1752,6 +1849,41 @@ def test_g8_setup_with_usable_release_settings_measures_the_room_and_writes_noth
     assert_the_other_steps_ran(run, calls, tmp_path, PRUNE_GAIN)
 
 
+RELEASE_FILES = {
+    "release-snapshots/snap-0/data": b"old snapshot",
+    "release-snapshots/snap-1/data": b"newest snapshot",
+    "release-environment/state": b"environment",
+    "release-guards.json": b"{}",
+}
+JOB_FILES = SKIP | {"journeys/run.lock"}
+
+
+def test_an_ordinary_run_while_the_release_lock_is_held_writes_no_bytecode(tmp_path):
+    config, with_uv = usable_release(tmp_path)
+    home = make_platform_home(tmp_path, config, backups=True, journeys=True)
+    with_uv(home)
+    for name, content in RELEASE_FILES.items():
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_bytes(content)
+    bindir, log = fake_ssh(tmp_path, prune="before: 30000000\nafter: 31000000\nroom ok\n")
+    release_lock = home / ".release.lock"
+    with hold(release_lock):
+        inode = release_lock.stat().st_ino
+        before = fingerprint(home, skip=JOB_FILES)
+        run = run_job(home, bindir=bindir)
+        after = fingerprint(home, skip=JOB_FILES)
+        assert not is_free(release_lock)
+    assert release_lock.stat().st_ino == inode
+    assert (run.code, run.err) == (0, "")
+    assert G8_MEASURED.search(run.out) is not None
+    assert_the_other_steps_ran(run, log.read_text(encoding="utf-8").splitlines(), tmp_path, PRUNE_GAIN)
+    assert new_bytecode(before, after) == []
+    assert not Path(home, PREFIX, *REPO.parts[1:]).exists()
+    assert after == before
+    for name, content in RELEASE_FILES.items():
+        assert (home / name).read_bytes() == content
+
+
 @pytest.mark.parametrize("kind", sorted(UNUSABLE_CONFIGS) + ["a read that raises"])
 def test_the_release_settings_read_makes_no_backup_and_puts_the_process_back(world, capsys, monkeypatch, kind):
     from hermes_cli import config_backups, config_home
@@ -1781,6 +1913,230 @@ def test_a_real_backup_still_works_after_the_release_settings_read(world):
     assert REAL_G8_READER() is None
     copy = config_backups.backup_config(config, "manual")
     assert copy is not None and copy.read_text(encoding="utf-8") == "model:\n  default: x\n"
+
+
+# --- review finding 2 of round 2: the ssh adapter keeps the line endings and the bytes it received ---
+# A real `ssh` program, first on PATH, writes exactly the bytes a case gives, so the job's own adapter, the reused room
+# reader and the prune parser see them (the program tells the prune from the Docker read by the command text).
+# Each table has a control with line feeds only, and every other row must come out as "not understood".
+
+REAL_SUBPROCESS_RUN = subprocess.run
+GAINED = "before: 30000000\nafter: 31000000\nroom ok\n"
+DF_NUMBER = DOCKER_5GIB.splitlines()[1]
+DOCKER_MET = DOCKER + "before 5.4 GB spare, after 5.4 GB spare (met).\n"
+DOCKER_NOT_MEASURED = DOCKER + "before could not be measured, after could not be measured.\n"
+RAW_REPLY_TEXT = ("\r", "\x00", "\ufffd", "ключ", "日本語", "Avail", "room ok", "before:", "30000000", "31000000", DF_NUMBER)
+PRUNE_BAD = {
+    "carriage returns only": b"before: 30000000\rafter: 31000000\rroom ok\r",
+    "carriage returns and line feeds": b"before: 30000000\r\nafter: 31000000\r\nroom ok\r\n",
+    "the first line feed is a carriage return": b"before: 30000000\rafter: 31000000\nroom ok\n",
+    "the middle line ends with a carriage return and line feed": b"before: 30000000\nafter: 31000000\r\nroom ok\n",
+    "the last line feed is a carriage return": b"before: 30000000\nafter: 31000000\nroom ok\r",
+    "the last line ends with a carriage return and line feed": b"before: 30000000\nafter: 31000000\nroom ok\r\n",
+    "a carriage return after the last line feed": b"before: 30000000\nafter: 31000000\nroom ok\n\r",
+    "invalid utf-8 after the reply": b"before: 30000000\nafter: 31000000\nroom ok\n\xff\xfe\n",
+    "invalid utf-8 inside a number": b"before: 30\xff000\nafter: 31000000\nroom ok\n",
+    "a nul byte after the reply": b"before: 30000000\nafter: 31000000\nroom ok\n\x00",
+    "a nul byte inside a line": b"before: 30000000\nafter: 31\x00000000\nroom ok\n",
+    "multibyte text after the reply": (GAINED + "ключ 日本語\n").encode("utf-8"),
+    "multibyte digits": "before: 30000000\nafter: ３１０００００\nroom ok\n".encode("utf-8"),
+    "an empty reply": b"",
+}
+REFUSAL = refusal_stderr(REFUSALS[0]).encode("utf-8")
+REFUSAL_BAD = {
+    "carriage returns and line feeds": REFUSAL.replace(b"\n", b"\r\n"),
+    "a carriage return in place of the line feed": REFUSAL.replace(b"\n", b"\r"),
+    "a carriage return after the line feed": REFUSAL + b"\r",
+    "invalid utf-8 inside the reason": b"prune_build_cache: docker does not \xffanswer; nothing was changed\n",
+    "a nul byte after the line feed": REFUSAL + b"\x00",
+    "multibyte text after the line feed": REFUSAL + "ключ 日本語\n".encode("utf-8"),
+    "an empty message": b"",
+}
+DOCKER_BAD = {
+    "carriage returns only": DOCKER_5GIB.replace("\n", "\r").encode("utf-8"),
+    "carriage returns and line feeds": DOCKER_5GIB.replace("\n", "\r\n").encode("utf-8"),
+    "the header ends with a carriage return": f"Avail\r{DF_NUMBER}\n".encode("utf-8"),
+    "the header ends with a carriage return and line feed": f"Avail\r\n{DF_NUMBER}\n".encode("utf-8"),
+    "the number ends with a carriage return and line feed": f"Avail\n{DF_NUMBER}\r\n".encode("utf-8"),
+    "the number ends with a carriage return": f"Avail\n{DF_NUMBER}\r".encode("utf-8"),
+    "invalid utf-8 before the header": b"\xff" + DOCKER_5GIB.encode("utf-8"),
+    "invalid utf-8 inside the number": f"Avail\n{DF_NUMBER[:4]}".encode() + b"\xff" + f"{DF_NUMBER[4:]}\n".encode(),
+    "a nul byte after the number": DOCKER_5GIB.encode("utf-8") + b"\x00",
+    "a nul byte inside the number": f"Avail\n{DF_NUMBER[:4]}\x00{DF_NUMBER[4:]}\n".encode("utf-8"),
+    "multibyte text after the answer": (DOCKER_5GIB + "ключ 日本語\n").encode("utf-8"),
+    "an empty answer": b"",
+}
+
+
+def real_adapter(monkeypatch, tmp_path, **ssh):
+    """Server 2 is reached through the job's own adapter and a real `ssh` that writes exactly the bytes given."""
+    folder, log = fake_ssh(tmp_path, **ssh)
+    monkeypatch.setattr(subprocess, "run", REAL_SUBPROCESS_RUN)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(folder), os.environ.get("PATH", os.defpath)]))
+    return log
+
+
+def reads_and_prunes(log):
+    calls = log.read_text(encoding="utf-8").splitlines()
+    prunes = [call for call in calls if "prune_build_cache.sh" in call]
+    return [call for call in calls if call not in prunes], prunes
+
+
+def docker_line(run):
+    return next(line + "\n" for line in run.out.splitlines() if line.startswith(DOCKER))
+
+
+def assert_no_raw_reply_text(run):
+    assert run.err == "" and run.out.isascii()
+    assert [token for token in RAW_REPLY_TEXT if token in run.out] == []
+
+
+def test_a_prune_reply_with_line_feeds_only_completes_through_the_real_adapter(world, capsys, monkeypatch, tmp_path):
+    log = real_adapter(monkeypatch, tmp_path, prune=GAINED)
+    run = go(capsys)
+    reads, prunes = reads_and_prunes(log)
+    assert (run.code, run.err, world.ssh_calls) == (0, "", []) and (len(reads), len(prunes)) == (2, 1)
+    assert PRUNE_GAIN in run.out and MALFORMED_LINE not in run.out and DOCKER_MET in run.out
+    assert_no_raw_reply_text(run)
+
+
+@pytest.mark.parametrize("noise", [b"warning \xff\xfe\r\n", b"\x00\r", "ключ 日本語\n".encode("utf-8"), b""], ids=repr)
+def test_a_prune_that_completes_is_not_changed_by_what_ssh_writes_to_stderr(world, capsys, monkeypatch, tmp_path, noise):
+    real_adapter(monkeypatch, tmp_path, prune=GAINED, prune_stderr=noise)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "") and PRUNE_GAIN in run.out and MALFORMED_LINE not in run.out
+    assert_no_raw_reply_text(run)
+
+
+@pytest.mark.parametrize("reply", sorted(PRUNE_BAD))
+def test_a_prune_reply_with_other_line_endings_or_bytes_is_not_understood_through_the_real_adapter(
+    world, capsys, monkeypatch, tmp_path, reply
+):
+    log = real_adapter(monkeypatch, tmp_path, prune=PRUNE_BAD[reply])
+    run = go(capsys)
+    reads, prunes = reads_and_prunes(log)
+    assert (run.code, run.err, world.ssh_calls) == (0, "", []) and (len(reads), len(prunes)) == (2, 1)
+    assert MALFORMED_LINE in run.out
+    assert "completed" not in run.out and "Free space" not in run.out and "net change" not in run.out
+    assert "Worktrees: removed 0, kept 0, refused 0.\n" in run.out and DOCKER_MET in run.out
+    assert_no_raw_reply_text(run)
+    assert is_free(world.journeys_lock) and is_free(world.job_lock)
+
+
+@pytest.mark.parametrize("reason", REFUSALS)
+def test_a_refusal_with_line_feeds_only_is_recognized_through_the_adapter(world, capsys, monkeypatch, tmp_path, reason):
+    real_adapter(monkeypatch, tmp_path, prune=b"", prune_stderr=refusal_stderr(reason), prune_exit=1)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert f"Build-cache prune: refused, no prune ran. Reason: {reason}.\n" in run.out and FAILED_LINE not in run.out
+
+
+@pytest.mark.parametrize("message", sorted(REFUSAL_BAD))
+def test_a_refusal_with_other_line_endings_or_bytes_is_not_recognized(world, capsys, monkeypatch, tmp_path, message):
+    real_adapter(monkeypatch, tmp_path, prune=b"", prune_stderr=REFUSAL_BAD[message], prune_exit=1)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert FAILED_LINE in run.out and "no prune ran" not in run.out and "nothing was changed" not in run.out
+    assert "completed" not in run.out and "Free space" not in run.out
+    assert_no_raw_reply_text(run)
+
+
+def test_a_docker_answer_with_line_feeds_only_is_a_met_sample_through_the_adapter(world, capsys, monkeypatch, tmp_path):
+    log = real_adapter(monkeypatch, tmp_path, prune=GAINED)
+    world.state.write_text(json.dumps({"docker": int(NOW.timestamp()) - 3600}), encoding="utf-8")
+    run = go(capsys)
+    assert (run.code, run.err, world.ssh_calls) == (0, "", []) and len(reads_and_prunes(log)[0]) == 2
+    assert docker_line(run) == DOCKER_MET and PRUNE_GAIN in run.out
+    assert world.state_json() == {}
+
+
+@pytest.mark.parametrize("answer", sorted(DOCKER_BAD))
+def test_a_docker_answer_with_other_line_endings_or_bytes_is_never_met(world, capsys, monkeypatch, tmp_path, answer):
+    log = real_adapter(monkeypatch, tmp_path, prune=GAINED, docker=DOCKER_BAD[answer])
+    stored = {"docker": int(NOW.timestamp()) - 3600}
+    world.state.write_text(json.dumps(stored), encoding="utf-8")
+    run = go(capsys)
+    reads, prunes = reads_and_prunes(log)
+    assert (run.code, run.err, world.ssh_calls) == (0, "", []) and (len(reads), len(prunes)) == (2, 1)
+    assert docker_line(run) == DOCKER_NOT_MEASURED and PRUNE_GAIN in run.out
+    assert "GB spare" not in docker_line(run) and "(met)" not in docker_line(run) and "0.0 GB" not in docker_line(run)
+    assert_no_raw_reply_text(run)
+    assert world.state_json() == stored
+
+
+def test_without_an_ssh_program_the_prune_is_unknown_and_the_room_is_not_measured(world, capsys, monkeypatch, tmp_path):
+    (tmp_path / "empty").mkdir()
+    monkeypatch.setattr(subprocess, "run", REAL_SUBPROCESS_RUN)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    run = go(capsys)
+    assert (run.code, run.err, world.ssh_calls) == (0, "", [])
+    assert FAILED_LINE in run.out and docker_line(run) == DOCKER_NOT_MEASURED
+    assert is_free(world.journeys_lock) and is_free(world.job_lock)
+
+
+def test_the_adapter_returns_text_that_keeps_the_line_endings_it_received(tmp_path, monkeypatch):
+    stdout = b"a\r\nb\rc\n\xff\x00 \xd0\xba\xd0\xbb\n"
+    log = real_adapter(monkeypatch, tmp_path, prune=stdout, prune_stderr=b"e\r\n\xfe\r", prune_exit=3)
+    done = server_cleanup._ssh(ALIAS, PRUNE, 30)
+    assert type(done) is subprocess.CompletedProcess
+    assert (done.returncode, done.stdout, done.stderr) == (3, "a\r\nb\rc\n\ufffd\x00 кл\n", "e\r\n\ufffd\r")
+    assert done.args == ["ssh", ALIAS, PRUNE]
+    assert log.read_text(encoding="utf-8") == PRUNE + "\n"
+
+
+def test_the_adapter_gives_ssh_no_standard_input(tmp_path, monkeypatch):
+    seen = shlex.quote(str(tmp_path / "stdin"))
+    probe = f"if [ /dev/stdin -ef /dev/null ]; then echo null > {seen}; else echo other > {seen}; fi"
+    real_adapter(monkeypatch, tmp_path, during_prune=probe)
+    seen = tmp_path / "stdin"
+    assert server_cleanup._ssh(ALIAS, PRUNE, 30).returncode == 0
+    assert seen.read_text(encoding="utf-8") == "null\n"
+    REAL_SUBPROCESS_RUN([str(tmp_path / "bin" / "ssh"), ALIAS, PRUNE], input=b"", capture_output=True, timeout=30)
+    assert seen.read_text(encoding="utf-8") == "other\n"
+
+
+def test_the_adapter_keeps_its_time_bound_and_its_time_out(tmp_path, monkeypatch):
+    real_adapter(monkeypatch, tmp_path, during_prune="exec sleep 30")
+    with pytest.raises(subprocess.TimeoutExpired):
+        server_cleanup._ssh(ALIAS, PRUNE, 0.5)
+    monkeypatch.setattr(server_cleanup, "PRUNE_SECONDS", 0.5)
+    assert server_cleanup._prune((ALIAS, S2_DIR), "held").kind == "timeout"
+
+
+FRESH_REPLIES = {
+    "a prune reply with line feeds only": (
+        {"prune": GAINED},
+        (PRUNE_GAIN, DOCKER_MET),
+        (MALFORMED_LINE,),
+    ),
+    "a prune reply with carriage returns only": (
+        {"prune": PRUNE_BAD["carriage returns only"]},
+        (MALFORMED_LINE, DOCKER_MET),
+        ("completed", "Free space", "net change"),
+    ),
+    "a docker answer with line feeds only": (
+        {"prune": GAINED},
+        (PRUNE_GAIN, DOCKER_MET),
+        (DOCKER_NOT_MEASURED,),
+    ),
+    "a docker answer with carriage returns only": (
+        {"prune": GAINED, "docker": DOCKER_BAD["carriage returns only"]},
+        (PRUNE_GAIN, DOCKER_NOT_MEASURED),
+        ("GB spare", "(met)"),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FRESH_REPLIES))
+def test_the_job_started_as_a_file_gets_the_line_endings_ssh_wrote(tmp_path, case):
+    ssh, wanted, unwanted = FRESH_REPLIES[case]
+    run, before, after, calls = full_run(tmp_path, VALID_CONFIG, **ssh)
+    assert (run.code, run.err) == (0, "")
+    assert [text for text in wanted if text not in run.out] == []
+    assert [text for text in unwanted if text in run.out] == []
+    assert sum("prune_build_cache.sh" in call for call in calls) == 1 and len(calls) == 3
+    assert after == before
+    assert_no_raw_reply_text(run)
 
 
 # --- review finding 3: a reader that could not be set up at first is set up again for the after sample ---
@@ -2041,6 +2397,7 @@ OLD = NOW - 5 * HOUR
 PREVIOUS_RECORD = b'{"docker": 1796824800, "g8": 1796824800}'
 RESET_TABLE = {
     # (reading before, reading after): (the short section is reported, what the record holds afterwards)
+    # "new": the report time is recorded, "old": the record stays as it was, "gone": the record is dropped
     ("met", "met"): (False, "gone"),
     ("met", "plus"): (False, "gone"),
     ("met", "short"): (True, "new"),
@@ -2052,7 +2409,7 @@ RESET_TABLE = {
     ("short", "met"): (False, "gone"),
     ("short", "plus"): (False, "gone"),
     ("short", "short"): (False, "old"),
-    ("short", "unreadable"): (False, "old"),
+    ("short", "unreadable"): (False, "new"),
     ("unreadable", "met"): (False, "gone"),
     ("unreadable", "plus"): (False, "gone"),
     ("unreadable", "short"): (True, "new"),
@@ -2125,7 +2482,8 @@ def test_a_report_state_written_by_the_current_candidate_still_loads_and_keeps_i
     later = NOW + 24 * HOUR
     run = at(world, capsys, later, g8=SHORT_G8, df=SHORT_DOCKER)
     assert "- Server 1:" in run.out and "- Server 2:" in run.out and STATE_LINE not in run.out
-    assert world.state.read_bytes() == f'{{"docker": {ts(later)}, "g8": {ts(later)}}}'.encode("ascii")
+    assert ts(later) == 1796911200
+    assert world.state.read_bytes() == b'{"docker": 1796911200.0, "g8": 1796911200.0}'
 
     world.state.write_bytes(PREVIOUS_RECORD)
     assert_silent(at(world, capsys, NOW + HOUR))
@@ -2245,3 +2603,398 @@ def test_every_short_target_is_recorded_at_the_time_of_the_report_decision(world
     assert run.out.startswith("Server cleanup report, 2026-12-09 14:09 UTC\n")
     assert "- Server 1:" in run.out and "- Server 2:" in run.out
     assert world.state_json() == {"docker": ts(decided), "g8": ts(decided)}
+
+
+# --- review finding 3 of round 2: a report that shows a measured shortfall records its time for that target ---
+# Point 16: the daily repeat counts from the last report that showed the target short. A report that shows a target
+# short before the cleanup and not measured after it shows a measured shortfall too, so its time is recorded for the
+# target, as it is when the target is short after the cleanup. The short-only warning, the repeat rule, the recoveries
+# and the other target's record are as before.
+
+TARGETS = ["g8", "docker"]
+SHORT_WARNING = "Short on room after cleanup:\n"
+SHORT_LINE = {
+    "g8": "- Server 1: 1.1 GB short of the release room check (G8).\n",
+    "docker": "- Server 2: 1.1 GB short of the 28 GiB (30.1 GB) journeys refresh target.\n",
+}
+SHORT_THEN_UNREADABLE = {
+    "g8": G8 + "before 1.1 GB short, after could not be measured.\n",
+    "docker": DOCKER + "before 1.1 GB short, after could not be measured.\n",
+}
+NOT_MEASURED = {"g8": G8_NOT_MEASURED, "docker": DOCKER_NOT_MEASURED}
+SECOND = timedelta(seconds=1)
+KINDS = ["met", "plus", "short", "unreadable"]
+PAIRS = [(before, after) for before in KINDS for after in KINDS]
+
+
+def run_at(world, capsys, clock, offset, **queues):
+    """A run that the job itself dates by reading the fake clock, `offset` after NOW."""
+    return timed(world, capsys, clock, NOW + offset, 0, **queues)
+
+
+def listed(run):
+    """The targets named under the short-room warning of a report."""
+    if SHORT_WARNING not in run.out:
+        return set()
+    return {name for name in TARGETS if SHORT_LINE[name] in run.out}
+
+
+def title(offset):
+    return f"Server cleanup report, {NOW + offset:%Y-%m-%d %H:%M} UTC\n"
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_shortfall_before_and_an_unreadable_sample_after_restarts_the_day_of_the_short_warning(
+    world, capsys, clock, target
+):
+    short = two_reads(target, "short", "short")
+    first = run_at(world, capsys, clock, 0 * HOUR, **short)
+    assert first.out.startswith(title(0 * HOUR) + "\n" + SHORT_WARNING)
+    assert listed(first) == {target} and world.state_json() == {target: ts(NOW)}
+
+    second = run_at(world, capsys, clock, 23 * HOUR, **two_reads(target, "short", "unreadable"))
+    assert (second.code, second.err) == (0, "") and world.events == FULL_ORDER
+    assert second.out.startswith(title(23 * HOUR)) and SHORT_THEN_UNREADABLE[target] in second.out
+    assert SHORT_WARNING not in second.out and STATE_LINE not in second.out
+    assert world.state_json() == {target: ts(NOW + 23 * HOUR)}
+
+    kept = world.state.read_bytes()
+    stamp = world.state.stat().st_mtime_ns
+    assert_silent(run_at(world, capsys, clock, 24 * HOUR, **short))
+    assert_silent(run_at(world, capsys, clock, 47 * HOUR - SECOND, **short))
+    assert world.state.read_bytes() == kept and world.state.stat().st_mtime_ns == stamp
+
+    third = run_at(world, capsys, clock, 47 * HOUR, **short)
+    assert third.out.startswith(title(47 * HOUR) + "\n" + SHORT_WARNING)
+    assert listed(third) == {target} and world.state_json() == {target: ts(NOW + 47 * HOUR)}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_report_with_no_measured_shortfall_keeps_the_old_record_so_the_repeat_stays_due(world, capsys, clock, target):
+    short = two_reads(target, "short", "short")
+    first = run_at(world, capsys, clock, 0 * HOUR, **short)
+    assert listed(first) == {target} and world.state_json() == {target: ts(NOW)}
+
+    kept = world.state.read_bytes()
+    second = run_at(world, capsys, clock, 23 * HOUR, **two_reads(target, "unreadable", "unreadable"))
+    assert (second.code, second.err) == (0, "") and NOT_MEASURED[target] in second.out
+    assert SHORT_WARNING not in second.out and STATE_LINE not in second.out
+    assert world.state.read_bytes() == kept
+
+    third = run_at(world, capsys, clock, 24 * HOUR, **short)
+    assert third.out.startswith(title(24 * HOUR) + "\n" + SHORT_WARNING)
+    assert listed(third) == {target} and world.state_json() == {target: ts(NOW + 24 * HOUR)}
+    assert_silent(run_at(world, capsys, clock, 47 * HOUR, **short))
+    assert listed(run_at(world, capsys, clock, 48 * HOUR, **short)) == {target}
+
+
+@pytest.mark.parametrize("refreshed, kept", [("g8", "docker"), ("docker", "g8")])
+def test_a_report_records_its_time_for_the_target_it_shows_short_and_not_for_the_other(
+    world, capsys, clock, refreshed, kept
+):
+    both = {**two_reads("g8", "short", "short"), **two_reads("docker", "short", "short")}
+    first = run_at(world, capsys, clock, 0 * HOUR, **both)
+    assert listed(first) == {"g8", "docker"} and world.state_json() == {"g8": ts(NOW), "docker": ts(NOW)}
+
+    queues = {**two_reads(refreshed, "short", "unreadable"), **two_reads(kept, "unreadable", "unreadable")}
+    second = run_at(world, capsys, clock, 23 * HOUR, **queues)
+    assert (second.code, second.err) == (0, "") and world.events == FULL_ORDER
+    assert SHORT_THEN_UNREADABLE[refreshed] in second.out and NOT_MEASURED[kept] in second.out
+    assert SHORT_WARNING not in second.out and STATE_LINE not in second.out
+    assert world.state_json() == {refreshed: ts(NOW + 23 * HOUR), kept: ts(NOW)}
+
+    third = run_at(world, capsys, clock, 24 * HOUR, **both)
+    assert listed(third) == {"g8", "docker"}
+    assert world.state_json() == {"g8": ts(NOW + 24 * HOUR), "docker": ts(NOW + 24 * HOUR)}
+    assert_silent(run_at(world, capsys, clock, 47 * HOUR, **both))
+    assert listed(run_at(world, capsys, clock, 48 * HOUR, **both)) == {"g8", "docker"}
+
+
+def expected_record(before, after, speaks):
+    """What one target's record holds after a run that found it recorded 5 hours ago: gone, old or new."""
+    if "met" in (before, after) or "plus" in (before, after):
+        return "new" if after == "short" else "gone"
+    if after == "short" or (before, after) == ("short", "unreadable"):
+        return "new" if speaks else "old"
+    return "old"
+
+
+def reports(pairs):
+    """Whether a run speaks for these samples: an unreadable one, or a shortage that starts after a recovery."""
+    return any("unreadable" in pair or (pair[1] == "short" and ("met" in pair or "plus" in pair)) for pair in pairs)
+
+
+@pytest.mark.parametrize("docker_pair", PAIRS, ids=lambda pair: "docker " + "-".join(pair))
+@pytest.mark.parametrize("g8_pair", PAIRS, ids=lambda pair: "g8 " + "-".join(pair))
+def test_each_target_keeps_its_own_record_whatever_the_other_target_shows(world, capsys, g8_pair, docker_pair):
+    world.state.write_text(json.dumps({"g8": ts(OLD), "docker": ts(OLD)}), encoding="utf-8")
+    run = at(world, capsys, NOW, **two_reads("g8", *g8_pair), **two_reads("docker", *docker_pair))
+    pairs = {"g8": g8_pair, "docker": docker_pair}
+    speaks = reports(pairs.values())
+    assert run.code == 0 and run.err == "" and world.events == FULL_ORDER and STATE_LINE not in run.out
+    assert (run.out != "") == speaks
+    assert listed(run) == ({name for name, pair in pairs.items() if pair[1] == "short"} if speaks else set())
+    records = {name: expected_record(*pair, speaks) for name, pair in pairs.items()}
+    assert world.state_json() == {
+        name: ts(OLD) if record == "old" else ts(NOW) for name, record in records.items() if record != "gone"
+    }
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("before, after", PAIRS, ids=lambda kind: kind)
+def test_a_report_records_its_time_for_a_target_it_shows_short_when_nothing_was_recorded(
+    world, capsys, target, before, after
+):
+    run = at(world, capsys, NOW, **two_reads(target, before, after))
+    assert run.code == 0 and run.err == "" and world.events == FULL_ORDER and STATE_LINE not in run.out
+    assert (run.out != "") == ("unreadable" in (before, after) or after == "short")
+    assert listed(run) == ({target} if after == "short" else set())
+    if after == "short" or (before, after) == ("short", "unreadable"):
+        assert world.state_json() == {target: ts(NOW)}
+    else:
+        assert not world.state.exists()
+    if (before, after) == ("short", "unreadable"):
+        assert SHORT_THEN_UNREADABLE[target] in run.out and SHORT_WARNING not in run.out
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "margin, record",
+    [
+        pytest.param(-1, "new", id="short by the least amount"),
+        pytest.param(0, "gone", id="zero spare meets the target"),
+        pytest.param(1, "gone", id="one unit spare"),
+    ],
+)
+def test_a_before_sample_short_by_the_least_amount_is_a_measured_shortfall_and_zero_spare_is_not(
+    world, capsys, target, margin, record
+):
+    world.state.write_text(json.dumps({target: ts(OLD)}), encoding="utf-8")
+    sample = g8(margin) if target == "g8" else df(margin)
+    unreadable = reading(target, "unreadable")
+    run = at(world, capsys, NOW, **{"g8" if target == "g8" else "df": [sample, unreadable]})
+    assert run.code == 0 and run.err == "" and world.events == FULL_ORDER and SHORT_WARNING not in run.out
+    assert world.state_json() == ({target: ts(NOW)} if record == "new" else {})
+
+
+RENEWALS = [("short", "short"), ("unreadable", "short"), ("short", "unreadable")]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("before, after", RENEWALS, ids=lambda kind: kind)
+def test_a_shortage_that_returns_after_a_recovery_is_recorded_by_the_first_report_that_shows_it(
+    world, capsys, clock, target, before, after
+):
+    short = two_reads(target, "short", "short")
+    first = run_at(world, capsys, clock, 0 * HOUR, **short)
+    assert listed(first) == {target} and world.state_json() == {target: ts(NOW)}
+    assert_silent(run_at(world, capsys, clock, 1 * HOUR, **two_reads(target, "short", "met")))
+    assert world.state_json() == {}
+
+    renewed = run_at(world, capsys, clock, 2 * HOUR, **two_reads(target, before, after))
+    assert renewed.out.startswith(title(2 * HOUR))
+    assert listed(renewed) == ({target} if after == "short" else set())
+    assert world.state_json() == {target: ts(NOW + 2 * HOUR)}
+
+    assert_silent(run_at(world, capsys, clock, 3 * HOUR, **short))
+    assert_silent(run_at(world, capsys, clock, 26 * HOUR - SECOND, **short))
+    again = run_at(world, capsys, clock, 26 * HOUR, **short)
+    assert listed(again) == {target} and world.state_json() == {target: ts(NOW + 26 * HOUR)}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_record_the_job_cannot_use_is_replaced_by_the_time_of_a_report_that_shows_a_shortfall(
+    world, capsys, target
+):
+    world.state.write_bytes(b"garbage")
+    run = at(world, capsys, NOW, **two_reads(target, "short", "unreadable"))
+    assert SHORT_THEN_UNREADABLE[target] in run.out and SHORT_WARNING not in run.out
+    assert run.out.endswith("\n" + STATE_LINE + "\n")
+    assert world.state_json() == {target: ts(NOW)}
+    assert_silent(at(world, capsys, NOW + HOUR, **two_reads(target, "short", "short")))
+    assert world.state_json() == {target: ts(NOW)}
+
+
+@pytest.mark.parametrize("step", ["write", "replace"])
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_time_that_cannot_be_saved_is_reported_and_the_old_record_stays(world, capsys, monkeypatch, step, target):
+    active = [True]
+    hits = []
+
+    def opener(name, flags, *args, **kwargs):
+        writing = flags & (os.O_WRONLY | os.O_RDWR)
+        if active[0] and Path(os.fspath(name)).name.startswith("server_cleanup_state") and writing:
+            hits.append(name)
+            flags &= ~(os.O_WRONLY | os.O_RDWR)
+        return _OPEN(name, flags, *args, **kwargs)
+
+    def replacer(source, target_path, *args, **kwargs):
+        if active[0] and Path(os.fspath(target_path)).name == "server_cleanup_state.json":
+            hits.append(target_path)
+            raise OSError(errno.ENOSPC, POISON)
+        return os.rename(source, target_path)
+
+    monkeypatch.setattr(os, "open" if step == "write" else "replace", opener if step == "write" else replacer)
+    world.state.write_text(json.dumps({target: ts(NOW - 2 * HOUR)}), encoding="utf-8")
+    kept = world.state.read_bytes()
+    run = at(world, capsys, NOW, **two_reads(target, "short", "unreadable"))
+    assert hits
+    assert run.code == 0 and run.err == "" and world.events == FULL_ORDER
+    assert SHORT_THEN_UNREADABLE[target] in run.out and SHORT_WARNING not in run.out
+    assert run.out.endswith("\n" + STATE_LINE + "\n") and not any(part in run.out for part in POISON_PARTS)
+    assert world.state.read_bytes() == kept
+    assert sorted(p.name for p in (world.home / "cron").iterdir()) == [
+        "server_cleanup.lock",
+        "server_cleanup_state.json",
+    ]
+    assert is_free(world.job_lock) and is_free(world.journeys_lock)
+
+    active[0] = False
+    again = at(world, capsys, NOW + HOUR, **two_reads(target, "short", "unreadable"))
+    assert SHORT_THEN_UNREADABLE[target] in again.out and STATE_LINE not in again.out
+    assert world.state_json() == {target: ts(NOW + HOUR)}
+
+
+# --- review finding 4 of round 2: the decision time is stored and compared as it is, with its fraction ---
+# The record and the 24-hour comparison used the decision time cut to whole seconds, so two decisions 86,399.2 s apart
+# could count as a full day. Both now take the time of the decision without rounding it. A record holds a whole or a
+# fractional number of seconds, and a record of whole seconds from the previous version still loads.
+
+MORNING = datetime(2026, 12, 9, 12, 0, 0, tzinfo=timezone.utc)
+SOURCES = ["fake clock", "time handed to the job"]
+PHASES = [0, 1, 123_456, 500_000, 900_000, 999_999]
+GAPS = [
+    pytest.param(86_399_200_000, False, id="86399.2 s apart"),
+    pytest.param(86_399_999_999, False, id="one microsecond below a day"),
+    pytest.param(86_400_000_000, True, id="exactly a day"),
+    pytest.param(86_400_000_001, True, id="one microsecond above a day"),
+]
+
+
+def decide(world, capsys, clock, source, moment, **queues):
+    """A run decided at `moment`, which the job reads from the fake clock or is handed."""
+    if source == "fake clock":
+        return timed(world, capsys, clock, moment, 0, **queues)
+    return at(world, capsys, moment, **queues)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("source", SOURCES)
+@pytest.mark.parametrize("phase", PHASES, ids=lambda microseconds: f"first decision at .{microseconds:06d}")
+@pytest.mark.parametrize("gap, repeats", GAPS)
+def test_the_daily_repeat_compares_the_decision_times_without_rounding_them(
+    world, capsys, clock, target, source, phase, gap, repeats
+):
+    short = two_reads(target, "short", "short")
+    first = MORNING + timedelta(microseconds=phase)
+    second = first + timedelta(microseconds=gap)
+    warned = decide(world, capsys, clock, source, first, **short)
+    assert listed(warned) == {target} and world.state_json() == {target: first.timestamp()}
+    kept = world.state.read_bytes()
+
+    run = decide(world, capsys, clock, source, second, **short)
+    if repeats:
+        assert run.out.startswith(f"Server cleanup report, {second:%Y-%m-%d %H:%M} UTC\n\n{SHORT_WARNING}")
+        assert listed(run) == {target} and world.state_json() == {target: second.timestamp()}
+    else:
+        assert_silent(run)
+        assert world.state.read_bytes() == kept
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_the_record_keeps_the_fraction_of_the_decision_time(world, capsys, clock, target):
+    first = MORNING + timedelta(microseconds=123_456)
+    run = timed(world, capsys, clock, first, 0, **two_reads(target, "short", "short"))
+    assert listed(run) == {target}
+    assert world.state.read_bytes() == f'{{"{target}": 1796817600.123456}}'.encode("ascii")
+
+
+def test_every_short_target_is_recorded_at_the_fraction_of_the_decision_time(world, capsys, clock):
+    first = MORNING + timedelta(microseconds=123_456)
+    run = timed(world, capsys, clock, first, 0, g8=SHORT_G8, df=SHORT_DOCKER)
+    assert listed(run) == {"g8", "docker"}
+    assert world.state.read_bytes() == b'{"docker": 1796817600.123456, "g8": 1796817600.123456}'
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "before, after",
+    [("short", "short"), ("met", "short"), ("unreadable", "short"), ("short", "unreadable")],
+    ids=lambda kind: kind,
+)
+def test_every_way_a_report_records_a_target_records_the_fraction_of_the_decision_time(
+    world, capsys, clock, target, before, after
+):
+    world.state.write_text(json.dumps({target: ts(NOW - 25 * HOUR)}), encoding="utf-8")
+    decided = NOW + timedelta(microseconds=999_999)
+    run = timed(world, capsys, clock, decided, 0, **two_reads(target, before, after))
+    assert run.out.startswith("Server cleanup report, 2026-12-09 14:00 UTC\n") and STATE_LINE not in run.out
+    assert world.state.read_bytes() == f'{{"{target}": 1796824800.999999}}'.encode("ascii")
+
+
+PREVIOUS_GAPS = [
+    pytest.param(86_399_000_000, False, id="a second below a day"),
+    pytest.param(86_399_500_000, False, id="half a second below a day"),
+    pytest.param(86_399_999_999, False, id="one microsecond below a day"),
+    pytest.param(86_400_000_000, True, id="exactly a day"),
+    pytest.param(86_400_000_001, True, id="one microsecond above a day"),
+    pytest.param(86_400_500_000, True, id="half a second above a day"),
+]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("gap, repeats", PREVIOUS_GAPS)
+def test_a_record_of_whole_seconds_from_the_previous_version_is_accepted_and_compared_exactly(
+    world, capsys, clock, target, gap, repeats
+):
+    record = f'{{"{target}": {ts(MORNING)}}}'.encode("ascii")
+    assert record.decode("ascii").endswith("1796817600}")
+    world.state.write_bytes(record)
+    decided = MORNING + timedelta(microseconds=gap)
+    run = timed(world, capsys, clock, decided, 0, **two_reads(target, "short", "short"))
+    assert STATE_LINE not in run.out
+    if repeats:
+        assert listed(run) == {target} and world.state_json() == {target: decided.timestamp()}
+    else:
+        assert_silent(run)
+        assert world.state.read_bytes() == record
+
+
+ACCEPTED_STAMPS = [
+    pytest.param("0", True, id="zero"),
+    pytest.param("0.0", True, id="zero seconds and a fraction"),
+    pytest.param("1.5", True, id="a second and a half after the epoch"),
+    pytest.param("1796817600", False, id="whole seconds"),
+    pytest.param("1796817600.123456", False, id="a fraction"),
+    pytest.param("1796824800", False, id="whole seconds, the decision time"),
+    pytest.param("1796824800.0", False, id="whole seconds with a fraction part, the decision time"),
+]
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("text, speaks", ACCEPTED_STAMPS)
+def test_a_record_with_a_whole_or_fractional_stamp_up_to_the_decision_time_is_used(world, capsys, target, text, speaks):
+    record = f'{{"{target}": {text}}}'.encode("ascii")
+    world.state.write_bytes(record)
+    run = at(world, capsys, NOW, **two_reads(target, "short", "short"))
+    assert STATE_LINE not in run.out
+    if speaks:
+        assert listed(run) == {target} and world.state_json() == {target: ts(NOW)}
+    else:
+        assert_silent(run)
+        assert world.state.read_bytes() == record
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("text", ["1796817600.123456", "1796817600.5", "1796817600.999999", "1.5"])
+def test_a_stored_fractional_stamp_is_written_back_unchanged_with_the_record_of_the_other_target(
+    world, capsys, target, text
+):
+    other = "docker" if target == "g8" else "g8"
+    world.state.write_bytes(f'{{"{target}": {text}}}'.encode("ascii"))
+    queues = {**two_reads(target, "unreadable", "unreadable"), **two_reads(other, "short", "short")}
+    run = at(world, capsys, NOW, **queues)
+    assert listed(run) == {other} and STATE_LINE not in run.out
+    stamps = {target: text, other: "1796824800.0"}
+    expected = "{" + ", ".join(f'"{name}": {stamps[name]}' for name in sorted(stamps)) + "}"
+    assert world.state.read_bytes() == expected.encode("ascii")
