@@ -5,11 +5,22 @@ It adds no cleanup of its own. It composes the Server 1 cleanup of finished-card
 room readers (G8 on Server 1, Docker on Server 2) and one bounded call to the Server 2 build-cache
 prune, and takes no argument. The report holds only fixed text, counts and sizes: never a path, card
 id, token, command or raw output.
+
+The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
+and changes no scheduler). It is two lines:
+
+    cd <released checkout>
+    exec <that checkout's python environment>/bin/python -B cron/scripts/server_cleanup.py
+
+-B is required. Start-up imports of the interpreter (the `_virtualenv` module that a uv or virtualenv
+environment loads from a .pth file) write bytecode into the environment before any line of this script
+runs, and nothing in this script can stop that.
 """
 
 from __future__ import annotations
 
 import contextlib
+import decimal
 import fcntl
 import io
 import json
@@ -20,13 +31,14 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Union
 
-# No import may write a .pyc: the checkout can sit in the home a release is snapshotting (lazy imports too).
+# No import from here on may write a .pyc, lazy imports included, even if a wrapper omits -B: the checkout can sit in
+# the home a release is snapshotting. Interpreter start-up has run already; only -B covers it (see the docstring).
 sys.dont_write_bytecode = True
 
 from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees  # noqa: E402
-from hermes_constants import get_default_hermes_root  # noqa: E402
+from hermes_constants import get_hermes_home  # noqa: E402
 
 if TYPE_CHECKING:
     from hermes_cli.server_cleanup_room import RoomMargin
@@ -46,8 +58,9 @@ _SSH_ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*")
 _SCRIPTS_DIR = re.compile(r"/[A-Za-z0-9_./-]+")
 _DEFAULT_SCRIPTS_DIR = "/home/raphael-runner/raphael-journeys"
 
-# Exactly what prune_build_cache.sh prints on success (KiB, no leading zeros) and on a refusal.
-_NUMBER = r"(0|[1-9][0-9]{0,14}|unreadable)"
+# Exactly what prune_build_cache.sh prints on success (KiB as decimal digits without leading zeros, of any length)
+# and on a refusal.
+_NUMBER = r"(0|[1-9][0-9]*|unreadable)"
 _PRUNE_REPLY = re.compile(rf"before: {_NUMBER}\nafter: {_NUMBER}\nroom (ok|short)\n", re.ASCII)
 _PRUNE_REFUSALS = {
     f"prune_build_cache: {reason}; nothing was changed\n": reason
@@ -100,17 +113,19 @@ _REFUSED_EXACT = {
 
 @dataclass(frozen=True)
 class Prune:
-    """What the Server 2 prune step came to. `before` and `after` are KiB, None when unreadable."""
+    """What the Server 2 prune step came to. `before` and `after` are KiB as canonical decimal text, None when
+    unreadable: a reading can have more digits than an int converts to or from text."""
 
     kind: str  # done, failed, timeout, malformed, refused, no_route, held, lock_error
-    before: Optional[int] = None
-    after: Optional[int] = None
+    before: Optional[str] = None
+    after: Optional[str] = None
     reason: str = ""
 
     @property
-    def net_kib(self) -> Optional[int]:
+    def net_kib(self) -> Optional[decimal.Decimal]:
         if self.kind == "done" and self.before is not None and self.after is not None:
-            return self.after - self.before
+            with _exact(max(len(self.before), len(self.after))):
+                return decimal.Decimal(self.after) - decimal.Decimal(self.before)
         return None
 
 
@@ -268,20 +283,34 @@ def _prune(route: Optional[tuple[str, str]], lock: str) -> Prune:
     found = _PRUNE_REPLY.fullmatch(done.stdout)
     if found is None:
         return Prune("malformed")
-    before, after = (None if part == "unreadable" else int(part) for part in found.group(1, 2))
+    before, after = (None if part == "unreadable" else part for part in found.group(1, 2))
     # prune_build_cache.sh says "ok" exactly when its final reading is readable and reaches the room target.
-    if (found.group(3) == "ok") != (after is not None and after >= _room().DOCKER_ROOM_KIB):
+    if (found.group(3) == "ok") != (after is not None and _at_least(after, _room().DOCKER_ROOM_KIB)):
         return Prune("malformed")
     return Prune("done", before, after)
 
 
-def _gb(nbytes: int) -> str:
+def _at_least(reading: str, target: int) -> bool:
+    """Whether the canonical decimal text `reading` is at least `target`: more digits is larger, else digit by digit."""
+    goal = str(target)
+    return (len(reading), reading) >= (len(goal), goal)
+
+
+def _exact(digits: int):
+    """Decimal arithmetic that rounds nothing for numbers of up to `digits` digits (the default context keeps 28)."""
+    return decimal.localcontext(decimal.Context(prec=digits + 30, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN))
+
+
+def _gb(nbytes: Union[int, decimal.Decimal]) -> str:
+    """Tenths of a GB, rounded half up, of a number of bytes of any size (never through int to text)."""
     if nbytes == 0:
         return "0.0 GB"
-    tenths = (nbytes + 50_000_000) // 100_000_000
-    if tenths == 0:
-        return "less than 0.1 GB"
-    return f"{tenths // 10}.{tenths % 10} GB"
+    number = decimal.Decimal(nbytes)
+    with _exact(len(number.as_tuple().digits)):
+        tenths = (number + 50_000_000) // 100_000_000
+        if tenths == 0:
+            return "less than 0.1 GB"
+        return f"{tenths // 10:f}.{tenths % 10:f} GB"
 
 
 def _bytes(margin: RoomMargin) -> int:
@@ -341,7 +370,10 @@ def _whole_refusal_line(refusal: str) -> str:
     if group == "list_unreadable":
         return "The whole cleanup call was refused because the worktree list could not be read."
     if group in ("card_changed", "list_changed", "tree_changed", "boards_changed"):
-        return "The cleanup call stopped part-way because something changed during the call."
+        return (
+            "The whole cleanup call was refused before any worktree was removed "
+            "because something changed during the call."
+        )
     return "The whole cleanup call was refused for a reason this report does not list."
 
 
@@ -390,7 +422,9 @@ def _prune_lines(prune: Prune) -> list[str]:
     elif net == 0:
         text = f"Free space did not change{tail}, and it does not show that nothing was removed."
     else:
-        text = f"Free space {'rose' if net > 0 else 'fell'} by {_gb(abs(net) * 1024)}{tail}."
+        with _exact(len(net.as_tuple().digits)):
+            size = _gb(abs(net) * 1024)
+        text = f"Free space {'rose' if net > 0 else 'fell'} by {size}{tail}."
     return [f"Build-cache prune: completed. {text}"]
 
 
@@ -530,7 +564,7 @@ def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) ->
     if args:
         sys.stderr.write(USAGE)
         return 2
-    home = get_default_hermes_root()
+    home = get_hermes_home()
     job_fd, status = _try_lock(home / "cron" / "server_cleanup.lock", parents=True)
     if status == "busy":
         return 0

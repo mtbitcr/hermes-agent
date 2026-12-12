@@ -6,7 +6,6 @@ state are real files in the temporary home, so lock contention is real. No test 
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import errno
 import hashlib
@@ -15,6 +14,7 @@ import os
 import re
 import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -29,7 +29,7 @@ from cron.scripts import server_cleanup  # noqa: E402
 from hermes_cli import release_cmd  # noqa: E402
 from hermes_cli.server_cleanup_room import DOCKER_DF_COMMAND, DOCKER_ROOM_KIB, RoomMargin  # noqa: E402
 from hermes_cli.server_cleanup_worktrees import UNKNOWN, CleanupResult, Kept, Refused, Removed  # noqa: E402
-from hermes_constants import get_default_hermes_root  # noqa: E402
+from hermes_constants import get_hermes_home  # noqa: E402
 
 _FLOCK = fcntl.flock
 _OPEN = os.open
@@ -142,7 +142,7 @@ class World:
     """The merged parts and the runner, faked; the home, the settings and the locks, real."""
 
     def __init__(self, monkeypatch):
-        self.home = get_default_hermes_root()
+        self.home = get_hermes_home()
         self.job_lock = self.home / "cron" / "server_cleanup.lock"
         self.state = self.home / "cron" / "server_cleanup_state.json"
         self.journeys_lock = self.home / "journeys" / "run.lock"
@@ -716,10 +716,8 @@ MALFORMED = [
     "before: 5\nafter: 6\nroom\n",
     "before: 5\nafter: -6\nroom short\n",
     "before: 5\nafter: 06\nroom short\n",
-    "before: 5\nafter: 1234567890123456\nroom ok\n",
     "before: 5\nafter: 6\nroom short\nroom ok\n",
     "before: 5\r\nafter: 6\r\nroom short\r\n",
-    "before: 1234567890123456\nafter: 6\nroom short\n",
     "before: 5\nafter: 6\nroom short\x00\n",
     "before: 5\nafter: 6\nroom short\nextra: 1\n",
     "after: 6\nbefore: 5\nroom short\n",
@@ -812,6 +810,101 @@ def test_server1_result_preserves_server2_step(world, capsys, case):
         assert line in run.out
     assert PRUNE_GAIN in run.out
     assert is_free(world.journeys_lock) and is_free(world.job_lock)
+
+
+# --- round 4, C3: the whole-call refusal field decides, whatever the reason ---
+# Card 1 refuses the whole call before it removes anything (`refusal` is set, every folder carries the reason). A batch
+# that stops after its first removal keeps its removals and refuses the folders still to come one by one (`refusal` is
+# None). The reasons carry raw text (a board name, a card id, a folder, an error) that must never reach the report.
+
+RAW_DETAIL = "/secret/dir/t_deadbeef token=hunter2 ключ"
+WHOLE_CALL_REASONS = {
+    "lock held": "cleanup lock held",
+    "board unreadable": f"board cannot be read: {RAW_DETAIL}: OperationalError: database is locked",
+    "list unreadable": f"worktree list cannot be read: {RAW_DETAIL}",
+    "card changed": f"card changed during the call: {RAW_DETAIL}: status",
+    "list changed": f"worktree list changed during the call: {RAW_DETAIL}",
+    "tree changed": f"tree changed during the call: {RAW_DETAIL}",
+    "boards changed": f"board list changed during the call: {RAW_DETAIL}",
+    "an unlisted reason": f"a reason nobody listed: {RAW_DETAIL}",
+}
+CHANGE_REASONS = {"card changed", "list changed", "tree changed", "boards changed"}
+BEFORE_ANY_REMOVAL = (
+    "The whole cleanup call was refused before any worktree was removed because something changed during the call.\n"
+)
+WHOLE_CALL_LINES = {
+    "lock held": "The whole cleanup call was refused because another cleanup holds the Server 1 cleanup lock.\n",
+    "board unreadable": "The whole cleanup call was refused because a board could not be read.\n",
+    "list unreadable": "The whole cleanup call was refused because the worktree list could not be read.\n",
+    "card changed": BEFORE_ANY_REMOVAL,
+    "list changed": BEFORE_ANY_REMOVAL,
+    "tree changed": BEFORE_ANY_REMOVAL,
+    "boards changed": BEFORE_ANY_REMOVAL,
+    "an unlisted reason": "The whole cleanup call was refused for a reason this report does not list.\n",
+}
+STOPPED_BATCH_LINES = {
+    "lock held": "Refused for a reason this report does not list: 2.\n",
+    "board unreadable": "Refused because a board could not be read: 2.\n",
+    "list unreadable": "Refused because the worktree list could not be read: 2.\n",
+    "card changed": "Refused because a card changed during the call: 2.\n",
+    "list changed": "Refused because the worktree list changed during the call: 2.\n",
+    "tree changed": "Refused because a tree changed during the call: 2.\n",
+    "boards changed": "Refused because the board list changed during the call: 2.\n",
+    "an unlisted reason": "Refused for a reason this report does not list: 2.\n",
+}
+
+
+def assert_no_raw_refusal_text(run):
+    assert run.err == "" and not any(part in run.out for part in POISON_PARTS)
+    assert not any(name in run.out for name in ("t_a1b2c3", "t_d4e5f6", "t_0a0b0c", "t_deadbeef", "OperationalError"))
+
+
+def assert_the_server2_step_ran(world, run):
+    assert world.events == FULL_ORDER
+    assert [argv[-1] for argv, _ in world.ssh_calls] == [DOCKER_DF_COMMAND, PRUNE, DOCKER_DF_COMMAND]
+    assert PRUNE_GAIN in run.out
+    assert is_free(world.journeys_lock) and is_free(world.job_lock)
+
+
+@pytest.mark.parametrize("kind", sorted(WHOLE_CALL_REASONS))
+def test_a_whole_call_refusal_before_any_removal_is_never_reported_as_a_stop_part_way(world, capsys, kind):
+    reason = WHOLE_CALL_REASONS[kind]
+    folders = [Refused("t_a1b2c3", reason), Refused("t_d4e5f6", reason), Refused("t_0a0b0c", "is a symbolic link")]
+    world.cleanup = [result(refused=folders, refusal=reason)]
+    world.prune = [prune_ok(1_000_000, 2_000_000)]
+    run = go(capsys)
+    assert run.code == 0
+    assert "Worktrees: removed 0, kept 0, refused 3.\n" in run.out
+    assert WHOLE_CALL_LINES[kind] in run.out
+    assert "Refused because it is a symbolic link: 1.\n" in run.out
+    assert STOPPED_BATCH_LINES[kind] not in run.out
+    assert "Size of the removed worktrees" not in run.out
+    assert "part-way" not in run.out and "stopped" not in run.out.lower()
+    assert_no_raw_refusal_text(run)
+    assert_the_server2_step_ran(world, run)
+
+
+@pytest.mark.parametrize("kind", sorted(WHOLE_CALL_REASONS))
+def test_a_stopped_batch_keeps_its_removals_and_grouped_refusals_and_is_never_called_a_whole_call_refusal(
+    world, capsys, kind
+):
+    reason = WHOLE_CALL_REASONS[kind]
+    world.cleanup = [
+        result(
+            removed=[Removed("t_a1b2c3", 500_000_000)],
+            refused=[Refused("t_d4e5f6", reason), Refused("t_0a0b0c", reason)],
+        )
+    ]
+    world.prune = [prune_ok(1_000_000, 2_000_000)]
+    run = go(capsys)
+    assert run.code == 0
+    assert "Worktrees: removed 1 (their branches stay), kept 0, refused 2.\n" in run.out
+    assert "Size of the removed worktrees: 0.5 GB reported.\n" in run.out
+    assert STOPPED_BATCH_LINES[kind] in run.out
+    assert "whole" not in run.out.lower() and "before any worktree was removed" not in run.out
+    assert not any(line in run.out for line in WHOLE_CALL_LINES.values())
+    assert_no_raw_refusal_text(run)
+    assert_the_server2_step_ran(world, run)
 
 
 # --- an unreadable room is never "met" and never zero ---
@@ -1520,9 +1613,10 @@ def test_lock_and_report_state_errors_without_a_journeys_directory(world, capsys
     assert not world.journeys_lock.parent.exists()
 
 
-# --- review findings 1 and 2: the job as a fresh process ---
+# --- review findings 1 and 2, and round 4 correction C2: the job as a fresh process ---
 # Nothing may read the platform config or set up the platform home before the arguments and the job lock are
-# checked, and the G8 setup may write nothing into the home, whatever the release settings hold.
+# checked, and the G8 setup may write nothing into the home, whatever the release settings hold. The checks that
+# nothing is written anywhere start the job from a cold installed environment, as the owner's wrapper does.
 
 SCRIPT = Path(server_cleanup.__file__).resolve()
 REPO = SCRIPT.parents[2]
@@ -1604,70 +1698,117 @@ def populate_home(home, config, *, backups=False):
         (home / "config.yaml.bak.7").write_text("a copy from an older version\n", encoding="utf-8")
 
 
-PREFIX = "pycache-prefix"
 SCRIPT_ARGUMENT = SCRIPT.relative_to(REPO).as_posix()
+WRAPPER_FLAGS = ("-B",)
+CHECKOUT_RUNNER_FILES = (".pytest_cache", "test_durations.json")
+JOB_OWN_FILES = {"home/cron", "home/cron/server_cleanup.lock", "home/cron/server_cleanup_state.json"}
+
+
+def snapshot(root, skip=()):
+    """Every entry under `root` by relative path: kind, size, modification time (ns) and a hash of the content.
+    The names in `skip` are left out where they sit directly under `root`."""
+    top = str(root)
+    seen = {}
+    pending = [top]
+    while pending:
+        folder = pending.pop()
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if folder == top and entry.name in skip:
+                    continue
+                name = entry.path[len(top) + 1 :]
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if entry.is_symlink():
+                        seen[name] = ("link", os.readlink(entry.path), info.st_mtime_ns)
+                    elif entry.is_dir(follow_symlinks=False):
+                        seen[name] = ("dir", info.st_mtime_ns)
+                        pending.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        with open(entry.path, "rb") as handle:
+                            digest = hashlib.sha256(handle.read()).hexdigest()
+                        seen[name] = ("file", info.st_size, digest, info.st_mtime_ns)
+                    else:
+                        seen[name] = ("other", info.st_mode, info.st_mtime_ns)
+                except FileNotFoundError:
+                    continue
+    return seen
+
+
+def cold_snapshot(cold, home):
+    """The whole cold environment, the disposable home and the checkout, each entry named by its area and path."""
+    seen = {}
+    for area, root, skip in (("environment", cold, ()), ("home", home, ()), ("checkout", REPO, CHECKOUT_RUNNER_FILES)):
+        seen.update({f"{area}/{name}": entry for name, entry in snapshot(root, skip).items()})
+    return seen
 
 
 def new_bytecode(before, after):
-    """The compiled files and cache folders that `after` holds and `before` did not (both from `fingerprint`)."""
+    """The compiled files and cache folders that `after` holds and `before` did not (both from `cold_snapshot`)."""
     return sorted(name for name in after if name not in before and name.endswith((".pyc", "__pycache__")))
 
 
-def project_module(name):
-    root = name.split(".")[0]
-    return bool(root) and ((REPO / root).is_dir() or (REPO / f"{root}.py").is_file())
+def differences(before, after):
+    """What `after` has added (`+`), removed (`-`) or changed (`~`) since `before`, by name (both from `cold_snapshot`)."""
+    return sorted(
+        [f"+{name}" for name in after.keys() - before.keys()]
+        + [f"-{name}" for name in before.keys() - after.keys()]
+        + [f"~{name}" for name in before.keys() & after.keys() if before[name] != after[name]]
+    )
 
 
-def script_prelude():
-    """The script's statements before its first project import: all that runs before the script can set a flag."""
-    body = ast.parse(SCRIPT.read_text(encoding="utf-8")).body
-    for index, node in enumerate(body):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names]
-            if any(project_module(name) for name in names):
-                return ast.unparse(ast.Module(body=body[:index], type_ignores=[]))
-    raise AssertionError("the script imports no project module")
+def runner_packages():
+    """The site-packages directories of the interpreter that runs the tests: where the project's dependencies are."""
+    found = []
+    for entry in sys.path:
+        if Path(entry).name in ("site-packages", "dist-packages") and Path(entry).is_dir() and entry not in found:
+            found.append(entry)
+    assert found, "the runner interpreter has no site-packages directory"
+    return found
 
 
-def job_env(home, bindir=None):
-    """What the wrapper gives the job: the default bytecode behavior, with every bytecode write redirected into the home."""
-    return {
-        "PATH": os.pathsep.join([*([str(bindir)] if bindir else []), "/usr/bin", "/bin"]),
-        "HOME": str(home.parent / "user"),
-        "HERMES_HOME": str(home),
-        "PYTHONPATH": str(REPO),
-        "PYTHONPYCACHEPREFIX": str(home / PREFIX),
-        "PYTHONUTF8": "1",
-    }
-
-
-def child(home, *argv, bindir=None):
-    return subprocess.run(
-        [sys.executable, *argv],
-        env=job_env(home, bindir),
-        cwd=REPO,
+def cold_environment(tmp_path):
+    """A new environment that nobody has started, as an installation leaves it: the checkout root and the runner's
+    site-packages directories are on its path through .pth files (an editable install adds the first), and it has a
+    start-up .pth import (uv and virtualenv ship `_virtualenv.pth`) whose module writes bytecode when Python starts."""
+    root = tmp_path / "cold-environment"
+    if shutil.which("uv"):
+        build = ["uv", "venv", "--python", sys.executable, str(root)]
+    else:
+        build = [sys.executable, "-m", "venv", "--without-pip", str(root)]
+    made = subprocess.run(
+        build,
+        env={**os.environ, "HOME": str(tmp_path / "builder")},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         encoding="utf-8",
         errors="replace",
         timeout=300,
     )
+    assert made.returncode == 0, made.stderr
+    packages = next(root.glob("lib/python*/site-packages"))
+    (packages / "cold-checkout.pth").write_text(f"{REPO}\n", encoding="utf-8")
+    (packages / "cold-dependencies.pth").write_text("".join(f"{entry}\n" for entry in runner_packages()), encoding="utf-8")
+    if not (packages / "_virtualenv.pth").exists():
+        (packages / "_virtualenv.pth").write_text("import _virtualenv\n", encoding="utf-8")
+        (packages / "_virtualenv.py").write_text('"""Start-up patches of a virtual environment."""\n', encoding="utf-8")
+    return root
 
 
-def warm_prefix(home):
-    """The interpreter's own start-up and the script's imports before its first project import write bytecode into any
-    empty prefix before a line of the script can set the flag. Load them once here; every project module stays cold."""
-    (home / PREFIX).mkdir()
-    done = child(home, "-c", script_prelude())
-    assert done.returncode == 0, done.stderr
-    assert fingerprint(home / PREFIX) and not Path(home, PREFIX, *REPO.parts[1:]).exists()
+def job_env(home, bindir=None):
+    """What the scheduler gives the job: nothing that changes how Python starts or where it writes bytecode."""
+    return {
+        "PATH": os.pathsep.join([*([str(bindir)] if bindir else []), "/usr/bin", "/bin"]),
+        "HOME": str(home.parent / "user"),
+        "HERMES_HOME": str(home),
+        "PYTHONUTF8": "1",
+    }
 
 
 def make_platform_home(tmp_path, config=VALID_CONFIG, *, backups=False, journeys=False):
     home = tmp_path / "platform"
     home.mkdir()
     (tmp_path / "user").mkdir()
-    warm_prefix(home)
     populate_home(home, config, backups=backups)
     if journeys:
         (home / "journeys").mkdir()
@@ -1711,46 +1852,83 @@ def fake_ssh(
     return folder, log
 
 
-def run_job(home, *argv, bindir=None, python_flags=()):
-    """The job through its real file entry point, started as the wrapper starts it: `python cron/scripts/server_cleanup.py`
-    from the checkout, in a fresh interpreter with an explicit environment."""
-    done = child(home, *python_flags, SCRIPT_ARGUMENT, *argv, bindir=bindir)
+def run_job(home, *argv, bindir=None):
+    """The job through its real file entry point, `python -B cron/scripts/server_cleanup.py` from the checkout, in a fresh
+    interpreter with an explicit environment. The runner's own interpreter finds the project through PYTHONPATH here;
+    the checks that nothing is written start the job from a cold environment instead (`cold_run`)."""
+    done = subprocess.run(
+        [sys.executable, "-B", SCRIPT_ARGUMENT, *argv],
+        env={**job_env(home, bindir), "PYTHONPATH": str(REPO)},
+        cwd=REPO,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
     return Run(done.returncode, done.stdout, done.stderr)
 
 
-def early_exit(tmp_path, how, config="valid", python_flags=()):
+def cold_run(cold, home, *argv, bindir=None, flags=WRAPPER_FLAGS, python_flags=()):
+    """The job launched as the owner's wrapper launches it: working directory = the checkout, then
+    `<cold python> -B cron/scripts/server_cleanup.py`, the disposable home as HERMES_HOME, nothing on PYTHONPATH."""
+    done = subprocess.run(
+        [str(cold / "bin" / "python"), *flags, *python_flags, SCRIPT_ARGUMENT, *argv],
+        env=job_env(home, bindir),
+        cwd=REPO,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    return Run(done.returncode, done.stdout, done.stderr)
+
+
+def prepare_early_exit(tmp_path, how, config, stack):
+    """A cold environment and a disposable home for one early exit; a job lock that is held stays held until `stack` closes."""
     broken = config != "valid"
     home = make_platform_home(tmp_path, UNUSABLE_CONFIGS["malformed yaml"] if broken else VALID_CONFIG, backups=broken)
     (home / "cron").mkdir()
     lock = home / "cron" / "server_cleanup.lock"
+    if how == "job lock held":
+        stack.enter_context(hold(lock))
+    elif how == "job lock is a directory":
+        lock.mkdir()
     argv, expected = EARLY_EXITS[how]
-    with contextlib.ExitStack() as stack:
-        if how == "job lock held":
-            stack.enter_context(hold(lock))
-        elif how == "job lock is a directory":
-            lock.mkdir()
-        before = fingerprint(home)
-        run = run_job(home, *argv, python_flags=python_flags)
-        after = fingerprint(home)
-    return run, expected, before, after
+    return cold_environment(tmp_path), home, argv, expected
 
 
 def same_output(expected, text):
     return expected.fullmatch(text) is not None if isinstance(expected, re.Pattern) else expected == text
 
 
+# --- round 4, C2: nothing is written into the environment while Python starts, nor later ---
+# Start-up .pth imports (uv and virtualenv ship `_virtualenv.pth`) write bytecode before any line of the script runs, so
+# the flag in the script cannot stop them; the owner's wrapper passes `-B`. Every check below starts a new, never-started
+# environment: nothing is warmed before the first snapshot, and the snapshots cover the whole environment, the
+# disposable home and the whole checkout.
+
+
 @pytest.mark.parametrize("config", ["valid", "unreadable"])
 @pytest.mark.parametrize("how", sorted(EARLY_EXITS))
-def test_early_exits_leave_the_home_byte_for_byte_unchanged(tmp_path, how, config):
-    run, (code, out, err), before, after = early_exit(tmp_path, how, config)
-    assert after == before
+def test_a_cold_early_exit_leaves_the_environment_the_home_and_the_checkout_unchanged(tmp_path, how, config):
+    with contextlib.ExitStack() as stack:
+        cold, home, argv, (code, out, err) = prepare_early_exit(tmp_path, how, config, stack)
+        before = cold_snapshot(cold, home)
+        run = cold_run(cold, home, *argv)
+        after = cold_snapshot(cold, home)
     assert run.code == code and run.err == err and same_output(out, run.out)
+    assert new_bytecode(before, after) == []
+    assert differences(before, after) == []
     assert not any(part in run.out + run.err for part in POISON_PARTS[:4])
 
 
 @pytest.mark.parametrize("how", sorted(EARLY_EXITS))
-def test_early_exits_do_not_load_the_platform_config(tmp_path, how):
-    run, (code, out, _), _, _ = early_exit(tmp_path, how, python_flags=("-X", "importtime"))
+def test_a_cold_early_exit_does_not_load_the_platform_config(tmp_path, how):
+    with contextlib.ExitStack() as stack:
+        cold, home, argv, (code, out, _) = prepare_early_exit(tmp_path, how, "valid", stack)
+        run = cold_run(cold, home, *argv, python_flags=("-X", "importtime"))
     loaded = {
         line.rsplit("|", 1)[1].strip()
         for line in run.err.splitlines()
@@ -1759,29 +1937,6 @@ def test_early_exits_do_not_load_the_platform_config(tmp_path, how):
     assert "hermes_constants" in loaded
     assert loaded.isdisjoint(LOADERS)
     assert run.code == code and same_output(out, run.out)
-
-
-# --- review finding 1 of round 2: the job compiles its imports from source and writes no bytecode ---
-# The prefix is inside the home that is compared, so a bytecode file the job writes anywhere, the checkout included,
-# is a new file there. The project is cold: nothing of it is compiled before the job starts.
-
-
-@pytest.mark.parametrize("how", sorted(EARLY_EXITS))
-def test_early_exits_write_no_bytecode(tmp_path, how):
-    run, (code, out, err), before, after = early_exit(tmp_path, how)
-    assert run.code == code and run.err == err and same_output(out, run.out)
-    assert new_bytecode(before, after) == []
-    assert not Path(tmp_path, "platform", PREFIX, *REPO.parts[1:]).exists()
-    assert after == before
-
-
-def test_without_the_flag_a_project_import_writes_into_the_prefix(tmp_path):
-    home = make_platform_home(tmp_path)
-    before = fingerprint(home)
-    done = child(home, "-c", "import hermes_constants")
-    assert done.returncode == 0, done.stderr
-    written = f"{PREFIX}/{REPO.relative_to(REPO.anchor).as_posix()}/hermes_constants.{sys.implementation.cache_tag}.pyc"
-    assert written in new_bytecode(before, fingerprint(home))
 
 
 def full_run(tmp_path, config, prepare=None, **ssh):
@@ -1855,10 +2010,10 @@ RELEASE_FILES = {
     "release-environment/state": b"environment",
     "release-guards.json": b"{}",
 }
-JOB_FILES = SKIP | {"journeys/run.lock"}
 
 
-def test_an_ordinary_run_while_the_release_lock_is_held_writes_no_bytecode(tmp_path):
+def release_overlap(tmp_path, flags=WRAPPER_FLAGS):
+    """An ordinary run from a cold environment while another process holds the platform's release lock."""
     config, with_uv = usable_release(tmp_path)
     home = make_platform_home(tmp_path, config, backups=True, journeys=True)
     with_uv(home)
@@ -1866,22 +2021,46 @@ def test_an_ordinary_run_while_the_release_lock_is_held_writes_no_bytecode(tmp_p
         (home / name).parent.mkdir(parents=True, exist_ok=True)
         (home / name).write_bytes(content)
     bindir, log = fake_ssh(tmp_path, prune="before: 30000000\nafter: 31000000\nroom ok\n")
+    cold = cold_environment(tmp_path)
     release_lock = home / ".release.lock"
     with hold(release_lock):
         inode = release_lock.stat().st_ino
-        before = fingerprint(home, skip=JOB_FILES)
-        run = run_job(home, bindir=bindir)
-        after = fingerprint(home, skip=JOB_FILES)
+        before = cold_snapshot(cold, home)
+        run = cold_run(cold, home, bindir=bindir, flags=flags)
+        after = cold_snapshot(cold, home)
         assert not is_free(release_lock)
     assert release_lock.stat().st_ino == inode
+    return run, before, after, log.read_text(encoding="utf-8").splitlines(), home
+
+
+def test_a_cold_ordinary_run_while_the_release_lock_is_held_changes_only_the_jobs_own_files(tmp_path):
+    run, before, after, calls, home = release_overlap(tmp_path)
     assert (run.code, run.err) == (0, "")
     assert G8_MEASURED.search(run.out) is not None
-    assert_the_other_steps_ran(run, log.read_text(encoding="utf-8").splitlines(), tmp_path, PRUNE_GAIN)
+    assert_the_other_steps_ran(run, calls, tmp_path, PRUNE_GAIN)
     assert new_bytecode(before, after) == []
-    assert not Path(home, PREFIX, *REPO.parts[1:]).exists()
-    assert after == before
+    changes = differences(before, after)
+    assert [change for change in changes if not (change[0] == "+" and change[1:] in JOB_OWN_FILES)] == []
+    assert "+home/cron/server_cleanup.lock" in changes
     for name, content in RELEASE_FILES.items():
         assert (home / name).read_bytes() == content
+
+
+@pytest.mark.parametrize("launch", ["an invalid argument", "an ordinary run while the release lock is held"])
+def test_the_same_cold_launch_without_the_flag_writes_start_up_bytecode_into_the_environment_only(tmp_path, launch):
+    if launch == "an invalid argument":
+        with contextlib.ExitStack() as stack:
+            cold, home, argv, _ = prepare_early_exit(tmp_path, "one argument", "valid", stack)
+            before = cold_snapshot(cold, home)
+            run = cold_run(cold, home, *argv, flags=())
+            after = cold_snapshot(cold, home)
+        assert (run.code, run.out, run.err) == (2, "", USAGE)
+    else:
+        run, before, after, _, _ = release_overlap(tmp_path, flags=())
+        assert (run.code, run.err) == (0, "")
+    written = new_bytecode(before, after)
+    assert any(name.startswith("environment/") and name.endswith("/_virtualenv." + sys.implementation.cache_tag + ".pyc") for name in written)
+    assert [name for name in written if not name.startswith("environment/")] == []
 
 
 @pytest.mark.parametrize("kind", sorted(UNUSABLE_CONFIGS) + ["a read that raises"])
@@ -2388,6 +2567,330 @@ def test_a_prune_reply_that_contradicts_its_own_final_reading_is_not_understood(
     assert prune_calls(world) == 1
     assert is_free(world.journeys_lock) and is_free(world.job_lock)
 
+
+
+# --- round 4, C4: a reading of the prune is a canonical decimal of any length ---
+# prune_build_cache.sh prints each reading as decimal digits without leading zeros, of any length, or the word
+# unreadable. An int converts to and from text only up to sys.get_int_max_str_digits() digits, so the job keeps the
+# readings as text. The oracle below works with exact integers in chunks of 500 digits, under any limit.
+
+BEYOND_THE_LIMIT = max(5000, sys.get_int_max_str_digits() + 500)
+ROOM_TEXT = str(DOCKER_ROOM_KIB)
+READINGS = {
+    "15 digits": "999999999999999",
+    "16 digits": "1234567890123456",
+    "20 digits": "12345678901234567890",
+    "2^64 + 5": "18446744073709551621",
+    "300 digits": "1234567890" * 30,
+    "more digits than an int converts": ("9876543210" * (BEYOND_THE_LIMIT // 10 + 1))[:BEYOND_THE_LIMIT],
+}
+BIG = READINGS["300 digits"]
+
+
+def exact_int(text):
+    value = 0
+    for start in range(0, len(text), 500):
+        chunk = text[start : start + 500]
+        value = value * 10 ** len(chunk) + int(chunk)
+    return value
+
+
+def exact_text(value):
+    chunks = []
+    while value:
+        value, low = divmod(value, 10**500)
+        chunks.append(f"{low:0500d}")
+    return "".join(reversed(chunks)).lstrip("0") or "0"
+
+
+def one_more(reading):
+    return exact_text(exact_int(reading) + 1)
+
+
+def reply_text(before, after, word):
+    return f"before: {before}\nafter: {after}\nroom {word}\n"
+
+
+def net_line(before, after):
+    """The sentence the report owes for two readings, worked out with exact integers."""
+    if "unreadable" in (before, after):
+        return "Its net change is not known because a reading could not be measured.\n"
+    net = exact_int(after) - exact_int(before)
+    if net == 0:
+        return "Free space did not change" + TAIL + ", and it does not show that nothing was removed.\n"
+    tenths = (abs(net) * 1024 + 50_000_000) // 100_000_000
+    size = "less than 0.1 GB" if tenths == 0 else f"{exact_text(tenths // 10)}.{tenths % 10} GB"
+    return f"Free space {'rose' if net > 0 else 'fell'} by {size}" + TAIL + ".\n"
+
+
+def valid_replies():
+    table = {}
+    for name, reading in READINGS.items():
+        table[f"{name} as the before reading, a short room after"] = (reading, "6", "short")
+        table[f"{name} as the before reading, the room target after"] = (reading, ROOM_TEXT, "ok")
+        table[f"{name} as the after reading"] = ("5", reading, "ok")
+        table[f"{name} as both readings"] = (reading, reading, "ok")
+        table[f"{name} rising by one KiB"] = (reading, one_more(reading), "ok")
+        table[f"{name} falling by one KiB"] = (one_more(reading), reading, "ok")
+        table[f"{name} before an unreadable after reading"] = (reading, "unreadable", "short")
+        table[f"{name} after an unreadable before reading"] = ("unreadable", reading, "ok")
+    return table
+
+
+VALID = valid_replies()
+NOT_UNDERSTOOD_PARTS = ("\x00", "٣", "１", "\r")
+
+
+def assert_the_reply_is_not_understood(world, run):
+    assert (run.code, run.err) == (0, "")
+    assert MALFORMED_LINE in run.out
+    assert "Build-cache prune: completed" not in run.out and "Free space" not in run.out
+    assert "Worktrees: removed 1 (their branches stay), kept 0, refused 0.\n" in run.out
+    assert world.events == FULL_ORDER and not any(part in run.out for part in NOT_UNDERSTOOD_PARTS)
+    assert is_free(world.journeys_lock) and is_free(world.job_lock)
+
+
+@pytest.mark.parametrize("case", sorted(VALID))
+def test_a_prune_reply_with_readings_of_any_length_is_understood_and_its_net_change_is_exact(world, capsys, case):
+    before, after, word = VALID[case]
+    world.prune = [reply_text(before, after, word)]
+    world.cleanup = [server1_removal()]
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert MALFORMED_LINE not in run.out and FAILED_LINE not in run.out
+    assert "Build-cache prune: completed. " + net_line(before, after) in run.out
+    assert "Worktrees: removed 1 (their branches stay), kept 0, refused 0.\n" in run.out
+    assert world.events == FULL_ORDER and run.out.isascii()
+    assert is_free(world.journeys_lock) and is_free(world.job_lock)
+
+
+@pytest.mark.parametrize("name", sorted(READINGS))
+@pytest.mark.parametrize("shape", ["flat", "falling by one KiB"])
+def test_a_flat_or_falling_prune_with_readings_of_any_length_keeps_the_job_silent(world, capsys, name, shape):
+    reading = READINGS[name]
+    before, after = (reading, reading) if shape == "flat" else (one_more(reading), reading)
+    world.prune = [reply_text(before, after, "ok")]
+    assert_silent(go(capsys))
+    assert world.events == FULL_ORDER
+
+
+@pytest.mark.parametrize("digits", [16, 300, BEYOND_THE_LIMIT])
+def test_the_net_change_of_readings_of_any_length_is_exact_down_to_one_kib_and_up_to_the_last_digit(
+    world, capsys, digits
+):
+    low, high = "1" + "0" * (digits - 1), "2" + "0" * (digits - 1)
+    giant = "1024" + "0" * (digits - 10) + ".0 GB"
+    world.fresh(prune=[reply_text(low, high, "ok")], cleanup=[server1_removal()])
+    assert f"Free space rose by {giant}{TAIL}.\n" in go(capsys).out
+    world.fresh(prune=[reply_text(high, low, "ok")], cleanup=[server1_removal()])
+    assert f"Free space fell by {giant}{TAIL}.\n" in go(capsys).out
+    world.fresh(prune=[reply_text("9" * digits, "1" + "0" * digits, "ok")], cleanup=[server1_removal()])
+    assert f"Free space rose by less than 0.1 GB{TAIL}.\n" in go(capsys).out
+
+
+MALFORMED_READINGS = {
+    "a leading zero": "0" + BIG,
+    "a leading zero on a short reading": "05",
+    "two zeros": "00",
+    "a plus sign": "+" + BIG,
+    "a minus sign": "-" + BIG,
+    "a minus sign before zero": "-0",
+    "an empty reading": "",
+    "a trailing space": BIG + " ",
+    "a leading space": " " + BIG,
+    "a space inside": BIG[:150] + " " + BIG[150:],
+    "a decimal point inside": BIG[:150] + "." + BIG[150:],
+    "a decimal point at the end": BIG + ".",
+    "an exponent": BIG[:20] + "e5",
+    "an underscore": BIG[:150] + "_" + BIG[150:],
+    "letters": "12abc",
+    "full-width digits": "１２３４５６７８９０１２３４５６",
+    "Arabic-Indic digits": "١٢٣٤٥٦٧٨٩٠" * 2,
+    "one Arabic-Indic digit among ascii digits": BIG[:150] + "٣" + BIG[151:],
+    "a nul inside": BIG[:150] + "\x00" + BIG[150:],
+    "a nul at the end": BIG + "\x00",
+    "the word in capitals": "UNREADABLE",
+    "the word with a space": "unreadable ",
+    "the word and a digit": "unreadable1",
+}
+
+
+@pytest.mark.parametrize("where", ["before", "after"])
+@pytest.mark.parametrize("name", sorted(MALFORMED_READINGS))
+def test_a_reading_that_is_not_a_canonical_decimal_is_not_understood_whatever_its_length(world, capsys, name, where):
+    bad = MALFORMED_READINGS[name]
+    before, after = (bad, BIG) if where == "before" else (BIG, bad)
+    world.prune = [reply_text(before, after, "ok")]
+    world.cleanup = [server1_removal()]
+    assert_the_reply_is_not_understood(world, go(capsys))
+
+
+STRUCTURE = {
+    "a missing line": f"before: {BIG}\nafter: {BIG}\n",
+    "a missing final line feed": f"before: {BIG}\nafter: {BIG}\nroom ok",
+    "an extra line": f"before: {BIG}\nafter: {BIG}\nroom ok\nextra: 1\n",
+    "an empty line after the reply": f"before: {BIG}\nafter: {BIG}\nroom ok\n\n",
+    "an empty line before the reply": f"\nbefore: {BIG}\nafter: {BIG}\nroom ok\n",
+    "the lines in another order": f"after: {BIG}\nbefore: {BIG}\nroom ok\n",
+    "a reading line twice": f"before: {BIG}\nbefore: {BIG}\nafter: {BIG}\nroom ok\n",
+    "carriage returns only": f"before: {BIG}\rafter: {BIG}\rroom ok\r",
+    "carriage returns and line feeds": f"before: {BIG}\r\nafter: {BIG}\r\nroom ok\r\n",
+    "an outcome word that is not listed": f"before: {BIG}\nafter: {BIG}\nroom fine\n",
+    "no reply at all": "",
+}
+
+
+@pytest.mark.parametrize("case", sorted(STRUCTURE))
+def test_a_reply_that_is_not_exactly_three_lines_is_not_understood_whatever_the_length_of_its_readings(
+    world, capsys, case
+):
+    world.prune = [STRUCTURE[case]]
+    world.cleanup = [server1_removal()]
+    assert_the_reply_is_not_understood(world, go(capsys))
+
+
+def contradictions():
+    table = {
+        "ok beside an unreadable final reading": ("5", "unreadable", "ok"),
+        "ok one KiB below the target": ("5", str(DOCKER_ROOM_KIB - 1), "ok"),
+        "short at the target": ("5", ROOM_TEXT, "short"),
+        "ok beside a final reading of zero": (BIG, "0", "ok"),
+    }
+    for name, reading in READINGS.items():
+        table[f"short beside {name} as the final reading"] = ("5", reading, "short")
+        table[f"ok beside a final reading of 6, {name} before"] = (reading, "6", "ok")
+    return table
+
+
+CONTRADICTIONS = contradictions()
+
+
+@pytest.mark.parametrize("case", sorted(CONTRADICTIONS))
+def test_an_outcome_word_that_contradicts_the_final_reading_is_not_understood_whatever_the_length(world, capsys, case):
+    before, after, word = CONTRADICTIONS[case]
+    world.prune = [reply_text(before, after, word)]
+    world.cleanup = [server1_removal()]
+    assert_the_reply_is_not_understood(world, go(capsys))
+
+
+LENGTH_EDGES = [
+    ("short", "9999999"),
+    ("short", "10000000"),
+    ("short", str(DOCKER_ROOM_KIB - 1)),
+    ("ok", ROOM_TEXT),
+    ("ok", str(DOCKER_ROOM_KIB + 1)),
+    ("ok", "99999999"),
+    ("ok", "100000000"),
+    ("ok", "1" + "0" * 20),
+]
+
+
+@pytest.mark.parametrize("flipped", [False, True])
+@pytest.mark.parametrize("word, after", LENGTH_EDGES, ids=lambda value: str(value))
+def test_the_final_reading_meets_the_target_by_its_length_and_then_its_digits(world, capsys, word, after, flipped):
+    world.prune = [reply_text("5", after, {"ok": "short", "short": "ok"}[word] if flipped else word)]
+    world.cleanup = [server1_removal()]
+    run = go(capsys)
+    if flipped:
+        assert_the_reply_is_not_understood(world, run)
+    else:
+        assert (run.code, run.err) == (0, "") and MALFORMED_LINE not in run.out
+        assert "Build-cache prune: completed. " + net_line("5", after) in run.out
+
+
+REAL_ADAPTER_CASES = sorted(
+    f"{name} as the {role} reading" + (", a short room after" if role == "before" else "")
+    for name in READINGS
+    for role in ("before", "after")
+)
+
+
+@pytest.mark.parametrize("case", REAL_ADAPTER_CASES)
+def test_a_prune_reply_with_readings_of_any_length_completes_through_the_real_adapter(
+    world, capsys, monkeypatch, tmp_path, case
+):
+    before, after, word = VALID[case]
+    log = real_adapter(monkeypatch, tmp_path, prune=reply_text(before, after, word))
+    world.cleanup = [server1_removal()]
+    run = go(capsys)
+    reads, prunes = reads_and_prunes(log)
+    assert (run.code, run.err, world.ssh_calls) == (0, "", []) and (len(reads), len(prunes)) == (2, 1)
+    assert "Build-cache prune: completed. " + net_line(before, after) in run.out
+    assert MALFORMED_LINE not in run.out and DOCKER_MET in run.out and run.out.isascii()
+    assert is_free(world.journeys_lock) and is_free(world.job_lock)
+
+
+PRODUCER = REPO / "scripts" / "journeys" / "prune_build_cache.sh"
+PRODUCER_DOCKER = """#!/bin/sh
+case "$1" in
+  info)
+    case "$3" in
+      *SecurityOptions*) printf 'name=seccomp,profile=builtin\\nname=rootless\\n' ;;
+      *) printf '/fake/docker-root\\n' ;;
+    esac ;;
+  ps) printf 'raphael-journeys-proxy\\n' ;;
+esac
+"""
+PRODUCER_DF = """#!/bin/sh
+queue="$PRODUCER_READINGS"
+reading=$(head -n 1 "$queue")
+tail -n +2 "$queue" > "$queue.rest"
+cat "$queue.rest" > "$queue"
+printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\\n'
+printf '/dev/fake       1 1 %s 1%% /fake\\n' "$reading"
+"""
+
+
+def producer_stdout(tmp_path, readings):
+    """What the unchanged prune_build_cache.sh prints with a fake docker and a fake df that answers `readings` in turn."""
+    for tool in ("bash", "flock"):
+        if shutil.which(tool) is None:
+            pytest.skip(f"{tool} is not installed")
+    folder = tmp_path / "producer-bin"
+    folder.mkdir()
+    for name, body in (("docker", PRODUCER_DOCKER), ("df", PRODUCER_DF)):
+        (folder / name).write_text(body, encoding="utf-8")
+        (folder / name).chmod(0o755)
+    queue = tmp_path / "producer-readings"
+    queue.write_text("".join(f"{reading}\n" for reading in readings), encoding="utf-8")
+    scratch = tmp_path / "producer-tmp"
+    scratch.mkdir()
+    done = REAL_SUBPROCESS_RUN(
+        ["bash", str(PRODUCER)],
+        env={
+            "PATH": os.pathsep.join([str(folder), os.environ.get("PATH", os.defpath)]),
+            "TMPDIR": str(scratch),
+            "PRODUCER_READINGS": str(queue),
+            "LC_ALL": "C",
+            "HOME": str(tmp_path),
+        },
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert (done.returncode, done.stderr) == (0, "")
+    return done.stdout
+
+
+CONTRACT = {
+    f"{name} as the {role} reading": (reading, "6", "short") if role == "before" else ("5", reading, "ok")
+    for name, reading in READINGS.items()
+    if name in ("16 digits", "2^64 + 5", "300 digits", "more digits than an int converts")
+    for role in ("before", "after")
+}
+
+
+@pytest.mark.parametrize("case", sorted(CONTRACT))
+def test_the_real_reply_of_the_prune_script_is_understood_by_the_job(world, capsys, tmp_path, case):
+    before, after, word = CONTRACT[case]
+    stdout = producer_stdout(tmp_path, [before, after, after])
+    assert stdout == reply_text(before, after, word)
+    world.prune = [stdout]
+    world.cleanup = [server1_removal()]
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "") and MALFORMED_LINE not in run.out
+    assert "Build-cache prune: completed. " + net_line(before, after) in run.out
 
 
 # --- review finding 5: a met reading before or after the prune resets the old short record ---
@@ -2998,3 +3501,203 @@ def test_a_stored_fractional_stamp_is_written_back_unchanged_with_the_record_of_
     stamps = {target: text, other: "1796824800.0"}
     expected = "{" + ", ".join(f'"{name}": {stamps[name]}' for name in sorted(stamps)) + "}"
     assert world.state.read_bytes() == expected.encode("ascii")
+
+
+# --- round 4, correction 1: the job works in the configured home, not in the root a profile hangs under ---
+# The script file runs as the wrapper runs it (working directory = the checkout, a fresh interpreter) with a temporary
+# HOME, a fake `ssh` first on PATH that logs the number of arguments, the alias and the command it got, and locks that
+# the test holds with a real flock. The default home and the configured profile home name different runner aliases.
+
+ALIAS_A = "default-home-runner"
+ALIAS_B = "profile-home-runner"
+NAMED_HOME_RUN = {"docker": df(-3 * 1024 * 1024), "prune": prune_ok(25_000_000, 26_000_000)}
+
+
+def home_layout(tmp_path):
+    """HOME with a default home and a named profile home under it, each with its own alias and journeys lock file."""
+    default = tmp_path / "user" / ".hermes"
+    profile = default / "profiles" / "work"
+    for home, alias in ((default, ALIAS_A), (profile, ALIAS_B)):
+        (home / "journeys").mkdir(parents=True)
+        (home / "journeys" / "settings").write_text(f"JOURNEY_RUNNER_SSH={alias}\n", encoding="utf-8")
+        (home / "journeys" / "run.lock").write_bytes(b"")
+    return default, profile
+
+
+def aliased_ssh(tmp_path, *, docker=NAMED_HOME_RUN["docker"], prune=NAMED_HOME_RUN["prune"]):
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    log = tmp_path / "ssh.log"
+    program = folder / "ssh"
+    program.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\t%s\\t%s\\n' \"$#\" \"$1\" \"$2\" >> {shlex.quote(str(log))}\n"
+        'case "$2" in\n'
+        f"  *prune_build_cache.sh*) printf '%s' {shlex.quote(prune)} ;;\n"
+        f"  *) printf '%s' {shlex.quote(docker)} ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    program.chmod(0o755)
+    return folder, log
+
+
+def ssh_calls(log):
+    """(argument count, alias, command) of every `ssh` call the job made, in order."""
+    if not log.exists():
+        return []
+    return [tuple(line.split("\t", 2)) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def job_in_home(tmp_path, hermes_home, bindir, *argv):
+    """The script file as the entry point; `hermes_home` None leaves HERMES_HOME out of the environment."""
+    env = {
+        "PATH": os.pathsep.join([str(bindir), "/usr/bin", "/bin"]),
+        "HOME": str(tmp_path / "user"),
+        "PYTHONPATH": str(REPO),
+        "PYTHONUTF8": "1",
+    }
+    if hermes_home is not None:
+        env["HERMES_HOME"] = str(hermes_home)
+    done = subprocess.run(
+        [sys.executable, "-B", SCRIPT_ARGUMENT, *argv],
+        env=env,
+        cwd=REPO,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    return Run(done.returncode, done.stdout, done.stderr)
+
+
+def beside_the_profiles(default):
+    """Everything under the default home except the profile homes that hang under it."""
+    return {
+        name: seen
+        for name, seen in tree(default).items()
+        if name != "profiles" and not name.startswith("profiles/")
+    }
+
+
+def assert_a_full_run_on(log, alias):
+    """Both reads and the one prune went to `alias`, each as `ssh <alias> <one command>`, and to nothing else."""
+    calls = ssh_calls(log)
+    assert [(count, name) for count, name, _ in calls] == [("2", alias)] * 3
+    assert ["prune_build_cache.sh" in command for _, _, command in calls] == [False, True, False]
+
+
+def test_a_run_in_a_named_profile_uses_only_that_homes_route_locks_and_state(tmp_path):
+    default, profile = home_layout(tmp_path)
+    bindir, log = aliased_ssh(tmp_path)
+    beside = beside_the_profiles(default)
+    run = job_in_home(tmp_path, profile, bindir)
+    assert (run.code, run.err) == (0, "")
+    assert_a_full_run_on(log, ALIAS_B)
+    assert "Build-cache prune: completed." in run.out
+    assert (profile / "cron" / "server_cleanup.lock").is_file()
+    assert set(json.loads((profile / "cron" / "server_cleanup_state.json").read_text(encoding="utf-8"))) == {"docker"}
+    assert beside_the_profiles(default) == beside
+    assert not (default / "cron").exists()
+
+
+def test_a_journeys_lock_held_in_the_named_profile_skips_the_prune_and_keeps_both_reads_on_its_route(tmp_path):
+    default, profile = home_layout(tmp_path)
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(profile / "journeys" / "run.lock"):
+        run = job_in_home(tmp_path, profile, bindir)
+    assert (run.code, run.err) == (0, "")
+    calls = ssh_calls(log)
+    assert [(count, name) for count, name, _ in calls] == [("2", ALIAS_B)] * 2
+    assert not any("prune_build_cache.sh" in command for _, _, command in calls)
+    assert "Build-cache prune: not run. A journeys run holds the run lock.\n" in run.out
+
+
+def test_a_job_lock_held_in_the_named_profile_ends_the_second_run_before_any_call(tmp_path):
+    default, profile = home_layout(tmp_path)
+    (profile / "cron").mkdir()
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(profile / "cron" / "server_cleanup.lock"):
+        before = tree(default)
+        run = job_in_home(tmp_path, profile, bindir)
+        after = tree(default)
+    assert (run.code, run.out, run.err) == (0, "", "")
+    assert ssh_calls(log) == []
+    assert after == before
+
+
+def test_locks_held_in_the_default_home_do_not_touch_a_run_in_a_named_profile(tmp_path):
+    default, profile = home_layout(tmp_path)
+    (default / "cron").mkdir()
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(default / "cron" / "server_cleanup.lock"), hold(default / "journeys" / "run.lock"):
+        beside = beside_the_profiles(default)
+        run = job_in_home(tmp_path, profile, bindir)
+        still_held = not is_free(default / "cron" / "server_cleanup.lock") and not is_free(
+            default / "journeys" / "run.lock"
+        )
+    assert still_held
+    assert (run.code, run.err) == (0, "")
+    assert_a_full_run_on(log, ALIAS_B)
+    assert "Build-cache prune: completed." in run.out
+    assert (profile / "cron" / "server_cleanup.lock").is_file()
+    assert beside_the_profiles(default) == beside
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_an_unset_or_empty_home_variable_means_the_default_home(tmp_path, value):
+    default, profile = home_layout(tmp_path)
+    bindir, log = aliased_ssh(tmp_path)
+    inside_profile = tree(profile)
+    run = job_in_home(tmp_path, value, bindir)
+    assert (run.code, run.err) == (0, "")
+    assert_a_full_run_on(log, ALIAS_A)
+    assert (default / "cron" / "server_cleanup.lock").is_file()
+    assert (default / "cron" / "server_cleanup_state.json").is_file()
+    assert tree(profile) == inside_profile
+
+
+@pytest.mark.parametrize("name", ["custom-platform-home", "ключ-日本語-home"])
+def test_a_custom_home_that_is_not_a_profile_path_is_used_as_it_is(tmp_path, name):
+    default, profile = home_layout(tmp_path)
+    custom = tmp_path / name
+    (custom / "journeys").mkdir(parents=True)
+    (custom / "journeys" / "settings").write_text(f"JOURNEY_RUNNER_SSH={ALIAS_B}\n", encoding="utf-8")
+    (custom / "journeys" / "run.lock").write_bytes(b"")
+    bindir, log = aliased_ssh(tmp_path)
+    everything_else = tree(default)
+    run = job_in_home(tmp_path, custom, bindir)
+    assert (run.code, run.err) == (0, "")
+    assert_a_full_run_on(log, ALIAS_B)
+    assert (custom / "cron" / "server_cleanup.lock").is_file()
+    assert (custom / "cron" / "server_cleanup_state.json").is_file()
+    assert tree(default) == everything_else
+
+
+def test_a_home_that_does_not_exist_yet_gets_its_job_lock_and_reports_no_route(tmp_path):
+    default, profile = home_layout(tmp_path)
+    missing = tmp_path / "not-created-yet"
+    bindir, log = aliased_ssh(tmp_path)
+    everything_else = tree(default)
+    run = job_in_home(tmp_path, missing, bindir)
+    assert (run.code, run.err) == (0, "")
+    assert ssh_calls(log) == []
+    assert "Build-cache prune: not run. The Server 2 runner route is not set or not valid" in run.out
+    assert (missing / "cron" / "server_cleanup.lock").is_file()
+    assert not (missing / "journeys").exists()
+    assert tree(default) == everything_else
+
+
+def test_a_home_that_is_a_file_gives_the_lock_failure_line_and_no_calls(tmp_path):
+    default, profile = home_layout(tmp_path)
+    broken = tmp_path / "home-that-is-a-file"
+    broken.write_bytes(b"not a directory\n")
+    bindir, log = aliased_ssh(tmp_path)
+    everything_else = tree(default)
+    run = job_in_home(tmp_path, broken, bindir)
+    assert (run.code, run.err) == (0, "")
+    assert LOCK_ERROR_REPORT.fullmatch(run.out) is not None
+    assert ssh_calls(log) == []
+    assert broken.read_bytes() == b"not a directory\n"
+    assert tree(default) == everything_else
