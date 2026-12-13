@@ -156,7 +156,11 @@ def decide_publish(approval: dict, ledger: dict, remote: dict, update: dict | No
     pull request, recorded at H and left updated, then moves to U by a fast-forward. A later
     update moves on the same way from the update head U1 its record names: U's first parent is
     U1, the pull request is recorded at U1 and left updated, and every link of the chain is such
-    a clean record of the approval of H, each naming the head before it, back to H. Owner rule 1:
+    a clean record of the approval of H, each naming the head before it, back to H. Card 4471: a
+    record prepared in an admission slot names its entry and generation, and only update's own
+    admission, the slot it is published under, matches it; with no pull request recorded, it is
+    published once on the delivery's own branch, absent or at H or an update of H, and after a
+    return for changes it moves the returned pull request on by a fast-forward. Owner rule 1:
     the flags and head_is_ancestor are bools, every head and the base 40-character lowercase hex
     SHAs, pull_request and each number positive ints (numbers unique), reviewer, implementer and
     state non-empty strs; head and state may be None only when pull_request is; record None or a
@@ -227,8 +231,28 @@ def _clean_update(head: str, updated: str, update: dict, ledger: dict, remote: d
     if parents[1:] != [record.get("observed_main")]:
         return _refuse("not_clean_update", f"the clean-update record names another main than {updated} is built on")
     recorded, branch, pulls = ledger["pull_request"], remote["branch_head"], remote["open_pulls"]
+    # Card 4471 (dbec6712): an update prepared in an admission slot is published only under the slot entry and the
+    # generation its record names, which the record binds to H, its reviewed base, the update and main.
+    bound = record.get("admission")
+    if bound is not None and bound != update.get("admission"):
+        return _refuse("not_clean_update", f"the clean update to {updated} was prepared under another admission")
+    if bound is not None and recorded is None:
+        return _first_publication(head, updated, previous, update, remote)
     if any(pull["number"] != recorded for pull in pulls):
         return _refuse("second_pull_request", "an open pull request other than the recorded one exists")
+    if bound is not None and previous == head and ledger["state"] == "returned_for_changes":
+        # The approval after a return for changes, prepared on main: its pull request moves on by a fast-forward of
+        # the returned head, as H itself would.
+        if not pulls:
+            return _refuse("pull_request_not_open", "the recorded pull request is not open")
+        if not ledger["head_is_ancestor"]:
+            return _refuse("not_fast_forward", f"the returned head {ledger['head']} is not an ancestor of {updated}")
+        if pulls[0]["head"] == ledger["head"] and branch == ledger["head"]:
+            return Decision(True, "push_fast_forward", f"push {updated} with a lease expecting exactly "
+                            f"{ledger['head']}: a clean update of the approval of {head} on main {parents[1]}")
+        if pulls[0]["head"] == updated and branch == updated:
+            return Decision(True, "adopt_fast_forward", f"the pull request already holds {updated}; record it")
+        return _refuse("head_moved", "the branch or the pull request is at neither the returned head nor the update")
     if (ledger["head"], ledger["state"]) != (previous, "updated"):
         return _refuse("head_moved", f"the ledger does not record the pull request of {previous} as updated")
     if not pulls:
@@ -243,6 +267,30 @@ def _clean_update(head: str, updated: str, update: dict, ledger: dict, remote: d
         return Decision(True, "adopt_fast_forward", f"the pull request already holds {updated}: {admitted}; record it")
     return _refuse("head_moved", "the branch or the pull request is at neither "
                    + ("the approved head" if previous == head else f"the update head {previous}") + " nor its update")
+
+
+def _first_publication(head: str, updated: str, previous: str, update: dict, remote: dict) -> Decision:
+    # Card 4471 (dbec6712): a delivery prepared on main after its grant, never published. Its update is published
+    # once, on the delivery's own branch while that is absent or at a head of its own chain, H or an update of H;
+    # GitHub already holding exactly it on that branch, alone or with its one pull request, is adopted.
+    branch, pulls = remote["branch_head"], remote["open_pulls"]
+    admitted = (f"{updated} is a clean update of the approval of {head} on main {update['parents'][1]}, prepared in "
+                "its admission slot")
+    if pulls:
+        if [pull["head"] for pull in pulls] == [updated] and branch == updated:
+            return Decision(True, "adopt_pull_request", f"pull request {pulls[0]['number']} is open at {updated}: "
+                            f"{admitted}; record it")
+        return _refuse("second_pull_request", "an open pull request of the delivery branch is not at the update")
+    if branch is None:
+        return Decision(True, "push_and_create", f"push {updated} to the absent branch and open the pull request: "
+                        f"{admitted}")
+    if branch == updated:
+        return Decision(True, "adopt_and_create", f"the branch already holds {updated}; open the pull request: "
+                        f"{admitted}")
+    if branch in {head, previous, *(link.get("update_head") for link in update.get("chain", []))}:
+        return Decision(True, "push_and_create", f"push {updated} with a lease expecting exactly {branch}, a head of "
+                        f"its own chain, and open the pull request: {admitted}")
+    return _refuse("head_moved", "the branch holds a head other than H, an update of H or the update")
 
 
 def _clean_chain(head: str, previous: str, chain: list) -> bool:
