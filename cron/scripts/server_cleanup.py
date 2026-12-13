@@ -6,14 +6,20 @@ room readers (G8 on Server 1, Docker on Server 2) and one bounded call to the Se
 prune, and takes no argument. The report holds only fixed text, counts and sizes: never a path, card
 id, token, command or raw output.
 
-HERMES_HOME must be set to an absolute path, the same one the scheduler and the journeys launcher are given. The
-launchers read it as written, while the platform helper trims it: if the two folders differ, the job prints one fixed
-line and does nothing; it never falls back to the trimmed folder. It prints the same line for a relative HERMES_HOME:
-the scheduler, the wrapper after its `cd` and the journeys service each read a relative path from another working
-directory, so it is another folder for each of them and a lock taken in it excludes none of the others. The job never
-turns such a path into an absolute one. With HERMES_HOME unset or empty the default home hangs under HOME, and the
-scheduler may replace HOME for its child (real-home mode, HERMES_REAL_HOME) while the journeys launcher keeps its own
-HOME. The job cannot prove that the default is the journeys home, so it prints the same line for it too.
+HERMES_HOME must be set to an absolute path, the same one the scheduler and the journeys launcher are given, and it
+must be the root home that a release gives the journeys launcher (`get_default_hermes_root()`). After a release the
+journeys start in the root home, also when the release was given the home of a named profile, so a profile's home is
+not shared with that launcher: a job working in `<root>/profiles/<name>` takes another run lock than the journeys
+hold and excludes none of them. The owner gives the scheduler, the release and the journeys launcher the same explicit
+absolute root home. A release run with another HERMES_HOME than the job's is not visible to the job. The launchers
+read the value as written, while the platform helper trims it: if the two folders differ, or the home is not the root
+home, the job prints one fixed line and does nothing; it never falls back to the trimmed folder. It prints the same
+line for a relative HERMES_HOME: the scheduler, the wrapper after its `cd` and the journeys service each read a
+relative path from another working directory, so it is another folder for each of them and a lock taken in it excludes
+none of the others. The job never turns such a path into an absolute one. With HERMES_HOME unset or empty the default
+home hangs under HOME, and the scheduler may replace HOME for its child (real-home mode, HERMES_REAL_HOME) while the
+journeys launcher keeps its own HOME. The job cannot prove that the default is the journeys home, so it prints the
+same line for it too.
 
 The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
 and changes no scheduler). It is two lines:
@@ -47,7 +53,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Union
 sys.dont_write_bytecode = True
 
 from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees  # noqa: E402
-from hermes_constants import get_hermes_home  # noqa: E402
+from hermes_constants import get_default_hermes_root, get_hermes_home  # noqa: E402
 
 if TYPE_CHECKING:
     from hermes_cli.server_cleanup_room import RoomMargin
@@ -575,11 +581,22 @@ def _run(home: Path, now: Optional[datetime]) -> str:
 def _same_home_as_launchers(home: Path) -> bool:
     """`home` is what the platform helper returned. HERMES_HOME must be set to an absolute path, the same one the
     scheduler and the journeys launcher are given, and `home` must be that folder as written (the helper trims it, the
-    launchers do not). With it unset or empty the default home hangs under HOME. The scheduler may replace HOME for its
-    child (real-home mode, HERMES_REAL_HOME) while the journeys launcher keeps its own HOME, so the job cannot prove
-    that the default is the journeys home: this is False for it, and `main` prints the fixed line."""
+    launchers do not). It must also be the root home that `get_default_hermes_root()` gives: after a release the
+    journeys start in the root home, also when the release was given a named profile's home, so a profile's home is
+    not shared with that launcher and a job in `<root>/profiles/<name>` takes another run lock than the journeys hold.
+    The owner gives the scheduler, the release and the journeys launcher the same explicit absolute root home. A
+    release run with another HERMES_HOME than the job's is not visible here. With it unset or empty the default home
+    hangs under HOME. The scheduler may replace HOME for its child (real-home mode, HERMES_REAL_HOME) while the
+    journeys launcher keeps its own HOME, so the job cannot prove that the default is the journeys home: this is False
+    for it, and `main` prints the fixed line. It is False too when the helper cannot resolve the folder (a link loop
+    raises RuntimeError before Python 3.13)."""
     configured = Path(os.environ.get("HERMES_HOME", ""))
-    return configured.is_absolute() and configured == home
+    if not (configured.is_absolute() and configured == home):
+        return False
+    try:
+        return configured == get_default_hermes_root()
+    except (OSError, RuntimeError):
+        return False
 
 
 def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) -> int:
