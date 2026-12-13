@@ -30,6 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 import cron.scheduler as cron_scheduler
@@ -2336,11 +2337,13 @@ def test_round_2_finding_3_store_side_files_decide_the_proof(
 
 def test_round_2_finding_3_dated_store_input_cases(world, root, tmp_path):
     """Point 11a (finding 3; finding 4720), the dated reader's input cases: a
-    missing store, and a path with a NUL, raise and create nothing; a side
-    file appearing, or the main file changing, while a closed store is read
-    raises; a write through the reader fails and changes nothing; an
-    unchanged closed store is read and left with no side file, as is one
-    beside an empty -wal, while a -wal with content raises before any open. A
+    missing store, and a path with a NUL, raise and create nothing; a -wal
+    appearing, or the main file changing, while a closed store is read
+    raises, while a -journal appearing does not (finding 4731: its writer
+    waits for the read's lock); a write through the reader fails and changes
+    nothing; an unchanged closed store is read and left with no side file,
+    while an empty -wal without its -shm (finding 4731) and a -wal with
+    content raise before any open. A
     rollback store: a -wal appearing while it is read raises; a hot journal
     raises before any open; an empty store (a read SQLite refuses) raises;
     a store under a multibyte name is read; none creates a file."""
@@ -2358,9 +2361,11 @@ def test_round_2_finding_3_dated_store_input_cases(world, root, tmp_path):
         with pytest.raises(sqlite3.Error):
             conn.execute("CREATE TABLE written (v)")
     assert _side_files(path) == []
-    Path(f"{path}-wal").write_bytes(b"")  # the empty -wal a read-only reader leaves
-    with ow._dated_store(path) as conn:
-        assert conn.execute("SELECT count(*) FROM board_register").fetchone()[0] >= len(world)
+    Path(f"{path}-wal").write_bytes(b"")  # an empty -wal without its -shm (finding 4731: refused)
+    with pytest.raises(OSError):
+        with ow._dated_store(path):
+            pass
+    assert _side_sizes(path) == {(path.name, "-wal"): 0}
     Path(f"{path}-wal").write_bytes(bytes(32))  # a -wal with content
     opened: list = []
     real_connect = sqlite3.connect
@@ -2371,10 +2376,9 @@ def test_round_2_finding_3_dated_store_input_cases(world, root, tmp_path):
                 pass
     assert opened == [] and _side_sizes(path) == {(path.name, "-wal"): 32}
     Path(f"{path}-wal").unlink()
-    with pytest.raises(OSError):
-        with ow._dated_store(path) as conn:
-            conn.execute("SELECT 1 FROM board_register").fetchall()
-            Path(f"{path}-journal").write_bytes(b"")  # a rollback writer starts
+    with ow._dated_store(path) as conn:  # finding 4731: a rollback writer waits for the read's lock
+        conn.execute("SELECT 1 FROM board_register").fetchall()
+        Path(f"{path}-journal").write_bytes(b"")  # a rollback writer starts
     Path(f"{path}-journal").unlink()
     with pytest.raises(OSError):
         with ow._dated_store(path):
@@ -2479,3 +2483,235 @@ def test_round_2_finding_2_open_check_input_cases(world, root, runtime, monkeypa
             assert proofs == [a["id"]], name
         else:
             assert _refused(raw) and proofs == [], name
+
+
+def _helpers_left() -> list:
+    """This process's child processes: a dated reader's lock helper must not outlive its read."""
+    return psutil.Process().children(recursive=True)
+
+
+@pytest.mark.parametrize("mode", ["delete", "wal"])
+def test_finding_4731_points_5_11a_concurrent_commit_through_the_scheduler(
+        world, root, runtime, monkeypatch, mode):
+    """Points 5 and 11a (finding 4731, an ordinary concurrent commit through
+    the scheduler): a writer commits one transaction changing two rows while
+    the run-start binding proof reads the registry (right before its second
+    statement), and another while the dated snapshot reads A's board (right
+    before its statement after the tasks), each store a rollback store or a
+    WAL store its writer holds open. Each dated read is whole: at its end it
+    still sees both rows as before the commit, never one of each. A rollback
+    writer waits until the read ends; a WAL writer commits during it. The
+    run reads A (the snapshot's own registry read, after the first commit,
+    sees it whole), both commits are kept, and the run creates no file and
+    leaves no helper process."""
+    a, b = world["A"], world["B"]
+    job = _create_job(a["slug"])
+    home = kanban_db.kanban_home()
+    registry, board = home / "projects.db", _board_db(root, a["board"])
+    ids = tuple(sorted((a["id"], b["id"])))
+    two = "project_id = ? AND (title LIKE '% sentinel decision%' OR title LIKE '% sentinel review%')"
+    changes = {  # store: (commit, probe reading both rows in one statement, params, hook statement)
+        registry: ("UPDATE projects SET name = name || ' (renamed)' WHERE id IN (?, ?)",
+                   "SELECT name FROM projects WHERE id IN (?, ?) ORDER BY id", ids,
+                   "FROM owner_workspace_receipts"),
+        board: (f"UPDATE tasks SET title = title || ' (moved)' WHERE {two}",
+                f"SELECT title FROM tasks WHERE {two} ORDER BY title", (a["id"],),
+                "FROM task_links"),
+    }
+    for path in changes:
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            assert conn.execute(f"PRAGMA journal_mode={mode}").fetchone() == (mode,)
+    cards = _rows(board, "SELECT title, status, block_kind FROM tasks WHERE project_id = ? "
+                         "AND task_kind = 'work' AND status != 'archived'", (a["id"],))
+    old = {path: _rows(path, change[1], change[2]) for path, change in changes.items()}
+    assert [len(rows) for rows in old.values()] == [2, 2]
+    _close_normally(registry, board, kanban_db.register_db_path())
+    before = _store_files(home)
+    writers = {path: sqlite3.connect(path, check_same_thread=False, timeout=30) for path in changes}
+    waited: dict = {}
+    probed: dict = {}
+    threads: dict = {}
+    real_open = ow._dated_connection
+
+    def commit(path):
+        with writers[path] as conn:
+            conn.execute(changes[path][0], changes[path][2])
+
+    def dated_connection(path):
+        conn = real_open(path)
+        store = next((s for s in changes if s.resolve() == Path(path).resolve()), None)
+        if store is None or store in threads:
+            return conn
+        real_close = conn.close
+
+        def hook(sql):
+            if changes[store][3] in sql and store not in threads:
+                threads[store] = threading.Thread(target=commit, args=(store,))
+                threads[store].start()
+                threads[store].join(0.5)
+                waited[store] = threads[store].is_alive()
+
+        def close():
+            if store in threads and store not in probed:
+                probed[store] = [tuple(row) for row in conn.execute(changes[store][1], changes[store][2])]
+            try:
+                real_close()
+            finally:
+                if store in threads:
+                    threads[store].join(30)
+                    writers[store].close()  # the last writer closes: a WAL store's -wal and -shm go
+
+        conn.set_trace_callback(hook)
+        conn.close = close
+        return conn
+
+    try:
+        for writer in writers.values():
+            writer.execute("SELECT count(*) FROM sqlite_master").fetchall()  # a WAL writer opens -wal and -shm
+        if mode == "wal":
+            assert _side_sizes(registry, board) == {
+                (registry.name, "-wal"): 0, (registry.name, "-shm"): 32768,
+                (board.name, "-wal"): 0, (board.name, "-shm"): 32768,
+            }
+        monkeypatch.setattr(ow, "_dated_connection", dated_connection)
+        record = _install_agent(monkeypatch, {job["id"]: _calls(a["id"])})
+        assert cron_scheduler.run_job(job)[0] is True
+    finally:
+        for writer in writers.values():
+            writer.close()
+
+    assert _store_files(home) == before  # before the checks below, whose reads leave WAL side files
+    assert _helpers_left() == []
+    assert waited == {registry: mode == "delete", board: mode == "delete"}
+    assert probed == {path: [tuple(row) for row in rows] for path, rows in old.items()}
+    assert [tuple(row) for row in _rows(registry, changes[registry][1], ids)] == [
+        (f"{row[0]} (renamed)",) for row in old[registry]
+    ]
+    assert [tuple(row) for row in _rows(board, changes[board][1], (a["id"],))] == [
+        (f"{row[0]} (moved)",) for row in old[board]
+    ]
+    hint = record["ephemeral"][job["id"]]
+    assert BOUND_HINT in hint and a["id"] in hint
+    data = json.loads(record["results"][job["id"]][0])
+    assert data["project"] == {"name": f"{a['name']} (renamed)"}
+    assert data["counts"]["open"] == sum(status != "done" for _, status, _ in cards)
+    assert data["counts"]["awaiting_review"] == sum(status == "review" for _, status, _ in cards)
+    assert sorted(item["title"] for item in data["decisions_needed"]) == sorted(
+        title for title, status, kind in cards if status == "blocked" and kind == "needs_input"
+    )
+    _no_trace(json.dumps(data), b)
+
+
+def test_finding_4731_point_11a_store_lock_input_cases(world, tmp_path, monkeypatch):
+    """Point 11a (finding 4731), the dated reader's lock input cases, each a
+    plain refusal (an OSError, which the proof and the snapshot turn into the
+    plain refusal) that creates no file and leaves no helper process: the
+    lock not given in time (a writer holds the store exclusively), a helper
+    that cannot start, one that dies before it is ready or during the read,
+    no fcntl (as on Windows), a missing store, a -journal (also one that
+    appears after the first look), a -wal without its -shm, the main file
+    replaced during the read, and the run cancelled or its claim lost while
+    the helper waits for the lock. A lone -shm is read; an unchanged store
+    is read again after every case."""
+    stores = tmp_path / "stores"
+    stores.mkdir()
+    path = stores / "store.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=delete").fetchone() == ("delete",)
+        conn.execute("CREATE TABLE t (v)")
+        conn.execute("INSERT INTO t VALUES ('Prüfung 数据')")
+        conn.commit()
+    files = ["store.db"]
+
+    def read(during=None):
+        with ow._dated_store(path) as conn:
+            rows = conn.execute("SELECT v FROM t").fetchall()
+            if during is not None:
+                during()
+        return [tuple(row) for row in rows]
+
+    def refused(during=None, store=None, extra=()):
+        with pytest.raises(OSError):
+            if store is None:
+                read(during)
+            else:
+                with ow._dated_store(store):
+                    pass
+        assert sorted(p.name for p in stores.iterdir()) == sorted([*files, *extra])
+        assert _helpers_left() == []
+
+    def holder():
+        conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        conn.execute("BEGIN EXCLUSIVE")  # no -journal before a change
+        assert _side_files(path) == []
+        return conn
+
+    assert read() == [("Prüfung 数据",)]
+    held = holder()
+    try:
+        monkeypatch.setattr(ow, "_DATED_STORE_LOCK_SECONDS", 0.3)
+        started = time.monotonic()
+        refused()  # the lock is not given in time
+        assert time.monotonic() - started >= 0.3
+    finally:
+        held.close()
+    monkeypatch.setattr(ow, "_DATED_STORE_LOCK_SECONDS", 30.0)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "executable", str(tmp_path / "no-python"))
+        refused()  # the helper cannot start
+        patch.setattr(sys, "executable", shutil.which("false"))
+        refused()  # the helper exits before it is ready
+    with monkeypatch.context() as patch:
+        patch.setattr(ow, "fcntl", None)
+        refused()  # no fcntl: no SQLite lock can be held
+    refused(lambda: [child.kill() or child.wait(5) for child in _helpers_left()])  # dies during the read
+    refused(store=stores / "absent.db")
+    Path(f"{path}-journal").write_bytes(b"")
+    refused(extra=["store.db-journal"])
+    Path(f"{path}-journal").unlink()
+    real_side_files = ow._sqlite_side_files
+    with monkeypatch.context() as patch:
+        def side_files(store):
+            found = real_side_files(store)
+            if not Path(f"{path}-journal").exists():
+                Path(f"{path}-journal").write_bytes(b"")  # a writer starts after the first look
+            return found
+
+        patch.setattr(ow, "_sqlite_side_files", side_files)
+        refused(extra=["store.db-journal"])
+    Path(f"{path}-journal").unlink()
+    Path(f"{path}-wal").write_bytes(b"")
+    refused(extra=["store.db-wal"])  # an empty -wal without its -shm
+    Path(f"{path}-wal").unlink()
+    Path(f"{path}-shm").write_bytes(bytes(32))
+    assert read() == [("Prüfung 数据",)]  # a lone -shm: SQLite reads only the main file
+    Path(f"{path}-shm").unlink()
+
+    def replace():
+        shutil.copyfile(path, stores / "copy.db")
+        os.replace(stores / "copy.db", path)
+
+    refused(replace)  # the main file is replaced during the read
+    for signal in ("cancel", "ended"):
+        scope = ow.DatedProjectScope("p", "s", cancel=threading.Event())
+        held = holder()
+        token = ow._dated_project_scope.set(scope)
+
+        def close_scope():
+            deadline = time.monotonic() + 10
+            while not _helpers_left() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            getattr(scope, signal).set()  # the run is cancelled, or the fire ends
+
+        closer = threading.Thread(target=close_scope)
+        try:
+            closer.start()
+            started = time.monotonic()
+            refused()
+            assert time.monotonic() - started < 10, signal
+        finally:
+            closer.join(15)
+            ow._dated_project_scope.reset(token)
+            held.close()
+    assert read() == [("Prüfung 数据",)] and _helpers_left() == []
+    assert sorted(p.name for p in stores.iterdir()) == files

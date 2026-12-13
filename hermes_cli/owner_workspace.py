@@ -79,8 +79,11 @@ import math
 import os
 import re
 import secrets
+import select
 import sqlite3
 import stat
+import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -5544,46 +5547,148 @@ def _sqlite_side_files(path: Path) -> dict:
 
 def _dated_store_state(path: Path) -> tuple:
     main = os.stat(path)
-    return (main.st_ino, main.st_size, main.st_mtime_ns), _sqlite_side_files(path)
+    return (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns), _sqlite_side_files(path)
+
+
+# A dated read holds the store's SQLite SHARED lock in this helper child, not
+# in Hermes: POSIX record locks belong to the process, so opening, locking or
+# closing a store file raw here would drop the locks Hermes's own SQLite
+# connections hold. It locks as SQLite does (the pending byte, then the shared
+# range, then frees the pending byte), within its bound, prints the device
+# and inode it locked, and holds the lock until its stdin closes.
+_DATED_LOCK_HELPER = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+deadline = time.monotonic() + float(sys.argv[2])
+while True:
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, 0x40000000)
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 510, 0x40000002)
+        finally:
+            fcntl.lockf(fd, fcntl.LOCK_UN, 1, 0x40000000)
+        break
+    except OSError:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.01)
+st = os.fstat(fd)
+sys.stdout.write("%d %d\\n" % (st.st_dev, st.st_ino))
+sys.stdout.flush()
+sys.stdin.read()
+"""
+_DATED_STORE_LOCK_SECONDS = 5.0
+_DATED_HELPER_START_SECONDS = 10.0
+
+
+def _dated_store_unlock(helper: subprocess.Popen) -> None:
+    """End a lock helper, and with it its lock: close its pipes, kill and reap it."""
+    try:
+        with contextlib.suppress(OSError):
+            helper.stdin.close()
+        helper.kill()
+        helper.wait()
+    finally:
+        helper.stdout.close()
+
+
+def _dated_store_lock(path: Path, scope: Optional[DatedProjectScope]) -> tuple:
+    """Start the helper that holds ``path``'s SHARED lock and return it, with
+    the device and inode it locked, once it holds the lock. ``OSError``, the
+    helper gone, without fcntl, when the helper cannot start or exits, the
+    lock is not given in time, or ``scope``, open when the wait starts,
+    closes while the helper waits (a read admitted before its fire ended
+    keeps its order)."""
+    if fcntl is None:
+        raise OSError(f"{path.name}: its SQLite lock cannot be held here")
+    watch = scope if scope is not None and scope.is_open() else None
+    helper = subprocess.Popen(
+        [sys.executable, "-c", _DATED_LOCK_HELPER, os.fspath(path), str(_DATED_STORE_LOCK_SECONDS)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + _DATED_STORE_LOCK_SECONDS + _DATED_HELPER_START_SECONDS
+        while not select.select([helper.stdout], [], [], _POLL_INTERVAL_SECONDS)[0]:
+            if time.monotonic() >= deadline or (watch is not None and not watch.is_open()):
+                raise OSError(f"{path.name}: its SQLite lock was not given in time")
+        locked = helper.stdout.readline().split()
+        if len(locked) != 2 or (watch is not None and not watch.is_open()):
+            raise OSError(f"{path.name}: its SQLite lock is not held")
+        return helper, (int(locked[0]), int(locked[1]))
+    except BaseException:
+        _dated_store_unlock(helper)
+        raise
 
 
 class _DatedStoreConnection(sqlite3.Connection):
     """A dated reader's connection: its close raises ``OSError`` when the
-    store's main file or a side file changed while it was open, so the read
-    is not used."""
+    read may not be whole (the lock helper died, the main file was replaced
+    or, for an immutable read, changed or gained a -wal or -shm), so the read
+    is not used, and always ends the lock helper after the connection."""
 
     store = None
 
     def close(self) -> None:
-        super().close()
         store, self.store = self.store, None
-        if store is not None and _dated_store_state(store[0]) != store[1]:
-            raise OSError(f"{store[0].name} changed while a dated report read it")
+        try:
+            super().close()
+            if store is None:
+                return
+            path, state, helper, wal = store
+            after = _dated_store_state(path)
+            if helper.poll() is not None or (
+                after[0][:2] != state[0][:2] if wal
+                else after[0] != state[0] or {"-wal", "-shm"} & (after[1].keys() - state[1].keys())
+            ):
+                raise OSError(f"{path.name} changed while a dated report read it")
+        finally:
+            if store is not None:
+                _dated_store_unlock(store[2])
 
 
 def _dated_connection(path: Path) -> sqlite3.Connection:
-    """A current read-only connection for a dated report that creates no
-    file; else ``OSError`` before any open, as for a missing store.
+    """A consistent read-only connection for a dated report that cannot
+    create a file; else ``OSError`` before any open, as for a missing store.
 
-    A read-only SQLite reader creates the -wal and -shm a WAL store lacks,
-    and the last writer's close removes both at any moment, so no check of
-    the files before a live open can promise it creates none. The store is
-    therefore read as immutable, which opens no side file and reads the main
-    file alone, and only when the main file holds every commit: a -journal,
-    or a -wal with content, refuses before the store is opened. A change to
-    the main file or a side file while it is read raises when it closes.
+    A -journal, or a -wal with content, refuses at once. Otherwise a helper
+    holds the store's SHARED lock until the connection closes (see
+    ``_DATED_LOCK_HELPER``), and the run's scope closing while it waits
+    refuses. Under that lock no rollback writer writes the main file, no
+    last WAL connection removes the -wal and -shm, and no journal mode
+    changes. With both the -wal and the -shm there, the store is read in one
+    read transaction (WAL commits made meanwhile stay out of it); with
+    neither a -wal nor a -journal, through an immutable read of the main
+    file alone, which raises on close if a WAL writer came meanwhile; any
+    other file set refuses before the open.
     """
     state = _dated_store_state(path)
     side = state[1]
     if "-journal" in side or side.get("-wal", (0, 0))[1]:
         raise OSError(f"{path.name}: its commits may not all be in its main file")
-    conn = sqlite3.connect(
-        path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True, factory=_DatedStoreConnection,
-    )
-    conn.store = (path, state)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = ON")
-    return conn
+    helper, locked = _dated_store_lock(path, _dated_project_scope.get())
+    conn = None
+    try:
+        state = _dated_store_state(path)
+        side = state[1]
+        wal = "-wal" in side and "-shm" in side and "-journal" not in side
+        if state[0][:2] != locked or not (wal or ("-wal" not in side and "-journal" not in side)):
+            raise OSError(f"{path.name}: its files do not allow a consistent read")
+        conn = sqlite3.connect(
+            path.resolve().as_uri() + ("?mode=ro" if wal else "?mode=ro&immutable=1"),
+            uri=True, factory=_DatedStoreConnection,
+        )
+        conn.store = (path, state, helper, wal)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        if wal:
+            conn.execute("BEGIN")
+        return conn
+    except BaseException:
+        if conn is None or conn.store is None:
+            _dated_store_unlock(helper)
+        if conn is not None:
+            conn.close()
+        raise
 
 
 @contextmanager
