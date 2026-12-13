@@ -3701,3 +3701,302 @@ def test_a_home_that_is_a_file_gives_the_lock_failure_line_and_no_calls(tmp_path
     assert ssh_calls(log) == []
     assert broken.read_bytes() == b"not a directory\n"
     assert tree(default) == everything_else
+
+
+# --- round 4, correction 2: a configured home with blanks at its ends is refused, not trimmed ---
+# The journeys launchers read ${HERMES_HOME:-$HOME/.hermes} as it is written; get_hermes_home() trims the value first.
+# When the two folders differ the job prints one fixed line and works in neither: no lock, file, read or call. The runs
+# use the launch path of the named-home tests above: the script file, a fresh interpreter, a fake `ssh`, real flocks.
+
+HOME_LINE = (
+    "Server cleanup did not run: the platform home folder is not the same for the cleanup and for the journeys "
+    "launcher. No cleanup was done."
+)
+HOME_REFUSAL = re.compile(
+    "Server cleanup report, [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} UTC\n\n" + re.escape(HOME_LINE) + "\n"
+)
+ALIAS_LITERAL = "literal-home-runner"
+ALIAS_TRIMMED = "trimmed-home-runner"
+MARKER = "m4rk3r-ключ-日本語"
+BLANKED_HOMES = {  # the text put before and after the absolute path of a real folder
+    "trailing space": ("", " "),
+    "leading space": (" ", ""),
+    "both ends": (" ", " "),
+    "trailing tab": ("", "\t"),
+    "trailing newline": ("", "\n"),
+    "trailing no-break space": ("", "\u00a0"),
+    "trailing ideographic space": ("", "\u3000"),
+    "several trailing blanks": ("", " \t\n\u00a0\u3000 "),
+    "leading tab and newline": ("\t\n", ""),
+    "a blank folder after a trailing slash": ("", "/ "),
+}
+BLANK_ONLY_HOMES = {
+    "one space": " ",
+    "several spaces": "   ",
+    "tab": "\t",
+    "newline": "\n",
+    "no-break space": "\u00a0",
+    "ideographic space": "\u3000",
+    "mixed blanks": " \t\n\u00a0\u3000 ",
+}
+CONTROL_HOMES = {  # the folder a control names, and how its HERMES_HOME value spells it
+    "named profile": ("profile", str),
+    "trailing slash": ("profile", lambda folder: f"{folder}/"),
+    "double slash": ("profile", lambda folder: f"{folder.parent}//{folder.name}"),
+    "dot component": ("profile", lambda folder: f"{folder.parent}/./{folder.name}"),
+    "non-ASCII letters": ("custom", str),
+    "non-ASCII letters and a trailing slash": ("custom", lambda folder: f"{folder}/"),
+}
+HELD_IN_THE_CONFIGURED_HOME = {
+    "journeys lock": "journeys/run.lock",
+    "job lock": "cron/server_cleanup.lock",
+    "no lock": None,
+}
+REFUSAL_AT_NOW = "Server cleanup report, 2026-12-09 14:00 UTC\n\n" + HOME_LINE + "\n"
+
+
+def home_with(path, alias, *, cron=False):
+    """A home folder of its own: the runner alias in its journeys settings, its run lock file, perhaps a cron folder."""
+    (path / "journeys").mkdir(parents=True)
+    (path / "journeys" / "settings").write_text(f"JOURNEY_RUNNER_SSH={alias}\n", encoding="utf-8")
+    (path / "journeys" / "run.lock").write_bytes(b"")
+    if cron:
+        (path / "cron").mkdir()
+    return path
+
+
+def configured_beside_sibling(tmp_path, before="", after=""):
+    """(the HERMES_HOME value `before + sibling + after`, the sibling). The sibling is the real folder that the
+    platform helper makes of the value. An absolute value also names a second real folder, with another alias, which
+    is the one the journeys launchers use."""
+    sibling = home_with(tmp_path / "homes" / f"{MARKER}-home", ALIAS_TRIMMED, cron=True)
+    value = f"{before}{sibling}{after}"
+    if Path(value).is_absolute():
+        home_with(Path(value), ALIAS_LITERAL)
+    return value, sibling
+
+
+def assert_refused_untouched(run, before, tmp_path, log):
+    """The one refusal and nothing else: no `ssh` call, and no file or folder added, changed or removed."""
+    assert (run.code, run.err) == (0, "")
+    assert HOME_REFUSAL.fullmatch(run.out) is not None, run.out
+    assert ssh_calls(log) == []
+    assert tree(tmp_path) == before
+
+
+def assert_no_folder_in_the_checkout(value):
+    """A relative configured home is a folder under the working directory, which is the checkout."""
+    if not Path(value).is_absolute():
+        assert not (REPO / Path(value).parts[0]).exists()
+
+
+def control_home(tmp_path, case):
+    """(the folder the control names, its HERMES_HOME value). It and the default home hold an alias of their own."""
+    _, profile = home_layout(tmp_path)
+    kind, spell = CONTROL_HOMES[case]
+    folder = profile if kind == "profile" else home_with(tmp_path / "ключ-日本語-home", ALIAS_B)
+    return folder, spell(folder)
+
+
+def outside(tmp_path, folder):
+    """Everything under `tmp_path` but the folder and the log of the fake `ssh`."""
+    inside = folder.relative_to(tmp_path).as_posix()
+    return {
+        name: seen
+        for name, seen in tree(tmp_path).items()
+        if name != "ssh.log" and name != inside and not name.startswith(f"{inside}/")
+    }
+
+
+def test_a_journeys_lock_held_in_a_home_that_ends_in_a_blank_gives_the_refusal_and_touches_nothing(tmp_path):
+    value, _ = configured_beside_sibling(tmp_path, after=" ")
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(Path(value) / "journeys" / "run.lock"):
+        before = tree(tmp_path)
+        run = job_in_home(tmp_path, value, bindir)
+    assert_refused_untouched(run, before, tmp_path, log)
+
+
+def test_a_job_lock_held_in_a_home_that_ends_in_a_blank_gives_the_refusal_and_touches_nothing(tmp_path):
+    value, _ = configured_beside_sibling(tmp_path, after=" ")
+    (Path(value) / "cron").mkdir()
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(Path(value) / "cron" / "server_cleanup.lock"):
+        before = tree(tmp_path)
+        run = job_in_home(tmp_path, value, bindir)
+    assert_refused_untouched(run, before, tmp_path, log)
+
+
+@pytest.mark.parametrize("case", BLANKED_HOMES)
+def test_a_configured_home_that_str_strip_changes_is_refused_with_nothing_done(tmp_path, case):
+    value, _ = configured_beside_sibling(tmp_path, *BLANKED_HOMES[case])
+    bindir, log = aliased_ssh(tmp_path)
+    before = tree(tmp_path)
+    run = job_in_home(tmp_path, value, bindir)
+    assert_refused_untouched(run, before, tmp_path, log)
+    assert_no_folder_in_the_checkout(value)
+
+
+@pytest.mark.parametrize("value", list(BLANK_ONLY_HOMES.values()), ids=list(BLANK_ONLY_HOMES))
+def test_a_configured_home_of_blanks_only_is_refused_and_not_read_as_the_default_home(tmp_path, value):
+    home_layout(tmp_path)
+    bindir, log = aliased_ssh(tmp_path)
+    before = tree(tmp_path)
+    run = job_in_home(tmp_path, value, bindir)
+    assert_refused_untouched(run, before, tmp_path, log)
+    assert_no_folder_in_the_checkout(value)
+
+
+def test_a_configured_home_that_ends_in_a_blank_and_exists_nowhere_is_refused_and_no_folder_is_made(tmp_path):
+    (tmp_path / "homes").mkdir()
+    bindir, log = aliased_ssh(tmp_path)
+    before = tree(tmp_path)
+    run = job_in_home(tmp_path, f"{tmp_path / 'homes' / f'{MARKER}-gone'} ", bindir)
+    assert_refused_untouched(run, before, tmp_path, log)
+    assert not (tmp_path / "homes" / f"{MARKER}-gone").exists()
+
+
+def test_the_refusal_comes_after_the_argument_check_and_shows_nothing_of_the_configured_home(tmp_path):
+    value, _ = configured_beside_sibling(tmp_path, after=" ")
+    bindir, log = aliased_ssh(tmp_path)
+    before = tree(tmp_path)
+    with_argument = job_in_home(tmp_path, value, bindir, ARGUMENT_WITH_SECRETS)
+    assert (with_argument.code, with_argument.out, with_argument.err) == (2, "", USAGE)
+    assert ssh_calls(log) == [] and tree(tmp_path) == before
+    refused = job_in_home(tmp_path, value, bindir)
+    assert_refused_untouched(refused, before, tmp_path, log)
+    for shown in (with_argument.err, refused.out, refused.err):
+        assert MARKER not in shown and str(tmp_path) not in shown and "/" not in shown
+
+
+def test_a_refused_run_leaves_the_records_an_earlier_run_stored_in_the_trimmed_sibling_alone(tmp_path):
+    value, sibling = configured_beside_sibling(tmp_path, after=" ")
+    (sibling / "cron" / "server_cleanup.lock").write_bytes(b"")
+    (sibling / "cron" / "server_cleanup_state.json").write_bytes(b'{"docker": 1796824800.0}')
+    bindir, log = aliased_ssh(tmp_path)
+    before = tree(tmp_path)
+    run = job_in_home(tmp_path, value, bindir)
+    assert_refused_untouched(run, before, tmp_path, log)
+    assert (sibling / "cron" / "server_cleanup_state.json").read_bytes() == b'{"docker": 1796824800.0}'
+
+
+@pytest.mark.parametrize("held", HELD_IN_THE_CONFIGURED_HOME)
+def test_a_refused_run_reads_no_room_calls_no_cleanup_and_makes_no_ssh_call(world, capsys, monkeypatch, tmp_path, held):
+    value, _ = configured_beside_sibling(tmp_path, after=" ")
+    (Path(value) / "cron").mkdir()
+    monkeypatch.setenv("HERMES_HOME", value)
+    with contextlib.ExitStack() as locks:
+        if HELD_IN_THE_CONFIGURED_HOME[held]:
+            locks.enter_context(hold(Path(value) / HELD_IN_THE_CONFIGURED_HOME[held]))
+        before = tree(tmp_path)
+        run = go(capsys)
+    assert (run.code, run.out, run.err) == (0, REFUSAL_AT_NOW, "")
+    assert world.events == [] and world.ssh_calls == []
+    assert tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("case", CONTROL_HOMES)
+def test_a_home_that_agrees_with_the_launchers_runs_in_that_folder_as_before(tmp_path, case):
+    folder, value = control_home(tmp_path, case)
+    bindir, log = aliased_ssh(tmp_path)
+    elsewhere = outside(tmp_path, folder)
+    run = job_in_home(tmp_path, value, bindir)
+    assert (run.code, run.err) == (0, "")
+    assert_a_full_run_on(log, ALIAS_B)
+    assert "Build-cache prune: completed." in run.out and HOME_LINE not in run.out
+    assert (folder / "cron" / "server_cleanup.lock").is_file()
+    assert set(json.loads((folder / "cron" / "server_cleanup_state.json").read_text(encoding="utf-8"))) == {"docker"}
+    assert outside(tmp_path, folder) == elsewhere
+
+
+@pytest.mark.parametrize("case", CONTROL_HOMES)
+def test_a_journeys_lock_held_in_a_home_that_agrees_skips_only_the_prune(tmp_path, case):
+    folder, value = control_home(tmp_path, case)
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(folder / "journeys" / "run.lock"):
+        run = job_in_home(tmp_path, value, bindir)
+    assert (run.code, run.err) == (0, "")
+    calls = ssh_calls(log)
+    assert [(count, name) for count, name, _ in calls] == [("2", ALIAS_B)] * 2
+    assert not any("prune_build_cache.sh" in command for _, _, command in calls)
+    assert "Build-cache prune: not run. A journeys run holds the run lock.\n" in run.out
+
+
+@pytest.mark.parametrize("case", CONTROL_HOMES)
+def test_a_job_lock_held_in_a_home_that_agrees_ends_the_second_run_silently(tmp_path, case):
+    folder, value = control_home(tmp_path, case)
+    (folder / "cron").mkdir()
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(folder / "cron" / "server_cleanup.lock"):
+        before = tree(tmp_path)
+        run = job_in_home(tmp_path, value, bindir)
+    assert (run.code, run.out, run.err) == (0, "", "")
+    assert ssh_calls(log) == [] and tree(tmp_path) == before
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_with_no_configured_home_a_journeys_lock_held_in_the_default_home_skips_only_the_prune(tmp_path, value):
+    default, _ = home_layout(tmp_path)
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(default / "journeys" / "run.lock"):
+        run = job_in_home(tmp_path, value, bindir)
+    assert (run.code, run.err) == (0, "")
+    calls = ssh_calls(log)
+    assert [(count, name) for count, name, _ in calls] == [("2", ALIAS_A)] * 2
+    assert not any("prune_build_cache.sh" in command for _, _, command in calls)
+    assert "Build-cache prune: not run. A journeys run holds the run lock.\n" in run.out
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_with_no_configured_home_a_job_lock_held_in_the_default_home_ends_the_second_run_silently(tmp_path, value):
+    default, _ = home_layout(tmp_path)
+    (default / "cron").mkdir()
+    bindir, log = aliased_ssh(tmp_path)
+    with hold(default / "cron" / "server_cleanup.lock"):
+        before = tree(tmp_path)
+        run = job_in_home(tmp_path, value, bindir)
+    assert (run.code, run.out, run.err) == (0, "", "")
+    assert ssh_calls(log) == [] and tree(tmp_path) == before
+
+
+def stripped_characters():
+    """Every character that str.strip takes off the ends of a value, found by asking str.strip."""
+    return [chr(code) for code in range(sys.maxunicode + 1) if chr(code).strip() == ""]
+
+
+def test_the_guard_refuses_every_value_that_str_strip_changes(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    base = str(tmp_path / "homes" / "home")
+    blanks = stripped_characters()
+    assert {" ", "\t", "\n", "\u00a0", "\u3000"} <= set(blanks)
+    accepted = []
+    for blank in blanks:
+        for value in (f"{base}{blank}", f"{blank}{base}", f"{blank}{base}{blank}", blank, blank * 3):
+            monkeypatch.setenv("HERMES_HOME", value)
+            if server_cleanup._same_home_as_launchers(get_hermes_home()):
+                accepted.append(value)
+    assert accepted == []
+
+
+@pytest.mark.parametrize("case", CONTROL_HOMES)
+def test_the_guard_accepts_every_spelling_of_the_folder_that_the_helper_returns(monkeypatch, tmp_path, case):
+    _, spell = CONTROL_HOMES[case]
+    monkeypatch.setenv("HERMES_HOME", spell(tmp_path / "homes" / "ключ-日本語-home"))
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
+
+
+def test_the_guard_accepts_a_relative_value_that_has_no_blank_at_its_ends(monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", "homes/a home/with inner blanks")
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_the_guard_makes_no_comparison_when_no_home_is_configured(monkeypatch, tmp_path, value):
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    if value is None:
+        monkeypatch.delenv("HERMES_HOME", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_HOME", value)
+    assert get_hermes_home() == tmp_path / "user" / ".hermes"
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
+    assert server_cleanup._same_home_as_launchers(tmp_path / "any other folder") is True

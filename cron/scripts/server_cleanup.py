@@ -6,6 +6,9 @@ room readers (G8 on Server 1, Docker on Server 2) and one bounded call to the Se
 prune, and takes no argument. The report holds only fixed text, counts and sizes: never a path, card
 id, token, command or raw output.
 
+The journeys launchers read HERMES_HOME as written, while the platform helper trims it. If the two folders differ,
+the job prints one fixed line and does nothing; it never falls back to the trimmed folder.
+
 The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
 and changes no scheduler). It is two lines:
 
@@ -45,6 +48,10 @@ if TYPE_CHECKING:
 
 USAGE = "usage: server_cleanup.py (takes no arguments)\n"
 LOCK_LINE = "Server cleanup did not run: its job lock could not be opened or taken. No cleanup was done."
+HOME_LINE = (
+    "Server cleanup did not run: the platform home folder is not the same for the cleanup and for the journeys "
+    "launcher. No cleanup was done."
+)
 STATE_LINE = "Report state could not be read or saved; a short-room warning may repeat."
 UNKNOWN_TEXT = "The Server 2 cleanup result is unknown; changes are possible."
 
@@ -559,12 +566,21 @@ def _run(home: Path, now: Optional[datetime]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _same_home_as_launchers(home: Path) -> bool:
+    configured = os.environ.get("HERMES_HOME", "")
+    return configured == "" or Path(configured) == home
+
+
 def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     if args:
         sys.stderr.write(USAGE)
         return 2
     home = get_hermes_home()
+    if not _same_home_as_launchers(home):
+        sys.stdout.write(f"{_title(_decided(now))}\n\n{HOME_LINE}\n")
+        sys.stdout.flush()
+        return 0
     job_fd, status = _try_lock(home / "cron" / "server_cleanup.lock", parents=True)
     if status == "busy":
         return 0
