@@ -5591,7 +5591,8 @@ def _dated_register_lock(slug: str):
     directory raises, as does a lock not held within the register's timeout."""
     path = kanban_db.register_lock_path(slug)
     deadline = time.monotonic() + max(0.0, float(kanban_db.REGISTER_LOCK_TIMEOUT_SECONDS))
-    with open(path.with_name(path.name + ".init.lock"), "rb") as handle:
+    lock_file = path.with_name(path.name + ".init.lock")
+    with open(lock_file, "rb") as handle:
         while True:
             try:
                 if fcntl:
