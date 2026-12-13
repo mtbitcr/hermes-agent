@@ -590,7 +590,7 @@ def _same_home_as_launchers(home: Path) -> bool:
     if not (configured.is_absolute() and configured == home):
         return False
     try:
-        return configured == Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+        return configured == Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"  # windows-footgun: ok - POSIX-only job (fcntl and pwd are imported above), never run on Windows
     except (KeyError, OSError):
         return False
 
