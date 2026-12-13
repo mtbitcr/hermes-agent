@@ -7,6 +7,7 @@ import logging
 import os
 import threading
 import time
+import weakref
 from contextlib import suppress
 from typing import Optional
 
@@ -23,6 +24,23 @@ def _activity_lock(obj) -> "threading.Lock":
         _lock = threading.Lock()
         obj._turn_liveness_activity_lock = _lock
     return _lock
+
+
+def _in_dated_report(agent) -> bool:
+    """Whether ``agent``, or an ancestor through ``_delegate_parent_ref``, runs a dated cron report
+    (marked by ``cron.scheduler.run_job``): such a run never touches the kanban worker's board, so no
+    heartbeat and no comment steer. Fails closed."""
+    try:
+        seen = set()
+        while agent is not None and id(agent) not in seen:
+            if getattr(agent, "_dated_report", None) is True:
+                return True
+            seen.add(id(agent))
+            ref = getattr(agent, "_delegate_parent_ref", None)
+            agent = ref() if isinstance(ref, weakref.ref) else None
+        return False
+    except Exception:
+        return True
 
 
 class ActivityTrackingMixin:
@@ -69,7 +87,7 @@ class ActivityTrackingMixin:
             # Real progress invalidates a reserved abort claim; an in-flight watchdog interrupt must abandon
             # itself at the final mutation edge.
             self._turn_liveness_abort_claim = None
-        if os.environ.get("HERMES_KANBAN_TASK"):
+        if os.environ.get("HERMES_KANBAN_TASK") and not _in_dated_report(self):
             # Never let the bridge break the loop; this guard covers import-time failures.
             with suppress(Exception):
                 from tools.kanban_tools import (

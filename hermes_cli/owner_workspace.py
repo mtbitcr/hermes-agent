@@ -83,7 +83,7 @@ import sqlite3
 import stat
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -5489,6 +5489,348 @@ def _owner_rework_task_ids(conn: sqlite3.Connection, project_id: str) -> set[str
     return rework_ids
 
 
+@dataclass(frozen=True)
+class DatedProjectScope:
+    """The one Project a dated report run may read, proven when the run starts.
+
+    ``project_id`` None is the deny-all state: the run reads no Project.
+    ``actor``/``profile`` are the trusted owner whose receipt proved it, and
+    ``saved_at`` is the job's creation instant in epoch seconds. ``ended`` is
+    set when the fire ends, and ``cancel`` is the scheduler's own signal that
+    the fire was cancelled or lost its claim: once either is set, every
+    context copied from the run refuses, and none becomes unscoped.
+    """
+
+    project_id: Optional[str] = None
+    slug: str = ""
+    actor: str = ""
+    profile: str = ""
+    saved_at: Optional[float] = None
+    ended: threading.Event = field(
+        default_factory=threading.Event, compare=False, repr=False
+    )
+    cancel: Any = field(default=None, compare=False, repr=False)
+
+    def is_open(self) -> bool:
+        """Whether the fire is still open: not ended, not cancelled, its claim
+        still held. A signal that cannot be read counts as closed."""
+        try:
+            return not self.ended.is_set() and not (
+                self.cancel is not None and self.cancel.is_set()
+            )
+        except Exception:
+            return False
+
+
+# Set only inside a cron agent worker (run_in_dated_project_scope); tool
+# dispatch carries it to its worker threads with the rest of the context.
+_dated_project_scope: contextvars.ContextVar[Optional[DatedProjectScope]] = (
+    contextvars.ContextVar("dated_project_scope", default=None)
+)
+# The shape of a registered Project ID: only such an ID enters a run's hint.
+_DATED_PROJECT_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
+
+
+def _sqlite_side_files(path: Path) -> dict:
+    """The SQLite side files beside ``path``, by suffix, with their inodes."""
+    found = {}
+    for suffix in _SQLITE_SIDE_FILES:
+        with contextlib.suppress(FileNotFoundError):
+            found[suffix] = os.stat(f"{path}{suffix}").st_ino
+    return found
+
+
+@contextmanager
+def _dated_store(path: Path):
+    """A read-only connection for a dated report's binding proof that creates
+    no file; else ``OSError``, as for a missing store.
+
+    SQLite reads through a -wal whenever one is there, and would create the
+    -shm it needs: a store with a -wal is read live only beside its -shm.
+    With no -wal, a rollback-journal store is read under SQLite's shared
+    lock, which creates nothing; a WAL store, which a read-only reader would
+    give a new -wal and -shm, is read as immutable, only with no side file at
+    all and with its main file unchanged across the read. Any other state
+    raises, as does a -wal or -shm that appears, goes or is replaced across
+    the read: a read answered by creating a file is not used.
+    """
+    def main_file():
+        found = os.stat(path)
+        return found.st_ino, found.st_size, found.st_mtime_ns
+
+    def wal_files(files):
+        return {suffix: inode for suffix, inode in files.items() if suffix != "-journal"}
+
+    before, main = _sqlite_side_files(path), main_file()
+    with open(path, "rb") as store:
+        rollback = store.read(20)[19:] == b"\x01"  # the header's read version: 1 rollback, 2 WAL
+    live = "-wal" in before
+    if (live and "-shm" not in before) or (not live and not rollback and before):
+        raise OSError(f"{path.name}: a read-only reader would create a side file")
+    immutable = not live and not rollback
+    conn = sqlite3.connect(
+        path.resolve().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro"),
+        uri=True,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        yield conn
+    finally:
+        conn.close()
+    after = _sqlite_side_files(path)
+    if wal_files(after) != wal_files(before) or (immutable and (after or main_file() != main)):
+        raise OSError(f"{path.name} changed while a dated report's binding was proved")
+
+
+@contextmanager
+def _dated_register_lock(slug: str):
+    """The board's register lock, which every lifecycle transition of the
+    board takes, held without creating anything: a missing lock file or lock
+    directory raises, as does a lock not held within the register's timeout."""
+    path = kanban_db.register_lock_path(slug)
+    deadline = time.monotonic() + max(0.0, float(kanban_db.REGISTER_LOCK_TIMEOUT_SECONDS))
+    with open(path.with_name(path.name + ".init.lock"), "rb") as handle:
+        while True:
+            try:
+                if fcntl:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:  # pragma: no cover - Windows-only path
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_POLL_INTERVAL_SECONDS)
+        try:
+            yield
+        finally:
+            if fcntl:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:  # pragma: no cover - Windows-only path
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _dated_binding_project_id(scope: DatedProjectScope) -> Optional[str]:
+    """The ID of the one live, receipt-owned Project on ``scope.slug``, or None.
+
+    Metadata only, over read-only connections that create nothing: from the
+    snapshot's own root registry, the Project row and the owner's committed
+    receipts for that one Project (by their stored association, each through
+    the one receipt validator); from the board register, the board's live
+    entry; then the board's ownership record, which must be positively
+    verified. No board is opened. A removal frees a slug for a new Project,
+    and a re-created Project can carry the same derived ID, so the row must
+    also predate the job (``scope.saved_at``) by a whole second.
+    """
+    if scope.saved_at is None:
+        return None
+    registry = kanban_db.kanban_home() / "projects.db"
+    with _dated_store(registry) as conn:
+        rows = conn.execute(
+            "SELECT id, slug, board_slug, archived, created_at FROM projects "
+            "WHERE slug = ? OR board_slug = ?",
+            (scope.slug, scope.slug),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        project_id, created_at = row["id"], row["created_at"]
+        if (
+            type(project_id) is not str
+            or not _DATED_PROJECT_ID.fullmatch(project_id)
+            or row["slug"] != scope.slug
+            or row["board_slug"] != scope.slug
+            or bool(row["archived"])
+            or type(created_at) is not int
+            or not 0 < created_at <= scope.saved_at - 1
+        ):
+            return None
+        receipts = conn.execute(
+            "SELECT operation, result_json FROM owner_workspace_receipts "
+            "WHERE actor = ? AND profile = ? AND status = 'committed' "
+            "AND operation IN ('owner_workspace_bootstrap', 'owner_task_graph_commit') "
+            "AND (project_id = ? OR CASE WHEN json_valid(result_json) "
+            "THEN json_extract(result_json, '$.project_id') END = ?)",
+            (scope.actor, scope.profile, project_id, project_id),
+        ).fetchall()
+        # An unreadable receipt raises: the proof cannot be made.
+        if not any(
+            decode_committed_owner_receipt(
+                row["result_json"], str(row["operation"])
+            )["project_id"].strip() == project_id
+            for row in receipts
+        ):
+            return None
+    with _dated_store(kanban_db.register_db_path()) as conn:
+        entries = conn.execute(
+            "SELECT lifecycle FROM board_register WHERE board_name = ?", (scope.slug,),
+        ).fetchall()
+    if [row["lifecycle"] for row in entries] != [kanban_db.BoardLifecycle.LIVE.value]:
+        return None
+    if not kanban_db.board_exists(scope.slug):
+        return None
+    metadata = kanban_db.read_board_metadata(scope.slug)
+    if (
+        metadata.get("ownership_verified") is not True
+        or metadata.get("project_id") != project_id
+    ):
+        return None
+    return project_id
+
+
+def resolve_dated_project_scope(
+    job: dict, agent: Any, cancel: Any = None
+) -> Optional[DatedProjectScope]:
+    """The run-local allowance for one cron job admitted to a run.
+
+    Only a dated (``once``) job is scoped, and always: to the Project saved
+    with it when the stored record proves that binding, else to deny-all. A
+    run whose effective tools (``agent``) do not admit project_steward_snapshot
+    is deny-all before any lookup. ``cancel`` is the scheduler's cancel and
+    claim-loss signal for the fire, which the bound scope's every read checks.
+    Never raises; the stored job is not changed.
+    """
+    schedule = job.get("schedule")
+    if not isinstance(schedule, dict) or schedule.get("kind") != "once":
+        return None
+    slug = job.get("project")
+    try:
+        if (
+            isinstance(slug, str) and projects_db.normalize_slug(slug) == slug
+            and _admits_project_snapshot(agent)
+        ):
+            saved_at = job.get("created_at")
+            saved = datetime.fromisoformat(saved_at)
+            # Exactly as create_job stores it: aware, and no trailing text.
+            if saved.tzinfo is not None and saved.isoformat() == saved_at:
+                with _owner_executor_scope():
+                    owner = resolve_owner_context()
+                claim = DatedProjectScope(
+                    None, slug, owner.actor, owner.profile, saved.timestamp()
+                )
+                project_id = _dated_binding_project_id(claim)
+                if project_id is not None:
+                    return DatedProjectScope(
+                        project_id, slug, owner.actor, owner.profile, claim.saved_at,
+                        cancel=cancel,
+                    )
+    except Exception:  # an unprovable binding reads no Project
+        pass
+    return DatedProjectScope()
+
+
+def _admits_project_snapshot(agent: Any) -> bool:
+    """Whether the agent's own dispatch reaches project_steward_snapshot: as a
+    model-visible tool, or deferred behind the Tool Search bridge's session catalog."""
+    names = getattr(agent, "valid_tool_names", None)
+    if not isinstance(names, (set, frozenset, list, tuple)):
+        return False
+    if "project_steward_snapshot" in names:
+        return True
+    if "tool_call" not in names:
+        return False
+    try:
+        import model_tools
+        from tools import tool_search
+
+        defs = model_tools.get_tool_definitions(
+            enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+            disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+            quiet_mode=True, skip_tool_search_assembly=True,
+        ) or []
+        return "project_steward_snapshot" in tool_search.scoped_deferrable_names(defs)
+    except Exception:
+        return False
+
+
+def add_dated_project_guidance(scope: Optional[DatedProjectScope], agent: Any) -> None:
+    """Give an admitted dated run its transient hint, as the agent's ephemeral prompt.
+
+    Only a dated run whose effective tools (after the job's toolsets,
+    configuration and denylist) admit project_steward_snapshot gets it; any
+    other agent is left unchanged. The ephemeral prompt is added
+    at each API call only: it is not saved with the run or its session.
+    """
+    if scope is None or not _admits_project_snapshot(agent):
+        return
+    if scope.project_id is None:
+        hint = (
+            "The Project saved with this dated report is unavailable. Say so "
+            "plainly, and do not substitute or look up any other Project."
+        )
+    else:
+        hint = (
+            "This dated report covers only the Project with project_id "
+            f"{scope.project_id}: call project_steward_snapshot with exactly "
+            "that project_id. If it is unavailable, say so plainly, and do not "
+            "substitute any other Project."
+        )
+    base = getattr(agent, "ephemeral_system_prompt", None)
+    agent.ephemeral_system_prompt = f"{base}\n\n{hint}" if base else hint
+
+
+def run_in_dated_project_scope(scope: Optional[DatedProjectScope], fn, /, *args, **kwargs):
+    """Call ``fn`` as one run under ``scope``, ended on return, error or cancel.
+
+    ``None`` clears an allowance inherited from a calling run.
+    """
+    token = _dated_project_scope.set(scope)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _dated_project_scope.reset(token)
+        end_dated_project_scope(scope)
+
+
+def end_dated_project_scope(scope: Optional[DatedProjectScope]) -> None:
+    """End a fire's allowance in every context copied from it: they refuse."""
+    if scope is not None:
+        scope.ended.set()
+
+
+@contextmanager
+def _dated_project_admission(scope: DatedProjectScope, project_id: Any):
+    """Admit only the exact proven ID of a live dated run, holding its board.
+
+    Before any registry or board read, a mismatch, an omitted ID, the
+    deny-all state and a closed fire get the refusal an unknown ID gets. A
+    match is rechecked, metadata only, with the proof of the run's start
+    (which reads the register's live entry read-only), under the board's
+    register lock, which every lifecycle transition of the board (its
+    publication and its removal) takes: the read inside sees the incarnation
+    proved here. Neither the proof nor the lock creates a file. The fire must
+    still be open once that proof is done: a fire that ended, was cancelled
+    or lost its claim while the read waited refuses. A missing lock or one
+    that cannot be held, an unreadable register, an entry that is not live,
+    or any other failure refuses the same way.
+    """
+    refusal = OwnerWorkspaceError("project_not_found", "the Project is unavailable")
+    if (
+        scope.project_id is None
+        or not scope.is_open()
+        or type(project_id) is not str
+        or project_id != scope.project_id
+    ):
+        raise refusal
+    try:
+        with _dated_register_lock(scope.slug):
+            try:
+                proven = _dated_binding_project_id(scope)
+            except Exception as exc:
+                raise refusal from exc
+            if proven != scope.project_id or not scope.is_open():
+                raise refusal
+            yield
+    except OwnerWorkspaceError:
+        raise
+    except Exception as exc:  # an unprovable binding reads no Project
+        raise refusal from exc
+
+
 def project_steward_snapshot(
     *, project_id: str, lookback_days: int = 7, owner_waiting: bool = False
 ) -> dict:
@@ -5514,7 +5856,24 @@ def project_steward_snapshot(
     Done work whose delivery is unfinished (card C5) is live active work,
     listed as "Being delivered", so the state never reads ``complete`` while
     any remains. A board with no delivery ledger has none.
+
+    A dated report run reads only the Project saved with its job: any other
+    request in that run is refused before any read.
     """
+    dated_scope = _dated_project_scope.get()
+    if dated_scope is None:
+        return _project_steward_snapshot(project_id, lookback_days, owner_waiting)
+    with _dated_project_admission(dated_scope, project_id):
+        return _project_steward_snapshot(
+            project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
+        )
+
+
+def _project_steward_snapshot(
+    project_id: str, lookback_days: int, owner_waiting: bool,
+    bound_slug: Optional[str] = None,
+) -> dict:
+    """The snapshot read; ``bound_slug`` is a dated run's admitted board."""
     project_id = _bounded_text(project_id, "project_id", limit=100)
     if (
         isinstance(lookback_days, bool)
@@ -5561,6 +5920,11 @@ def project_steward_snapshot(
         )
 
     board_slug = str(project["board_slug"])
+    if bound_slug is not None and (
+        board_slug != bound_slug or not kanban_db.board_exists(board_slug)
+    ):
+        # A dated run never takes the completed-removal projection below.
+        raise OwnerWorkspaceError("project_not_found", "the Project is unavailable")
     if not kanban_db.board_exists(board_slug):
         # The same root registry, read-only: _completed_removal_state opens
         # the active profile's own through a connector that creates it.
@@ -5586,6 +5950,11 @@ def project_steward_snapshot(
             "the Project board ownership could not be verified",
         ) from exc
     metadata = kanban_db.read_board_metadata(board_slug)
+    if bound_slug is not None and (
+        metadata.get("ownership_verified") is not True
+        or metadata.get("project_id") != project_id
+    ):
+        raise OwnerWorkspaceError("project_not_found", "the Project is unavailable")
     if board_slug == kanban_db.DEFAULT_BOARD:
         board_path = kanban_db.kanban_home() / "kanban.db"
     else:

@@ -11,6 +11,7 @@ import os
 from contextlib import suppress
 from typing import Any, Callable, List, Optional, Tuple
 
+from agent.activity_tracking import _in_dated_report
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.context_compressor import _DB_PERSISTED_MARKER
 from agent.message_content import flatten_message_text
@@ -210,7 +211,8 @@ def _resolve_budget_fallback(
     # terminal outcome so the task does not remain in an ambiguous lifecycle state. The worker's run is
     # closed via ``_record_task_failure`` (compare-and-swap receipt path) which is a no-op if another path
     # closed it — the CAS invariant in ``_end_run`` (``WHERE ended_at IS NULL``) guarantees idempotence.
-    if _kanban_task:
+    # A dated cron report run inside a worker is not that worker: it records nothing on the worker's board.
+    if _kanban_task and not _in_dated_report(agent):
         _record_kanban_budget_exhausted(_kanban_task, api_call_count, agent.max_iterations, logger)
     return final_response, _turn_exit_reason, preserved_verification_fallback
 

@@ -16,6 +16,7 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+from agent.activity_tracking import _in_dated_report
 from agent.message_metadata import append_message
 
 logger = logging.getLogger("agent.conversation_loop")
@@ -78,7 +79,10 @@ def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
 
 def _kanban_stop_nudge(agent, messages) -> Optional[str]:
     """Workers must end with kanban_complete / kanban_block; a narrated stop is recorded
-    as protocol_violation, so nudge once or twice first."""
+    as protocol_violation, so nudge once or twice first. A dated cron report run inside a
+    worker is not that worker: no nudge."""
+    if _in_dated_report(agent):
+        return None
     try:
         from agent.kanban_stop import build_kanban_stop_nudge
 
