@@ -19,6 +19,12 @@ answer for. The job never falls back to another folder. The owner gives the sche
 launcher HERMES_HOME=<home of the account>/.hermes. A release run with another HERMES_HOME than the job's is not visible
 to the job.
 
+The room check G8 expands its two release paths, release.venv_dir and release.snapshot_dir, as the release's own run
+expands them, against the home of the account: `~` through HOME, `${HOME}` and `${env:HOME}` through the environment.
+The scheduler's child has another HOME (real-home mode: HERMES_REAL_HOME; profile mode: `<HERMES_HOME>/home`), so HOME is
+the home of the account, the parent of the verified `.hermes`, only while the reader is built, and is put back as it was
+found, unset or empty included. Every other step sees the HOME the job was started with.
+
 The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
 and changes no scheduler). It is two lines:
 
@@ -183,6 +189,20 @@ def _read_only_start():
         config_home.initialize_home, config_backups.backup_config = kept
 
 
+@contextlib.contextmanager
+def _release_home(home: Path):
+    """HOME names the home of the account, the parent of `home`, which `main` has already proved, until the window ends."""
+    kept = os.environ.get("HOME")
+    os.environ["HOME"] = str(home.parent)
+    try:
+        yield
+    finally:
+        if kept is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = kept
+
+
 # Importing either module loads the platform config, which sets up the home, so only inside the window.
 def _release():
     with _read_only_start():
@@ -218,6 +238,12 @@ def _g8_reader():
             return release._adapters(root, settings, "")[0]
     except Exception:
         return None
+
+
+def _g8_reader_for(home: Path):
+    """`_g8_reader`, built with HOME naming the home of the account: the release expands its two paths against it."""
+    with _release_home(home):
+        return _g8_reader()
 
 
 def _runner_route(home: Path) -> Optional[tuple[str, str]]:
@@ -511,7 +537,7 @@ def _run(home: Path, now: Optional[datetime]) -> str:
     try:
         route = _runner_route(home)
         server_run = _server_run(route[0]) if route else None
-        reader = _g8_reader()
+        reader = _g8_reader_for(home)
         before_g8 = _g8(reader)
         before_docker = _docker(server_run)
         cleanup = _cleanup()
@@ -520,7 +546,7 @@ def _run(home: Path, now: Optional[datetime]) -> str:
         if journeys_fd is not None:
             os.close(journeys_fd)
     if reader is None:
-        reader = _g8_reader()
+        reader = _g8_reader_for(home)
     if server_run is None:
         again = _runner_route(home)
         server_run = _server_run(again[0]) if again else None

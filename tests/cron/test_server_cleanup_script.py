@@ -253,15 +253,25 @@ def go(capsys, *, now=NOW, argv=()):
 # database entry holds `tmp_path/account` and HERMES_HOME is `.hermes` in it. In this process the database is patched. A
 # fresh interpreter that is expected to RUN gets that entry from a test-only start-up module (sitecustomize.py on
 # PYTHONPATH, or a .pth in a cold environment) that reads ACCOUNT_VARIABLE; one that is expected to REFUSE reads the real
-# database, and `real_account_folder()` is what the premise "this is not the folder under test" compares with.
+# database, and `real_account_folder()` is what the premise "this is not the folder under test" compares with. The same
+# module gives a job process the free disk space that FREE_VARIABLE names (every `shutil.disk_usage` answers it), so that
+# a test can put the room margin of G8 on the one-byte edge.
 ACCOUNT_VARIABLE = "SERVER_CLEANUP_TEST_ACCOUNT_HOME"
-ACCOUNT_STARTUP = f'''"""Test-only: the user database of a job process that is expected to run."""
+FREE_VARIABLE = "SERVER_CLEANUP_TEST_FREE_BYTES"
+ACCOUNT_STARTUP = f'''"""Test-only: the user database and the free disk space of a job process that is expected to run."""
 import os
 import pwd
 
 _home = os.environ.get({ACCOUNT_VARIABLE!r})
 if _home is not None:
     pwd.getpwuid = lambda uid: pwd.struct_passwd(("account", "x", uid, uid, "", _home, "/bin/sh"))
+_free = os.environ.get({FREE_VARIABLE!r})
+if _free is not None:
+    import collections
+    import shutil
+
+    _usage = collections.namedtuple("usage", "total used free")
+    shutil.disk_usage = lambda path: _usage(int(_free), 0, int(_free))
 '''
 
 
@@ -4582,16 +4592,20 @@ def original_home(tmp_path, kind):
     return str(tmp_path / "user"), tmp_path / "user" / ".hermes"
 
 
-def released_python(tmp_path, account=None):
+def released_python(tmp_path, account=None, free=None):
     """The `python` of the released checkout, whose own environment has the project installed. The scheduler takes the
     checkout out of the PYTHONPATH of its child, so this script, made at run time in `tmp_path`, puts it back and starts
     the real interpreter. `account` None leaves the user database as it is; a home gives the job the entry that holds it
-    (the start-up module of `account_site`), as a run in that home is expected."""
+    (the start-up module of `account_site`), as a run in that home is expected. `free`, a number of bytes, is the free
+    disk space that every disk reading of the job gets (it needs `account`, whose start-up module applies it)."""
     program = tmp_path / "released" / "python"
     program.parent.mkdir()
     path, entry = str(REPO), ""
     if account is not None:
         path, entry = f"{account_site(tmp_path)}{os.pathsep}{REPO}", f" {ACCOUNT_VARIABLE}={shlex.quote(str(account))}"
+    if free is not None:
+        assert account is not None, "the start-up module that applies the free space is the account's"
+        entry += f" {FREE_VARIABLE}={int(free)}"
     launch = f'exec env PYTHONPATH={shlex.quote(path)}{entry} {shlex.quote(sys.executable)} "$@"'
     program.write_text(f"#!/bin/sh\n{launch}\n", encoding="utf-8")
     program.chmod(0o755)
@@ -4599,7 +4613,7 @@ def released_python(tmp_path, account=None):
 
 
 def scheduler_that_rewrites_home(
-    monkeypatch, tmp_path, kind, hermes_home, *, mode="real", wrapper_in=None, pycache=None, account=None
+    monkeypatch, tmp_path, kind, hermes_home, *, mode="real", wrapper_in=None, pycache=None, account=None, free=None
 ):
     """The test process plays the scheduler. Its HOME is the one that the journeys launcher keeps (`original_home`). In
     `mode` "real" another HERMES_REAL_HOME, `tmp_path/other`, gives its child that folder as HOME; in `mode` "profile"
@@ -4609,7 +4623,7 @@ def scheduler_that_rewrites_home(
     that the scheduler is given (the folder may not exist yet). `pycache`, a private empty folder, becomes
     PYTHONPYCACHEPREFIX of the scheduler and so of its child. `account` is the home in the user database entry of a job
     that is expected to run (see `released_python`); None leaves the database as it is, and the premise is that the real
-    account's `.hermes` is not `hermes_home`.
+    account's `.hermes` is not `hermes_home`. `free` is the free disk space of the job (see `released_python`).
     Returns (original home, `.hermes` in the home of the child, folder of the fake `ssh`, its log) after the premise is
     pinned: the environment that `build_subprocess_env()` makes for the child has the HOME of its mode, the HERMES_HOME
     of the scheduler and the bytecode folder."""
@@ -4628,7 +4642,7 @@ def scheduler_that_rewrites_home(
     wrapper.parent.mkdir(parents=True)
     wrapper.write_text(
         f"cd {shlex.quote(str(REPO))}\n"
-        f"exec {shlex.quote(str(released_python(tmp_path, account)))} {' '.join(WRAPPER_FLAGS)} {SCRIPT_ARGUMENT}\n",
+        f"exec {shlex.quote(str(released_python(tmp_path, account, free)))} {' '.join(WRAPPER_FLAGS)} {SCRIPT_ARGUMENT}\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(scheduler)
@@ -4737,6 +4751,348 @@ def test_the_scheduler_run_wrapper_works_in_the_hermes_folder_of_the_account_whe
         assert (home / "cron" / "server_cleanup.lock").is_file()
         state = json.loads((home / "cron" / "server_cleanup_state.json").read_text(encoding="utf-8"))
         assert set(state) == {"docker"}
+
+
+# --- G8 reads its two release paths in the home of the account ---
+# The release's own run expands release.venv_dir and release.snapshot_dir against the home of the account: `~` through HOME,
+# `${HOME}` and `${env:HOME}` through the environment. The scheduler gives the job's child another HOME (mode "real": the
+# HERMES_REAL_HOME `tmp_path/other`; mode "profile": `<HERMES_HOME>/home`). Every case has the release folders in the home of
+# the account and look-alikes of the same names in the HOME of the child, one byte off, and the free disk space is set so
+# that the margin of the account's folders is exactly 0 bytes: a read of a look-alike, or of nothing, prints another line.
+
+ENVIRONMENT_NAME = "platform-environment"
+SNAPSHOTS_NAME = "release-snaps"
+ENVIRONMENT_BYTES = 1000
+SNAPSHOT_BYTES = (300, 200)  # the older snapshot and the newest
+HOME_REFERENCES = {"a tilde": "~", "a ${HOME} reference": "${HOME}", "an ${env:HOME} reference": "${env:HOME}"}
+MARGIN_LINES = {  # the margin of G8 in bytes (None: not read at all) -> the rest of its report line
+    0: "before 0.0 GB spare, after 0.0 GB spare (met).\n",
+    -1: "before less than 0.1 GB short, after less than 0.1 GB short (not met).\n",
+    None: "before could not be measured, after could not be measured.\n",
+}
+
+
+def put_release_folders(base, *, environment=None, snapshots=None):
+    """In `base`: a platform environment whose regular files hold `environment` bytes (the `pyvenv.cfg` that marks it and
+    one more file), and state snapshots of the sizes `snapshots` (older, newest). The names sort the other way round than
+    the modification times, so only the time tells which snapshot is the newest."""
+    if environment is not None:
+        marker = "home = /usr/bin\n"
+        (base / ENVIRONMENT_NAME).mkdir(parents=True)
+        (base / ENVIRONMENT_NAME / "pyvenv.cfg").write_text(marker, encoding="utf-8")
+        (base / ENVIRONMENT_NAME / "blob").write_bytes(b"x" * (environment - len(marker)))
+    if snapshots is not None:
+        state = base / SNAPSHOTS_NAME / "state"
+        state.mkdir(parents=True)
+        for name, size, seconds in zip(("b-older", "a-newest"), snapshots, (1_700_000_000, 1_700_000_100)):
+            (state / name).write_bytes(b"s" * size)
+            os.utime(state / name, (seconds, seconds))
+
+
+def release_config(home, venv_dir, snapshot_dir=None):
+    """The release settings that G8 can use, in the `config.yaml` of `home`, and the `uv` that G5 needs in its `bin`."""
+    text = (
+        "release:\n  units:\n    sandbox-tunnel: hermes-sandbox-tunnel\n  health_url: http://127.0.0.1:8080/health\n"
+        f"  venv_dir: '{venv_dir}'\n"
+    )
+    if snapshot_dir is not None:
+        text += f"  snapshot_dir: '{snapshot_dir}'\n"
+    (home / "config.yaml").write_text(text, encoding="utf-8")
+    (home / "bin").mkdir()
+    (home / "bin" / "uv").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (home / "bin" / "uv").chmod(0o755)
+
+
+def g8_in_the_scheduler(
+    monkeypatch, tmp_path, pycache, account, mode, *, free, margin, venv_dir, snapshot_dir=None, in_account, in_child
+):
+    """The job in the real scheduler, in the `.hermes` of the account, whose release settings are `venv_dir` and
+    `snapshot_dir`. The home of the account and the home of the child hold the release folders `in_account` and
+    `in_child` (the keywords of `put_release_folders`); `free` is the free disk space of the job. The report has the
+    G8 line of `margin` (a key of MARGIN_LINES), and then the checks that every case shares hold: a full run on the
+    alias of the account, nothing written, every folder of both homes as it was."""
+    home = account / ".hermes"
+    _, other, _, log = scheduler_that_rewrites_home(
+        monkeypatch,
+        tmp_path,
+        THE_ACCOUNT_HOME,
+        str(home),
+        mode=mode,
+        wrapper_in=home,
+        pycache=pycache,
+        account=account,
+        free=free,
+    )
+    child_home = other.parent
+    home_with(home, ALIAS_LITERAL, cron=True)
+    release_config(home, venv_dir, snapshot_dir)
+    put_release_folders(account, **in_account)
+    put_release_folders(child_home, **in_child)
+    wrapper = home / "scripts" / "server-cleanup.sh"
+    written = wrapper.read_bytes()
+    in_the_child_home, elsewhere = tree(child_home), outside(tmp_path, home)
+    success, output = run_in_the_real_scheduler()
+    assert success is True and HOME_LINE not in output
+    assert G8 + MARGIN_LINES[margin] in output
+    assert_a_full_run_on(log, ALIAS_LITERAL)
+    assert "Build-cache prune: completed." in output
+    assert tree(child_home) == in_the_child_home and written_under(pycache) == [] and wrapper.read_bytes() == written
+    assert outside(tmp_path, home) == elsewhere
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("reference", HOME_REFERENCES)
+def test_g8_measures_the_environment_that_a_home_reference_names_in_the_home_of_the_account(
+    monkeypatch, tmp_path, pycache, account, mode, reference
+):
+    g8_in_the_scheduler(
+        monkeypatch,
+        tmp_path,
+        pycache,
+        account,
+        mode,
+        free=free_for(0, (0,), ENVIRONMENT_BYTES),
+        margin=0,
+        venv_dir=f"{HOME_REFERENCES[reference]}/{ENVIRONMENT_NAME}",
+        in_account={"environment": ENVIRONMENT_BYTES},
+        in_child={"environment": ENVIRONMENT_BYTES + 1},
+    )
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("reference", ["a tilde", "a ${HOME} reference"])
+def test_g8_counts_the_snapshots_in_the_folder_that_a_home_reference_names_in_the_home_of_the_account(
+    monkeypatch, tmp_path, pycache, account, mode, reference
+):
+    older, newest = SNAPSHOT_BYTES
+    g8_in_the_scheduler(
+        monkeypatch,
+        tmp_path,
+        pycache,
+        account,
+        mode,
+        free=free_for(0, SNAPSHOT_BYTES, ENVIRONMENT_BYTES),
+        margin=0,
+        venv_dir=str(account / ENVIRONMENT_NAME),
+        snapshot_dir=f"{HOME_REFERENCES[reference]}/{SNAPSHOTS_NAME}",
+        in_account={"environment": ENVIRONMENT_BYTES, "snapshots": SNAPSHOT_BYTES},
+        in_child={"snapshots": (older, newest + 1)},
+    )
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+def test_g8_reads_both_paths_in_the_home_of_the_account_when_both_are_home_references(
+    monkeypatch, tmp_path, pycache, account, mode
+):
+    older, newest = SNAPSHOT_BYTES
+    g8_in_the_scheduler(
+        monkeypatch,
+        tmp_path,
+        pycache,
+        account,
+        mode,
+        free=free_for(0, SNAPSHOT_BYTES, ENVIRONMENT_BYTES),
+        margin=0,
+        venv_dir=f"{HOME_REFERENCES['an ${env:HOME} reference']}/{ENVIRONMENT_NAME}",
+        snapshot_dir=f"{HOME_REFERENCES['a tilde']}/{SNAPSHOTS_NAME}",
+        in_account={"environment": ENVIRONMENT_BYTES, "snapshots": SNAPSHOT_BYTES},
+        in_child={"environment": ENVIRONMENT_BYTES + 1, "snapshots": (older, newest + 1)},
+    )
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+def test_g8_reads_both_paths_in_a_home_of_the_account_that_has_multibyte_letters(
+    monkeypatch, tmp_path, pycache, mode
+):
+    older, newest = SNAPSHOT_BYTES
+    g8_in_the_scheduler(
+        monkeypatch,
+        tmp_path,
+        pycache,
+        tmp_path / "ключ-日本語-home",
+        mode,
+        free=free_for(0, SNAPSHOT_BYTES, ENVIRONMENT_BYTES),
+        margin=0,
+        venv_dir=f"{HOME_REFERENCES['a ${HOME} reference']}/{ENVIRONMENT_NAME}",
+        snapshot_dir=f"{HOME_REFERENCES['an ${env:HOME} reference']}/{SNAPSHOTS_NAME}",
+        in_account={"environment": ENVIRONMENT_BYTES, "snapshots": SNAPSHOT_BYTES},
+        in_child={"environment": ENVIRONMENT_BYTES + 1, "snapshots": (older, newest + 1)},
+    )
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+def test_g8_counts_the_snapshots_of_the_account_though_the_child_home_has_none(
+    monkeypatch, tmp_path, pycache, account, mode
+):
+    g8_in_the_scheduler(
+        monkeypatch,
+        tmp_path,
+        pycache,
+        account,
+        mode,
+        free=free_for(0, SNAPSHOT_BYTES, ENVIRONMENT_BYTES),
+        margin=0,
+        venv_dir=str(account / ENVIRONMENT_NAME),
+        snapshot_dir=f"{HOME_REFERENCES['a tilde']}/{SNAPSHOTS_NAME}",
+        in_account={"environment": ENVIRONMENT_BYTES, "snapshots": SNAPSHOT_BYTES},
+        in_child={},
+    )
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+def test_g8_reports_the_environment_of_the_account_one_byte_short_though_the_look_alike_would_fit(
+    monkeypatch, tmp_path, pycache, account, mode
+):
+    g8_in_the_scheduler(
+        monkeypatch,
+        tmp_path,
+        pycache,
+        account,
+        mode,
+        free=free_for(-1, (0,), ENVIRONMENT_BYTES),
+        margin=-1,
+        venv_dir=f"{HOME_REFERENCES['a tilde']}/{ENVIRONMENT_NAME}",
+        in_account={"environment": ENVIRONMENT_BYTES},
+        in_child={"environment": ENVIRONMENT_BYTES - 1},
+    )
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+def test_g8_does_not_fall_back_to_the_environment_of_the_child_home_when_the_account_has_none(
+    monkeypatch, tmp_path, pycache, account, mode
+):
+    g8_in_the_scheduler(
+        monkeypatch,
+        tmp_path,
+        pycache,
+        account,
+        mode,
+        free=free_for(0, (0,), ENVIRONMENT_BYTES),
+        margin=None,
+        venv_dir=f"{HOME_REFERENCES['a tilde']}/{ENVIRONMENT_NAME}",
+        in_account={},
+        in_child={"environment": ENVIRONMENT_BYTES},
+    )
+
+
+# --- the HOME of the process while the reader of G8 is built ---
+# `main` has proved that the home of the run is `.hermes` in the home that the user database gives, so the home of the account
+# is its parent and nothing looks the account up again. HOME names that home only while the release's reader is built (in
+# both builds of a run: before the cleanup and, when that gave nothing, again after it). Every other step, the lock handling,
+# the runner route, the margin reads, the ssh calls and the worktree cleanup, sees the HOME the process was started with, which
+# may be another folder, none, an empty value, or the home of the account itself. Afterwards HOME is exactly as it was found.
+
+NOT_SET = object()
+HOMES_AS_FOUND = {  # HOME of the process -> (tmp_path, home of the account) -> its value, NOT_SET for none
+    "another folder": lambda tmp_path, account: str(tmp_path / "child-home"),
+    "unset": lambda tmp_path, account: NOT_SET,
+    "empty": lambda tmp_path, account: "",
+    "the home of the account": lambda tmp_path, account: str(account),
+}
+ACCOUNT_FOLDERS = {"an ordinary account": "account", "an account with multibyte letters": "ключ-日本語-home"}
+READER_STEPS = ("settings", "adapters")  # the two reads of the release that build the reader; the others are not the reader's
+STEPS_OF_A_RUN = {  # how the release's reads go -> every step of a run that sees HOME, in order
+    "works": ["lock", "lock", "route", "settings", "adapters", "g8", "df", "worktrees", "prune", "g8", "df"],
+    "refusal": ["lock", "lock", "route", "settings", "df", "worktrees", "prune", "settings", "df"],
+    "settings raise": ["lock", "lock", "route", "settings", "df", "worktrees", "prune", "settings", "df"],
+    "adapters raise": [
+        "lock", "lock", "route", "settings", "adapters", "df", "worktrees", "prune", "settings", "adapters", "df",
+    ],
+}
+
+
+def home_now():
+    return os.environ.get("HOME", NOT_SET)
+
+
+def put_home_as_found(monkeypatch, value):
+    if value is NOT_SET:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", value)
+
+
+@pytest.fixture(params=list(ACCOUNT_FOLDERS))
+def world_in_an_account(request, tmp_path, monkeypatch):
+    """The `world`, in an account of its own: the user database and HERMES_HOME name it before the world is made."""
+    home = tmp_path / ACCOUNT_FOLDERS[request.param]
+    database_says(monkeypatch, home)
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes"))
+    built = World(monkeypatch)
+    yield built
+    assert built.violations == []
+
+
+@pytest.mark.parametrize("how", STEPS_OF_A_RUN)
+@pytest.mark.parametrize("found", HOMES_AS_FOUND)
+def test_g8_reader_is_built_in_the_home_of_the_account_and_home_is_put_back_as_found(
+    world_in_an_account, capsys, monkeypatch, tmp_path, found, how
+):
+    world = world_in_an_account
+    account_home = world.home.parent
+    kept = HOMES_AS_FOUND[found](tmp_path, account_home)
+    put_home_as_found(monkeypatch, kept)
+    seen = []
+
+    def seen_by(step, original):
+        def wrapper(*args, **kwargs):
+            seen.append((step, home_now()))
+            return original(*args, **kwargs)
+
+        return wrapper
+
+    def root_settings():
+        seen.append(("settings", home_now()))
+        if how == "settings raise":
+            raise OSError("the release settings cannot be read")
+        return 1 if how == "refusal" else ("ROOT", "SETTINGS")
+
+    def adapters(root, settings, new):
+        seen.append(("adapters", home_now()))
+        if how == "adapters raise":
+            raise ValueError("the release adapters cannot be made")
+        return world.reader, "ACTIONS"
+
+    monkeypatch.setattr(server_cleanup, "_g8_reader", REAL_G8_READER)
+    monkeypatch.setattr(server_cleanup, "_try_lock", seen_by("lock", server_cleanup._try_lock))
+    monkeypatch.setattr(server_cleanup, "_runner_route", seen_by("route", server_cleanup._runner_route))
+    monkeypatch.setattr(release_cmd, "_root_settings", root_settings)
+    monkeypatch.setattr(release_cmd, "_adapters", adapters)
+    for name, nth in (("g8", 1), ("g8", 2), ("df", 1), ("df", 2), ("worktrees", 1), ("prune", 1)):
+        world.hooks[(name, nth)] = lambda step=name: seen.append((step, home_now()))
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert seen == [(step, str(account_home) if step in READER_STEPS else kept) for step in STEPS_OF_A_RUN[how]]
+    assert home_now() == kept
+    assert (G8_NOT_MEASURED in run.out) == (how != "works")
+
+
+@pytest.mark.parametrize("found", HOMES_AS_FOUND)
+def test_home_is_put_back_as_found_when_the_build_of_the_reader_is_interrupted(monkeypatch, tmp_path, account, found):
+    kept = HOMES_AS_FOUND[found](tmp_path, account)
+    put_home_as_found(monkeypatch, kept)
+    seen = []
+
+    def interrupted():
+        seen.append(home_now())
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(server_cleanup, "_g8_reader", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        server_cleanup._g8_reader_for(account / ".hermes")
+    assert seen == [str(account)]
+    assert home_now() == kept
+
+
+def test_home_of_the_reader_build_is_the_parent_of_the_home_it_is_given_and_the_account_is_not_looked_up_again(
+    monkeypatch, tmp_path
+):
+    asked = []
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: asked.append(uid) or account_entry(tmp_path / "another-home", uid))
+    monkeypatch.setattr(server_cleanup, "_g8_reader", home_now)
+    given = tmp_path / "given-home" / ".hermes"
+    assert server_cleanup._g8_reader_for(given) == str(given.parent)
+    assert asked == []
 
 
 SCHEDULER_CONTROLS = {  # HERMES_HOME as the scheduler is given it, and the folder whose `scripts` it takes the value for
