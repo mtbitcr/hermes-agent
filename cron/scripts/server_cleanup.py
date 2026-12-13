@@ -6,20 +6,18 @@ room readers (G8 on Server 1, Docker on Server 2) and one bounded call to the Se
 prune, and takes no argument. The report holds only fixed text, counts and sizes: never a path, card
 id, token, command or raw output.
 
-HERMES_HOME must be set to an absolute path, the same one the scheduler and the journeys launcher are given, and it
-must be the root home that a release gives the journeys launcher (`get_default_hermes_root()`). After a release the
-journeys start in the root home, also when the release was given the home of a named profile, so a profile's home is
-not shared with that launcher: a job working in `<root>/profiles/<name>` takes another run lock than the journeys
-hold and excludes none of them. The owner gives the scheduler, the release and the journeys launcher the same explicit
-absolute root home. A release run with another HERMES_HOME than the job's is not visible to the job. The launchers
-read the value as written, while the platform helper trims it: if the two folders differ, or the home is not the root
-home, the job prints one fixed line and does nothing; it never falls back to the trimmed folder. It prints the same
-line for a relative HERMES_HOME: the scheduler, the wrapper after its `cd` and the journeys service each read a
-relative path from another working directory, so it is another folder for each of them and a lock taken in it excludes
-none of the others. The job never turns such a path into an absolute one. With HERMES_HOME unset or empty the default
-home hangs under HOME, and the scheduler may replace HOME for its child (real-home mode, HERMES_REAL_HOME) while the
-journeys launcher keeps its own HOME. The job cannot prove that the default is the journeys home, so it prints the
-same line for it too.
+The job runs only in `<home of its account>/.hermes`, the home of its account as the system user database gives it (not
+the HOME variable), set explicitly as an absolute HERMES_HOME. The scheduler may replace HOME for its child (real-home
+mode, HERMES_REAL_HOME) and a release computes the journeys root from the operator's own HOME: only the user database
+gives the job, the release and the journeys launcher the same home, so the same run lock. The two paths are compared as
+pathlib spells them, with nothing resolved: a link, a `..` component, a leading `//` or another letter case is another
+path. Every other home gets one fixed line before either lock and nothing else: a named profile, a folder below or
+beside `.hermes`, a link to `.hermes` or to a profile, a custom root outside the account, a relative, unset, empty or
+blank-ended HERMES_HOME (the launchers read it as written, the platform helper trims it, and a relative path is another
+folder for the scheduler, the wrapper after its `cd` and the journeys service), or an account that the database cannot
+answer for. The job never falls back to another folder. The owner gives the scheduler, the release and the journeys
+launcher HERMES_HOME=<home of the account>/.hermes. A release run with another HERMES_HOME than the job's is not visible
+to the job.
 
 The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
 and changes no scheduler). It is two lines:
@@ -40,6 +38,7 @@ import fcntl
 import io
 import json
 import os
+import pwd
 import re
 import subprocess
 import sys
@@ -53,7 +52,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Union
 sys.dont_write_bytecode = True
 
 from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees  # noqa: E402
-from hermes_constants import get_default_hermes_root, get_hermes_home  # noqa: E402
+from hermes_constants import get_hermes_home  # noqa: E402
 
 if TYPE_CHECKING:
     from hermes_cli.server_cleanup_room import RoomMargin
@@ -579,23 +578,20 @@ def _run(home: Path, now: Optional[datetime]) -> str:
 
 
 def _same_home_as_launchers(home: Path) -> bool:
-    """`home` is what the platform helper returned. HERMES_HOME must be set to an absolute path, the same one the
-    scheduler and the journeys launcher are given, and `home` must be that folder as written (the helper trims it, the
-    launchers do not). It must also be the root home that `get_default_hermes_root()` gives: after a release the
-    journeys start in the root home, also when the release was given a named profile's home, so a profile's home is
-    not shared with that launcher and a job in `<root>/profiles/<name>` takes another run lock than the journeys hold.
-    The owner gives the scheduler, the release and the journeys launcher the same explicit absolute root home. A
-    release run with another HERMES_HOME than the job's is not visible here. With it unset or empty the default home
-    hangs under HOME. The scheduler may replace HOME for its child (real-home mode, HERMES_REAL_HOME) while the
-    journeys launcher keeps its own HOME, so the job cannot prove that the default is the journeys home: this is False
-    for it, and `main` prints the fixed line. It is False too when the helper cannot resolve the folder (a link loop
-    raises RuntimeError before Python 3.13)."""
+    """`home` is what the platform helper returned. HERMES_HOME must be an absolute path and `home` must be that value
+    as written (the helper trims it, the launchers do not). It must also be `.hermes` in the home that the system user
+    database gives for this account, compared as pathlib spells both, with nothing resolved: a link, a `..` component, a
+    leading `//`, another letter case, a profile, a folder below or beside `.hermes` and a custom root are another path.
+    The scheduler may replace HOME for its child and a release computes the root from the operator's own HOME; only the
+    database gives the job and the journeys launcher the same home, so HOME, HERMES_REAL_HOME and the default root are
+    not read. An account with no entry, or a lookup that raises OSError, gives False. For every False `main` prints the
+    fixed line before either lock. A release run with another HERMES_HOME than the job's is not visible here."""
     configured = Path(os.environ.get("HERMES_HOME", ""))
     if not (configured.is_absolute() and configured == home):
         return False
     try:
-        return configured == get_default_hermes_root()
-    except (OSError, RuntimeError):
+        return configured == Path(pwd.getpwuid(os.getuid()).pw_dir) / ".hermes"
+    except (KeyError, OSError):
         return False
 
 

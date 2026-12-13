@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 fcntl = pytest.importorskip("fcntl")
+pwd = pytest.importorskip("pwd")
 
 from cron.scripts import server_cleanup  # noqa: E402
 from hermes_cli import release_cmd  # noqa: E402
@@ -33,6 +34,7 @@ from hermes_constants import get_hermes_home  # noqa: E402
 
 _FLOCK = fcntl.flock
 _OPEN = os.open
+REAL_GETPWUID = pwd.getpwuid
 
 ALIAS = "raphael-s2-runner"
 S2_DIR = "/home/raphael-runner/raphael-journeys"
@@ -245,6 +247,55 @@ def go(capsys, *, now=NOW, argv=()):
     code = server_cleanup.main(list(argv), now=now)
     out, err = capsys.readouterr()
     return Run(code, out, err)
+
+
+# The job takes the home of its account from the user database, not from HOME. Every test has an account of its own: the
+# database entry holds `tmp_path/account` and HERMES_HOME is `.hermes` in it. In this process the database is patched. A
+# fresh interpreter that is expected to RUN gets that entry from a test-only start-up module (sitecustomize.py on
+# PYTHONPATH, or a .pth in a cold environment) that reads ACCOUNT_VARIABLE; one that is expected to REFUSE reads the real
+# database, and `real_account_folder()` is what the premise "this is not the folder under test" compares with.
+ACCOUNT_VARIABLE = "SERVER_CLEANUP_TEST_ACCOUNT_HOME"
+ACCOUNT_STARTUP = f'''"""Test-only: the user database of a job process that is expected to run."""
+import os
+import pwd
+
+_home = os.environ.get({ACCOUNT_VARIABLE!r})
+if _home is not None:
+    pwd.getpwuid = lambda uid: pwd.struct_passwd(("account", "x", uid, uid, "", _home, "/bin/sh"))
+'''
+
+
+def account_entry(home, uid=0):
+    return pwd.struct_passwd(("account", "x", uid, uid, "", str(home), "/bin/sh"))
+
+
+def database_says(monkeypatch, home):
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: account_entry(home, uid))
+
+
+def real_account_folder():
+    try:
+        return Path(REAL_GETPWUID(os.getuid()).pw_dir) / ".hermes"
+    except (KeyError, OSError):
+        return None
+
+
+def account_site(tmp_path):
+    """The folder with the start-up module; made once, so that no later call changes a file a test has snapshotted."""
+    site = tmp_path / "account-site"
+    if not site.exists():
+        site.mkdir()
+        (site / "sitecustomize.py").write_text(ACCOUNT_STARTUP)
+    return site
+
+
+@pytest.fixture(autouse=True)
+def account(tmp_path, monkeypatch, _hermetic_environment):
+    home = tmp_path / "account"
+    database_says(monkeypatch, home)
+    monkeypatch.setenv("HERMES_HOME", str(home / ".hermes"))
+    account_site(tmp_path)
+    return home
 
 
 def assert_silent(run):
@@ -1802,16 +1853,20 @@ def cold_environment(tmp_path):
     if not (packages / "_virtualenv.pth").exists():
         (packages / "_virtualenv.pth").write_text("import _virtualenv\n", encoding="utf-8")
         (packages / "_virtualenv.py").write_text('"""Start-up patches of a virtual environment."""\n', encoding="utf-8")
+    (packages / "cold-account.pth").write_text("import account_startup\n", encoding="utf-8")
+    (packages / "account_startup.py").write_text(ACCOUNT_STARTUP, encoding="utf-8")
     return root
 
 
 def job_env(home, bindir=None, pycache=None):
-    """What the scheduler gives the job: nothing that changes how Python starts or where it writes bytecode, except
-    the private bytecode folder of a test that checks for bytecode (`pycache`)."""
+    """What the scheduler gives the job (`home` is `.hermes` in the home of the account): nothing that changes how Python
+    starts or where it writes bytecode, except the private bytecode folder of a test that checks for bytecode (`pycache`);
+    the account's home is for the test-only start-up module, which no other code reads."""
     env = {
         "PATH": os.pathsep.join([*([str(bindir)] if bindir else []), "/usr/bin", "/bin"]),
-        "HOME": str(home.parent / "user"),
+        "HOME": str(home.parents[1] / "user"),
         "HERMES_HOME": str(home),
+        ACCOUNT_VARIABLE: str(home.parent),
         "PYTHONUTF8": "1",
     }
     if pycache is not None:
@@ -1820,8 +1875,8 @@ def job_env(home, bindir=None, pycache=None):
 
 
 def make_platform_home(tmp_path, config=VALID_CONFIG, *, backups=False, journeys=False):
-    home = tmp_path / "platform"
-    home.mkdir()
+    home = tmp_path / "account" / ".hermes"
+    home.mkdir(parents=True)
     (tmp_path / "user").mkdir()
     populate_home(home, config, backups=backups)
     if journeys:
@@ -1868,11 +1923,12 @@ def fake_ssh(
 
 def run_job(home, *argv, bindir=None):
     """The job through its real file entry point, `python -B cron/scripts/server_cleanup.py` from the checkout, in a fresh
-    interpreter with an explicit environment. The runner's own interpreter finds the project through PYTHONPATH here;
-    the checks that nothing is written start the job from a cold environment instead (`cold_run`)."""
+    interpreter with an explicit environment. The runner's own interpreter finds the project through PYTHONPATH here, and
+    the start-up module of the account; the checks that nothing is written start the job from a cold environment
+    instead (`cold_run`)."""
     done = subprocess.run(
         [sys.executable, "-B", SCRIPT_ARGUMENT, *argv],
-        env={**job_env(home, bindir), "PYTHONPATH": str(REPO)},
+        env={**job_env(home, bindir), "PYTHONPATH": os.pathsep.join([str(account_site(home.parents[1])), str(REPO)])},
         cwd=REPO,
         stdin=subprocess.DEVNULL,
         capture_output=True,
@@ -3528,24 +3584,24 @@ def test_a_stored_fractional_stamp_is_written_back_unchanged_with_the_record_of_
     assert world.state.read_bytes() == expected.encode("ascii")
 
 
-# --- round 4, correction 1: the job works in the configured home, not in the root a profile hangs under ---
+# --- round 4, correction 1: the job works in the `.hermes` of its account, not in a profile home under it ---
 # The script file runs as the wrapper runs it (working directory = the checkout, a fresh interpreter) with a temporary
 # HOME, a fake `ssh` first on PATH that logs the number of arguments, the alias and the command it got, and locks that
-# the test holds with a real flock. The default home and the profile home under it name different runner aliases. The
-# job runs in the root home only (round 6): a run in the profile home is refused, in the last block of this file.
+# the test holds with a real flock. The account's `.hermes` and the profile home under it name different runner aliases.
+# The job runs in the account's `.hermes` only (the shared-home rule): a run in the profile home is refused.
 
 ALIAS_A = "default-home-runner"
 ALIAS_B = "profile-home-runner"
 NAMED_HOME_RUN = {"docker": df(-3 * 1024 * 1024), "prune": prune_ok(25_000_000, 26_000_000)}
 
 
-def home_layout(tmp_path, root=None):
-    """A root home and a named profile home under it, each with its own alias and journeys lock file. The root is the
-    ordinary home `user/.hermes` of the test's HOME unless `root` names a custom folder."""
-    default = tmp_path / "user" / ".hermes" if root is None else root
+def home_layout(tmp_path):
+    """The `.hermes` in the home of the test's account and a named profile home under it, each with its own alias and
+    journeys lock file."""
+    default = tmp_path / "account" / ".hermes"
     profile = default / "profiles" / "work"
     for home, alias in ((default, ALIAS_A), (profile, ALIAS_B)):
-        (home / "journeys").mkdir(parents=True)
+        (home / "journeys").mkdir(parents=True, exist_ok=True)
         (home / "journeys" / "settings").write_text(f"JOURNEY_RUNNER_SSH={alias}\n", encoding="utf-8")
         (home / "journeys" / "run.lock").write_bytes(b"")
     return default, profile
@@ -3576,12 +3632,13 @@ def ssh_calls(log):
     return [tuple(line.split("\t", 2)) for line in log.read_text(encoding="utf-8").splitlines()]
 
 
-def job_launch(tmp_path, hermes_home, bindir, *argv, user_home=None, cwd=None, pycache=None):
+def job_launch(tmp_path, hermes_home, bindir, *argv, user_home=None, cwd=None, pycache=None, account=None):
     """(command, options of subprocess) for the script file as the entry point; `hermes_home` None leaves HERMES_HOME
     out of the environment, and `user_home` None gives HOME the folder `user` in `tmp_path`. `cwd` None starts it in the
     checkout by its path in the repository; a working folder starts it there by its absolute path (PYTHONPATH leads the
     imports to the checkout). `pycache`, a private empty folder, becomes PYTHONPYCACHEPREFIX, so that a bytecode file is
-    written there or nowhere."""
+    written there or nowhere. `account` None leaves the user database as it is, and the premise is that the real
+    account's `.hermes` is not `hermes_home`; a home gives the job an account entry with that home (a run is expected)."""
     env = {
         "PATH": os.pathsep.join([str(bindir), "/usr/bin", "/bin"]),
         "HOME": str(tmp_path / "user") if user_home is None else user_home,
@@ -3592,6 +3649,11 @@ def job_launch(tmp_path, hermes_home, bindir, *argv, user_home=None, cwd=None, p
         env["HERMES_HOME"] = str(hermes_home)
     if pycache is not None:
         env["PYTHONPYCACHEPREFIX"] = str(pycache)
+    if account is None:
+        assert hermes_home is None or real_account_folder() != Path(str(hermes_home))
+    else:
+        env[ACCOUNT_VARIABLE] = str(account)
+        env["PYTHONPATH"] = os.pathsep.join([str(account_site(tmp_path)), str(REPO)])
     command = [sys.executable, "-B", SCRIPT_ARGUMENT if cwd is None else str(SCRIPT), *argv]
     options = {
         "env": env,
@@ -3605,9 +3667,11 @@ def job_launch(tmp_path, hermes_home, bindir, *argv, user_home=None, cwd=None, p
     return command, options
 
 
-def job_in_home(tmp_path, hermes_home, bindir, *argv, user_home=None, cwd=None, pycache=None):
+def job_in_home(tmp_path, hermes_home, bindir, *argv, user_home=None, cwd=None, pycache=None, account=None):
     """The script file as the entry point, run to its end; the arguments are those of `job_launch`."""
-    command, options = job_launch(tmp_path, hermes_home, bindir, *argv, user_home=user_home, cwd=cwd, pycache=pycache)
+    command, options = job_launch(
+        tmp_path, hermes_home, bindir, *argv, user_home=user_home, cwd=cwd, pycache=pycache, account=account
+    )
     done = subprocess.run(command, timeout=300, **options)
     return Run(done.returncode, done.stdout, done.stderr)
 
@@ -3619,11 +3683,11 @@ def assert_a_full_run_on(log, alias):
     assert ["prune_build_cache.sh" in command for _, _, command in calls] == [False, True, False]
 
 
-def test_a_run_in_the_ordinary_root_uses_only_that_homes_route_locks_and_state(tmp_path):
+def test_a_run_in_the_account_home_uses_only_that_homes_route_locks_and_state(tmp_path, account):
     default, profile = home_layout(tmp_path)
     bindir, log = aliased_ssh(tmp_path)
     beside = tree(profile)
-    run = job_in_home(tmp_path, default, bindir)
+    run = job_in_home(tmp_path, default, bindir, account=account)
     assert (run.code, run.err) == (0, "")
     assert_a_full_run_on(log, ALIAS_A)
     assert "Build-cache prune: completed." in run.out
@@ -3633,11 +3697,11 @@ def test_a_run_in_the_ordinary_root_uses_only_that_homes_route_locks_and_state(t
     assert not (profile / "cron").exists()
 
 
-def test_a_journeys_lock_held_in_the_ordinary_root_skips_the_prune_and_keeps_both_reads_on_its_route(tmp_path):
+def test_a_journeys_lock_held_in_the_account_home_skips_the_prune_and_keeps_both_reads_on_its_route(tmp_path, account):
     default, profile = home_layout(tmp_path)
     bindir, log = aliased_ssh(tmp_path)
     with hold(default / "journeys" / "run.lock"):
-        run = job_in_home(tmp_path, default, bindir)
+        run = job_in_home(tmp_path, default, bindir, account=account)
     assert (run.code, run.err) == (0, "")
     calls = ssh_calls(log)
     assert [(count, name) for count, name, _ in calls] == [("2", ALIAS_A)] * 2
@@ -3645,26 +3709,26 @@ def test_a_journeys_lock_held_in_the_ordinary_root_skips_the_prune_and_keeps_bot
     assert "Build-cache prune: not run. A journeys run holds the run lock.\n" in run.out
 
 
-def test_a_job_lock_held_in_the_ordinary_root_ends_the_second_run_before_any_call(tmp_path):
+def test_a_job_lock_held_in_the_account_home_ends_the_second_run_before_any_call(tmp_path, account):
     default, profile = home_layout(tmp_path)
     (default / "cron").mkdir()
     bindir, log = aliased_ssh(tmp_path)
     with hold(default / "cron" / "server_cleanup.lock"):
         before = tree(default)
-        run = job_in_home(tmp_path, default, bindir)
+        run = job_in_home(tmp_path, default, bindir, account=account)
         after = tree(default)
     assert (run.code, run.out, run.err) == (0, "", "")
     assert ssh_calls(log) == []
     assert after == before
 
 
-def test_locks_held_in_a_profile_home_do_not_touch_a_run_in_the_ordinary_root(tmp_path):
+def test_locks_held_in_a_profile_home_do_not_touch_a_run_in_the_account_home(tmp_path, account):
     default, profile = home_layout(tmp_path)
     (profile / "cron").mkdir()
     bindir, log = aliased_ssh(tmp_path)
     with hold(profile / "cron" / "server_cleanup.lock"), hold(profile / "journeys" / "run.lock"):
         beside = tree(profile)
-        run = job_in_home(tmp_path, default, bindir)
+        run = job_in_home(tmp_path, default, bindir, account=account)
         still_held = not is_free(profile / "cron" / "server_cleanup.lock") and not is_free(
             profile / "journeys" / "run.lock"
         )
@@ -3678,23 +3742,23 @@ def test_locks_held_in_a_profile_home_do_not_touch_a_run_in_the_ordinary_root(tm
 
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
 def test_an_unset_or_empty_home_variable_is_refused_though_a_default_home_and_a_profile_exist(tmp_path, value):
-    home_layout(tmp_path)
+    default, _ = home_layout(tmp_path)
     bindir, log = aliased_ssh(tmp_path)
     before = tree(tmp_path)
-    run = job_in_home(tmp_path, value, bindir)
+    run = job_in_home(tmp_path, value, bindir, user_home=str(default.parent))
     assert_refused_untouched(run, before, tmp_path, log)
 
 
-@pytest.mark.parametrize("name", ["custom-platform-home", "ключ-日本語-home"])
-def test_a_custom_home_that_is_not_a_profile_path_is_used_as_it_is(tmp_path, name):
+@pytest.mark.parametrize("name", ["another-account-home", "an account home with spaces", "ключ-日本語-home"])
+def test_the_home_of_the_account_may_be_any_folder_and_its_hermes_folder_is_used_as_it_is(tmp_path, name):
     default, profile = home_layout(tmp_path)
-    custom = tmp_path / name
+    custom = tmp_path / name / ".hermes"
     (custom / "journeys").mkdir(parents=True)
     (custom / "journeys" / "settings").write_text(f"JOURNEY_RUNNER_SSH={ALIAS_B}\n", encoding="utf-8")
     (custom / "journeys" / "run.lock").write_bytes(b"")
     bindir, log = aliased_ssh(tmp_path)
     everything_else = tree(default)
-    run = job_in_home(tmp_path, custom, bindir)
+    run = job_in_home(tmp_path, custom, bindir, account=custom.parent)
     assert (run.code, run.err) == (0, "")
     assert_a_full_run_on(log, ALIAS_B)
     assert (custom / "cron" / "server_cleanup.lock").is_file()
@@ -3704,10 +3768,10 @@ def test_a_custom_home_that_is_not_a_profile_path_is_used_as_it_is(tmp_path, nam
 
 def test_a_home_that_does_not_exist_yet_gets_its_job_lock_and_reports_no_route(tmp_path):
     default, profile = home_layout(tmp_path)
-    missing = tmp_path / "not-created-yet"
+    missing = tmp_path / "not-created-yet" / ".hermes"
     bindir, log = aliased_ssh(tmp_path)
     everything_else = tree(default)
-    run = job_in_home(tmp_path, missing, bindir)
+    run = job_in_home(tmp_path, missing, bindir, account=missing.parent)
     assert (run.code, run.err) == (0, "")
     assert ssh_calls(log) == []
     assert "Build-cache prune: not run. The Server 2 runner route is not set or not valid" in run.out
@@ -3718,11 +3782,12 @@ def test_a_home_that_does_not_exist_yet_gets_its_job_lock_and_reports_no_route(t
 
 def test_a_home_that_is_a_file_gives_the_lock_failure_line_and_no_calls(tmp_path):
     default, profile = home_layout(tmp_path)
-    broken = tmp_path / "home-that-is-a-file"
+    broken = tmp_path / "home-with-a-file" / ".hermes"
+    broken.parent.mkdir()
     broken.write_bytes(b"not a directory\n")
     bindir, log = aliased_ssh(tmp_path)
     everything_else = tree(default)
-    run = job_in_home(tmp_path, broken, bindir)
+    run = job_in_home(tmp_path, broken, bindir, account=broken.parent)
     assert (run.code, run.err) == (0, "")
     assert LOCK_ERROR_REPORT.fullmatch(run.out) is not None
     assert ssh_calls(log) == []
@@ -3766,15 +3831,15 @@ BLANK_ONLY_HOMES = {
     "ideographic space": "\u3000",
     "mixed blanks": " \t\n\u00a0\u3000 ",
 }
-CONTROL_HOMES = {  # the root home a control names, and how its HERMES_HOME value spells it
-    "ordinary root": ("root", str),
-    "trailing slash": ("root", lambda folder: f"{folder}/"),
-    "double slash": ("root", lambda folder: f"{folder.parent}//{folder.name}"),
-    "dot component": ("root", lambda folder: f"{folder.parent}/./{folder.name}"),
-    "non-ASCII letters": ("custom", str),
-    "non-ASCII letters and a trailing slash": ("custom", lambda folder: f"{folder}/"),
-    "non-ASCII letters and a double slash": ("custom", lambda folder: f"{folder.parent}//{folder.name}"),
-    "non-ASCII letters and a dot component": ("custom", lambda folder: f"{folder.parent}/./{folder.name}"),
+CONTROL_HOMES = {  # the account a control names, and how its HERMES_HOME value spells the `.hermes` in its home
+    "ordinary account": ("ordinary", str),
+    "trailing slash": ("ordinary", lambda folder: f"{folder}/"),
+    "double slash": ("ordinary", lambda folder: f"{folder.parent}//{folder.name}"),
+    "dot component": ("ordinary", lambda folder: f"{folder.parent}/./{folder.name}"),
+    "non-ASCII letters": ("non-ASCII", str),
+    "non-ASCII letters and a trailing slash": ("non-ASCII", lambda folder: f"{folder}/"),
+    "non-ASCII letters and a double slash": ("non-ASCII", lambda folder: f"{folder.parent}//{folder.name}"),
+    "non-ASCII letters and a dot component": ("non-ASCII", lambda folder: f"{folder.parent}/./{folder.name}"),
 }
 HELD_IN_THE_CONFIGURED_HOME = {
     "journeys lock": "journeys/run.lock",
@@ -3805,11 +3870,11 @@ RELATIVE_USER_HOMES = {  # HOME values that are not absolute paths: the default 
 
 def home_with(path, alias, *, cron=False):
     """A home folder of its own: the runner alias in its journeys settings, its run lock file, perhaps a cron folder."""
-    (path / "journeys").mkdir(parents=True)
+    (path / "journeys").mkdir(parents=True, exist_ok=True)
     (path / "journeys" / "settings").write_text(f"JOURNEY_RUNNER_SSH={alias}\n", encoding="utf-8")
     (path / "journeys" / "run.lock").write_bytes(b"")
     if cron:
-        (path / "cron").mkdir()
+        (path / "cron").mkdir(exist_ok=True)
     return path
 
 
@@ -3864,14 +3929,14 @@ def seed_the_neighbours(work):
 
 
 def control_home(tmp_path, case):
-    """(the root home the control names, its HERMES_HOME value, its runner alias). The ordinary root `user/.hermes`, with
-    a profile home under it, and a custom root hold an alias of their own."""
+    """(the `.hermes` of the account the control names, its HERMES_HOME value, its runner alias). The ordinary account is
+    the test's own, with a profile home under its `.hermes`; the other has non-ASCII letters in its home."""
     default, _ = home_layout(tmp_path)
     kind, spell = CONTROL_HOMES[case]
-    if kind == "root":
+    if kind == "ordinary":
         folder, alias = default, ALIAS_A
     else:
-        folder, alias = home_with(tmp_path / "ключ-日本語-home", ALIAS_B), ALIAS_B
+        folder, alias = home_with(tmp_path / "ключ-日本語-home" / ".hermes", ALIAS_B), ALIAS_B
     return folder, spell(folder), alias
 
 
@@ -3977,7 +4042,7 @@ def test_a_home_that_agrees_with_the_launchers_runs_in_that_folder_as_before(tmp
     folder, value, alias = control_home(tmp_path, case)
     bindir, log = aliased_ssh(tmp_path)
     elsewhere = outside(tmp_path, folder / "cron")
-    run = job_in_home(tmp_path, value, bindir)
+    run = job_in_home(tmp_path, value, bindir, account=folder.parent)
     assert (run.code, run.err) == (0, "")
     assert_a_full_run_on(log, alias)
     assert "Build-cache prune: completed." in run.out and HOME_LINE not in run.out
@@ -3991,7 +4056,7 @@ def test_a_journeys_lock_held_in_a_home_that_agrees_skips_only_the_prune(tmp_pat
     folder, value, alias = control_home(tmp_path, case)
     bindir, log = aliased_ssh(tmp_path)
     with hold(folder / "journeys" / "run.lock"):
-        run = job_in_home(tmp_path, value, bindir)
+        run = job_in_home(tmp_path, value, bindir, account=folder.parent)
     assert (run.code, run.err) == (0, "")
     calls = ssh_calls(log)
     assert [(count, name) for count, name, _ in calls] == [("2", alias)] * 2
@@ -4006,7 +4071,7 @@ def test_a_job_lock_held_in_a_home_that_agrees_ends_the_second_run_silently(tmp_
     bindir, log = aliased_ssh(tmp_path)
     with hold(folder / "cron" / "server_cleanup.lock"):
         before = tree(tmp_path)
-        run = job_in_home(tmp_path, value, bindir)
+        run = job_in_home(tmp_path, value, bindir, account=folder.parent)
     assert (run.code, run.out, run.err) == (0, "", "")
     assert ssh_calls(log) == [] and tree(tmp_path) == before
 
@@ -4019,7 +4084,7 @@ def test_with_no_configured_home_a_journeys_lock_held_in_the_default_home_gives_
     bindir, log = aliased_ssh(tmp_path)
     with hold(default / "journeys" / "run.lock"):
         before = tree(tmp_path)
-        run = job_in_home(tmp_path, value, bindir)
+        run = job_in_home(tmp_path, value, bindir, user_home=str(default.parent))
         assert not is_free(default / "journeys" / "run.lock")
     assert_refused_untouched(run, before, tmp_path, log)
 
@@ -4031,7 +4096,7 @@ def test_with_no_configured_home_a_job_lock_held_in_the_default_home_gives_the_r
     bindir, log = aliased_ssh(tmp_path)
     with hold(default / "cron" / "server_cleanup.lock"):
         before = tree(tmp_path)
-        run = job_in_home(tmp_path, value, bindir)
+        run = job_in_home(tmp_path, value, bindir, user_home=str(default.parent))
         assert not is_free(default / "cron" / "server_cleanup.lock")
     assert_refused_untouched(run, before, tmp_path, log)
 
@@ -4041,9 +4106,10 @@ def stripped_characters():
     return [chr(code) for code in range(sys.maxunicode + 1) if chr(code).strip() == ""]
 
 
-def test_the_guard_refuses_every_value_that_str_strip_changes(monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path / "user"))
-    base = str(tmp_path / "homes" / "home")
+def test_the_guard_refuses_every_value_that_str_strip_changes(monkeypatch, account):
+    base = str(account / ".hermes")
+    monkeypatch.setenv("HERMES_HOME", base)
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
     blanks = stripped_characters()
     assert {" ", "\t", "\n", "\u00a0", "\u3000"} <= set(blanks)
     accepted = []
@@ -4056,13 +4122,131 @@ def test_the_guard_refuses_every_value_that_str_strip_changes(monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("case", CONTROL_HOMES)
-def test_the_guard_accepts_every_spelling_of_the_folder_that_the_helper_returns(monkeypatch, tmp_path, case):
+def test_the_guard_accepts_every_spelling_of_the_hermes_folder_in_the_home_the_database_gives(monkeypatch, tmp_path, case):
     kind, spell = CONTROL_HOMES[case]
-    root = tmp_path / "user" / ".hermes" if kind == "root" else tmp_path / "homes" / "ключ-日本語-home"
-    monkeypatch.setenv("HOME", str(tmp_path / "user"))
-    monkeypatch.setenv("HERMES_HOME", spell(root))
+    folder = tmp_path / ("account" if kind == "ordinary" else "ключ-日本語-home") / ".hermes"
+    database_says(monkeypatch, folder.parent)
+    monkeypatch.setenv("HERMES_HOME", spell(folder))
+    assert Path(spell(folder)) == folder
     assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
-    assert release_cmd.get_default_hermes_root() == get_hermes_home()
+
+
+def test_the_guard_takes_the_home_of_the_account_from_the_database_and_not_from_the_home_variables(
+    monkeypatch, tmp_path, account
+):
+    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "user" / ".hermes"))
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is False
+    monkeypatch.setenv("HERMES_HOME", str(account / ".hermes"))
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
+
+
+@pytest.mark.parametrize("entry", ["{}/", "/"], ids=["a trailing slash", "the root folder"])
+def test_the_guard_takes_the_hermes_folder_of_an_entry_home_as_pathlib_spells_it(monkeypatch, account, entry):
+    entry = entry.format(account)
+    database_says(monkeypatch, entry)
+    folder = Path(entry) / ".hermes"
+    assert str(folder) in (f"{account}/.hermes", "/.hermes")
+    monkeypatch.setenv("HERMES_HOME", str(folder))
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
+    monkeypatch.setenv("HERMES_HOME", str(account / ".hermes-x"))
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is False
+
+
+def refusal_in_process(world, capsys, tmp_path):
+    """The one fixed refusal from `main` in this process, with no read, no `ssh` call and nothing added or changed."""
+    before = tree(tmp_path)
+    run = go(capsys)
+    assert (run.code, run.out, run.err) == (0, REFUSAL_AT_NOW, "")
+    assert world.events == [] and world.ssh_calls == []
+    assert tree(tmp_path) == before
+
+
+LOOKUP_FAILURES = {
+    "an account that has no entry": KeyError("getpwuid(): uid not found: 0"),
+    "a lookup that fails": OSError(errno.EIO, "Input/output error"),
+}
+
+
+@pytest.mark.parametrize("failure", list(LOOKUP_FAILURES.values()), ids=list(LOOKUP_FAILURES))
+def test_a_lookup_that_raises_gives_the_refusal_and_nothing_is_done(world, capsys, monkeypatch, tmp_path, failure):
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
+
+    def lookup(uid):
+        raise failure
+
+    monkeypatch.setattr(pwd, "getpwuid", lookup)
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is False
+    refusal_in_process(world, capsys, tmp_path)
+
+
+@pytest.mark.parametrize("entry", ["", "relative-account", "../account"], ids=["empty", "a name", "a parent and a name"])
+def test_an_entry_whose_home_is_empty_or_relative_gives_the_refusal_and_nothing_is_done(
+    world, capsys, monkeypatch, tmp_path, entry
+):
+    database_says(monkeypatch, entry)
+    refusal_in_process(world, capsys, tmp_path)
+
+
+@pytest.mark.parametrize("entry", ["{}\x00", "\x00", "{}/inner\x00/x"], ids=["at the end", "only", "inside"])
+def test_an_entry_whose_home_holds_a_nul_gives_the_refusal_and_nothing_is_done(
+    world, capsys, monkeypatch, tmp_path, account, entry
+):
+    database_says(monkeypatch, entry.format(account))
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is False
+    refusal_in_process(world, capsys, tmp_path)
+
+
+def test_an_entry_home_with_a_parent_component_is_compared_as_it_is_spelled(monkeypatch, account):
+    (account / "inner").mkdir(parents=True)
+    entry = f"{account}/inner/.."
+    assert os.path.samefile(entry, account)
+    database_says(monkeypatch, entry)
+    monkeypatch.setenv("HERMES_HOME", str(account / ".hermes"))
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is False
+    monkeypatch.setenv("HERMES_HOME", f"{entry}/.hermes")
+    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
+
+
+@pytest.mark.parametrize("entry", ["", "relative-account"], ids=["empty", "a name"])
+def test_a_fresh_process_refuses_an_entry_whose_home_is_empty_or_relative_and_makes_nothing(tmp_path, pycache, entry):
+    default, _ = home_layout(tmp_path)
+    bindir, log = aliased_ssh(tmp_path)
+    before = tree(tmp_path)
+    run = job_in_home(tmp_path, default, bindir, account=entry, pycache=pycache)
+    assert_refused_untouched(run, before, tmp_path, log, pycache)
+
+
+UNFOLDED_SPELLINGS = {  # name the `.hermes` of the account on disk, though pathlib keeps them apart from its path
+    "a parent component": lambda folder: f"{folder.parent}/inner/../{folder.name}",
+    "a leading double slash": lambda folder: f"/{folder}",
+}
+
+
+@pytest.mark.parametrize("case", UNFOLDED_SPELLINGS)
+def test_a_spelling_that_pathlib_keeps_apart_is_refused_though_it_names_the_same_folder(
+    world, capsys, monkeypatch, tmp_path, account, case
+):
+    (account / "inner").mkdir()
+    value = UNFOLDED_SPELLINGS[case](account / ".hermes")
+    assert Path(value) != account / ".hermes" and os.path.samefile(value, account / ".hermes")
+    monkeypatch.setenv("HERMES_HOME", value)
+    refusal_in_process(world, capsys, tmp_path)
+
+
+def test_a_fresh_process_takes_the_account_home_from_the_database_and_not_from_the_home_variable(tmp_path, pycache):
+    default, _ = home_layout(tmp_path)
+    named_by_home = home_with(tmp_path / "user" / ".hermes", ALIAS_B, cron=True)  # HOME of the job is `user`
+    bindir, log = aliased_ssh(tmp_path)
+    before = tree(tmp_path)
+    refused = job_in_home(tmp_path, named_by_home, bindir, pycache=pycache)
+    assert_refused_untouched(refused, before, tmp_path, log, pycache)
+    ran = job_in_home(tmp_path, default, bindir, account=default.parent, pycache=pycache)
+    assert (ran.code, ran.err) == (0, "")
+    assert_a_full_run_on(log, ALIAS_A)
+    assert (default / "cron" / "server_cleanup.lock").is_file()
+    assert list((named_by_home / "cron").iterdir()) == []
 
 
 @pytest.mark.parametrize("case", RELATIVE_HOMES)
@@ -4300,43 +4484,28 @@ def test_the_documented_wrapper_run_as_the_scheduler_runs_it_refuses_a_relative_
     assert_refused_untouched(run, before, tmp_path, log, pycache)
 
 
-def test_the_documented_wrapper_run_as_the_scheduler_runs_it_works_in_the_same_home_as_an_absolute_path(
-    tmp_path, pycache, monkeypatch
-):
-    scheduler, home, wrapper = wrapper_in_a_real_home(tmp_path)
-    bindir, log = aliased_ssh(tmp_path)
-    monkeypatch.chdir(scheduler)
-    written = wrapper.read_bytes()
-    elsewhere = outside(tmp_path, home)
-    run = run_the_wrapper_as_the_scheduler_does(tmp_path, home, bindir, pycache)
-    assert (run.code, run.err) == (0, "")
-    assert_a_full_run_on(log, ALIAS_LITERAL)
-    assert "Build-cache prune: completed." in run.out and HOME_LINE not in run.out
-    assert (home / "cron" / "server_cleanup.lock").is_file()
-    assert set(json.loads((home / "cron" / "server_cleanup_state.json").read_text(encoding="utf-8"))) == {"docker"}
-    assert outside(tmp_path, home) == elsewhere
-    assert wrapper.read_bytes() == written
-    assert written_under(pycache) == []
-
-
 # --- round 6: HERMES_HOME must be set to an absolute path; a default home is no proof of the journeys home ---
 # With HERMES_HOME unset or empty the default home hangs under HOME. The scheduler may give its child another HOME than
-# its own (TERMINAL_HOME_MODE=real with HERMES_REAL_HOME) while the journeys launchers keep theirs, so the job cannot
-# prove that the default home is the folder of the launchers. It prints the one fixed line for it, as it does for a
-# relative or a blanked value. The runs: the guard in process, the script file as a fresh process (the launch path of
-# the tests above) and the real scheduler function with the documented wrapper and a HOME that the scheduler rewrites.
+# its own (TERMINAL_HOME_MODE=real with HERMES_REAL_HOME) while the journeys launchers keep theirs. The job prints the one
+# fixed line for it, as it does for a relative or a blanked value, also when HOME is the home of the account. The runs:
+# the guard in process, the script file as a fresh process (the launch path of the tests above) and the real scheduler
+# function with the documented wrapper and a HOME that the scheduler rewrites. Then the run in the `.hermes` of the
+# account, with the same rewritten HOME, and the homes that are refused.
 
+THE_ACCOUNT_HOME = "the home of the account"  # HOME is the home in the user database entry: `tmp_path/account`
 GUARD_USER_HOMES = {  # HOME values whose default home is an absolute path
     "an absolute folder": lambda tmp_path: str(tmp_path / "user"),
     "an absolute folder with non-ASCII letters": lambda tmp_path: str(tmp_path / "ключ-日本語-user"),
     "the root folder": lambda tmp_path: "/",
+    THE_ACCOUNT_HOME: lambda tmp_path: str(tmp_path / "account"),
 }
 FRESH_USER_HOMES = {  # HOME as the job process gets it; a relative one is read from the private working folder
     "an absolute folder": lambda tmp_path: str(tmp_path / "user"),
     "an absolute folder with non-ASCII letters": lambda tmp_path: str(tmp_path / "ключ-日本語-user"),
     "a name": lambda tmp_path: "relative-user",
+    THE_ACCOUNT_HOME: lambda tmp_path: str(tmp_path / "account"),
 }
-SCHEDULER_USER_HOMES = ["an absolute HOME", "a relative HOME"]  # the HOME of the scheduler and of the launcher
+SCHEDULER_USER_HOMES = ["an absolute HOME", "a relative HOME", THE_ACCOUNT_HOME]  # HOME of the scheduler and launcher
 
 
 @pytest.mark.parametrize("user", GUARD_USER_HOMES)
@@ -4368,7 +4537,15 @@ def test_a_fresh_process_refuses_an_unset_or_empty_home_variable_and_keeps_the_r
     (default / "cron" / "server_cleanup.lock").write_bytes(b"")
     (default / "cron" / "server_cleanup_state.json").write_bytes(b'{"docker": 1796824800.0}')
     before = tree(tmp_path)
-    run = job_in_home(tmp_path, value, bindir, user_home=home, cwd=work if relative else None, pycache=pycache)
+    run = job_in_home(
+        tmp_path,
+        value,
+        bindir,
+        user_home=home,
+        cwd=work if relative else None,
+        pycache=pycache,
+        account=tmp_path / "account" if user == THE_ACCOUNT_HOME else None,  # the entry and HOME name the same home
+    )
     assert_refused_untouched(run, before, tmp_path, log, pycache)
 
 
@@ -4386,7 +4563,7 @@ def test_an_explicit_absolute_home_runs_normally_whatever_the_relative_home_vari
     bindir, log = aliased_ssh(tmp_path)
     work = private_work(tmp_path)
     elsewhere = outside(tmp_path, default / "cron")
-    run = job_in_home(tmp_path, default, bindir, user_home=user, cwd=work)
+    run = job_in_home(tmp_path, default, bindir, user_home=user, cwd=work, account=default.parent)
     assert (run.code, run.err) == (0, "")
     assert_a_full_run_on(log, ALIAS_A)
     assert "Build-cache prune: completed." in run.out and HOME_LINE not in run.out
@@ -4400,49 +4577,63 @@ def original_home(tmp_path, kind):
     HOME is a name read from the working folder of the scheduler, `tmp_path/scheduler`."""
     if kind == "a relative HOME":
         return "relative-user", tmp_path / "scheduler" / "relative-user" / ".hermes"
+    if kind == THE_ACCOUNT_HOME:
+        return str(tmp_path / "account"), tmp_path / "account" / ".hermes"
     return str(tmp_path / "user"), tmp_path / "user" / ".hermes"
 
 
-def released_python(tmp_path):
+def released_python(tmp_path, account=None):
     """The `python` of the released checkout, whose own environment has the project installed. The scheduler takes the
     checkout out of the PYTHONPATH of its child, so this script, made at run time in `tmp_path`, puts it back and starts
-    the real interpreter."""
+    the real interpreter. `account` None leaves the user database as it is; a home gives the job the entry that holds it
+    (the start-up module of `account_site`), as a run in that home is expected."""
     program = tmp_path / "released" / "python"
     program.parent.mkdir()
-    launch = f'exec env PYTHONPATH={shlex.quote(str(REPO))} {shlex.quote(sys.executable)} "$@"'
+    path, entry = str(REPO), ""
+    if account is not None:
+        path, entry = f"{account_site(tmp_path)}{os.pathsep}{REPO}", f" {ACCOUNT_VARIABLE}={shlex.quote(str(account))}"
+    launch = f'exec env PYTHONPATH={shlex.quote(path)}{entry} {shlex.quote(sys.executable)} "$@"'
     program.write_text(f"#!/bin/sh\n{launch}\n", encoding="utf-8")
     program.chmod(0o755)
     return program
 
 
-def scheduler_that_rewrites_home(monkeypatch, tmp_path, kind, hermes_home, *, wrapper_in=None, pycache=None):
-    """The test process plays the scheduler. Its HOME is the one that the journeys launcher keeps (`original_home`), and
-    real-home mode with another HERMES_REAL_HOME, `tmp_path/other`, gives its child that folder as HOME. `hermes_home`
-    None leaves HERMES_HOME out of its environment and "" empties it. Each home has a runner alias of its own, its run
-    lock and a cron folder; the wrapper `scripts/server-cleanup.sh` has the two documented lines and sits in the
-    original home, or in `wrapper_in`, the home that the scheduler is given (the folder may not exist yet). `pycache`,
-    a private empty folder, becomes PYTHONPYCACHEPREFIX of the scheduler and so of its child.
-    Returns (original home, other home, folder of the fake `ssh`, its log) after the premise is pinned: the environment
-    that `build_subprocess_env()` makes for the child has HOME `tmp_path/other`, the HERMES_HOME of the scheduler and the
-    bytecode folder."""
+def scheduler_that_rewrites_home(
+    monkeypatch, tmp_path, kind, hermes_home, *, mode="real", wrapper_in=None, pycache=None, account=None
+):
+    """The test process plays the scheduler. Its HOME is the one that the journeys launcher keeps (`original_home`). In
+    `mode` "real" another HERMES_REAL_HOME, `tmp_path/other`, gives its child that folder as HOME; in `mode` "profile"
+    the child gets `<hermes_home>/home` (made here). `hermes_home` None leaves HERMES_HOME out of its environment and ""
+    empties it. Each home has a runner alias of its own, its run lock and a cron folder; the wrapper
+    `scripts/server-cleanup.sh` has the two documented lines and sits in the original home, or in `wrapper_in`, the home
+    that the scheduler is given (the folder may not exist yet). `pycache`, a private empty folder, becomes
+    PYTHONPYCACHEPREFIX of the scheduler and so of its child. `account` is the home in the user database entry of a job
+    that is expected to run (see `released_python`); None leaves the database as it is, and the premise is that the real
+    account's `.hermes` is not `hermes_home`.
+    Returns (original home, `.hermes` in the home of the child, folder of the fake `ssh`, its log) after the premise is
+    pinned: the environment that `build_subprocess_env()` makes for the child has the HOME of its mode, the HERMES_HOME
+    of the scheduler and the bytecode folder."""
     if shutil.which("bash") is None:
         pytest.skip("bash is not installed")
+    if account is None and hermes_home:
+        assert real_account_folder() != Path(hermes_home)
     scheduler = tmp_path / "scheduler"
     scheduler.mkdir(exist_ok=True)
     user, original = original_home(tmp_path, kind)
     home_with(original, ALIAS_A, cron=True)
-    other = home_with(tmp_path / "other" / ".hermes", ALIAS_B, cron=True)
+    child_home = tmp_path / "other" if mode == "real" else Path(hermes_home) / "home"
+    other = home_with(child_home / ".hermes", ALIAS_B, cron=True)
     bindir, log = aliased_ssh(tmp_path)
     wrapper = (original if wrapper_in is None else wrapper_in) / "scripts" / "server-cleanup.sh"
     wrapper.parent.mkdir(parents=True)
     wrapper.write_text(
         f"cd {shlex.quote(str(REPO))}\n"
-        f"exec {shlex.quote(str(released_python(tmp_path)))} {' '.join(WRAPPER_FLAGS)} {SCRIPT_ARGUMENT}\n",
+        f"exec {shlex.quote(str(released_python(tmp_path, account)))} {' '.join(WRAPPER_FLAGS)} {SCRIPT_ARGUMENT}\n",
         encoding="utf-8",
     )
     monkeypatch.chdir(scheduler)
     monkeypatch.setenv("HOME", user)
-    monkeypatch.setenv("TERMINAL_HOME_MODE", "real")
+    monkeypatch.setenv("TERMINAL_HOME_MODE", mode)
     monkeypatch.setenv("HERMES_REAL_HOME", str(tmp_path / "other"))
     monkeypatch.setenv("PATH", os.pathsep.join([str(bindir), "/usr/bin", "/bin"]))
     monkeypatch.setenv("HERMES_CRON_SCRIPT_TIMEOUT", "120")  # the scheduler then loads no config file from a home
@@ -4455,7 +4646,7 @@ def scheduler_that_rewrites_home(monkeypatch, tmp_path, kind, hermes_home, *, wr
     from tools.environments.local import build_subprocess_env
 
     child = build_subprocess_env()
-    assert child["HOME"] == str(tmp_path / "other"), "the scheduler no longer rewrites the HOME of its child"
+    assert child["HOME"] == str(child_home), "the scheduler no longer rewrites the HOME of its child"
     assert child["HOME"] != os.environ["HOME"]
     assert child.get("HERMES_HOME", "") == (hermes_home or "")
     assert child.get("PYTHONPYCACHEPREFIX") == (None if pycache is None else str(pycache)), "the child loses the folder"
@@ -4488,7 +4679,14 @@ def test_the_scheduler_gives_its_child_another_default_home_than_the_one_the_lau
 def test_the_scheduler_run_wrapper_refuses_an_unset_or_empty_home_variable_when_the_child_home_is_rewritten(
     monkeypatch, tmp_path, pycache, value, kind, held
 ):
-    original, other, bindir, log = scheduler_that_rewrites_home(monkeypatch, tmp_path, kind, value, pycache=pycache)
+    original, other, bindir, log = scheduler_that_rewrites_home(
+        monkeypatch,
+        tmp_path,
+        kind,
+        value,
+        pycache=pycache,
+        account=tmp_path / "account" if kind == THE_ACCOUNT_HOME else None,  # the entry and HOME name the same home
+    )
     lock = HELD_IN_THE_CONFIGURED_HOME[held]
     with contextlib.ExitStack() as locks:
         if lock:
@@ -4505,166 +4703,175 @@ def test_the_scheduler_run_wrapper_refuses_an_unset_or_empty_home_variable_when_
 
 @pytest.mark.parametrize("held", HELD_IN_THE_CONFIGURED_HOME)
 @pytest.mark.parametrize("kind", SCHEDULER_USER_HOMES)
-def test_the_scheduler_run_wrapper_works_in_an_explicit_absolute_home_when_the_child_home_is_rewritten(
-    monkeypatch, tmp_path, kind, held
+@pytest.mark.parametrize("mode", ["real", "profile"])
+def test_the_scheduler_run_wrapper_works_in_the_hermes_folder_of_the_account_when_the_child_home_is_rewritten(
+    monkeypatch, tmp_path, pycache, account, mode, kind, held
 ):
+    home = account / ".hermes"
     original, other, bindir, log = scheduler_that_rewrites_home(
-        monkeypatch, tmp_path, kind, str(original_home(tmp_path, kind)[1])
+        monkeypatch, tmp_path, kind, str(home), mode=mode, wrapper_in=home, pycache=pycache, account=account
     )
+    home_with(home, ALIAS_LITERAL, cron=True)
+    wrapper = home / "scripts" / "server-cleanup.sh"
+    written = wrapper.read_bytes()
     lock = HELD_IN_THE_CONFIGURED_HOME[held]
-    in_the_other_home = tree(other)
+    in_the_other_home, elsewhere = tree(other), outside(tmp_path, home)
     with contextlib.ExitStack() as locks:
         if lock:
-            locks.enter_context(hold(original / lock))
+            locks.enter_context(hold(home / lock))
         before = tree(tmp_path)
         success, output = run_in_the_real_scheduler()
     assert success is True and HOME_LINE not in output
-    assert tree(other) == in_the_other_home
+    assert tree(other) == in_the_other_home and written_under(pycache) == [] and wrapper.read_bytes() == written
+    assert outside(tmp_path, home) == elsewhere
     if held == "job lock":
         assert output == "" and ssh_calls(log) == [] and tree(tmp_path) == before
     elif held == "journeys lock":
         calls = ssh_calls(log)
-        assert [(count, name) for count, name, _ in calls] == [("2", ALIAS_A)] * 2
+        assert [(count, name) for count, name, _ in calls] == [("2", ALIAS_LITERAL)] * 2
         assert not any("prune_build_cache.sh" in command for _, _, command in calls)
         assert "Build-cache prune: not run. A journeys run holds the run lock." in output
     else:
-        assert_a_full_run_on(log, ALIAS_A)
+        assert_a_full_run_on(log, ALIAS_LITERAL)
         assert "Build-cache prune: completed." in output
-        assert (original / "cron" / "server_cleanup.lock").is_file()
-        state = json.loads((original / "cron" / "server_cleanup_state.json").read_text(encoding="utf-8"))
+        assert (home / "cron" / "server_cleanup.lock").is_file()
+        state = json.loads((home / "cron" / "server_cleanup_state.json").read_text(encoding="utf-8"))
         assert set(state) == {"docker"}
 
 
-# --- rework round 6: the release-started journeys launch ---
-# After a release, `release_cmd._start_journeys` starts `scripts/journeys/start.sh` with HERMES_HOME set to the ROOT home
-# (`get_default_hermes_root()`), also when the release was given the home of a named profile, and `start.sh` and the
-# service lock `<that home>/journeys/run.lock`. The job holds that file only in a home that is the root, so the home of a
-# named profile gets the one fixed refusal before any lock, read, `ssh` call or file. Four layouts: a profile under the
-# ordinary root `user/.hermes`, a profile under a custom root, the ordinary root, a custom root.
+SCHEDULER_CONTROLS = {  # HERMES_HOME as the scheduler is given it, and the folder whose `scripts` it takes the value for
+    "a blank-only value": lambda tmp_path: (" ", None),
+    "a blank at the end of an absolute value": lambda tmp_path: (f"{tmp_path / 'homes' / 'home'} ", tmp_path / "homes" / "home"),
+    "a relative value": lambda tmp_path: ("relative-home", tmp_path / "scheduler" / "relative-home"),
+}
 
-RELEASE_LAYOUTS = {  # the folders from `tmp_path` to the root home, and whether the job is configured with a profile
-    "a profile under the ordinary root": (("user", ".hermes"), True),
-    "a profile under a custom root": (("custom-root",), True),
-    "the ordinary root": (("user", ".hermes"), False),
-    "a custom root": (("custom-root",), False),
-}
-PROFILE_LAYOUTS = [name for name, (_, as_profile) in RELEASE_LAYOUTS.items() if as_profile]
-HELD_WITH_A_PROFILE = {  # whose folder holds the lock that a run keeps held, and the lock file in it
-    "the root's journeys lock": ("root", "journeys/run.lock"),
-    "the profile's journeys lock": ("profile", "journeys/run.lock"),
-    "the profile's job lock": ("profile", "cron/server_cleanup.lock"),
-    "no lock": None,
-}
-GUARD_RULES = {  # HERMES_HOME below the HOME `user` of the test, and whether the job runs in it
-    "the ordinary root": (("user", ".hermes"), True),
-    "a profile under the ordinary root": (("user", ".hermes", "profiles", "work"), False),
-    "a folder inside the ordinary root that is no profile": (("user", ".hermes", "cache"), False),
-    "a custom root": (("custom-root",), True),
-    "a profile under a custom root": (("custom-root", "profiles", "work"), False),
-    "a custom root with non-ASCII letters": (("ключ-日本語-root",), True),
-    "a profile under a custom root with non-ASCII letters": (("ключ-日本語-root", "profiles", "ключ-日本語-work"), False),
+
+@pytest.mark.parametrize("control", SCHEDULER_CONTROLS)
+def test_the_scheduler_run_wrapper_refuses_a_blank_or_a_relative_home_when_the_child_home_is_rewritten(
+    monkeypatch, tmp_path, pycache, control
+):
+    value, wrapper_in = SCHEDULER_CONTROLS[control](tmp_path)
+    _, _, _, log = scheduler_that_rewrites_home(
+        monkeypatch, tmp_path, "an absolute HOME", value, wrapper_in=wrapper_in, pycache=pycache
+    )
+    before = tree(tmp_path)
+    success, output = run_in_the_real_scheduler()
+    assert success is True and HOME_REFUSAL.fullmatch(output + "\n") is not None, output
+    assert ssh_calls(log) == [] and tree(tmp_path) == before and written_under(pycache) == []
+
+
+# --- the homes the job refuses: every HERMES_HOME that is not the `.hermes` folder in the home of the account ---
+# The job runs only in `<home of the account>/.hermes`, the home that the user database gives, whatever HOME says. Each of
+# these homes gets the one fixed line before either lock, though a launcher may work in it or in the `.hermes` folder that
+# it leads to: a named profile, another folder inside `.hermes`, a stable link elsewhere to `.hermes` or to a profile, a
+# custom root outside the account, the home of the account itself, a sibling of `.hermes`, `.Hermes`; a profile and a
+# custom root also come with non-ASCII letters in the name. A refused home holds the job lock file and the report record
+# that the previous version left; the lock files of the account's `.hermes` and of the refused home are the ones that a
+# test holds.
+
+THE_HERMES_FOLDER = "the .hermes folder of the account"
+REFUSED_HOMES = {  # HERMES_HOME below `tmp_path`, and what a link there leads to: the account's `.hermes` or its profile
+    "a named profile": ("account/.hermes/profiles/work", None),
+    "a named profile with non-ASCII letters": ("account/.hermes/profiles/ключ-日本語-work", None),
+    "a folder inside .hermes that is no profile": ("account/.hermes/cache", None),
+    "a link elsewhere to the .hermes folder": ("elsewhere/hermes-link", "native"),
+    "a link elsewhere to a named profile": ("elsewhere/profile-link", "profile"),
+    "a custom root outside the account": ("custom-root", None),
+    "a custom root with non-ASCII letters": ("ключ-日本語-root", None),
+    "the home of the account": ("account", None),
+    "a sibling of the .hermes folder": ("account/.hermes-x", None),
+    "the .hermes folder in another case": ("account/.Hermes", None),
 }
 RELEASE_REFUSED_BY_THE_LOCK = "Journeys not started: a journey run is still at work (the run lock is held)."
 
 
-def release_layout(tmp_path, layout):
-    """(the root home that the release gives the journeys launcher, the home that the job is configured with). The root
-    and a profile `work` under it each have a runner alias of their own and a run lock file, and no cron folder."""
-    parts, as_profile = RELEASE_LAYOUTS[layout]
-    root = home_with(tmp_path.joinpath(*parts), ALIAS_A)
-    profile = home_with(root / "profiles" / "work", ALIAS_B)
-    return root, profile if as_profile else root
+def made_home(tmp_path, kind):
+    """(HERMES_HOME of the job, the folder that holds its files) for THE_HERMES_FOLDER or a key of REFUSED_HOMES. The
+    `.hermes` of the account and a profile `work` in it are made, each with an alias of its own, a cron folder and a run
+    lock file; a refused home also holds the job lock file and the report record of the previous version."""
+    native = home_with(tmp_path / "account" / ".hermes", ALIAS_A, cron=True)
+    profile = home_with(native / "profiles" / "work", ALIAS_B, cron=True)
+    if kind == THE_HERMES_FOLDER:
+        return str(native), native
+    path, link = REFUSED_HOMES[kind]
+    home = tmp_path / path
+    if link is None:
+        files = home_with(home, ALIAS_B, cron=True)
+    else:
+        files = {"native": native, "profile": profile}[link]
+        home.parent.mkdir()
+        home.symlink_to(files)
+    (files / "cron" / "server_cleanup.lock").write_bytes(b"")
+    (files / "cron" / "server_cleanup_state.json").write_bytes(b'{"docker": 1796824800.0}')
+    return str(home), files
 
 
-def lock_held_by(root, profile, held):
-    where = HELD_WITH_A_PROFILE[held]
-    return None if where is None else (root if where[0] == "root" else profile) / where[1]
+def hold_the_locks(stack, held, *homes):
+    """Hold, until `stack` ends, the lock file that `held` names in each of `homes` (once, if two homes lead to the same
+    file). Returns the files held."""
+    name = HELD_IN_THE_CONFIGURED_HOME[held]
+    files = {os.path.realpath(home / name): home / name for home in homes if name}
+    for file in files.values():
+        stack.enter_context(hold(file))
+    return list(files.values())
 
 
-def stored_by_the_previous_version(profile):
-    """The job lock file and the report record that a run of the previous version left in a named profile's home."""
-    (profile / "cron").mkdir(exist_ok=True)
-    (profile / "cron" / "server_cleanup.lock").write_bytes(b"")
-    (profile / "cron" / "server_cleanup_state.json").write_bytes(b'{"docker": 1796824800.0}')
-
-
-@pytest.mark.parametrize("case", GUARD_RULES)
-def test_the_guard_runs_only_in_the_root_home_that_the_release_gives_the_journeys_launcher(monkeypatch, tmp_path, case):
-    parts, runs = GUARD_RULES[case]
-    monkeypatch.setenv("HOME", str(tmp_path / "user"))
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path.joinpath(*parts)))
-    assert (release_cmd.get_default_hermes_root() == get_hermes_home()) is runs
-    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is runs
-
-
-@pytest.mark.parametrize("layout", PROFILE_LAYOUTS)
-def test_a_run_in_a_named_profile_home_reads_no_room_calls_no_cleanup_and_opens_no_lock(
-    world, capsys, monkeypatch, tmp_path, layout
+@pytest.mark.parametrize("held", HELD_IN_THE_CONFIGURED_HOME)
+@pytest.mark.parametrize("kind", REFUSED_HOMES)
+def test_a_home_that_is_not_the_hermes_folder_of_the_account_is_refused_in_process_before_any_lock_read_or_call(
+    world, capsys, monkeypatch, tmp_path, kind, held
 ):
-    root, profile = release_layout(tmp_path, layout)
-    stored_by_the_previous_version(profile)
-    monkeypatch.setenv("HOME", str(tmp_path / "user"))
-    monkeypatch.setenv("HERMES_HOME", str(profile))
-    with hold(profile / "cron" / "server_cleanup.lock"), hold(root / "journeys" / "run.lock"):
+    value, files = made_home(tmp_path, kind)
+    monkeypatch.setenv("HERMES_HOME", value)
+    with contextlib.ExitStack() as stack:
+        locked = hold_the_locks(stack, held, world.home, files)
         before = tree(tmp_path)
         run = go(capsys)
-        assert not is_free(profile / "cron" / "server_cleanup.lock") and not is_free(root / "journeys" / "run.lock")
+        assert all(not is_free(file) for file in locked)
     assert (run.code, run.out, run.err) == (0, REFUSAL_AT_NOW, "")
     assert world.events == [] and world.ssh_calls == []
     assert tree(tmp_path) == before
 
 
-@pytest.mark.parametrize("held", HELD_WITH_A_PROFILE)
-@pytest.mark.parametrize("layout", PROFILE_LAYOUTS)
-def test_a_named_profile_home_is_refused_before_any_lock_read_or_call(tmp_path, pycache, layout, held):
-    root, profile = release_layout(tmp_path, layout)
-    stored_by_the_previous_version(profile)
+@pytest.mark.parametrize("held", HELD_IN_THE_CONFIGURED_HOME)
+@pytest.mark.parametrize("kind", REFUSED_HOMES)
+def test_a_home_that_is_not_the_hermes_folder_of_the_account_is_refused_by_a_fresh_process_before_any_lock_read_or_call(
+    tmp_path, pycache, kind, held
+):
+    value, files = made_home(tmp_path, kind)
     bindir, log = aliased_ssh(tmp_path)
-    lock = lock_held_by(root, profile, held)
-    with contextlib.ExitStack() as locks:
-        if lock:
-            locks.enter_context(hold(lock))
+    with contextlib.ExitStack() as stack:
+        locked = hold_the_locks(stack, held, tmp_path / "account" / ".hermes", files)
         before = tree(tmp_path)
-        run = job_in_home(tmp_path, profile, bindir, pycache=pycache)
-        assert lock is None or not is_free(lock)
+        run = job_in_home(tmp_path, value, bindir, pycache=pycache)
+        assert all(not is_free(file) for file in locked)
     assert_refused_untouched(run, before, tmp_path, log, pycache)
 
 
-@pytest.mark.parametrize("held", HELD_WITH_A_PROFILE)
-@pytest.mark.parametrize("layout", PROFILE_LAYOUTS)
-def test_a_named_profile_home_is_refused_through_the_real_scheduler_and_the_two_line_wrapper(
-    monkeypatch, tmp_path, pycache, layout, held
+@pytest.mark.parametrize("held", HELD_IN_THE_CONFIGURED_HOME)
+@pytest.mark.parametrize("kind", REFUSED_HOMES)
+def test_a_home_that_is_not_the_hermes_folder_of_the_account_is_refused_through_the_real_scheduler_and_the_two_line_wrapper(
+    monkeypatch, tmp_path, pycache, kind, held
 ):
-    root = tmp_path.joinpath(*RELEASE_LAYOUTS[layout][0])
-    profile = root / "profiles" / "work"
-    original, _, bindir, log = scheduler_that_rewrites_home(
-        monkeypatch, tmp_path, "an absolute HOME", str(profile), wrapper_in=profile, pycache=pycache
+    value, files = made_home(tmp_path, kind)
+    _, _, _, log = scheduler_that_rewrites_home(
+        monkeypatch, tmp_path, "an absolute HOME", value, wrapper_in=Path(value), pycache=pycache
     )
-    if root != original:
-        home_with(root, ALIAS_A)
-    home_with(profile, ALIAS_B, cron=True)
-    stored_by_the_previous_version(profile)
-    lock = lock_held_by(root, profile, held)
-    with contextlib.ExitStack() as locks:
-        if lock:
-            locks.enter_context(hold(lock))
+    with contextlib.ExitStack() as stack:
+        locked = hold_the_locks(stack, held, tmp_path / "account" / ".hermes", files)
         before = tree(tmp_path)
         success, output = run_in_the_real_scheduler()
-        assert lock is None or not is_free(lock)
+        assert all(not is_free(file) for file in locked)
     assert success is True and HOME_REFUSAL.fullmatch(output + "\n") is not None, output
-    assert ssh_calls(log) == []
-    assert tree(tmp_path) == before
-    assert written_under(pycache) == []
+    assert ssh_calls(log) == [] and tree(tmp_path) == before and written_under(pycache) == []
 
 
-@pytest.mark.parametrize("layout", PROFILE_LAYOUTS)
-def test_a_named_profile_home_that_exists_nowhere_is_refused_and_no_folder_is_made(tmp_path, pycache, layout):
-    root = tmp_path.joinpath(*RELEASE_LAYOUTS[layout][0])
+def test_a_refused_home_that_exists_nowhere_is_refused_and_no_folder_is_made(tmp_path, pycache):
     bindir, log = aliased_ssh(tmp_path)
     before = tree(tmp_path)
-    run = job_in_home(tmp_path, root / "profiles" / "gone", bindir, pycache=pycache)
+    run = job_in_home(tmp_path, tmp_path / "account" / ".hermes" / "profiles" / "gone", bindir, pycache=pycache)
     assert_refused_untouched(run, before, tmp_path, log, pycache)
-    assert not root.exists()
+    assert not (tmp_path / "account").exists()
 
 
 def fake_user_manager(tmp_path):
@@ -4692,12 +4899,13 @@ def systemd_run_calls(log):
 
 
 def release_that_starts_journeys(monkeypatch, tmp_path, home):
-    """The test process plays the release that was given `home`, the home the job is configured with: HOME and
-    HERMES_HOME as the job sees them, the fake user manager first on PATH, and the owner's messages kept in a list instead
-    of sent. Returns (messages, log of the user manager); `release_cmd._start_journeys()` is the real launch."""
+    """The test process plays the release of the account that was given `home`, the home the job is configured with:
+    the home of the account as HOME, `home` as HERMES_HOME, the fake user manager first on PATH, and the owner's messages
+    kept in a list instead of sent. Returns (messages, log of the user manager); `release_cmd._start_journeys()` is the
+    real launch, which takes the root home that `get_default_hermes_root()` gives."""
     manager, log = fake_user_manager(tmp_path)
     monkeypatch.setenv("PATH", os.pathsep.join([str(manager), "/usr/bin", "/bin"]))
-    monkeypatch.setenv("HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("HOME", str(tmp_path / "account"))
     monkeypatch.setenv("HERMES_HOME", str(home))
     told = []
     monkeypatch.setattr(release_cmd, "_tell_owner", told.append)
@@ -4705,49 +4913,57 @@ def release_that_starts_journeys(monkeypatch, tmp_path, home):
 
 
 @pytest.mark.linux_only
-@pytest.mark.parametrize("layout", RELEASE_LAYOUTS)
-def test_a_job_that_starts_after_the_release_started_journeys_skips_only_its_prune_or_refuses_by_layout(
-    monkeypatch, tmp_path, capsys, layout
+@pytest.mark.parametrize("kind", [THE_HERMES_FOLDER, *REFUSED_HOMES])
+def test_a_job_that_starts_after_the_release_started_journeys_skips_only_its_prune_or_refuses_by_home(
+    monkeypatch, tmp_path, capsys, account, kind
 ):
-    root, home = release_layout(tmp_path, layout)
-    told, manager = release_that_starts_journeys(monkeypatch, tmp_path, home)
-    assert release_cmd.get_default_hermes_root() == root
+    aligned = kind == THE_HERMES_FOLDER
+    value, files = made_home(tmp_path, kind)
+    profile = files / "profiles" / "work"  # in the aligned case a run in .hermes leaves it alone
+    told, manager = release_that_starts_journeys(monkeypatch, tmp_path, value)
+    root = release_cmd.get_default_hermes_root()
+    assert root == files or not aligned  # the release gives the journeys the folder that the job works in
     release_cmd._start_journeys()
     assert "Started the unit hermes-journeys" in capsys.readouterr().out and told == []
     assert [f"--setenv=HERMES_HOME={root}" in call for call in systemd_run_calls(manager)] == [True]
     bindir, log = aliased_ssh(tmp_path)
     with hold(root / "journeys" / "run.lock"):  # the service that the unit runs holds it from now on
-        before = tree(tmp_path)
-        run = job_in_home(tmp_path, home, bindir)
+        before, in_the_profile = tree(tmp_path), tree(profile)
+        # the HOME of the job is `user`, not the HOME of the release: the scheduler may replace it
+        run = job_in_home(tmp_path, value, bindir, account=account if aligned else None)
         assert not is_free(root / "journeys" / "run.lock")
     assert (run.code, run.err) == (0, "")
-    if home == root:
+    if aligned:
         calls = ssh_calls(log)
         assert [(count, name) for count, name, _ in calls] == [("2", ALIAS_A)] * 2
         assert not any("prune_build_cache.sh" in command for _, _, command in calls)
         assert "Build-cache prune: not run. A journeys run holds the run lock.\n" in run.out
         assert (root / "cron" / "server_cleanup.lock").is_file()
-        assert not (root / "profiles" / "work" / "cron").exists()
+        assert tree(profile) == in_the_profile
     else:
         assert HOME_REFUSAL.fullmatch(run.out) is not None, run.out
         assert ssh_calls(log) == [] and tree(tmp_path) == before
-        assert not (root / "cron").exists() and not (home / "cron").exists()
 
 
 @pytest.mark.linux_only
-@pytest.mark.parametrize("layout", RELEASE_LAYOUTS)
-def test_a_release_that_starts_the_journeys_while_the_job_prunes_is_refused_only_in_the_roots_own_home(
-    monkeypatch, tmp_path, capsys, layout
+@pytest.mark.parametrize("kind", [THE_HERMES_FOLDER, *REFUSED_HOMES])
+def test_a_release_that_starts_the_journeys_while_the_job_prunes_is_refused_only_in_the_hermes_folder_of_the_account(
+    monkeypatch, tmp_path, capsys, account, kind
 ):
-    root, home = release_layout(tmp_path, layout)
-    told, manager = release_that_starts_journeys(monkeypatch, tmp_path, home)
-    assert release_cmd.get_default_hermes_root() == root
+    aligned = kind == THE_HERMES_FOLDER
+    value, files = made_home(tmp_path, kind)
+    profile = files / "profiles" / "work"  # in the aligned case a run in .hermes leaves it alone
+    told, manager = release_that_starts_journeys(monkeypatch, tmp_path, value)
+    root = release_cmd.get_default_hermes_root()
+    assert root == files or not aligned  # the release gives the journeys the folder that the job works in
     started, may_end = tmp_path / "prune-started", tmp_path / "prune-may-end"
     bindir, log = aliased_ssh(
         tmp_path,
         during_prune=f"touch {shlex.quote(str(started))}; while [ ! -e {shlex.quote(str(may_end))} ]; do sleep 0.05; done",
     )
-    command, options = job_launch(tmp_path, home, bindir)
+    # the HOME of the job is `user`, not the HOME of the release: the scheduler may replace it
+    command, options = job_launch(tmp_path, value, bindir, account=account if aligned else None)
+    before, in_the_profile = tree(tmp_path), tree(profile)
     job = subprocess.Popen(command, **options)
     try:
         for _ in range(1200):  # at most a minute, for the job to reach its prune or to end
@@ -4766,44 +4982,19 @@ def test_a_release_that_starts_the_journeys_while_the_job_prunes_is_refused_only
         out, err = job.communicate(timeout=120)
     printed, calls = capsys.readouterr().out, systemd_run_calls(manager)
     assert (job.returncode, err) == (0, "")
-    if home == root:
+    if aligned:
         assert in_the_prune and root_lock_held
         assert calls == [] and printed == "" and told == [RELEASE_REFUSED_BY_THE_LOCK]
         assert "Build-cache prune: completed." in out
         assert_a_full_run_on(log, ALIAS_A)
         assert (root / "cron" / "server_cleanup.lock").is_file()
-        assert not (root / "profiles" / "work" / "cron").exists()
+        assert tree(profile) == in_the_profile
     else:
         assert not in_the_prune and not root_lock_held
         assert HOME_REFUSAL.fullmatch(out) is not None, out
         assert [f"--setenv=HERMES_HOME={root}" in call for call in calls] == [True]
         assert "Started the unit hermes-journeys" in printed and told == []
-        assert ssh_calls(log) == []
-        assert not (root / "cron").exists() and not (home / "cron").exists()
-
-
-@pytest.mark.parametrize(
-    "error",
-    [RuntimeError("Symlink loop from '/x'"), OSError(errno.ELOOP, "Too many levels of symbolic links")],
-    ids=["RuntimeError", "OSError"],
-)
-def test_a_helper_that_raises_for_the_configured_home_gives_the_refusal_and_nothing_is_done(
-    world, capsys, monkeypatch, tmp_path, error
-):
-    monkeypatch.setenv("HOME", str(tmp_path / "user"))
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "user" / ".hermes"))
-    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is True
-
-    def raises():
-        raise error
-
-    monkeypatch.setattr(server_cleanup, "get_default_hermes_root", raises)
-    assert server_cleanup._same_home_as_launchers(get_hermes_home()) is False
-    before = tree(tmp_path)
-    run = go(capsys)
-    assert (run.code, run.out, run.err) == (0, REFUSAL_AT_NOW, "")
-    assert world.events == [] and world.ssh_calls == []
-    assert tree(tmp_path) == before
+        assert ssh_calls(log) == [] and tree(tmp_path, skip=("prune-may-end", "systemd-run.log")) == before
 
 
 def test_a_home_that_loops_through_links_gives_one_fixed_line_and_nothing_else(tmp_path, pycache):
@@ -4814,10 +5005,4 @@ def test_a_home_that_loops_through_links_gives_one_fixed_line_and_nothing_else(t
     bindir, log = aliased_ssh(tmp_path)
     before = tree(tmp_path)
     run = job_in_home(tmp_path, loop / "a", bindir, pycache=pycache)
-    assert (run.code, run.err) == (0, "")
-    assert ssh_calls(log) == [] and tree(tmp_path) == before and written_under(pycache) == []
-    refused = HOME_REFUSAL.fullmatch(run.out) is not None
-    if sys.version_info < (3, 13):  # Path.resolve() raises for a link loop only before Python 3.13
-        assert refused, run.out
-    else:
-        assert refused or LOCK_ERROR_REPORT.fullmatch(run.out) is not None, run.out
+    assert_refused_untouched(run, before, tmp_path, log, pycache)
