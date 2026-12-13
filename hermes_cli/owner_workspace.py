@@ -5533,55 +5533,67 @@ _SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
 
 
 def _sqlite_side_files(path: Path) -> dict:
-    """The SQLite side files beside ``path``, by suffix, with their inodes."""
+    """The SQLite side files beside ``path``, by suffix, with inode and size."""
     found = {}
     for suffix in _SQLITE_SIDE_FILES:
         with contextlib.suppress(FileNotFoundError):
-            found[suffix] = os.stat(f"{path}{suffix}").st_ino
+            stat = os.stat(f"{path}{suffix}")
+            found[suffix] = (stat.st_ino, stat.st_size)
     return found
+
+
+def _dated_store_state(path: Path) -> tuple:
+    main = os.stat(path)
+    return (main.st_ino, main.st_size, main.st_mtime_ns), _sqlite_side_files(path)
+
+
+class _DatedStoreConnection(sqlite3.Connection):
+    """A dated reader's connection: its close raises ``OSError`` when the
+    store's main file or a side file changed while it was open, so the read
+    is not used."""
+
+    store = None
+
+    def close(self) -> None:
+        super().close()
+        store, self.store = self.store, None
+        if store is not None and _dated_store_state(store[0]) != store[1]:
+            raise OSError(f"{store[0].name} changed while a dated report read it")
+
+
+def _dated_connection(path: Path) -> sqlite3.Connection:
+    """A current read-only connection for a dated report that creates no
+    file; else ``OSError`` before any open, as for a missing store.
+
+    A read-only SQLite reader creates the -wal and -shm a WAL store lacks,
+    and the last writer's close removes both at any moment, so no check of
+    the files before a live open can promise it creates none. The store is
+    therefore read as immutable, which opens no side file and reads the main
+    file alone, and only when the main file holds every commit: a -journal,
+    or a -wal with content, refuses before the store is opened. A change to
+    the main file or a side file while it is read raises when it closes.
+    """
+    state = _dated_store_state(path)
+    side = state[1]
+    if "-journal" in side or side.get("-wal", (0, 0))[1]:
+        raise OSError(f"{path.name}: its commits may not all be in its main file")
+    conn = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True, factory=_DatedStoreConnection,
+    )
+    conn.store = (path, state)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    return conn
 
 
 @contextmanager
 def _dated_store(path: Path):
-    """A read-only connection for a dated report's binding proof that creates
-    no file; else ``OSError``, as for a missing store.
-
-    SQLite reads through a -wal whenever one is there, and would create the
-    -shm it needs: a store with a -wal is read live only beside its -shm.
-    With no -wal, a rollback-journal store is read under SQLite's shared
-    lock, which creates nothing; a WAL store, which a read-only reader would
-    give a new -wal and -shm, is read as immutable, only with no side file at
-    all and with its main file unchanged across the read. Any other state
-    raises, as does a -wal or -shm that appears, goes or is replaced across
-    the read: a read answered by creating a file is not used.
-    """
-    def main_file():
-        found = os.stat(path)
-        return found.st_ino, found.st_size, found.st_mtime_ns
-
-    def wal_files(files):
-        return {suffix: inode for suffix, inode in files.items() if suffix != "-journal"}
-
-    before, main = _sqlite_side_files(path), main_file()
-    with open(path, "rb") as store:
-        rollback = store.read(20)[19:] == b"\x01"  # the header's read version: 1 rollback, 2 WAL
-    live = "-wal" in before
-    if (live and "-shm" not in before) or (not live and not rollback and before):
-        raise OSError(f"{path.name}: a read-only reader would create a side file")
-    immutable = not live and not rollback
-    conn = sqlite3.connect(
-        path.resolve().as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro"),
-        uri=True,
-    )
+    """``_dated_connection`` for a dated report's binding proof."""
+    conn = _dated_connection(path)
     try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
         yield conn
     finally:
         conn.close()
-    after = _sqlite_side_files(path)
-    if wal_files(after) != wal_files(before) or (immutable and (after or main_file() != main)):
-        raise OSError(f"{path.name} changed while a dated report's binding was proved")
 
 
 @contextmanager
@@ -5888,7 +5900,11 @@ def _project_steward_snapshot(
     # Not projects_db.projects_db_path(): a job running as another profile
     # (a scheduled planning job) holds an empty registry of its own.
     registry = kanban_db.kanban_home() / "projects.db"
-    pconn = _open_read_only_sqlite(registry, label="projects.db")
+    # A dated run's reads create no file (_dated_connection).
+    pconn = (
+        _open_read_only_sqlite(registry, label="projects.db")
+        if bound_slug is None else _dated_connection(registry)
+    )
     try:
         project_columns = {
             row["name"] for row in pconn.execute("PRAGMA table_info(projects)")
@@ -5961,7 +5977,10 @@ def _project_steward_snapshot(
     else:
         board_path = kanban_db.board_dir(board_slug) / "kanban.db"
 
-    kconn = _open_read_only_sqlite(board_path, label="kanban.db")
+    kconn = (
+        _open_read_only_sqlite(board_path, label="kanban.db")
+        if bound_slug is None else _dated_connection(board_path)
+    )
     try:
         task_columns = {
             row["name"] for row in kconn.execute("PRAGMA table_info(tasks)")
