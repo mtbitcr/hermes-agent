@@ -71,6 +71,7 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_delivery_admission as admission
 from hermes_cli.kanban_risk_tier import RISK_NOT_RECORDED, UNRECORDED_RISK_TIER, effective_risk_tier
 from hermes_cli.kanban_delivery_fences import (
     _PASSING, TEST_JOB_STEPS, Decision, Policy, _required_check, decide_publish, load_policy,
@@ -397,7 +398,8 @@ _LEASE_SECONDS = 600
 
 # Refusals that can pass on their own: nothing is stored, and the row is tried
 # again once its lease runs out. Any other refusal parks the row, recorded once.
-_RETRIED = frozenset({"delivery_disabled", "transport_failed", "lease_lost", "source_changed"})
+_RETRIED = frozenset({"delivery_disabled", "transport_failed", "lease_lost", "source_changed",
+                      "admission_wait", "admission_lost"})  # card 4471: the slot is waited for, never parked on
 
 # GitHub moves a pull request to a head pushed to its branch a few seconds after the push, so after a clean
 # update's push the pull request and the branch are read up to six times, these pauses apart, until one monotonic
@@ -566,27 +568,62 @@ def _branch_head(github, branch: str, *, named: bool = False) -> Optional[str]:
     return sha
 
 
-def _take_lease(db_path: Path, adopt: Optional[int] = None) -> Optional[tuple]:
+def _open_pulls(github, repository: str, branch: str) -> list:
+    """The open pull requests of ``branch`` as GitHub lists them: number, head and base of each. Also the admission
+    read-back's own read (c5f91ead)."""
+    listed = _answered(github.request("GET", f"/repos/{repository}/pulls", query={
+        "state": "open", "head": f"{repository.split('/')[0]}:{branch}", "per_page": 100,
+    }))
+    pulls = listed["data"]
+    if listed["status"] != 200 or not isinstance(pulls, list) or not all(
+        isinstance(pull, dict) for pull in pulls
+    ):
+        raise PublishRefused("pulls_unreadable", f"GitHub answered {listed['status']}")
+    return [{
+        "number": pull.get("number"),
+        "head": pull["head"].get("sha") if isinstance(pull.get("head"), dict) else None,
+        "base": pull["base"].get("ref") if isinstance(pull.get("base"), dict) else None,
+    } for pull in pulls]
+
+
+def _take_lease(db_path: Path, adopt: Optional[int] = None, skip=()) -> Optional[tuple]:
     """Lease the oldest delivery row still to publish: no pull request
     recorded, not returned for changes, not parked unless it is row ``adopt``
-    parked with head_moved, and no lease that still holds. Returns
-    ``(delivery_id, holder)``, or ``None``."""
+    parked with head_moved, and no lease that still holds; none of the rows
+    in ``skip`` (card 4471: waiting for their repository's slot). Returns
+    ``(delivery_id, holder)``, or ``None``. 910cd15a: where admission is
+    enrolled, the row is chosen first and leased under its repository's
+    operation guard; a pass that finds it held, or the choice changed, leases
+    nothing."""
     holder, now = secrets.token_hex(16), int(time.time())
-    with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
-        row = conn.execute(
-            "SELECT id FROM kanban_deliveries WHERE pull_request_number IS NULL "
-            "AND pull_request_state IS NULL AND (publish_refusal IS NULL "
-            "OR publish_refusal = 'head_moved' AND id = ?) "
-            "AND (publish_lease_until IS NULL OR publish_lease_until <= ?) "
-            "ORDER BY id LIMIT 1",
-            (adopt, now),
-        ).fetchone()
-        if row is None:
+    skipped = tuple(skip)
+    oldest = ("SELECT id FROM kanban_deliveries WHERE pull_request_number IS NULL "
+              "AND pull_request_state IS NULL AND (publish_refusal IS NULL "
+              "OR publish_refusal = 'head_moved' AND id = ?) "
+              "AND (publish_lease_until IS NULL OR publish_lease_until <= ?) "
+              + (f"AND id NOT IN ({', '.join('?' * len(skipped))}) " if skipped else "")
+              + "ORDER BY id LIMIT 1")
+    chosen = None
+    if admission.enrolled():
+        with kb.connect_closing(db_path=db_path) as conn:
+            chosen = conn.execute(oldest, (adopt, now, *skipped)).fetchone()
+        if chosen is None:
             return None
-        conn.execute(
-            "UPDATE kanban_deliveries SET publish_lease = ?, publish_lease_until = ? WHERE id = ?",
-            (holder, now + _LEASE_SECONDS, row["id"]),
-        )
+    with contextlib.ExitStack() as guarded:
+        if chosen is not None:
+            try:
+                guarded.enter_context(admission.takeover(db_path, chosen["id"]))
+            except admission.Waiting:
+                return None  # an effect of its repository is issued now: the next pass chooses again
+            now = int(time.time())
+        with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
+            row = conn.execute(oldest, (adopt, now, *skipped)).fetchone()
+            if row is None or chosen is not None and row["id"] != chosen["id"]:
+                return None
+            conn.execute(
+                "UPDATE kanban_deliveries SET publish_lease = ?, publish_lease_until = ? WHERE id = ?",
+                (holder, now + _LEASE_SECONDS, row["id"]),
+            )
     return row["id"], holder
 
 
@@ -652,7 +689,7 @@ def publish_step(db_path: Optional[Path]) -> Optional[dict]:
         update_step(db_path)
     try:
         adopt = _adoptable(db_path)
-        leased = _take_lease(db_path, adopt)
+        leased = _take_lease(db_path, adopt, admission.waiting_rows(db_path))
         if leased is None:
             return None
         try:
@@ -671,7 +708,7 @@ def publish_step(db_path: Optional[Path]) -> Optional[dict]:
             if refusal.code not in _RETRIED and (leased[0] != adopt or refusal.code != "head_moved"):
                 with contextlib.suppress(PublishRefused):  # a lease that ran out parks nothing
                     _park(db_path, *leased, refusal)
-            elif refusal.code == "source_changed":
+            elif refusal.code in ("source_changed", "admission_wait", "admission_lost"):
                 # Nothing was stored: free the lease at once, so the next pass proves the approval again on
                 # the new state. A lease this pass no longer holds, run out or taken over, is left as it is.
                 with contextlib.suppress(PublishRefused):
@@ -703,11 +740,29 @@ def publish_delivery(db_path: Path, delivery_id: int, holder: str) -> dict:
     """
     from hermes_cli.kanban_delivery_github import GitHubTransport, GitHubTransportError
 
-    def hold() -> None:  # right before each change on GitHub, on its own connection
+    @contextlib.contextmanager
+    def hold(kind=None):  # right before each change on GitHub, on its own connection; the change runs inside it
         if not delivery_settings():  # switched off after the admission: change nothing
             raise PublishRefused("delivery_disabled", "kanban.delivery.enabled is not true")
-        with kb.connect_closing(db_path=db_path) as conn:
-            _held(conn, delivery_id, holder)
+
+        def lease():  # card 4471: for an admitted row, read inside the repository operation guard
+            with kb.connect_closing(db_path=db_path) as conn:
+                _held(conn, delivery_id, holder)
+            if fresh is not None and kind in ("push", "pull_request", "fast_forward"):
+                # dbec6712: main read again right before each change that can start CI, each on its own read
+                main = _branch_head(github, _PULL_REQUEST_BASE, named=True)
+                if main is None or not base_allows_merge(fresh["checkout"], fresh["base"], main, head):
+                    raise admission.Waiting("admission_wait", f"main of {repository} moved to {main} after "
+                                            f"{fresh['main']}, the main {head} was prepared on")
+                with kb.connect_closing(db_path=db_path) as conn:  # a8216492: the claim again, after those reads
+                    _held(conn, delivery_id, holder)
+
+        with contextlib.ExitStack() as guarded:
+            try:  # card 4471: the repository slot is still this row's, at its generation, and nothing pauses it
+                guarded.enter_context(admission.guard(db_path, slot, kind, head, check=lease))
+            except admission.Waiting as wait:
+                raise PublishRefused(wait.code, wait.detail) from None
+            yield
 
     # The admission, the approval and ledger reads and the snapshot are one read, so a
     # takeover after the admission cannot put the new lease into the snapshot that
@@ -756,23 +811,23 @@ def publish_delivery(db_path: Path, delivery_id: int, holder: str) -> dict:
             }
         snapshot = _snapshot(conn, source)
 
+    try:  # card 4471: the repository's admission slot, before the first change that can start CI
+        slot = admission.admit(db_path, record, repository, continues=bool(update and update["record"]))
+    except admission.Waiting as wait:
+        raise PublishRefused(wait.code, wait.detail) from None
+    fresh = None
+    if slot is not None:  # dbec6712: the admitted candidate on the main read after the grant, or prepared on it
+        from hermes_cli.kanban_delivery_update import prepare
+
+        fresh = prepare(db_path, record, holder, repository, slot, head, approval["base"] if update is None
+                        else update["record"].get("observed_main"), ledger, workdir)
+        if update is not None:  # the first-publication fence: the slot entry and generation it is published under
+            update["admission"] = {"entry": slot["id"], "generation": slot["generation"]}
     branch = delivery_branch(source)
     pulls_path = f"/repos/{repository}/pulls"
     try:
         github = GitHubTransport("publish", repository)
-        listed = _answered(github.request("GET", pulls_path, query={
-            "state": "open", "head": f"{repository.split('/')[0]}:{branch}", "per_page": 100,
-        }))
-        pulls = listed["data"]
-        if listed["status"] != 200 or not isinstance(pulls, list) or not all(
-            isinstance(pull, dict) for pull in pulls
-        ):
-            raise PublishRefused("pulls_unreadable", f"GitHub answered {listed['status']}")
-        open_pulls = [{
-            "number": pull.get("number"),
-            "head": pull["head"].get("sha") if isinstance(pull.get("head"), dict) else None,
-            "base": pull["base"].get("ref") if isinstance(pull.get("base"), dict) else None,
-        } for pull in pulls]
+        open_pulls = _open_pulls(github, repository, branch)
         # A pull request of the delivery branch that targets another base, or none, is not the
         # delivery's own: nothing is updated, adopted or bound, before any decision.
         if any(pull["base"] != _PULL_REQUEST_BASE for pull in open_pulls):
@@ -793,22 +848,22 @@ def publish_delivery(db_path: Path, delivery_id: int, holder: str) -> dict:
             state = "adopted"  # the branch already holds H, so nothing is pushed
             if decision.code == "push_and_create":
                 try:
-                    hold()
-                    pushed = github.push(workdir, branch, head, expected="")
+                    with hold("push"):  # card 4471: over the delivery's own earlier head, as the fence admitted it
+                        pushed = github.push(workdir, branch, head, expected=remote["branch_head"] or "")
                 except GitHubTransportError as error:
                     raise _lease_refusal(
                         error, "foreign_branch", f"{branch} holds a head other than {head}",
                     ) from None
                 state = "adopted" if pushed["state"] == "up_to_date" else "created"
-            hold()
-            created = _answered(github.request("POST", pulls_path, body={
-                "title": _PULL_REQUEST_TITLE.format(source=source, head=head),
-                "head": branch,
-                "base": _PULL_REQUEST_BASE,
-                "body": _PULL_REQUEST_BODY.format(
-                    source=source, head=head, key=delivery_key(source, head),
-                ),
-            }))
+            with hold("pull_request"):
+                created = _answered(github.request("POST", pulls_path, body={
+                    "title": _PULL_REQUEST_TITLE.format(source=source, head=head),
+                    "head": branch,
+                    "base": _PULL_REQUEST_BASE,
+                    "body": _PULL_REQUEST_BODY.format(
+                        source=source, head=head, key=delivery_key(source, head),
+                    ),
+                }))
             pull = created["data"] if isinstance(created["data"], dict) else {}
             number = pull.get("number")
             pulled = pull["head"].get("sha") if isinstance(pull.get("head"), dict) else None
@@ -818,8 +873,8 @@ def publish_delivery(db_path: Path, delivery_id: int, holder: str) -> dict:
                 )
         elif decision.code == "push_fast_forward":
             try:
-                hold()
-                github.push(workdir, branch, head, expected=ledger["head"])
+                with hold("fast_forward"):
+                    github.push(workdir, branch, head, expected=ledger["head"])
             except GitHubTransportError as error:
                 raise _lease_refusal(
                     error, "head_moved", f"{branch} no longer holds {ledger['head']}",
@@ -1286,6 +1341,10 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
                 break
     seen: list = []  # the base each read of the pull request showed
     try:
+        entry = admission.holder_of(db_path, row, repository)  # card 4471: the slot this pass reads GitHub under
+    except admission.Waiting:
+        return None  # a governed row that holds no slot is not reviewed now
+    try:
         github = GitHubTransport("read_checks", repository)
         at_head, stored = _review_pull(db_path, github, repository, row, seen)
         if not at_head:
@@ -1323,7 +1382,15 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
         if not at_head:
             return stored  # the pull request closed outside the delivery step, or left H, while CI was read
         if outcomes == {"success"}:
-            return _create_review_cards(db_path, row, read, repository, base, required, reviewer, route)
+            if entry is not None:  # card 4471: main is read fresh again, the last remote read before the cards
+                on_base, stored = _review_base(db_path, github, repository, row, read)
+                if not on_base:
+                    return stored
+            try:  # card 4471: the cards are created under the guard, by the slot and generation of the reads
+                with admission.guard(db_path, entry, "review", head):
+                    return _create_review_cards(db_path, row, read, repository, base, required, reviewer, route)
+            except admission.Waiting:
+                return None  # parked, paused or past its deadline since GitHub was read: no review is started
         failed = [{"id": run["id"], "conclusion": run.get("conclusion")} for (run,) in named.values()
                   if run.get("conclusion") != "success"]  # the red required checks, as the decision requests read them
         cause = _read_cause(db_path, row, github, repository, required, base, proven, named, seen)
@@ -1942,6 +2009,12 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
         claimed = _claimed(conn, repository, number)
     if claimed or repository not in _policy_repositories() or not delivery_settings():
         return None  # claimed, or no repository recorded
+    try:
+        entry, parked = admission.holder_of(db_path, row, repository), False  # card 4471: the slot of the reads
+    except admission.Waiting:  # cae211fe: a row parked for its review return reads only the existing release proof
+        entry, parked = None, admission.parked_return(db_path, row, repository)
+        if not parked:
+            return None  # a governed row that holds no slot is not armed now
     reviews, whole = [], False
     try:
         github = GitHubTransport("publish", repository)
@@ -1963,9 +2036,11 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
     returned = [card[0] for card in evidence[3] if whole and _requests_changes(reviews, head, card[0])]
     if returned:
         return release_return(db_path, row, evidence, github, returned)
-    if not evidence[2] or whole and not _lenses_approve(reviews, head, evidence[2]):
+    if parked or not evidence[2] or whole and not _lenses_approve(reviews, head, evidence[2]):
         return None  # a card returned changes, or a lens or the bot's latest review does not approve H
-    attempt, exact, moved, observed = secrets.token_hex(8), whole and exact_base_settings(), None, {}
+    # Card 4471: an admitted merge is sent only under the merge lock and its admission guard.
+    exact = whole and (exact_base_settings() or entry is not None)
+    attempt, moved, observed = secrets.token_hex(8), None, {}
     with contextlib.ExitStack() as held:
         if exact:  # card 2: from main's read to the answer's record, one repository's arms run one at a time
             from hermes_cli.sqlite_util import InitLockUnavailable, cross_process_init_lock
@@ -1987,6 +2062,19 @@ def _arm_delivery(db_path: Path, row: dict) -> Optional[str]:
             observed = {"observed_main": main}
             if not base_allows_merge(workdir, reviewed_base, main, head):
                 moved = {"reviewed_base": reviewed_base, **observed}
+            if entry is not None:  # card 4471: under the merge lock, the slot and generation of the reads, unpaused
+                # 9d22969a: after the locked Git proof, right before the reservation and the send
+
+                def fresh():  # the pull request read again after main: its own number, open at exactly H, on main
+                    if not _review_pull(db_path, github, repository, row)[0]:
+                        raise admission.Waiting("admission_wait", f"pull request {number} is not open at {head}")
+
+                try:  # the send intent, with the main it checked, is recorded before the merge is sent
+                    held.enter_context(admission.guard(db_path, entry, "merge", head, base=main, check=fresh))
+                except admission.Waiting:
+                    return None  # nothing is sent or recorded: a parked or waiting delivery never merges
+                except GitHubTransportError as error:
+                    raise _transport_refusal(error) from None
         with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
             if not delivery_settings() or _arm_evidence(conn, row) != evidence or _claimed(conn, repository, number):
                 return None  # the evidence changed while GitHub was read: nothing is sent
@@ -2180,16 +2268,21 @@ def merge_step(db_path: Path) -> None:
     unknown arm and, once GitHub shows it merged into main, add the merge to the waiting
     release decision and mark the row merged. A failure leaves the row as it was, so the next
     pass reads it again. With exact_base (card 2), each first-parent check an earlier pass left open is read
-    again first (:func:`_recheck`). Card C5: the pull request of each refused arm, refused close or base_moved
+    again first (:func:`_recheck`); without it, only those of the merges the admission ledger proves at H
+    (2290a6d6). Card C5: the pull request of each refused arm, refused close or base_moved
     row is read too, and the row closed outside once GitHub shows it closed. Raises no error, so the tick goes
     on."""
-    checks = _open_checks(db_path) if exact_base_settings() else []  # a check this pass opens waits for the next
+    exact = exact_base_settings()
+    checks = _open_checks(db_path) if exact else []  # a check this pass opens waits for the next
+    if not exact and admission.enrolled():  # 2290a6d6: after a rollback, also once the slot is done, the open checks
+        checks = [check for check in _open_checks(db_path)  # of the merges the ledger proves at H, read-only
+                  if admission.exact_attempt(db_path, check, proved=True)]
     try:
         with kb.connect_closing(db_path=db_path) as conn:
             rows = [dict(row) for row in conn.execute(
                 f"SELECT d.*, {_RECEIPT.format('d')} AS repository FROM kanban_deliveries AS d "
-                "WHERE d.pull_request_number IS NOT NULL AND d.pull_request_state IN (?, ?, ?, ?, ?) ORDER BY d.id",
-                (_ARMED, _ARM_UNKNOWN, _ARM_REFUSED, _CLOSE_REFUSED, _BASE_MOVED))]
+                "WHERE d.pull_request_number IS NOT NULL AND d.pull_request_state IN (?, ?, ?, ?, ?, ?) ORDER BY d.id",
+                (_ARMED, _ARM_UNKNOWN, _ARM_REFUSED, _CLOSE_REFUSED, _BASE_MOVED, _PENDING))]
     except Exception:
         logger.exception("kanban delivery: the merge step failed")
         return
@@ -2201,11 +2294,33 @@ def merge_step(db_path: Path) -> None:
                              check["merge_commit"], check["id"])
     for row in rows:
         try:
-            _record_merge(db_path, row)
+            if row["pull_request_state"] == _PENDING:
+                _orphaned(db_path, row)  # card 4471: only an admitted arm whose sender is gone; never sent again
+            else:
+                _record_merge(db_path, row)
         except PublishRefused as refusal:
             logger.warning("kanban delivery: delivery %s: %s (%s)", row["id"], refusal.code, refusal.detail)
         except Exception:
             logger.exception("kanban delivery: the merge of delivery %s is not recorded", row["id"])
+
+
+def _orphaned(db_path: Path, row: dict) -> Optional[str]:
+    """Card 4471: a pending arm of an admitted delivery whose merge may have been sent by a sender that is gone (the
+    ledger holds its send intent at H with the main it checked, and the repository's operation guard, which the sender
+    holds from that intent to its answer's record, is free). The row becomes unknown under the same attempt, with that
+    main, so the merge step reads it as any unknown arm (:func:`_record_merge`). Nothing is sent again."""
+    sent = admission.pending_send(db_path, row, row["repository"])
+    if sent is None or not row.get("publish_lease"):
+        return None  # not admitted, or its sender still holds it: the pending arm stays as it is
+    with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
+        if not conn.execute("UPDATE kanban_deliveries SET pull_request_state = ?, publish_lease = NULL WHERE id = ? "
+                            "AND pull_request_state = ? AND publish_lease = ?",
+                            (_ARM_UNKNOWN, row["id"], _PENDING, row["publish_lease"])).rowcount:
+            return None
+        kb._append_event(conn, row["source_task_id"], f"delivery_{_ARM_UNKNOWN}", _outcome(
+            row, repository=row["repository"], status=None, reason="sender_lost", attempt=row["publish_lease"],
+            observed_main=sent["observed_main"]))
+    return _ARM_UNKNOWN
 
 
 def _record_merge(db_path: Path, row: dict) -> Optional[str]:
@@ -2213,8 +2328,9 @@ def _record_merge(db_path: Path, row: dict) -> Optional[str]:
     gives the merge commit and the confirmation that it is on main. The rest is what review
     approved, never recomputed from the merge: H, the base the publish bound H to, and H's tree
     read from the card's own repository. The release record ignores a repeat, so a merge whose
-    row could not be marked is still recorded once, however often it is seen. With exact_base (card 2), only a
-    merge at exactly H counts: one at another head is not recorded, and the row stays as it is; one whose first
+    row could not be marked is still recorded once, however often it is seen. With exact_base (card 2), or for an
+    admitted merge the ledger holds at H whatever the setting is now (1aa62854, :func:`admission.exact_attempt`), only
+    a merge at exactly H counts: one at another head is not recorded, and the row stays as it is; one whose first
     parent is not the main the arm checked is recorded all the same, with one delivery_merged_off_base event,
     and one whose first parent git cannot read with one delivery_merged_off_base_unknown event, a check that
     :func:`merge_step` reads again on later passes. Card C5: an armed or unknown arm whose pull request GitHub
@@ -2239,7 +2355,7 @@ def _record_merge(db_path: Path, row: dict) -> Optional[str]:
     if (pull.get("number"), pull.get("state")) == (number, "closed") and pull.get("merged") is False:
         return _closed_outside(db_path, row, False)  # closed without a merge outside the delivery step
     merge = _merge_commit(answer, number)
-    exact = merge is not None and exact_base_settings()
+    exact = merge is not None and (exact_base_settings() or admission.exact_attempt(db_path, row))  # 1aa62854
     if merge is None or exact and _pull_head(answer, number) != head:
         return None  # not merged into main, or (card 2) merged at another head than H: a later pass reads it again
     off_base = _off_base(db_path, row, merge) if exact else None  # read before the claim's write, never in it
