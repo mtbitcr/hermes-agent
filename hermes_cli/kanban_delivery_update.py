@@ -119,6 +119,8 @@ _UNCONFIRMED_BODIES = {
     _CONFLICT_BODY: _UNCONFIRMED_MOVED + _CONFLICT,
     _RETURN_BODY: _UNCONFIRMED_MOVED + _RETURN,
 }
+# Card 4471: each text of a delivery prepared before its first publication (:func:`prepare`) names no pull request.
+_UNPUBLISHED = ("(pull request #{number} of {repository})", "(not yet published to {repository})")
 
 
 def update_step(db_path: Path) -> None:
@@ -165,6 +167,19 @@ def _update(db_path: Path, row: dict) -> Optional[str]:
         raise kd.PublishRefused("no_repository", f"the project folder of {source} is no checkout of "
                                 f"{row['repository']}")
     main = _main(root, row["repository"])
+    facts, made = _proof(db_path, row, root, task, chain, approval, base, main)
+    if isinstance(made, str):
+        return _returned(db_path, row, facts, made)
+    return _updated(db_path, row, facts, made)
+
+
+def _proof(db_path: Path, row: dict, root: Path, task, chain: Optional[list], approval: dict, base: str,
+           main: str) -> tuple:
+    """The update of the row's head on ``main``, checked before anything is created: the facts its texts name, with
+    None when the kernel's record of the update card exists already, the reason when the work goes back to its
+    builder, or else the folder, branch and commit of the update. Card 4471 (:func:`prepare`) proves an admitted
+    delivery's candidate on the main read after its grant with this same proof."""
+    source, head = row["source_task_id"], row["pull_request_head"]
     if not all(kd._git_proof(root, commit, None)[0] for commit in (head, base, main)):
         raise kd.PublishRefused("no_repository", f"the project folder of {source} does not hold {head}, {base} "
                                 f"and {main} of {row['repository']}")
@@ -174,7 +189,7 @@ def _update(db_path: Path, row: dict) -> Optional[str]:
     with kb.connect_closing(db_path=db_path) as conn:
         made = _made(conn, row, main)
     if made is not None:  # the kernel's record of the update card: nothing is computed or made again
-        return _updated(db_path, row, facts, None)
+        return facts, None
     merged = kd._run_git(root, "merge-tree", "--write-tree", "-z", "--name-only", "--messages", main, head)
     if merged is None or merged.returncode not in (0, 1):
         raise kd.PublishRefused("no_update", f"git merge-tree of {main} and {head} did not run")
@@ -188,21 +203,21 @@ def _update(db_path: Path, row: dict) -> Optional[str]:
     if start != base:  # H continues an earlier delivery of the same work: approved from where the chain started
         if start is None or not (kd._git_proof(root, start, None)[0] and kd._git_proof(root, main, start)[1]
                                  and kd._git_proof(root, head, start)[1]):
-            return _returned(db_path, row, facts, reason)
+            return facts, reason
         facts["approved_base"] = start
     tree = kd._sha(fields[0])
     approved, update = _paths(root, start, head), _paths(root, main, tree)
     if tree is None or approved is None or update is None:
         raise kd.PublishRefused("no_update", f"the paths of {head} on {main} cannot be read")
     if update != approved or not all(_owned(path, task.owned_paths) for path in update):
-        return _returned(db_path, row, facts, reason)
+        return facts, reason
     if merged.returncode == 1:
         conflicts, paths = _conflicts(fields) or ([], [])
         # A name that is no UTF-8 holds a lone surrogate here, which neither the event nor the body can store as text.
         if not conflicts or not all(path in approved and _owned(path, task.owned_paths)
                                     and path == path.encode("utf-8", "replace").decode("utf-8")
                                     for path in conflicts + paths):
-            return _returned(db_path, row, facts, "conflict")
+            return facts, "conflict"
         facts["conflicts"] = conflicts
     else:  # card B: what main changed since the approved start, which _updated checks against the owned paths;
         # after a clean update, the start H's own update had, as the kernel's record of it names it
@@ -213,7 +228,7 @@ def _update(db_path: Path, row: dict) -> Optional[str]:
     branch = _BRANCH.format(source=source, head=head[:12], main=main[:12])
     message = {"approved": _MESSAGE, "later": _LATER, "unconfirmed": _UNCONFIRMED}[_form(facts)].format(**facts)
     commit = _branch(root, branch, tree, head, main, message)
-    return _updated(db_path, row, facts, (root, branch, commit))
+    return facts, (root, branch, commit)
 
 
 def _moved(conn, row: dict) -> dict:
@@ -412,35 +427,41 @@ def _updated(db_path: Path, row: dict, facts: dict, update: Optional[tuple]) -> 
     with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
         if not _still_moved(conn, row):
             return None
-        approved = _clean(conn, row, facts) if update is not None else None
-        if approved is not None:
-            branch, commit = update[1:]
-            conn.execute("INSERT OR IGNORE INTO kanban_deliveries (source_task_id, source_head, approval_run_id, "
-                         "created_at) SELECT source_task_id, ?, approval_run_id, ? FROM kanban_deliveries WHERE id = ?",
-                         (commit, int(time.time()), row["id"]))
-            kb._append_event(conn, row["source_task_id"], "delivery_updated", kd._outcome(
-                row, head=approved, repository=row["repository"], reviewed_base=facts["base"],
-                observed_main=facts["main"], update_head=commit, update_branch=branch, clean=True,
-                **({"previous_update_head": facts["head"]} if facts["head"] != approved else {}),
-                **({"approved_base": facts["approved_base"]} if "approved_base" in facts else {})))
-        elif _made(conn, row, facts["main"]) is None:
-            if update is None:
-                return None
-            root, branch, commit = update
-            body = _body(_CONFLICT_BODY if "conflicts" in facts else _UPDATE_BODY, row, facts, update=commit,
-                         branch=branch, conflicts=", ".join(facts.get("conflicts", ())))
-            made = kd._continuation(conn, db_path, {**row, "pull_request_head": commit}, body, (root, branch))
-            # The kernel's scoped completion hands over only committed changes since the recorded base, so the
-            # unchanged updated head is handed over against main, which it holds: exactly the approved paths.
-            conn.execute("UPDATE tasks SET base_commit = ? WHERE id = ? AND base_commit = ?",
-                         (facts["main"], made["rework"], commit))
-            kb._append_event(conn, row["source_task_id"], "delivery_updated", kd._outcome(
-                row, repository=row["repository"], reviewed_base=facts["base"], observed_main=facts["main"],
-                update_task_id=made["rework"], update_head=commit, update_branch=branch,
-                **({"approved_base": facts["approved_base"]} if "approved_base" in facts else {}),
-                **({"conflicts": facts["conflicts"]} if "conflicts" in facts else {}),
-                **({"parked": made["parked"]} if made.get("parked") else {})))
-        conn.execute("UPDATE kanban_deliveries SET pull_request_state = ? WHERE id = ?", (kd._UPDATED, row["id"]))
+        return _record(conn, db_path, row, facts, update)
+
+
+def _record(conn, db_path: Path, row: dict, facts: dict, update: Optional[tuple], **bound) -> Optional[str]:
+    """_updated's writes, inside its write transaction (and card 4471's, :func:`prepare`), ``bound`` added to the
+    record of a clean update."""
+    approved = _clean(conn, row, facts) if update is not None else None
+    if approved is not None:
+        branch, commit = update[1:]
+        conn.execute("INSERT OR IGNORE INTO kanban_deliveries (source_task_id, source_head, approval_run_id, "
+                     "created_at) SELECT source_task_id, ?, approval_run_id, ? FROM kanban_deliveries WHERE id = ?",
+                     (commit, int(time.time()), row["id"]))
+        kb._append_event(conn, row["source_task_id"], "delivery_updated", kd._outcome(
+            row, head=approved, repository=row["repository"], reviewed_base=facts["base"],
+            observed_main=facts["main"], update_head=commit, update_branch=branch, clean=True,
+            **({"previous_update_head": facts["head"]} if facts["head"] != approved else {}),
+            **({"approved_base": facts["approved_base"]} if "approved_base" in facts else {}), **bound))
+    elif _made(conn, row, facts["main"]) is None:
+        if update is None:
+            return None
+        root, branch, commit = update
+        body = _body(_CONFLICT_BODY if "conflicts" in facts else _UPDATE_BODY, row, facts, update=commit,
+                     branch=branch, conflicts=", ".join(facts.get("conflicts", ())))
+        made = kd._continuation(conn, db_path, {**row, "pull_request_head": commit}, body, (root, branch))
+        # The kernel's scoped completion hands over only committed changes since the recorded base, so the
+        # unchanged updated head is handed over against main, which it holds: exactly the approved paths.
+        conn.execute("UPDATE tasks SET base_commit = ? WHERE id = ? AND base_commit = ?",
+                     (facts["main"], made["rework"], commit))
+        kb._append_event(conn, row["source_task_id"], "delivery_updated", kd._outcome(
+            row, repository=row["repository"], reviewed_base=facts["base"], observed_main=facts["main"],
+            update_task_id=made["rework"], update_head=commit, update_branch=branch,
+            **({"approved_base": facts["approved_base"]} if "approved_base" in facts else {}),
+            **({"conflicts": facts["conflicts"]} if "conflicts" in facts else {}),
+            **({"parked": made["parked"]} if made.get("parked") else {})))
+    conn.execute("UPDATE kanban_deliveries SET pull_request_state = ? WHERE id = ?", (kd._UPDATED, row["id"]))
     return kd._UPDATED
 
 
@@ -478,6 +499,128 @@ def _body(template: str, row: dict, facts: dict, **text) -> str:
     form = _form(facts)
     if form != "approved":
         template = (_LATER_BODIES if form == "later" else _UNCONFIRMED_BODIES)[template]
+    if row["pull_request_number"] is None:
+        template = template.replace(*_UNPUBLISHED)
     return template.format(
         head=facts["head"], source=facts["source"], number=row["pull_request_number"], repository=row["repository"],
         base=facts["base"], main=facts["main"], approved=facts["approved"], reviewed=facts["reviewed"], **text)
+
+
+# --- card 4471: an admitted delivery prepared on current main ---------------------------------------------------------
+
+def prepare(db_path: Path, record, holder: str, repository: str, slot: dict, head: str, base: Optional[str],
+            ledger: dict, workdir: Optional[Path]) -> dict:
+    """Card 4471 (dbec6712, facts 11 and 14): the candidate ``head`` of an admitted delivery, on the main read after its
+    grant or a restart, before its first publication or the fast-forward of its pull request. Main is read and fetched
+    now (:func:`_main`), into the project folder or else the card's own checkout. While the existing exact-base
+    predicate accepts ``head`` on it from ``base``, the base its publication binds
+    (:func:`hermes_cli.kanban_delivery.base_allows_merge`), the head is kept, and the checkout, base and main are
+    returned for the reads of main right before each change on GitHub. Otherwise the delivery is prepared on that main
+    by this module's own proof (:func:`_proof`), from the head its pull request is recorded at while the ledger leaves
+    it updated, else from ``head``: a clean update becomes the delivery's next row, its kernel record naming the slot
+    entry and the generation it is published under, which the first-publication fence requires; any other update
+    makes the update card, and anything else goes back to the builder, by the update step's own rules and texts. The
+    pass then ends (admission_wait): the slot is kept, and the next pass reads main again."""
+    source = record["source_task_id"]
+    if kd._sha(head) != head or kd._sha(base) != base:
+        raise kd.PublishRefused("no_main", f"delivery {record['id']} records no base of {head}")
+    with kb.connect_closing(db_path=db_path) as conn:
+        task = kb.get_task(conn, source)
+    root = _folder(task.project_id if task is not None else None, repository)
+    checkout = root or workdir
+    try:  # a fetch that failed leaves the row as it is: the next pass reads main again
+        main = _main(checkout, repository)
+    except kd.PublishRefused as refusal:
+        raise kd.PublishRefused("transport_failed", refusal.detail) from None
+    # 94862fd3 (facts 14): a creation or fast-forward of this generation that no receipt accounts for is read back and
+    # adopted by the publish first, and never replaced here
+    issued = (slot.get("operation") or "").startswith(("pull_request:", "fast_forward:"))
+    if issued and kd.admission.unsettled(slot, dict(record)):
+        return {"checkout": checkout, "base": base, "main": main}
+    if kd.base_allows_merge(checkout, base, main, head):
+        _rebind(db_path, record, holder, slot, head)
+        return {"checkout": checkout, "base": base, "main": main}
+    if root is None:
+        raise kd.PublishRefused("no_repository", f"the project folder of {source} is no checkout of {repository}")
+    # A pull request left updated moves on only by a fast-forward of the head it is recorded at, so that is the start.
+    number = ledger["pull_request"] if ledger["state"] == kd._UPDATED else None
+    start = ledger["head"] if number is not None else head
+    with kb.connect_closing(db_path=db_path) as conn:
+        start_base = kd._reviewed(conn, source, start)[0] if number is not None else base
+        row = dict(record, pull_request_head=start, pull_request_number=number, repository=repository)
+        chain = _clean_start(conn, row)
+        approval = kd.approval_facts(conn, source, start)
+    if start_base is None:
+        raise kd.PublishRefused("no_main", f"delivery {record['id']} records no reviewed base of {start}")
+    facts, made = _proof(db_path, row, root, task, chain, approval, start_base, main)
+    branch = _return_branch(db_path, row, root) if isinstance(made, str) else None
+    with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
+        recorded = conn.execute("SELECT pull_request_number, pull_request_head, pull_request_state FROM "
+                                "kanban_deliveries WHERE source_task_id = ? AND pull_request_number IS NOT NULL "
+                                "ORDER BY id DESC LIMIT 1", (source,)).fetchone()
+        if kd._held(conn, record["id"], holder)["pull_request_state"] is not None or number is not None and (
+                tuple(recorded) if recorded else None) != (number, start, kd._UPDATED):
+            raise kd.PublishRefused("lease_lost", f"the records of delivery {record['id']} changed; nothing was stored")
+        if isinstance(made, str):
+            body = _body(_RETURN_BODY, row, facts, why=(_WHY if _form(facts) == "approved" else _LATER_WHY)[made])
+            kd._continuation(conn, db_path, row, body, branch)
+            # With the pull request's own row, so that a later approval moves it on as after any return for changes
+            conn.execute("UPDATE kanban_deliveries SET pull_request_state = 'returned_for_changes' WHERE id = ? OR "
+                         "(source_task_id = ? AND pull_request_number = ? AND pull_request_head = ? AND "
+                         "pull_request_state = ?)", (record["id"], source, number, start, kd._UPDATED))
+            done = "returned_for_changes"
+        else:
+            done = _record(conn, db_path, row, facts, made,
+                           admission={"entry": slot["id"], "generation": slot["generation"] + 1})
+    raise kd.PublishRefused("admission_wait", f"{head} is not on main {main} of {repository}: delivery "
+                            f"{record['id']} is {done or 'unchanged'}; main is read again on the next pass")
+
+
+def _rebind(db_path: Path, record, holder: str, slot: dict, head: str) -> None:
+    """c9680ee3 (facts 11, 13 and 14): a clean update prepared under an earlier generation of the slot (parked by a
+    pause before its publication, then granted again at the tail), which the exact-base predicate still accepts on the
+    main read now, is recorded again under the generation it is published under, once the kernel proves it again in
+    the write transaction: the lease, the clean record of ``head`` naming the approved head H, its chain back to H by
+    rows carrying the row's approval (:func:`_clean_start`) and H's approval (the publish fence's own proof). The old
+    binding is never reused. The pass then ends (admission_wait), so the next pass reads main and the records again.
+    Nothing is recorded when the record names no admission (an update outside the slot, or one recorded by an earlier
+    version), already this one, or the proof fails (the fence then refuses the old binding)."""
+    source, current = record["source_task_id"], {"entry": slot["id"], "generation": slot["generation"]}
+    with kb.connect_closing(db_path=db_path) as conn:
+        found = kd._clean_record(conn, source, head)
+    if found is None or found.get("admission") in (None, current):
+        return
+    with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
+        found = kd._clean_record(conn, source, head)  # read again in the write transaction
+        if found is None or found.get("admission") in (None, current):
+            return
+        if kd._held(conn, record["id"], holder)["pull_request_state"] is not None:
+            raise kd.PublishRefused("lease_lost", f"the records of delivery {record['id']} changed; nothing was stored")
+        task = kb.get_task(conn, source)
+        approved = kd._sha(task.head_commit) if task is not None else None
+        if (found.get("clean") is not True or approved is None or found.get("head") != approved
+                or _clean_start(conn, dict(record, pull_request_head=head)) is None
+                or not kd.prove_approval(conn, source, approved).allowed):
+            return
+        kb._append_event(conn, source, "delivery_updated", dict(found, admission=current))
+    raise kd.PublishRefused("admission_wait", f"the clean update {head} of delivery {record['id']} is recorded again "
+                            f"under generation {slot['generation']} of its admission; it is published on the next pass")
+
+
+def _return_branch(db_path: Path, row: dict, root: Path) -> Optional[tuple]:
+    """Card 4471: :func:`hermes_cli.kanban_delivery._return_branch` for a delivery prepared before its first
+    publication, which no receipt names a repository for: the continuation branch made at the row's head in ``root``,
+    the project folder :func:`_folder` found for the repository the publish read. None when the continuation is
+    recorded already, as that card has its branch."""
+    from hermes_cli import kanban_delivery_return_release as release
+
+    source, head = row["source_task_id"], row["pull_request_head"]
+    with kb.connect_closing(db_path=db_path) as conn:
+        if kd._continued(conn, source, head)[1] is not None:
+            return None
+        branch = release.continuation_branch(conn, source, head)
+    kd._run_git(root, "branch", branch, head)  # git refuses a name that exists; the read below decides
+    found = kd._run_git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
+    if found is None or found.returncode != 0 or kd._sha(found.stdout.decode()) != head:
+        raise kd.PublishRefused("branch_not_at_head", f"{branch} is not at {head}")
+    return root, branch
