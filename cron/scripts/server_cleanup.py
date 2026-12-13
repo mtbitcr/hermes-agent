@@ -7,7 +7,11 @@ prune, and takes no argument. The report holds only fixed text, counts and sizes
 id, token, command or raw output.
 
 The journeys launchers read HERMES_HOME as written, while the platform helper trims it. If the two folders differ,
-the job prints one fixed line and does nothing; it never falls back to the trimmed folder.
+the job prints one fixed line and does nothing; it never falls back to the trimmed folder. It prints the same line for
+a home that is not an absolute path (a relative HERMES_HOME, or a default home under a relative HOME): the scheduler,
+the wrapper after its `cd` and the journeys service each read a relative path from another working directory, so it is
+another folder for each of them and a lock taken in it excludes none of the others. The job never turns such a path
+into an absolute one.
 
 The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
 and changes no scheduler). It is two lines:
@@ -567,8 +571,10 @@ def _run(home: Path, now: Optional[datetime]) -> str:
 
 
 def _same_home_as_launchers(home: Path) -> bool:
+    """`home` is what the platform helper returned. It must be an absolute path and the folder the journeys launchers
+    read: HERMES_HOME as written (the helper trims it, they do not), or the default when none is set."""
     configured = os.environ.get("HERMES_HOME", "")
-    return configured == "" or Path(configured) == home
+    return home.is_absolute() and (configured == "" or Path(configured) == home)
 
 
 def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) -> int:
