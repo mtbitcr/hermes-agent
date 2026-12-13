@@ -6,12 +6,14 @@ room readers (G8 on Server 1, Docker on Server 2) and one bounded call to the Se
 prune, and takes no argument. The report holds only fixed text, counts and sizes: never a path, card
 id, token, command or raw output.
 
-The journeys launchers read HERMES_HOME as written, while the platform helper trims it. If the two folders differ,
-the job prints one fixed line and does nothing; it never falls back to the trimmed folder. It prints the same line for
-a home that is not an absolute path (a relative HERMES_HOME, or a default home under a relative HOME): the scheduler,
-the wrapper after its `cd` and the journeys service each read a relative path from another working directory, so it is
-another folder for each of them and a lock taken in it excludes none of the others. The job never turns such a path
-into an absolute one.
+HERMES_HOME must be set to an absolute path, the same one the scheduler and the journeys launcher are given. The
+launchers read it as written, while the platform helper trims it: if the two folders differ, the job prints one fixed
+line and does nothing; it never falls back to the trimmed folder. It prints the same line for a relative HERMES_HOME:
+the scheduler, the wrapper after its `cd` and the journeys service each read a relative path from another working
+directory, so it is another folder for each of them and a lock taken in it excludes none of the others. The job never
+turns such a path into an absolute one. With HERMES_HOME unset or empty the default home hangs under HOME, and the
+scheduler may replace HOME for its child (real-home mode, HERMES_REAL_HOME) while the journeys launcher keeps its own
+HOME. The job cannot prove that the default is the journeys home, so it prints the same line for it too.
 
 The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
 and changes no scheduler). It is two lines:
@@ -571,10 +573,13 @@ def _run(home: Path, now: Optional[datetime]) -> str:
 
 
 def _same_home_as_launchers(home: Path) -> bool:
-    """`home` is what the platform helper returned. It must be an absolute path and the folder the journeys launchers
-    read: HERMES_HOME as written (the helper trims it, they do not), or the default when none is set."""
-    configured = os.environ.get("HERMES_HOME", "")
-    return home.is_absolute() and (configured == "" or Path(configured) == home)
+    """`home` is what the platform helper returned. HERMES_HOME must be set to an absolute path, the same one the
+    scheduler and the journeys launcher are given, and `home` must be that folder as written (the helper trims it, the
+    launchers do not). With it unset or empty the default home hangs under HOME. The scheduler may replace HOME for its
+    child (real-home mode, HERMES_REAL_HOME) while the journeys launcher keeps its own HOME, so the job cannot prove
+    that the default is the journeys home: this is False for it, and `main` prints the fixed line."""
+    configured = Path(os.environ.get("HERMES_HOME", ""))
+    return configured.is_absolute() and configured == home
 
 
 def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) -> int:
