@@ -3400,3 +3400,54 @@ def test_c5f91ead_read_back_records_are_typed(exact, host):
         with admission._ledger() as conn:
             with pytest.raises(admission.Unresolved):
                 admission._entries(conn, REPO.lower())
+
+
+def test_setting_is_read_from_the_shared_root_under_the_workers_environment(exact, monkeypatch, tmp_path):
+    """The setting's one source is the shared root's own config.yaml, read through the canonical raw primitive, also
+    under the worker's exact environment (its own board and file pinned, its card set, a profile home under the root
+    with its own config.yaml): the root naming the repository gives it while the profile names nothing; the profile
+    naming it gives none while the root names nothing, has no file, an empty file, invalid YAML or a list at its top,
+    maps it to 0 or -1, or the primitive raises. The root's file, read here on its own, gives the same answer; the
+    worker's pins are unchanged."""
+    import yaml
+
+    from hermes_cli import config
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path, worker=True)
+    kb, root, profile_home = facts["kb"], facts["root"], facts["worker"]["profile_home"]
+    pins = {key: os.environ[key] for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK",
+                                             "HERMES_HOME")}
+    assert kb.kanban_home() == root and pins["HERMES_HOME"] == str(profile_home)
+
+    def named(home: Path) -> frozenset:
+        """The names ``home``'s own config.yaml maps to exactly true, read here without the module."""
+        delivery = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))["kanban"]["delivery"]
+        return frozenset(name.lower() for name, on in (delivery.get("admission") or {}).items() if on is True)
+
+    _admission(profile_home)  # the profile names nothing; the root, as _two_deliveries wrote it, names the repository
+    assert named(root) == {REPO.lower()} and named(profile_home) == frozenset()
+    assert admission.admission_repositories() == named(root)
+    _admission(root)
+    _admission(profile_home, REPO)  # from here on only the profile names it
+    assert named(root) == frozenset() and named(profile_home) == {REPO.lower()}
+    assert admission.admission_repositories() == named(root) == frozenset()
+    (root / "config.yaml").unlink()  # missing
+    assert admission.admission_repositories() == frozenset()
+    for text in ("", "kanban: [\n", f'- kanban:\n    delivery:\n      admission:\n        "{REPO}": true\n'):
+        (root / "config.yaml").write_text(text, encoding="utf-8")  # empty, invalid YAML, a list at the top
+        assert admission.admission_repositories() == frozenset()
+    for value in ("0", "-1"):
+        (root / "config.yaml").write_text(
+            f'kanban:\n  delivery:\n    enabled: true\n    exact_base: true\n    admission:\n      "{REPO}": {value}\n',
+            encoding="utf-8")
+        assert admission.admission_repositories() == named(root) == frozenset()
+    _admission(root, REPO)
+
+    def unreadable(*args, **kwargs):
+        raise OSError("unreadable")
+    with monkeypatch.context() as patch:
+        patch.setattr(config, "read_user_config_raw", unreadable)  # where the module reads the root's file
+        assert admission.admission_repositories() == frozenset()
+    assert admission.admission_repositories() == named(root) == {REPO.lower()}
+    assert {key: os.environ[key] for key in pins} == pins

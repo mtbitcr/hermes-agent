@@ -97,10 +97,12 @@ def admission_repositories() -> frozenset:
     reads, as the ledger is one (no other profile setting inherits from it): the repositories whose value is exactly
     ``true``; none on any doubt."""
     try:
-        import yaml
+        from hermes_cli.config import read_user_config_raw
 
+        # Not load_config(), which reads the active profile's file: a worker or dispatcher under a profile home must
+        # still see the shared root's value, as the ledger is one (gateway/owner_channel_pause.py reads its root too).
         path = kb.kanban_home() / "config.yaml"
-        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else None
+        loaded = read_user_config_raw(path) if path.is_file() else None
         setting = (((loaded or {}).get("kanban") or {}).get("delivery") or {}).get("admission")
     except Exception:
         return frozenset()
