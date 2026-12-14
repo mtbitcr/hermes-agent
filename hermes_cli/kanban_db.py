@@ -24477,6 +24477,7 @@ def claim_task(
     ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None,
     expected_assignee: Optional[str] = None,
+    admit: Optional[Callable[[sqlite3.Connection, str], bool]] = None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -24484,11 +24485,15 @@ def claim_task(
     already claimed (or is not in ``ready`` status). With
     ``expected_assignee`` the claim also requires the task to still belong
     to that assignee, so a capacity check made for it holds for the claim.
+    ``admit(conn, task_id)`` is asked last, under this claim's write lock
+    right before its CAS; anything but True writes nothing and returns None.
     """
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with InputHold() as input_hold, write_txn(conn):
+        if admit is not None:
+            conn.execute("SAVEPOINT claim_admission")
         assert_claimable_route(conn, task_id)
         scope = conn.execute(
             "SELECT assignee, owned_paths, integrates_parent_heads FROM tasks "
@@ -24566,6 +24571,14 @@ def claim_task(
             "\n               AND assignee IS ?" if expected_assignee is not None else ""
         )
         assignee_params = (expected_assignee,) if expected_assignee is not None else ()
+        if admit is not None:
+            try:
+                admitted = admit(conn, task_id) is True
+            except Exception:  # a question that fails refuses this card alone
+                admitted = False
+            if not admitted:
+                conn.execute("ROLLBACK TO claim_admission")  # nothing of this claim
+                return None
         cur = conn.execute(
             f"""
             UPDATE tasks
@@ -36996,7 +37009,7 @@ def _dispatch_once_locked(
             spawn_budget = 1
 
     ready_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, created_by, idempotency_key FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL AND task_kind = 'work' "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -37298,6 +37311,13 @@ def _dispatch_once_locked(
                 with write_txn(conn):
                     authorize_executable_transition(conn, row["id"])
             continue
+        # Review fence: kanban_delivery's review card is claimed only if admission says it may start,
+        # asked inside the claim (under its lock); a claimed review runs on.
+        admission = None
+        if row["created_by"] == "kanban-delivery" and str(row["idempotency_key"]).startswith("review:"):
+            from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
+            if dry_run and not admission.review_may_start(conn, row["id"]):
+                continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
             spawned += 1
@@ -37312,6 +37332,8 @@ def _dispatch_once_locked(
             # whose capacity was checked above; a card reassigned in between
             # waits for the next tick instead of starting unchecked.
             claim_kwargs = {"expected_assignee": row_assignee} if _own_caps else {}
+            if admission is not None:
+                claim_kwargs["admit"] = admission.review_may_start
             claimed = claim_task(
                 conn, row["id"], ttl_seconds=ttl_seconds, **claim_kwargs
             )

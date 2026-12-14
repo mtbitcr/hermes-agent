@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from typing import Iterator, Optional
@@ -482,6 +483,22 @@ def _guard_path(repository: str) -> Path:
     return kb.kanban_home() / "kanban" / "admission-locks" / hashlib.sha256(repository.encode()).hexdigest()
 
 
+def _enrollment_marker(board: str, delivery_id, *, make: bool = False) -> Path:
+    """F3 (round 2): the durable evidence, read apart from the ledger, that the ledger recorded the delivery
+    ``delivery_id`` of ``board``: a file next to the participation markers, named from the board and the delivery
+    alone and never removed. ``make`` creates it, inside the ledger's transaction before the write that records the
+    delivery commits; a marker that cannot be made raises :class:`Unresolved`, so that write fails with it."""
+    key = f"{board}\0{delivery_id}".encode()
+    path = _guard_path("").parent / f"enrolled-{hashlib.sha256(key).hexdigest()}"
+    if make:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch(exist_ok=True)
+        except OSError as error:
+            raise Unresolved(f"the enrollment marker of delivery {delivery_id} cannot be made: {error}") from None
+    return path
+
+
 def unsettled(entry: dict, row: dict) -> bool:
     """The entry's last remote operation may have been issued and the board row does not account for it: a pull
     request creation or fast-forward of the entry's generation with no receipt of the pull request at its candidate
@@ -771,6 +788,7 @@ def _register(repository: str, board: str, rows: list, flying: list = ()) -> Non
                 continue  # a published row the ledger does not know, from before admission, is never registered
             if current is not None and current["state"] != "parked":
                 continue  # the logical delivery holds or waits already; a clean update moves it on in its slot
+            _enrollment_marker(owner, row["id"], make=True)  # F3 (round 2): before the write recording it commits
             if current is not None:
                 _swap(conn, current, state="queued", seq=_tail(conn, repository), delivery_id=row["id"],
                       head=row["source_head"], approval_run_id=row["approval_run_id"], candidate=None,
@@ -1090,6 +1108,7 @@ def admit(db_path: Path, record, repository: str, continues: bool) -> Optional[d
                     until = now + PROGRESS_SECONDS if _bounded() else entry["progress_until"]
                     advanced = dict(entry, delivery_id=record["id"], generation=entry["generation"] + 1,
                                     progress_until=until, reason="clean_update")
+                    _enrollment_marker(entry["board"], record["id"], make=True)  # F3 (round 2): before the swap commits
                     if not _swap(conn, entry, delivery_id=record["id"], generation=advanced["generation"],
                                  progress_until=until, reason="clean_update"):
                         raise Waiting("admission_wait", f"the slot of {name} moved while it was read")
@@ -1155,14 +1174,50 @@ def _standing(slot: dict) -> dict:
     return dict(now)
 
 
-def holder_of(db_path: Path, row: dict, repository) -> Optional[dict]:
+def holder_of(db_path: Path, row: dict, repository, *, read_only: bool = False) -> Optional[dict]:
     """Before a delivery review is created and before a merge is sent: None when the ledger does not govern the row
     (admission off with nothing retained, or a row the ledger does not know, in flight from before admission); else
     this row's own active entry, read now, whose generation the caller's later guard compares. Raises
-    :class:`Waiting` when the row is governed and holds no slot, or the ledger is unresolved."""
+    :class:`Waiting` when the row is governed and holds no slot, or the ledger is unresolved. ``read_only``, the
+    review fence's slot decision (F2): the ledger is read only through :func:`_read_ledger`, so no file is created,
+    initialized, locked or written; None, with no ledger read, for a repository no admission setting names (facts
+    point 9 a); a repository given but not canonical is Waiting; a ledger that cannot be read so (missing, empty, no
+    regular file, unreadable, busy) is Waiting; with no repository (its publish receipt pruned), the row's own ledger
+    record or its source's open one names it (F4, round 2; more than one repository is Waiting; None when no
+    admission setting names it); a row the ledger holds no record of is None only while neither its enrollment marker
+    nor its repository's participation marker (any admitted repository's, when none is named) is on disk (facts
+    point 7: else the ledger was made again after it enrolled)."""
     from hermes_cli import kanban_delivery as kd
 
     name = canonical(repository)
+    if read_only:
+        if repository is not None and name is None:
+            raise Waiting("admission_wait", f"delivery {row['id']} has no publish receipt of a known repository")
+        if name is not None and name not in admission_repositories():
+            return None  # not governed: no admission setting names its repository, and no ledger is read
+        board = kd._board_slug(db_path)
+        try:
+            entries = _read_ledger(name)
+        except (Unresolved, sqlite3.Error, OSError, ValueError) as error:
+            raise Waiting("admission_wait", f"the ledger cannot be read: {type(error).__name__}") from None
+        if name is None:  # F4 (round 2): the row's own ledger record, or its source's open one, names its repository
+            named = {entry["repository"] for entry in entries
+                     if (entry["board"], entry["delivery_id"]) == (board, row["id"])
+                     or ((entry["board"], entry["source_task_id"]) == (board, row["source_task_id"])
+                         and entry["state"] != "done")}
+            if len(named) > 1:
+                raise Waiting("admission_wait", f"delivery {row['id']} is in the ledger of more than one repository")
+            name = next(iter(named), None)
+            entries = [entry for entry in entries if entry["repository"] == name]
+            if name is not None and name not in admission_repositories():
+                return None  # not governed: no admission setting names the repository its record names
+        if name is not None and not applies(name) and not any(entry["state"] in _HOLDING for entry in entries):
+            return None  # not governed: admission is off and the repository drained
+        own = _own_entry(entries, board, row)
+        if own is None and (_enrollment_marker(board, row["id"]).exists() or any(
+                map(_took_part, [name] if name is not None else admission_repositories()))):
+            raise Waiting("admission_wait", f"delivery {row['id']} has no ledger record; its repository took part")
+        return own
     if name is None or not governs(name):
         return None
     board = kd._board_slug(db_path)
@@ -1171,6 +1226,13 @@ def holder_of(db_path: Path, row: dict, repository) -> Optional[dict]:
             entries = _entries(conn, name)
     except Unresolved as error:
         raise Waiting("admission_wait", str(error)) from None
+    return _own_entry(entries, board, row)
+
+
+def _own_entry(entries: list, board: str, row: dict) -> Optional[dict]:
+    """holder_of's reading of the entries read: None for a row they do not know, in flight from before admission;
+    else this row's own active entry (the first). Raises :class:`Waiting` otherwise. Pure: the review fence reads the
+    same way."""
     mine = [entry for entry in entries if (entry["board"], entry["delivery_id"]) == (board, row["id"])]
     if not mine:
         if any((entry["board"], entry["source_task_id"]) == (board, row["source_task_id"]) and entry["state"] != "done"
@@ -1180,6 +1242,136 @@ def holder_of(db_path: Path, row: dict, repository) -> Optional[dict]:
     if mine[0]["state"] != "active":
         raise Waiting("admission_wait", f"delivery {row['id']} is {mine[0]['state']}")
     return mine[0]
+
+
+def review_may_start(conn: sqlite3.Connection, card: str) -> bool:
+    """The review fence, the dispatcher's one question before its ready loop claims ``card``, a review card of the
+    kernel's delivery step on the board of ``conn``: may this review start now? Read-only: it creates, initializes,
+    locks or writes no file. Yes, reading nothing, while PROGRESS_SECONDS is None; yes, reading only the setting,
+    while it names no repository; yes for a card that is no delivery review card, and yes, with no ledger or marker
+    read, for a delivery whose repository it does not name (facts point 9 a). Else the card's delivery is resolved from its own
+    board's records, holder_of decides its slot in its read-only mode, and the answer is as the guard would give it:
+    for a governed delivery only while its own entry holds the slot (active, with the row's approval) and nothing is
+    paused, and, compared last after every read, before its progress deadline; a delivery whose enrollment cannot be
+    proved (facts point 7) is no. Any doubt or failed read is no for that card alone, with one warning; a refused
+    card stays ready and unclaimed, and the post-tick step holds it. F1 (round 2): the dispatcher asks it inside
+    claim_task (``admit``), under the claim's board write lock and right before its compare-and-swap, so a no writes
+    nothing on the board; it is the only question, and a claimed review runs on (facts point 10)."""
+    return _refusal_now(conn, card) is None
+
+
+def _refusal_now(conn: sqlite3.Connection, card: str) -> Optional[str]:
+    """The review fence's answer for ``card`` now, logged once when it is no: None for yes, else why not. Never
+    raises: any error is a no for that card alone, never one for the tick."""
+    try:
+        refusal = _review_refusal(conn, card)
+    except Exception as error:  # fail closed for this card alone, never into the tick
+        refusal = f"{type(error).__name__}: {error}"
+    if refusal is not None:
+        logger.warning("kanban delivery admission: review card %s is not launched now: %s", card, refusal)
+    return refusal
+
+
+def _review_refusal(conn: sqlite3.Connection, card: str) -> Optional[str]:
+    """review_may_start's answer: None for yes, else why not. Admission off (facts point 9 a) reads nothing with
+    PROGRESS_SECONDS None, only the setting while it names no repository, and no ledger or marker for a card whose
+    repository it does not name."""
+    from hermes_cli import kanban_delivery as kd
+
+    if not _bounded():
+        return None  # admission off everywhere: nothing is read
+    admitted = admission_repositories()
+    if not admitted:
+        return None  # no repository has the setting: nothing more is read
+    task = conn.execute("SELECT created_by, idempotency_key FROM tasks WHERE id = ?", (card,)).fetchone()
+    key = task["idempotency_key"] if task is not None and task["created_by"] == kd._REVIEW_CREATOR else None
+    if type(key) is not str or not key.startswith(kd.REVIEW_KEY_PREFIX):
+        return None  # no delivery review card: dispatched as today
+    path = kb._conn_main_db_path(conn)
+    if path is None:
+        return "the board file of its connection is not known"
+    board, row = kd._board_slug(path), _reviewed_row(conn, card, key)
+    name = canonical(row["repository"])
+    if name is not None and name not in admitted:
+        return None  # no setting for its repository: dispatched as on main, no ledger or marker read
+    try:  # the slot decision, through the module global (the owner's decision)
+        slot = holder_of(path, row, row["repository"], read_only=True)
+    except Waiting as error:
+        return str(error)
+    read = row
+    row = _reviewed_row(conn, card, key)  # F1 (round 2): every board read the answer uses comes after the ledger's
+    if [row[field] for field in ("id", "source_task_id", "repository")] != [
+            read[field] for field in ("id", "source_task_id", "repository")]:
+        return f"admission_wait: delivery {read['id']} changed while the ledger was read"
+    if slot is None:
+        return None  # not governed, or a delivery from before admission
+    if slot["approval_run_id"] != row["approval_run_id"]:
+        return f"admission_lost: delivery {row['id']} has another approval now"
+    pause = paused(board, row)
+    if pause is not None:
+        return f"admission_wait: delivery {row['id']} is paused: {pause}"
+    if not time.time() < slot["progress_until"]:  # F1: the clock is read last, after every other read
+        return f"admission_lost: delivery {row['id']} is past its progress deadline"
+    return None
+
+
+def _reviewed_row(conn: sqlite3.Connection, card: str, key: str) -> dict:
+    """F3: the published delivery row ``card`` reviews, from the records of its own board: its key read strictly as
+    prefix, source, head and responsibility; the one published row of that source at that head, or the one of several
+    that a creation receipt naming the card picks; and every creation receipt naming the card, on any card's events,
+    agreeing with it on source, delivery, head and pull request, and none of that row's own receipts leaving the card
+    out (facts point 9 e). F4: a missing receipt is no refusal by itself, as retention prunes it. Raises
+    :class:`Unresolved` on any conflict, ambiguity or malformed value."""
+    from hermes_cli import kanban_delivery as kd
+
+    parts = key[len(kd.REVIEW_KEY_PREFIX):].split(":")
+    if len(parts) != 3 or not (parts[0] and parts[0].isascii() and parts[0].isprintable() and parts[2]
+                               and _SHA.fullmatch(parts[1])):
+        raise Unresolved("its key is no review key")
+    rows = [dict(found) for found in conn.execute(
+        f"SELECT d.*, {kd._RECEIPT.format('d')} AS repository, t.status AS source_status FROM kanban_deliveries AS d "
+        "LEFT JOIN tasks AS t ON t.id = d.source_task_id WHERE d.source_task_id = ? AND d.pull_request_head = ? "
+        "AND d.pull_request_number IS NOT NULL ORDER BY d.id", (parts[0], parts[1]))]
+
+    def typed(values) -> tuple:
+        return tuple((type(value), value) for value in values)
+    named, others = [], []
+    for source, text in conn.execute("SELECT task_id, payload FROM task_events WHERE kind = "
+                                     "'delivery_review_cards_created' AND (task_id = ? OR instr(payload, ?) > 0) "
+                                     "ORDER BY id", (parts[0], json.dumps(card))):
+        payload = json.loads(text)
+        if not isinstance(payload, dict) or not isinstance(payload.get("cards"), list):
+            raise Unresolved("a review receipt of its source is malformed")
+        receipt = typed(payload.get(field) for field in ("delivery_id", "head", "pull_request_number"))
+        if card in payload["cards"]:
+            named.append((source, receipt))
+        elif source == parts[0]:
+            others.append(receipt)
+    picked = rows if len(rows) == 1 else [row for row in rows if typed(
+        (row["id"], row["pull_request_head"], row["pull_request_number"])) in [receipt for _, receipt in named]]
+    own = typed((picked[0]["id"], picked[0]["pull_request_head"], picked[0]["pull_request_number"])) if len(
+        picked) == 1 else None
+    if own is None or any((source, receipt) != (parts[0], own) for source, receipt in named) or (
+            not named and own in others):
+        raise Unresolved("no one published delivery agrees with its key and its receipts")
+    return picked[0]
+
+
+def _read_ledger(repository: Optional[str]) -> list:
+    """F2: the repository's entries (every repository's for None), validated as :func:`_entries` does, through a
+    read-only connection to a regular file of this version: nothing is created, initialized or written. F5 (round
+    2): it never waits; a ledger locked by a writer is an error at once, so the card is refused this tick."""
+    path = ledger_path()
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise Unresolved("the ledger is no regular file")
+    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
+        conn.row_factory = sqlite3.Row
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            raise Unresolved(f"the ledger is of version {version}, not {SCHEMA_VERSION}")
+        names = [repository] if repository is not None else [
+            name for (name,) in conn.execute("SELECT DISTINCT repository FROM admission ORDER BY repository")]
+        return [entry for name in names for entry in _entries(conn, name)]
 
 
 def parked_return(db_path: Path, row: dict, repository) -> bool:
