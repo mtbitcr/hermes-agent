@@ -7,12 +7,14 @@ immutable.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -130,6 +132,26 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
+    )
+    # The typed outcome of a bound run's required Project snapshot: one row per
+    # such run, written with its terminal row; its times are that row's.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS required_snapshot_result (
+             execution_id TEXT PRIMARY KEY,
+             schema_version INTEGER NOT NULL,
+             namespace TEXT NOT NULL,
+             job_id TEXT NOT NULL,
+             project_id TEXT NOT NULL,
+             binding_ref TEXT NOT NULL,
+             step TEXT NOT NULL CHECK(step = 'project_steward_snapshot'),
+             required INTEGER NOT NULL CHECK(required = 1),
+             outcome TEXT NOT NULL CHECK(outcome IN ('succeeded','failed','unconfirmed')),
+             failure_code TEXT,
+             witness_ref TEXT,
+             CHECK((outcome = 'failed') = (failure_code IS NOT NULL)
+                   AND (failure_code IS NULL
+                        OR failure_code = 'required_project_snapshot_not_found'))
+           )"""
     )
 
 
@@ -265,6 +287,10 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
            )""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
     )
+    conn.execute(
+        "DELETE FROM required_snapshot_result "
+        "WHERE execution_id NOT IN (SELECT id FROM executions)"
+    )
 
 
 def create_execution(
@@ -366,29 +392,345 @@ def mark_execution_running(execution_id: str) -> Optional[Dict[str, Any]]:
     return record
 
 
+# --- the typed outcome of a bound run's required Project snapshot ---------------------------
+
+REQUIRED_SNAPSHOT_SCHEMA_VERSION = 1
+REQUIRED_SNAPSHOT_STEP = "project_steward_snapshot"
+REQUIRED_SNAPSHOT_OUTCOMES = ("succeeded", "failed", "unconfirmed")
+REQUIRED_SNAPSHOT_NOT_FOUND = "required_project_snapshot_not_found"
+_RECEIPT_NOT_RECORDED = "The required Project snapshot result could not be recorded."
+_RECEIPT_COLUMNS = (
+    "execution_id", "schema_version", "namespace", "job_id", "project_id", "binding_ref",
+    "step", "required", "outcome", "failure_code", "witness_ref",
+)
+
+
+def _digest(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def _profile_namespace() -> str:
+    """The profile whose execution ledger this process writes and reads: a receipt's namespace,
+    taken from the scheduled run's own profile context, never from the M4 owner."""
+    from hermes_cli.profiles import get_active_profile_name
+
+    return get_active_profile_name()
+
+
+class RequiredSnapshotCapture:
+    """What one run M4 bound to its saved Project saw of that Project's snapshot.
+
+    Fed only by the run agent's own tool-completion hook with each dispatched
+    ``project_steward_snapshot`` result, never by reply text or session history.
+    The Project, owner and profile come from the M4 scope, never from tool input.
+    """
+
+    def __init__(self, scope: Any, job_id: str):
+        self.scope = scope
+        self.job_id = job_id
+        self._seen: List[tuple] = []  # (kind, call_id) in dispatch order
+        self._witnessed = 0  # the M4 not-found witnesses already spent on a refusal
+        self._lock = threading.Lock()
+        try:  # pinned when the run starts; a profile that cannot be named stores no receipt
+            self.namespace = _profile_namespace()
+        except Exception:
+            self.namespace = None
+
+    def observe(self, call_id: Any, name: Any, args: Any, result: Any) -> None:
+        if name != REQUIRED_SNAPSHOT_STEP:
+            return
+        try:
+            kind = self._classify(args, result)
+        except Exception:  # evidence that cannot be read is unknown
+            kind = "unknown"
+        if kind is not None:
+            with self._lock:
+                self._seen.append((kind, call_id))
+
+    def _classify(self, args: Any, result: Any) -> Optional[str]:
+        """``ok``, ``not_found`` or ``unknown`` for the bound Project; ``None``
+        for the guard's refusal of any other Project, which is no lookup of it."""
+        try:
+            data = json.loads(result) if isinstance(result, str) else None
+        except ValueError:
+            data = None
+        refused = isinstance(data, dict) and "error" in data
+        requested = args.get("project_id") if isinstance(args, dict) else None
+        if type(requested) is not str or requested != self.scope.project_id:
+            return None if refused else "unknown"
+        if not self.scope.is_open():  # a closed fire is refused the same way
+            return "unknown"
+        if refused:
+            return self._witnessed_not_found() if data.get("code") == "project_not_found" else "unknown"
+        if (
+            isinstance(data, dict) and type(data.get("schema_version")) is int
+            and isinstance(data.get("project"), dict)
+        ):
+            return "ok"
+        return "unknown"
+
+    def _witnessed_not_found(self) -> str:
+        """``not_found`` only against an unspent M4 witness that it admitted a read
+        of the bound Project and that read itself raised project_not_found. The
+        guard's refusal, or any other failure, gives the same reply: unknown."""
+        witnesses = list(getattr(self.scope, "_lookup_not_found", ())).count(self.scope.project_id)
+        with self._lock:
+            if witnesses <= self._witnessed:
+                return "unknown"
+            self._witnessed += 1
+            return "not_found"
+
+    def outcome(self) -> tuple:
+        """(outcome, failure code, the settling call's id) from what was seen.
+
+        A typed success not followed by a not-found settles ``succeeded``; only
+        not-found results settle ``failed``; anything else is ``unconfirmed``.
+        """
+        with self._lock:
+            seen = list(self._seen)
+        kinds = [kind for kind, _ in seen]
+        if "ok" in kinds:
+            last_ok = len(kinds) - 1 - kinds[::-1].index("ok")
+            if "not_found" in kinds[last_ok:]:
+                return "unconfirmed", None, None
+            return "succeeded", None, (last_ok, seen[last_ok][1])
+        if kinds and set(kinds) == {"not_found"}:
+            return "failed", REQUIRED_SNAPSHOT_NOT_FOUND, (len(kinds) - 1, seen[-1][1])
+        return "unconfirmed", None, None
+
+    def row(self, execution_id: str, job_id: str) -> tuple:
+        """The receipt row for this run; a run of another job is refused."""
+        if job_id != self.job_id:
+            raise ValueError("the snapshot capture belongs to another job")
+        scope = self.scope
+        outcome, code, settling = self.outcome()
+        witness = None
+        if settling is not None:
+            witness = _digest("required-snapshot-witness-v1", execution_id, settling[0], str(settling[1]))
+        binding = _digest(
+            "required-snapshot-binding-v1", self.namespace, scope.profile, execution_id, job_id,
+            scope.project_id, scope.slug, scope.actor, scope.saved_at, REQUIRED_SNAPSHOT_STEP,
+        )
+        return (
+            execution_id, REQUIRED_SNAPSHOT_SCHEMA_VERSION, self.namespace, job_id,
+            scope.project_id, binding, REQUIRED_SNAPSHOT_STEP, 1, outcome, code, witness,
+        )
+
+
+def watch_required_snapshot(
+    scope: Any, agent: Any, job_id: str
+) -> Optional[RequiredSnapshotCapture]:
+    """Attach a capture to the agent of a run M4 bound to its saved Project.
+
+    Any other run (no scope, or the deny-all scope) is left exactly as it was.
+    An earlier completion hook of the agent still runs after the capture.
+    """
+    if scope is None or getattr(scope, "project_id", None) is None or agent is None:
+        return None
+    capture = RequiredSnapshotCapture(scope, job_id)
+    earlier = getattr(agent, "tool_complete_callback", None)
+
+    def _observe(call_id, name, args, result):
+        capture.observe(call_id, name, args, result)
+        if earlier is not None:
+            earlier(call_id, name, args, result)
+
+    agent.tool_complete_callback = _observe
+    agent._required_snapshot = capture
+    return capture
+
+
+def required_snapshot_finish(agents: Any) -> Dict[str, Any]:
+    """finish_execution's keyword for the capture watch_required_snapshot attached
+    to a run's agent; empty for any other run, whose terminal write is unchanged."""
+    for agent in agents or ():
+        capture = getattr(agent, "_required_snapshot", None)
+        if isinstance(capture, RequiredSnapshotCapture):
+            return {"required_snapshot": capture}
+    return {}
+
+
+def _book_after_receipt(record: Optional[Dict[str, Any]], mark_job_run: Any, job_id: str, **mark_kwargs: Any) -> Any:
+    """Book a bound run's job once, from its stored terminal result: ``ok`` only
+    when the run completed with its receipt stored, else the failure it holds."""
+    completed = record is not None and record.get("status") == "completed"
+    error = None if completed else (record or {}).get("error") or _RECEIPT_NOT_RECORDED
+    return mark_job_run(job_id, completed, error, **mark_kwargs)
+
+
+def _owned_snapshot(agents: Any, owned: Any) -> Dict[str, Any]:
+    """required_snapshot_finish for an exit of a run whose fire ``owned()`` still
+    proves; empty when it does not or cannot, so a lost run keeps no evidence."""
+    snapshot = required_snapshot_finish(agents)
+    try:
+        return snapshot if snapshot and owned() else {}
+    except Exception:
+        return {}
+
+
+def _is_digest(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _valid_receipt(record: Dict[str, Any]) -> bool:
+    outcome = record.get("outcome")
+    return (
+        type(record.get("schema_version")) is int
+        and record["schema_version"] == REQUIRED_SNAPSHOT_SCHEMA_VERSION
+        and all(
+            isinstance(record.get(key), str) and record[key]
+            for key in ("execution_id", "namespace", "job_id", "project_id")
+        )
+        and _is_digest(record.get("binding_ref"))
+        and record.get("step") == REQUIRED_SNAPSHOT_STEP
+        and record.get("required") == 1
+        and outcome in REQUIRED_SNAPSHOT_OUTCOMES
+        and record.get("failure_code") == (REQUIRED_SNAPSHOT_NOT_FOUND if outcome == "failed" else None)
+        and (
+            record.get("witness_ref") is None if outcome == "unconfirmed"
+            else _is_digest(record.get("witness_ref"))
+        )
+    )
+
+
+def _record_required_snapshot(
+    conn: sqlite3.Connection, execution_id: str, job_id: str, capture: RequiredSnapshotCapture
+) -> None:
+    """Store the receipt once; an exact repeat resolves to it, anything else raises."""
+    row = capture.row(execution_id, job_id)
+    if not _valid_receipt(dict(zip(_RECEIPT_COLUMNS, row))):
+        raise ValueError("the required snapshot result is malformed")
+    if row[2] != _profile_namespace():
+        raise ValueError("the snapshot capture was pinned outside this ledger's profile")
+    columns = ", ".join(_RECEIPT_COLUMNS)
+    conn.execute(
+        f"INSERT OR IGNORE INTO required_snapshot_result ({columns}) "
+        f"VALUES ({', '.join('?' * len(row))})",
+        row,
+    )
+    stored = conn.execute(
+        f"SELECT {columns} FROM required_snapshot_result WHERE execution_id=?", (execution_id,)
+    ).fetchone()
+    if stored is None or tuple(stored) != row:
+        raise sqlite3.IntegrityError("another required snapshot result is recorded for this run")
+
+
+def _open_ledger_readonly(path: Path) -> sqlite3.Connection:
+    """Open an existing ledger read-only: no directory, file, schema or migration."""
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _replayed_finish(
+    conn: sqlite3.Connection, execution_id: str, status: str, detail: Optional[str],
+    delivery_outcome: Optional[str], capture: RequiredSnapshotCapture,
+) -> Optional[Dict[str, Any]]:
+    """The stored record when a repeated finish from the run's own process is
+    exact: the same terminal result and the same typed receipt. A conflict, or a
+    repeat from any other process, is ``None``."""
+    try:
+        row = conn.execute(
+            "SELECT job_id, status, error, delivery_outcome, process_id, pid FROM executions WHERE id=?",
+            (execution_id,),
+        ).fetchone()
+        if row is None or (row["process_id"], row["pid"]) != (_PROCESS_ID, os.getpid()):
+            return None
+        if (row["status"], row["error"], row["delivery_outcome"]) != (status, detail, delivery_outcome):
+            return None
+        stored = conn.execute(
+            f"SELECT {', '.join(_RECEIPT_COLUMNS)} FROM required_snapshot_result WHERE execution_id=?",
+            (execution_id,),
+        ).fetchone()
+        if stored is None or tuple(stored) != capture.row(execution_id, row["job_id"]):
+            return None
+        return _fetch(conn, execution_id)
+    except Exception:
+        return None
+
+
+def get_required_snapshot_result(execution_id: str) -> Optional[Dict[str, Any]]:
+    """Return a terminal run's validated required-snapshot receipt, else ``None``.
+
+    Missing, malformed or foreign evidence (another job's row, a run that is not
+    terminal, another profile's namespace) reads as ``None``: unknown, never a
+    success. The ledger is only read: an absent or older store is never made or
+    migrated, and one that cannot be read is unknown too.
+    """
+    if not isinstance(execution_id, str) or not execution_id:
+        return None
+    try:
+        path = _ledger_path()
+        if not path.is_file():
+            return None
+        with closing(_open_ledger_readonly(path)) as conn:
+            row = conn.execute(
+                """SELECT r.*, e.job_id AS run_job_id, e.status AS run_status,
+                          e.started_at AS started_at, e.finished_at AS finished_at
+                   FROM required_snapshot_result r JOIN executions e ON e.id = r.execution_id
+                   WHERE r.execution_id=?""",
+                (execution_id,),
+            ).fetchone()
+        namespace = _profile_namespace()
+    except Exception:  # no receipt table, an unreadable store or profile: unknown
+        return None
+    if row is None:
+        return None
+    record = dict(row)
+    run_job_id, run_status = record.pop("run_job_id"), record.pop("run_status")
+    if run_job_id != record["job_id"] or run_status not in _TERMINAL_STATES:
+        return None
+    if not _valid_receipt(record) or record["namespace"] != namespace:
+        return None
+    record["required"] = True
+    return record
+
+
 def finish_execution(
     execution_id: str, *, success: bool, error: Optional[str] = None,
     delivery_outcome: Optional[str] = None,
+    required_snapshot: Optional[RequiredSnapshotCapture] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Write a terminal result once; terminal attempts cannot be rewritten."""
+    """Write a terminal result once; terminal attempts cannot be rewritten.
+
+    ``required_snapshot`` is the capture of a run bound to its saved Project:
+    its typed outcome is stored with the terminal row in one transaction, and a
+    run whose outcome cannot be stored ends failed, never completed.
+    """
     now = _hermes_now().isoformat()
-    status = "completed" if success else "failed"
-    detail = None if success else (str(error) if error else "unknown failure")
-    with _transaction() as conn:
-        cur = conn.execute(
-            """UPDATE executions
-               SET status=?, finished_at=?, error=?, handoff_pending=0,
-                   handoff_started_at=NULL, delivery_outcome=?
-               WHERE id=? AND status IN ('claimed','running')
-                 AND process_id=? AND pid=?""",
-            (status, now, detail, delivery_outcome, execution_id, _PROCESS_ID, os.getpid()),
-        )
-        if cur.rowcount != 1:
-            return None
-        record = _fetch(conn, execution_id)
-        if record is not None and record["source"] != OWNER_MANUAL_SOURCE:
-            _prune_unlocked(conn)
+
+    def _write(status: str, detail: Optional[str], capture: Optional[RequiredSnapshotCapture]):
+        with _transaction() as conn:
+            cur = conn.execute(
+                """UPDATE executions
+                   SET status=?, finished_at=?, error=?, handoff_pending=0,
+                       handoff_started_at=NULL, delivery_outcome=?
+                   WHERE id=? AND status IN ('claimed','running')
+                     AND process_id=? AND pid=?""",
+                (status, now, detail, delivery_outcome, execution_id, _PROCESS_ID, os.getpid()),
+            )
+            if cur.rowcount != 1:  # already terminal: only an exact repeat resolves to it
+                replay = None if capture is None else _replayed_finish(
+                    conn, execution_id, status, detail, delivery_outcome, capture
+                )
+                return False, replay
             record = _fetch(conn, execution_id)
+            if capture is not None:
+                _record_required_snapshot(conn, execution_id, record["job_id"], capture)
+            if record is not None and record["source"] != OWNER_MANUAL_SOURCE:
+                _prune_unlocked(conn)
+                record = _fetch(conn, execution_id)
+            return True, record
+
+    detail = None if success else (str(error) if error else "unknown failure")
+    try:
+        finished, record = _write("completed" if success else "failed", detail, required_snapshot)
+    except Exception:
+        if required_snapshot is None:
+            raise
+        finished, record = _write("failed", detail or _RECEIPT_NOT_RECORDED, None)
+    if not finished:
+        return record  # the original record of an exact repeat, written and published once
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     return record
 

@@ -60,13 +60,18 @@ class FakeTelegram:
             await asyncio.sleep(3600)
         if isinstance(self.reply, BaseException):
             raise self.reply
-        return self.reply if self.reply is not None else SendResult(success=True, message_id="m1")
+        return self.reply if self.reply is not None else _acked("101")
 
     async def send_document(self, chat_id, file_path, metadata=None, **_kwargs):
         self.documents.append(file_path)
         if self.document_reply is not None:
             return self.document_reply
         return SendResult(success=True, message_id="d1")
+
+
+def _acked(*ids):
+    """The native Telegram sender's reply: the first message's id and the id of every chunk it sent."""
+    return SendResult(success=True, message_id=ids[0], raw_response={"message_ids": list(ids)})
 
 
 @pytest.fixture()
@@ -129,7 +134,7 @@ def _job(*chats):
 
 
 def _sent_ok(chat_id):
-    return {"success": True, "platform": "telegram", "chat_id": chat_id, "message_id": "s1"}
+    return {"success": True, "platform": "telegram", "chat_id": chat_id, "message_id": "201"}
 
 
 def _deliver(job, content, *, adapters=None, loop=None, standalone_reply=None, config=None,
@@ -675,3 +680,375 @@ def test_a_route_name_holding_the_chat_digits_is_not_shown(digits_route, live_lo
 
     assert [target["label"] for target in delivery["targets"]] == ["Telegram"]
     assert ROUTED_CHAT.lstrip("-") not in str(delivery)
+
+
+# --- the acceptance_verified marker: a delivered target whose platform reply named its message ----
+
+def _acceptance(execution_id):
+    """One run's stored targets as (position, state, acceptance verified), read straight from the
+    store file rather than through the module under test."""
+    with contextlib.closing(sqlite3.connect(_store()._path())) as conn:
+        return conn.execute(
+            "SELECT t.position, t.state, EXISTS (SELECT 1 FROM acceptance_verified a "
+            "WHERE a.execution_id = t.execution_id AND a.position = t.position) "
+            "FROM targets t WHERE t.execution_id=? ORDER BY t.position",
+            (execution_id,),
+        ).fetchall()
+
+
+class _AcksOnly(FakeTelegram):
+    """Live double whose reply names a message only for the ``acked`` chats; others get bare success."""
+
+    def __init__(self, *acked):
+        super().__init__()
+        self.acked = acked
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        self.sent.append(content)
+        return _acked("101") if chat_id in self.acked else SendResult(success=True)
+
+
+@pytest.mark.parametrize("reply", [
+    _acked("101"),
+    _acked("101", "102"),
+    SendResult(success=True, message_id="101"),
+    SendResult(success=True, message_id=101),
+], ids=["one-chunk", "every-chunk-positive", "one-rich-message", "integer-id"])
+def test_live_reply_naming_its_message_marks_acceptance_verified(live_loop, reply):
+    error, record, standalone = _deliver(
+        _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(reply)}, loop=live_loop,
+    )
+
+    assert (error, standalone) == (None, [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 1)]
+
+
+@pytest.mark.parametrize("reply", [
+    SendResult(success=True, message_id="0"),
+    SendResult(success=True, message_id=0),
+    _acked("0"),
+    _acked("101", "0"),
+    SendResult(success=True, message_id="101", raw_response={"message_ids": []}),
+    SendResult(success=True, message_id="101", raw_response={"message_ids": "101"}),
+    SendResult(success=True, message_id="101", continuation_message_ids=("0",)),
+    SendResult(success=True, message_id="m1"),
+    SendResult(success=True, message_id="-1"),
+    SendResult(success=True, message_id=-1),
+    SendResult(success=True, message_id="消息-7"),
+    SendResult(success=True, message_id="\x00"),
+    SendResult(success=True, message_id="１０１"),
+    SendResult(success=True, message_id="0101"),
+    SendResult(success=True, message_id=True),
+], ids=[
+    "zero-text-id", "zero-id", "queued-only-chunk", "queued-second-chunk", "empty-chunk-list",
+    "unlisted-chunks", "queued-continuation", "not-a-native-id", "negative-text-id", "negative-id",
+    "multibyte-id", "nul-id", "full-width-digits", "leading-zero", "boolean-id",
+])
+def test_live_reply_that_does_not_prove_every_part_accepted_is_never_verified(live_loop, reply):
+    error, record, standalone = _deliver(
+        _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(reply)}, loop=live_loop,
+    )
+
+    assert (error, standalone) == (None, [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+@pytest.mark.parametrize("document_reply", [
+    None, SendResult(success=True), SendResult(success=True, message_id="0"),
+], ids=["acknowledged-attachment", "bare-success-attachment", "queued-attachment"])
+def test_live_text_receipt_never_verifies_a_report_sent_with_attachments(tmp_path, live_loop, document_reply):
+    report = tmp_path / "report.txt"
+    report.write_text("numbers", encoding="utf-8")
+    fake = FakeTelegram(document_reply=document_reply)
+
+    error, record, standalone = _deliver(
+        _job(CHAT), f"Numbers are up.\nMEDIA:{report}", adapters={Platform.TELEGRAM: fake}, loop=live_loop,
+    )
+
+    assert (error, standalone, len(fake.documents)) == (None, [], 1)
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+@pytest.mark.parametrize("reply", [
+    SendResult(success=True),
+    SendResult(success=True, message_id=""),
+], ids=["no-message-id", "empty-message-id"])
+def test_live_bare_success_reads_delivered_but_never_verified(live_loop, reply):
+    error, record, standalone = _deliver(
+        _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(reply)}, loop=live_loop,
+    )
+
+    assert (error, standalone) == (None, [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+class _UnreadableReceipt:
+    """A successful live reply whose message id raises when read."""
+
+    success = True
+    error = None
+    raw_response = None
+
+    @property
+    def message_id(self):
+        raise RuntimeError("unreadable reply")
+
+
+class _UnreadableIdsReply(dict):
+    """A successful standalone reply whose message ids raise when read."""
+
+    def get(self, key, default=None):
+        if key in ("message_id", "message_ids"):
+            raise RuntimeError("unreadable reply")
+        return super().get(key, default)
+
+
+def test_a_live_reply_that_cannot_be_read_stays_delivered_and_unverified(live_loop):
+    error, record, standalone = _deliver(
+        _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(_UnreadableReceipt())},
+        loop=live_loop,
+    )
+
+    assert (error, standalone) == (None, [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+def _standalone_ok(**fields):
+    return {"success": True, "platform": "telegram", "chat_id": CHAT, **fields}
+
+
+@pytest.mark.parametrize("reply, verified", [
+    (_sent_ok(CHAT), 1),
+    (_standalone_ok(message_id=201), 1),
+    (_standalone_ok(message_id="201", message_ids=["201"]), 1),
+    (_standalone_ok(message_ids=["201", "202"]), 0),
+    (_standalone_ok(message_id="202", message_ids=["201", "0"]), 0),
+    (_standalone_ok(message_id="s1"), 0),
+    (_standalone_ok(message_id="0"), 0),
+    (_standalone_ok(message_id="-1"), 0),
+    (_standalone_ok(message_id=-1), 0),
+    (_standalone_ok(message_id="消息-7"), 0),
+    (_standalone_ok(message_id="\x00"), 0),
+    (_standalone_ok(message_id="１０１"), 0),
+    (_standalone_ok(message_id=True), 0),
+    (_standalone_ok(), 0),
+    (_standalone_ok(message_id=""), 0),
+    (_standalone_ok(message_id=0), 0),
+    (_standalone_ok(message_id=None, message_ids=[]), 0),
+    (_UnreadableIdsReply(_sent_ok(CHAT)), 0),
+], ids=[
+    "message-id", "integer-id", "listed-id", "ids-without-message-id", "queued-listed-id", "not-a-native-id",
+    "zero-text-id", "negative-text-id", "negative-id", "multibyte-id", "nul-id", "full-width-digits",
+    "boolean-id", "no-message-id", "empty-message-id", "zero-id", "empty-message-ids", "unreadable-ids",
+])
+def test_standalone_reply_is_verified_only_when_it_names_its_message(reply, verified):
+    error, record, standalone = _deliver(_job(CHAT), "Numbers are up.", standalone_reply=reply)
+
+    assert error is None
+    assert standalone == ["Numbers are up."]
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", verified)]
+    # Only the marker is kept: no message id the platform gave lands in the store.
+    with contextlib.closing(sqlite3.connect(_store()._path())) as conn:
+        assert [tuple(row) for row in conn.execute("SELECT * FROM acceptance_verified")] in ([], [("exec-1", 0)])
+
+
+@pytest.mark.parametrize("case", ["multipart-text", "attachment", "other-platform"])
+def test_standalone_reply_that_names_only_one_part_is_never_verified(case, tmp_path):
+    """The standalone sender's reply names one message only: a report it sent in several parts or
+    with an attachment, or a reply from another platform, is delivered but never verified."""
+    job, content, config, reply = _job(CHAT), "Numbers are up.", None, _sent_ok(CHAT)
+    if case == "multipart-text":
+        content = "Numbers are up. " * 400
+    elif case == "attachment":
+        report = tmp_path / "report.txt"
+        report.write_text("numbers", encoding="utf-8")
+        content = f"Numbers are up.\nMEDIA:{report}"
+    else:
+        job = dict(job, deliver="discord:123456789012345678")
+        config, reply = _config(Platform.DISCORD), dict(_sent_ok("123456789012345678"), platform="discord")
+
+    error, record, standalone = _deliver(job, content, standalone_reply=reply, config=config)
+
+    assert (error, len(standalone)) == (None, 1)
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+@pytest.mark.parametrize("case", [
+    "refused", "refused-naming-a-message", "error-after-handover", "timeout",
+    "live-attachment-lost", "standalone-attachment-lost",
+])
+def test_a_target_that_is_not_delivered_is_never_verified(case, tmp_path, live_loop, monkeypatch):
+    content, adapters, reply = "Numbers are up.", None, None
+    if case == "refused":
+        adapters = {Platform.TELEGRAM: FakeTelegram(SendResult(success=False, error=BLOCKED))}
+        reply = STANDALONE_BLOCKED
+    elif case == "refused-naming-a-message":
+        reply = dict(STANDALONE_BLOCKED, message_id="m7")
+    elif case == "error-after-handover":
+        adapters = {Platform.TELEGRAM: FakeTelegram(ConnectionResetError("Connection reset by peer"))}
+        reply = STANDALONE_BLOCKED
+    elif case == "timeout":
+        _short_live_waits(monkeypatch)
+        adapters, reply = {Platform.TELEGRAM: FakeTelegram(block=True)}, STANDALONE_BLOCKED
+    else:
+        report = tmp_path / "report.txt"
+        report.write_text("numbers", encoding="utf-8")
+        content = f"Numbers are up.\nMEDIA:{report}"
+        if case == "live-attachment-lost":
+            failed_upload = SendResult(success=False, error="upload failed")
+            adapters = {Platform.TELEGRAM: FakeTelegram(document_reply=failed_upload)}
+        else:
+            reply = dict(_sent_ok(CHAT), warnings=["Telegram media upload failed"])
+
+    _error, record, _standalone = _deliver(
+        _job(CHAT), content, adapters=adapters, loop=live_loop, standalone_reply=reply,
+    )
+
+    [(position, state, verified)] = _acceptance("exec-1")
+    assert state in ("failed", "unknown")
+    assert _outcome(record)[0] == state
+    assert (position, verified) == (0, 0)
+
+
+@pytest.mark.parametrize("chats, expected", [
+    ((CHAT, OTHER_CHAT), [(0, "delivered", 1), (1, "delivered", 0)]),
+    ((OTHER_CHAT, CHAT), [(0, "delivered", 0), (1, "delivered", 1)]),
+], ids=["acked-first", "acked-last"])
+def test_each_target_keeps_its_own_marker(live_loop, chats, expected):
+    fake = _AcksOnly(CHAT)
+
+    error, record, standalone = _deliver(
+        _job(*chats), "Numbers are up.", adapters={Platform.TELEGRAM: fake}, loop=live_loop,
+    )
+
+    assert (error, standalone) == (None, [])
+    assert [_outcome(record, index) for index in (0, 1)] == [("delivered", None)] * 2
+    assert _acceptance("exec-1") == expected
+
+
+def test_same_second_runs_keep_separate_markers(live_loop, monkeypatch):
+    monkeypatch.setattr(_store(), "_clock", lambda: NOW)
+
+    _deliver(_job(CHAT), "First.", adapters={Platform.TELEGRAM: FakeTelegram()}, loop=live_loop,
+             execution_id="exec-a")
+    _deliver(_job(CHAT), "Second.", adapters={Platform.TELEGRAM: FakeTelegram(SendResult(success=True))},
+             loop=live_loop, execution_id="exec-b")
+
+    assert _acceptance("exec-a") == [(0, "delivered", 1)]
+    assert _acceptance("exec-b") == [(0, "delivered", 0)]
+
+
+def test_a_new_recording_of_the_same_run_drops_its_earlier_marker(live_loop):
+    _deliver(_job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram()}, loop=live_loop)
+    assert _acceptance("exec-1") == [(0, "delivered", 1)]
+
+    _deliver(_job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(SendResult(success=True))},
+             loop=live_loop)
+
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+def test_a_resend_never_marks_the_original_run_verified(live_loop):
+    job = _job(CHAT)
+    _error, record, _standalone = _deliver(job, "Numbers are up.", standalone_reply=STANDALONE_BLOCKED)
+    assert _acceptance("exec-1") == [(0, "failed", 0)]
+    fake = FakeTelegram()  # its reply names the message it made
+
+    with (
+        patch("gateway.config.load_gateway_config", return_value=_config(Platform.TELEGRAM)),
+        patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+    ):
+        resend = scheduler._ResendDelivery(job["id"], scheduler._resolve_delivery_targets(job), [])
+        scheduler._deliver_result(
+            job, "Sent again.\nNumbers are up.", adapters={Platform.TELEGRAM: fake}, loop=live_loop,
+            resend=resend,
+        )
+        resend.finish()
+
+    assert fake.sent == ["Sent again.\nNumbers are up."]
+    assert resend.outcomes == {0: ("delivered", None)}
+    assert _acceptance("exec-1") == [(0, "failed", 0)]
+
+
+class _OutcomeWriteFails:
+    """A store connection, already open, whose write of a target's outcome fails."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, *params):
+        if sql.startswith("UPDATE targets SET state="):
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._conn.execute(sql, *params)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_an_outcome_write_that_fails_after_open_leaves_no_marker(live_loop, monkeypatch, caplog):
+    store = _store()
+    opened = store._transaction
+
+    @contextlib.contextmanager
+    def failing(path):
+        with opened(path) as conn:
+            yield _OutcomeWriteFails(conn)
+
+    monkeypatch.setattr(store, "_transaction", failing)
+    caplog.set_level(logging.WARNING)
+    fake = FakeTelegram()
+
+    error, _record, standalone = _deliver(
+        _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: fake}, loop=live_loop,
+    )
+
+    assert (error, standalone, fake.sent) == (None, [], ["Numbers are up."])
+    assert _acceptance("exec-1") == [(0, "pending", 0)]
+    assert any(entry.name == "cron.delivery_record" for entry in caplog.records)
+
+
+def test_a_store_of_the_previous_version_gains_no_marker_and_keeps_what_it_holds(monkeypatch):
+    store = _store()
+    monkeypatch.setattr(store, "_clock", lambda: NOW)
+    path = store._path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE records (execution_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, "
+            "created_at REAL NOT NULL, text TEXT, attachments TEXT NOT NULL DEFAULT '[]')"
+        )
+        conn.execute("CREATE INDEX idx_records_created ON records(created_at DESC, execution_id DESC)")
+        conn.execute(
+            "CREATE TABLE targets (execution_id TEXT NOT NULL, position INTEGER NOT NULL, "
+            "platform TEXT NOT NULL, chat_id TEXT NOT NULL, thread_id TEXT, state TEXT NOT NULL "
+            "CHECK(state IN ('pending','delivered','failed','unknown')), reason TEXT, sent_text TEXT, "
+            "updated_at REAL NOT NULL, PRIMARY KEY (execution_id, position))"
+        )
+        conn.execute("INSERT INTO records VALUES ('exec-old', 'job-report', ?, 'Numbers é上.', '[]')",
+                     (NOW,))
+        conn.execute("INSERT INTO targets VALUES ('exec-old', 0, 'telegram', ?, NULL, 'delivered', NULL, NULL, ?)",
+                     (CHAT, NOW))
+
+    def held():
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            return [
+                conn.execute("SELECT type, name, sql FROM sqlite_master WHERE tbl_name IN ('records','targets') "
+                             "ORDER BY name").fetchall(),
+                conn.execute("SELECT * FROM records").fetchall(),
+                conn.execute("SELECT * FROM targets").fetchall(),
+            ]
+
+    before = held()
+
+    record = store.load("exec-old")
+
+    assert _outcome(record) == ("delivered", None)
+    assert held() == before
+    assert _acceptance("exec-old") == [(0, "delivered", 0)]

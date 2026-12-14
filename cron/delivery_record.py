@@ -138,6 +138,15 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_in_progress "
         "ON attempts(execution_id) WHERE state='in_progress'"
     )
+    # A run's delivered target whose platform reply named the message it made: the acceptance a bare
+    # success does not prove. Its own table, so a store written before it keeps what it holds.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS acceptance_verified (
+             execution_id TEXT NOT NULL,
+             position INTEGER NOT NULL,
+             PRIMARY KEY (execution_id, position)
+           )"""
+    )
 
 
 def _decoded(value: bytes) -> str:
@@ -193,9 +202,40 @@ def _prune_unlocked(conn: sqlite3.Connection, now: float) -> None:
     )
     conn.execute("DELETE FROM targets WHERE execution_id NOT IN (SELECT execution_id FROM records)")
     conn.execute("DELETE FROM attempts WHERE execution_id NOT IN (SELECT execution_id FROM records)")
+    conn.execute("DELETE FROM acceptance_verified WHERE execution_id NOT IN (SELECT execution_id FROM records)")
 
 
 # --- recording -----------------------------------------------------------------------------------
+
+def _positive_id(value: Any) -> bool:
+    """A Telegram message id naming an accepted message: a positive whole number or its plain
+    decimal text. Telegram's zero means queued or unusable; anything else is no native id."""
+    if isinstance(value, str):
+        return value.isascii() and value.isdigit() and value[0] != "0"
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _names_message(reply: Any) -> bool:
+    """Whether a Telegram reply names every message it made by a positive id: its message id and
+    each id it lists (every chunk the native sender sent, any continuation). The proof that the
+    platform accepted all of it; a reply that cannot be read proves nothing."""
+    try:
+        if isinstance(reply, dict):
+            first, listed = reply.get("message_id"), [reply.get("message_ids")]
+        else:
+            raw = getattr(reply, "raw_response", None)
+            first = getattr(reply, "message_id", None)
+            listed = [
+                raw.get("message_ids") if isinstance(raw, dict) else None,
+                getattr(reply, "continuation_message_ids", None) or None,
+            ]
+        return _positive_id(first) and all(
+            ids is None or (isinstance(ids, (list, tuple)) and len(ids) > 0 and all(map(_positive_id, ids)))
+            for ids in listed
+        )
+    except Exception:
+        return False
+
 
 def _single_part(text: str, limit: Any) -> bool:
     """True when ``text`` certainly went out as one message, so a refusal of it means nothing was
@@ -263,6 +303,14 @@ class _Recorder:
         self._outcome: Optional[tuple] = None
         self._written: Optional[tuple] = None
         self._sent_text: Optional[str] = None
+        self._acknowledged = False  # the current target's platform reply named the message it made
+        self._telegram: list = []  # per target: whether it is a Telegram chat
+        self._attachments = False  # the run sends attachments beside its text
+
+    def _text_only_telegram(self) -> bool:
+        """A reply can prove acceptance only for a Telegram target of a run without attachments:
+        it names the text's messages, never an attachment sent beside them."""
+        return not self._attachments and 0 <= self._index < len(self._telegram) and self._telegram[self._index]
 
     def _write(self, sql: str, params: tuple) -> None:
         if self._path is None:
@@ -274,10 +322,17 @@ class _Recorder:
         if self._index < 0 or self._outcome is None or self._outcome == self._written:
             return
         state, reason = self._outcome
-        self._write(
-            "UPDATE targets SET state=?, reason=?, updated_at=? WHERE execution_id=? AND position=?",
-            (state, reason, _clock(), self.execution_id, self._index),
-        )
+        if self._path is not None:
+            with _transaction(self._path) as conn:
+                conn.execute(
+                    "UPDATE targets SET state=?, reason=?, updated_at=? WHERE execution_id=? AND position=?",
+                    (state, reason, _clock(), self.execution_id, self._index),
+                )
+                if state == "delivered" and self._acknowledged:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO acceptance_verified (execution_id, position) VALUES (?, ?)",
+                        (self.execution_id, self._index),
+                    )
         self._written = self._outcome
 
     def _note(self, state: str, reason: Optional[str]) -> None:
@@ -300,6 +355,7 @@ class _Recorder:
             )
             for position, target in enumerate(targets)
         ]
+        self._telegram, self._attachments = [row[2] == "telegram" for row in rows], bool(attachments)
         with _transaction(self._path) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO records (execution_id, job_id, created_at, text, attachments) "
@@ -307,6 +363,7 @@ class _Recorder:
                 (self.execution_id, self.job_id, now, _kept(text), json.dumps(attachments)),
             )
             conn.execute("DELETE FROM targets WHERE execution_id=?", (self.execution_id,))
+            conn.execute("DELETE FROM acceptance_verified WHERE execution_id=?", (self.execution_id,))
             conn.executemany(
                 "INSERT INTO targets (execution_id, position, platform, chat_id, thread_id, state, "
                 "updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
@@ -327,6 +384,7 @@ class _Recorder:
         self._settle()
         self._index += 1
         self._outcome = self._written = self._sent_text = None
+        self._acknowledged = False
 
     @_guarded
     def handing_over(self, text: str) -> None:
@@ -353,9 +411,12 @@ class _Recorder:
         self._settle()
 
     @_guarded
-    def note_sent(self, complete: bool) -> None:
+    def note_sent(self, complete: bool, reply: Any = None) -> None:
+        """The live adapter took the target's text, and every attachment when ``complete``.
+        ``reply`` is the platform's reply to the text, None when no text was sent."""
         if complete:
             self._note("delivered", None)
+            self._acknowledged = self._text_only_telegram() and _names_message(reply)
         else:
             self._note("unknown", "partly_sent")
         self._settle()
@@ -403,6 +464,11 @@ class _Recorder:
             outcome = ("unknown", "partly_sent")
         else:
             outcome = ("delivered", None)
+            # The standalone sender names only its last part: only single-part text can be proved.
+            self._acknowledged = (
+                self._text_only_telegram() and not media_files and _names_message(result)
+                and _single_part(text, _standalone_limit(platform))
+            )
         self._note(*outcome)
         self._settle()
 

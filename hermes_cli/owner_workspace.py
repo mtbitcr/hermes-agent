@@ -5513,6 +5513,9 @@ class DatedProjectScope:
         default_factory=threading.Event, compare=False, repr=False
     )
     cancel: Any = field(default=None, compare=False, repr=False)
+    # Private, for this one run: the bound ID once per admitted snapshot read that
+    # itself raised project_not_found, so the scheduler can tell it from a refusal.
+    _lookup_not_found: list = field(default_factory=list, init=False, compare=False, repr=False)
 
     def is_open(self) -> bool:
         """Whether the fire is still open: not ended, not cancelled, its claim
@@ -5989,9 +5992,14 @@ def project_steward_snapshot(
     if dated_scope is None:
         return _project_steward_snapshot(project_id, lookback_days, owner_waiting)
     with _dated_project_admission(dated_scope, project_id):
-        return _project_steward_snapshot(
-            project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
-        )
+        try:
+            return _project_steward_snapshot(
+                project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
+            )
+        except OwnerWorkspaceError as exc:
+            if exc.code == "project_not_found":
+                dated_scope._lookup_not_found.append(project_id)
+            raise
 
 
 def _project_steward_snapshot(

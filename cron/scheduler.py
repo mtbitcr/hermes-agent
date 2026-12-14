@@ -508,7 +508,7 @@ from cron.jobs import (
     save_job_output,
     use_cron_store,
 )
-from cron.executions import create_execution, finish_execution, mark_execution_running
+from cron.executions import _book_after_receipt, _owned_snapshot, create_execution, finish_execution, mark_execution_running, required_snapshot_finish, watch_required_snapshot
 from cron import delivery_record
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
@@ -3096,7 +3096,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None, *, resend
 
                 if adapter_ok:
                     if not timed_out:  # an in-flight timeout stays unknown
-                        recorder.note_sent(media_complete)
+                        recorder.note_sent(media_complete, send_result if text_to_send else None)
                     logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
                     delivered = True
                     # Seed the thread session only now that delivery into it
@@ -5942,6 +5942,7 @@ def run_job(
         dated_scope = resolve_dated_project_scope(job, agent, cancel_event)
         add_dated_project_guidance(dated_scope, agent)
         agent._dated_report = dated_scope is not None  # its activity never reaches a kanban worker's board
+        watch_required_snapshot(dated_scope, agent, job["id"])  # a bound run's required snapshot outcome
         
         # Run the agent with an *inactivity*-based timeout: the job can run
         # for hours if it's actively calling tools / receiving stream tokens,
@@ -6602,6 +6603,7 @@ def _run_one_job_body(
         execution_id = create_execution(job["id"], source="direct")["id"]
     delivery_attempted = False
     delivery_error = None
+    _deferred_agents: list = []
     try:
         # Pre-run dispatch claim (issue #38758): atomically commit a finite
         # one-shot's dispatch BEFORE its side effect runs, so a tick that dies
@@ -6649,7 +6651,6 @@ def _run_one_job_body(
         # list makes run_job hand the agent back instead, and we tear it down
         # below once delivery is done. Defense-in-depth alongside the
         # interpreter-shutdown guard in _deliver_result.
-        _deferred_agents: list = []
         try:
             if fire_claim_lost is None:
                 success, output, final_response, error = run_job(
@@ -6695,8 +6696,7 @@ def _run_one_job_body(
                     expected_fire_owner=fire_owner,
                 )
                 finish_execution(
-                    execution_id,
-                    success=False,
+                    execution_id, success=False, **required_snapshot_finish(_deferred_agents),
                     error="Interrupted by shutdown before terminal completion.",
                 )
             else:
@@ -6866,8 +6866,7 @@ def _run_one_job_body(
                     expected_fire_owner=fire_owner,
                 )
                 finish_execution(
-                    execution_id,
-                    success=False,
+                    execution_id, success=False, **required_snapshot_finish(_deferred_agents),
                     error="Interrupted by shutdown before terminal completion.",
                 )
             else:
@@ -6905,8 +6904,7 @@ def _run_one_job_body(
                         job["id"], _rec_err,
                     )
             finish_execution(
-                execution_id,
-                success=False,
+                execution_id, success=False, **required_snapshot_finish(_deferred_agents),
                 error="Interrupted by gateway shutdown before terminal completion.",
             )
             return True
@@ -6916,7 +6914,8 @@ def _run_one_job_body(
             mark_kwargs["expected_fire_owner"] = fire_owner
         if blocked_config:
             mark_kwargs["status"] = "blocked_config"
-        marked = mark_job_run(job["id"], success, error, **mark_kwargs)
+        snapshot = required_snapshot_finish(_deferred_agents)  # a bound run is booked from its stored receipt
+        marked = (fire_owner is None or heartbeat_fire_claim(job["id"], expected_owner=fire_owner)) if snapshot else mark_job_run(job["id"], success, error, **mark_kwargs)
         if fire_owner is not None and not marked:
             finish_execution(
                 execution_id,
@@ -6933,12 +6932,11 @@ def _run_one_job_body(
             delivery_outcome = "delivered"
         else:
             delivery_outcome = "suppressed"
-        finish_execution(
-            execution_id,
-            success=success,
-            error=error,
-            delivery_outcome=delivery_outcome,
+        record = finish_execution(
+            execution_id, success=success, error=error, delivery_outcome=delivery_outcome, **snapshot,
         )
+        if snapshot:
+            _book_after_receipt(record, mark_job_run, job["id"], **mark_kwargs)
         return True
 
     except BaseException as e:  # noqa: BLE001 — deliberate: see below
@@ -6990,6 +6988,7 @@ def _run_one_job_body(
                 delivery_outcome = "not_configured"
             elif normalized_deliver != "local":
                 delivery_outcome = "delivered"
+        snapshot = _owned_snapshot(_deferred_agents, lambda: fire_owner is None or heartbeat_fire_claim(job["id"], expected_owner=fire_owner))
         try:
             if not _consume_interrupted_flag(job["id"], execution_token):
                 mark_kwargs = {}
@@ -7006,10 +7005,7 @@ def _run_one_job_body(
             )
         try:
             finish_execution(
-                execution_id,
-                success=False,
-                error=_err_text,
-                delivery_outcome=delivery_outcome,
+                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome, **snapshot,
             )
         except Exception as record_err:
             logger.error(
