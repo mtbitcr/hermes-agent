@@ -37009,7 +37009,7 @@ def _dispatch_once_locked(
             spawn_budget = 1
 
     ready_rows = conn.execute(
-        "SELECT id, assignee, created_by, idempotency_key FROM tasks "
+        "SELECT id, assignee FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL AND task_kind = 'work' "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -37022,6 +37022,10 @@ def _dispatch_once_locked(
             "WHERE status = 'review' AND claim_lock IS NULL AND task_kind = 'work' "
             "ORDER BY priority DESC, created_at ASC"
         ).fetchall()
+    # Review fence: the ready review cards admission may govern (none, read as main reads, with it off), each
+    # claimed only if admission says it may start, asked inside its claim (under its lock); a claimed one runs on.
+    from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
+    fenced = admission.fenced_reviews(conn)
     # Per-profile concurrency cap (#21582): when set, track how many
     # workers each assignee already has in flight, and refuse to spawn
     # when this would push that assignee past the cap. Prevents
@@ -37311,13 +37315,8 @@ def _dispatch_once_locked(
                 with write_txn(conn):
                     authorize_executable_transition(conn, row["id"])
             continue
-        # Review fence: kanban_delivery's review card is claimed only if admission says it may start,
-        # asked inside the claim (under its lock); a claimed review runs on.
-        admission = None
-        if row["created_by"] == "kanban-delivery" and str(row["idempotency_key"]).startswith("review:"):
-            from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
-            if dry_run and not admission.review_may_start(conn, row["id"]):
-                continue
+        if dry_run and row["id"] in fenced and not admission.review_may_start(conn, row["id"]):
+            continue  # the review fence would not claim it now
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
             spawned += 1
@@ -37332,7 +37331,7 @@ def _dispatch_once_locked(
             # whose capacity was checked above; a card reassigned in between
             # waits for the next tick instead of starting unchecked.
             claim_kwargs = {"expected_assignee": row_assignee} if _own_caps else {}
-            if admission is not None:
+            if row["id"] in fenced:
                 claim_kwargs["admit"] = admission.review_may_start
             claimed = claim_task(
                 conn, row["id"], ttl_seconds=ttl_seconds, **claim_kwargs

@@ -112,6 +112,32 @@ def admission_repositories() -> frozenset:
     return frozenset(canonical(name) for name, on in setting.items() if on is True and canonical(name))
 
 
+def _setting_in(config):
+    """``kanban.delivery.admission`` of a loaded configuration, or None when it holds none."""
+    for key in ("kanban", "delivery", "admission"):
+        config = config.get(key) if isinstance(config, dict) else None
+    return config
+
+
+def _dispatch_setting() -> frozenset:
+    """F1 (round 4), facts point 9 a: admission_repositories() as the dispatch tick already holds it, so a tick with
+    admission off opens no file main does not: the configuration the tick has loaded (load_config, cached on the
+    file's signature, review_dispatch_enabled loads it each tick) while it is the shared root's own file and no managed
+    overlay sets the key; else (a profile home, an overlay, any doubt) the root file itself."""
+    from hermes_cli import managed_scope
+    from hermes_cli.config import get_config_path, load_config_readonly
+
+    try:
+        if get_config_path() == kb.kanban_home() / "config.yaml" and _setting_in(
+                managed_scope.load_managed_config()) is None:
+            setting = _setting_in(load_config_readonly())
+            return frozenset(canonical(name) for name, on in setting.items() if on is True and canonical(
+                name)) if isinstance(setting, dict) else frozenset()
+    except Exception:  # read it from the file, as admission does
+        pass
+    return admission_repositories()
+
+
 def _bounded() -> bool:
     """The owner's bounded progress policy is set: a whole number of seconds, at least one."""
     return type(PROGRESS_SECONDS) is int and PROGRESS_SECONDS >= 1
@@ -1211,13 +1237,13 @@ def holder_of(db_path: Path, row: dict, repository, *, read_only: bool = False) 
             entries = [entry for entry in entries if entry["repository"] == name]
             if name is not None and name not in admission_repositories():
                 return None  # not governed: no admission setting names the repository its record names
-        if name is not None and not applies(name) and not any(entry["state"] in _HOLDING for entry in entries):
-            return None  # not governed: admission is off and the repository drained
-        own = _own_entry(entries, board, row)
-        if own is None and (_enrollment_marker(board, row["id"]).exists() or any(
+        if not any((entry["board"], entry["delivery_id"]) == (board, row["id"]) for entry in entries) and (
+                _enrollment_marker(board, row["id"]).exists() or any(
                 map(_took_part, [name] if name is not None else admission_repositories()))):
             raise Waiting("admission_wait", f"delivery {row['id']} has no ledger record; its repository took part")
-        return own
+        if name is not None and not applies(name) and not any(entry["state"] in _HOLDING for entry in entries):
+            return None  # not governed: admission is off and the repository drained
+        return _own_entry(entries, board, row)
     if name is None or not governs(name):
         return None
     board = kd._board_slug(db_path)
@@ -1242,6 +1268,46 @@ def _own_entry(entries: list, board: str, row: dict) -> Optional[dict]:
     if mine[0]["state"] != "active":
         raise Waiting("admission_wait", f"delivery {row['id']} is {mine[0]['state']}")
     return mine[0]
+
+
+# F1 (round 4): the one statement a dispatch tick adds, only while the setting names a repository: the board's ready
+# cards of the delivery step, with what tells a review card's repository. A literal: a trace shows it as written.
+_FENCE_LISTING = "SELECT id, idempotency_key, body FROM tasks WHERE created_by = 'kanban-delivery' AND status = 'ready'"
+
+
+def fenced_reviews(conn: sqlite3.Connection) -> frozenset:
+    """F1 (round 4), facts point 9 a: the ready cards of the board of ``conn`` the dispatch tick asks review_may_start
+    about, inside their claims; it claims every other card as main does. None, reading nothing, while PROGRESS_SECONDS
+    is None; none, with no statement and no file main does not read, while the setting names no repository; else, with
+    one statement, the delivery review cards whose own repository line names a repository of the setting, or none
+    (their published row decides then)."""
+    from hermes_cli import kanban_delivery as kd
+
+    if not _bounded():
+        return frozenset()
+    setting = _dispatch_setting()
+    if not setting:
+        return frozenset()
+    return frozenset(row["id"] for row in conn.execute(_FENCE_LISTING) if str(row["idempotency_key"]).startswith(
+        kd.REVIEW_KEY_PREFIX) and _card_repository(row["idempotency_key"], row["body"]) in setting | {None})
+
+
+def _card_repository(key, body) -> Optional[str]:
+    """F2 (round 4): the repository a delivery review card names in its own body, as the delivery step wrote it when it
+    created the card (kanban_delivery._REVIEW_BODY: the repository its own admission check read under), bound to the
+    key's source and head: that line's slot name, or None when the body does not carry those lines. It stays on the
+    card when retention prunes its source card's receipts."""
+    from hermes_cli import kanban_delivery as kd
+
+    if type(key) is not str or type(body) is not str or not key.startswith(kd.REVIEW_KEY_PREFIX):
+        return None
+    parts, lines = key[len(kd.REVIEW_KEY_PREFIX):].split(":"), body.split("\n")
+    if len(parts) != 3 or not (parts[0] and parts[0].isascii() and parts[0].isprintable() and parts[2] and _SHA.fullmatch(
+            parts[1])) or len(lines) < 6 or not lines[0].startswith("Kernel review of a published delivery: ") or (
+            lines[2:4] != [f"Source card: {parts[0]}", f"Head: {parts[1]}"]) or not lines[4].startswith(
+            "Base commit: ") or not lines[5].startswith("Repository: "):
+        return None
+    return canonical(lines[5][len("Repository: "):])
 
 
 def review_may_start(conn: sqlite3.Connection, card: str) -> bool:
@@ -1283,10 +1349,13 @@ def _review_refusal(conn: sqlite3.Connection, card: str) -> Optional[str]:
     admitted = admission_repositories()
     if not admitted:
         return None  # no repository has the setting: nothing more is read
-    task = conn.execute("SELECT created_by, idempotency_key FROM tasks WHERE id = ?", (card,)).fetchone()
+    task = conn.execute("SELECT created_by, idempotency_key, body FROM tasks WHERE id = ?", (card,)).fetchone()
     key = task["idempotency_key"] if task is not None and task["created_by"] == kd._REVIEW_CREATOR else None
     if type(key) is not str or not key.startswith(kd.REVIEW_KEY_PREFIX):
         return None  # no delivery review card: dispatched as today
+    name = _card_repository(key, task["body"])
+    if name is not None and name not in admitted:
+        return None  # F2 (round 4): its own repository line has no setting: as on main, no receipt or ledger read
     path = kb._conn_main_db_path(conn)
     if path is None:
         return "the board file of its connection is not known"
@@ -1320,7 +1389,9 @@ def _reviewed_row(conn: sqlite3.Connection, card: str, key: str) -> dict:
     prefix, source, head and responsibility; the one published row of that source at that head, or the one of several
     that a creation receipt naming the card picks; and every creation receipt naming the card, on any card's events,
     agreeing with it on source, delivery, head and pull request, and none of that row's own receipts leaving the card
-    out (facts point 9 e). F4: a missing receipt is no refusal by itself, as retention prunes it. Raises
+    out (facts point 9 e). F4: a missing receipt is no refusal by itself, as retention prunes it. F4 (round 4): that
+    row's own receipts are its source's receipts of its delivery at its head, whatever pull request they name; one at
+    another head is of an earlier head of the same row (publish_delivery moves a row to its new head). Raises
     :class:`Unresolved` on any conflict, ambiguity or malformed value."""
     from hermes_cli import kanban_delivery as kd
 
@@ -1351,8 +1422,8 @@ def _reviewed_row(conn: sqlite3.Connection, card: str, key: str) -> dict:
         (row["id"], row["pull_request_head"], row["pull_request_number"])) in [receipt for _, receipt in named]]
     own = typed((picked[0]["id"], picked[0]["pull_request_head"], picked[0]["pull_request_number"])) if len(
         picked) == 1 else None
-    if own is None or any((source, receipt) != (parts[0], own) for source, receipt in named) or (
-            not named and own in others):
+    if own is None or any((source, receipt) != (parts[0], own) for source, receipt in named) or any(
+            receipt[:2] == own[:2] for receipt in others):
         raise Unresolved("no one published delivery agrees with its key and its receipts")
     return picked[0]
 
