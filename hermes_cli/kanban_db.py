@@ -24477,6 +24477,7 @@ def claim_task(
     ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None,
     expected_assignee: Optional[str] = None,
+    admit: Optional[Callable[[sqlite3.Connection, str], bool]] = None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -24484,11 +24485,15 @@ def claim_task(
     already claimed (or is not in ``ready`` status). With
     ``expected_assignee`` the claim also requires the task to still belong
     to that assignee, so a capacity check made for it holds for the claim.
+    ``admit(conn, task_id)`` is asked last, under this claim's write lock
+    right before its CAS; anything but True writes nothing and returns None.
     """
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with InputHold() as input_hold, write_txn(conn):
+        if admit is not None:
+            conn.execute("SAVEPOINT claim_admission")
         assert_claimable_route(conn, task_id)
         scope = conn.execute(
             "SELECT assignee, owned_paths, integrates_parent_heads FROM tasks "
@@ -24566,6 +24571,14 @@ def claim_task(
             "\n               AND assignee IS ?" if expected_assignee is not None else ""
         )
         assignee_params = (expected_assignee,) if expected_assignee is not None else ()
+        if admit is not None:
+            try:
+                admitted = admit(conn, task_id) is True
+            except Exception:  # a question that fails refuses this card alone
+                admitted = False
+            if not admitted:
+                conn.execute("ROLLBACK TO claim_admission")  # nothing of this claim
+                return None
         cur = conn.execute(
             f"""
             UPDATE tasks
@@ -31353,6 +31366,8 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
             (task_id, task_id),
         )
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
+        from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
+        admission.bind_review_repositories(conn, task_id)  # before its publish receipts go with its events
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
@@ -31390,6 +31405,8 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
             return False
         conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
+        from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
+        admission.bind_review_repositories(conn, task_id)  # before its publish receipts go with its events
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
@@ -37009,6 +37026,10 @@ def _dispatch_once_locked(
             "WHERE status = 'review' AND claim_lock IS NULL AND task_kind = 'work' "
             "ORDER BY priority DESC, created_at ASC"
         ).fetchall()
+    # Review fence: the ready review cards admission may govern (none, read as main reads, with it off), each
+    # claimed only if admission says it may start, asked inside its claim (under its lock); a claimed one runs on.
+    from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
+    fenced = admission.fenced_reviews(conn, ready_rows)
     # Per-profile concurrency cap (#21582): when set, track how many
     # workers each assignee already has in flight, and refuse to spawn
     # when this would push that assignee past the cap. Prevents
@@ -37298,6 +37319,8 @@ def _dispatch_once_locked(
                 with write_txn(conn):
                     authorize_executable_transition(conn, row["id"])
             continue
+        if dry_run and row["id"] in fenced and not admission.review_may_start(conn, row["id"]):
+            continue  # the review fence would not claim it now
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
             spawned += 1
@@ -37312,6 +37335,8 @@ def _dispatch_once_locked(
             # whose capacity was checked above; a card reassigned in between
             # waits for the next tick instead of starting unchecked.
             claim_kwargs = {"expected_assignee": row_assignee} if _own_caps else {}
+            if row["id"] in fenced:
+                claim_kwargs["admit"] = admission.review_may_start
             claimed = claim_task(
                 conn, row["id"], ttl_seconds=ttl_seconds, **claim_kwargs
             )
@@ -39326,16 +39351,18 @@ def gc_events(
     history. The latest sandbox lifecycle event for each run is retained
     regardless of age: this bounded one-row fold head classifies deletion and
     cleanup authority, including malformed events that must fail closed.
-    Every ``review_followup_recorded`` and ``owner_project_plan_change``
-    event is retained regardless of age: these lineage records hold each
-    work item's key (``kanban_work_items``) for the life of the item.
+    Every ``review_followup_recorded``, ``owner_project_plan_change``,
+    ``delivery_published`` and ``delivery_review_repository`` event is retained
+    regardless of age: lineage keys (``kanban_work_items``) and a delivery's
+    repository for the item's life, its review card's once its source is removed.
     """
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
             "(SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
-            "AND kind NOT IN ('review_followup_recorded', 'owner_project_plan_change') "
+            "AND kind NOT IN ('review_followup_recorded', 'owner_project_plan_change', 'delivery_published', "
+            "'delivery_review_repository') "
             "AND NOT (run_id IS NOT NULL AND kind IN ("
             " 'sandbox_reserved', 'sandbox_created', "
             " 'sandbox_provisioned', 'sandbox_released'"
