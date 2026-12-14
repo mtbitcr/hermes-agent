@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -2715,3 +2716,57 @@ def test_finding_4731_point_11a_store_lock_input_cases(world, tmp_path, monkeypa
             held.close()
     assert read() == [("Prüfung 数据",)] and _helpers_left() == []
     assert sorted(p.name for p in stores.iterdir()) == files
+
+
+def test_finding_4771_points_5_11a_lock_helper_starts_isolated(tmp_path, monkeypatch):
+    """Points 5 and 11a (finding 4771): the dated reader's lock helper starts
+    isolated and with no site (-I -S), so it runs no code that Hermes did
+    not approve before its ready line proves the lock. Planted here, each
+    only appending a line to a marker file: a fcntl.py and a
+    sitecustomize.py in the caller's working directory and on PYTHONPATH,
+    and a .pth startup hook in the site-packages of a throwaway venv's
+    interpreter. A plain start of each interpreter runs them (the control);
+    the helper's start runs none, still locks the store and reports its
+    device and inode, and no helper is left."""
+    stores = tmp_path / "stores"
+    stores.mkdir()
+    path = stores / "store.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.commit()
+    monkeypatch.setenv("HOME", str(tmp_path))  # no start below looks in the real home
+    venv, plant, marker = tmp_path / "venv", tmp_path / "plant", tmp_path / "marker"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(venv)], check=True, timeout=60)
+    (site_packages,) = venv.glob("lib/python*/site-packages")
+    hook = "open({!r}, 'a', encoding='utf-8').write({!r})\n"
+    plant.mkdir()
+    for name in ("fcntl", "sitecustomize"):
+        (plant / f"{name}.py").write_text(hook.format(str(marker), f"{name}\n"), encoding="utf-8")
+    (site_packages / "hook.pth").write_text("import os; " + hook.format(str(marker), "pth\n"), encoding="utf-8")
+    monkeypatch.chdir(plant)
+    monkeypatch.setenv("PYTHONPATH", str(plant))
+    # A built-in fcntl (as here) is found before any path, so fcntl.py loads only where it is not.
+    reached = {"sitecustomize"} if "fcntl" in sys.builtin_module_names else {"fcntl", "sitecustomize"}
+
+    def plain_start():
+        subprocess.run([sys.executable, "-c", "import fcntl"], check=True, timeout=60)
+        ran = set(marker.read_text(encoding="utf-8").split())
+        marker.unlink()
+        return ran
+
+    def helper_start():
+        helper, locked = ow._dated_store_lock(path, None)
+        try:
+            assert not marker.exists()  # no planted code ran in the helper
+            assert locked == (os.stat(path).st_dev, os.stat(path).st_ino)
+            assert [child.cmdline()[1:4] for child in _helpers_left()] == [["-I", "-S", "-c"]]
+        finally:
+            ow._dated_store_unlock(helper)
+        assert _helpers_left() == []
+
+    assert plain_start() == reached
+    helper_start()
+    monkeypatch.setattr(sys, "executable", str(venv / "bin" / "python"))
+    assert plain_start() == reached | {"pth"}
+    helper_start()
+    assert sorted(p.name for p in stores.iterdir()) == ["store.db"]

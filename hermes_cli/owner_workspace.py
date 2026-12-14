@@ -5555,7 +5555,8 @@ def _dated_store_state(path: Path) -> tuple:
 # closing a store file raw here would drop the locks Hermes's own SQLite
 # connections hold. It locks as SQLite does (the pending byte, then the shared
 # range, then frees the pending byte), within its bound, prints the device
-# and inode it locked, and holds the lock until its stdin closes.
+# and inode it locked, and holds the lock until its stdin closes. It starts
+# isolated with no site (-I -S), so it runs no code Hermes did not approve.
 _DATED_LOCK_HELPER = """
 import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDONLY)
@@ -5603,7 +5604,7 @@ def _dated_store_lock(path: Path, scope: Optional[DatedProjectScope]) -> tuple:
         raise OSError(f"{path.name}: its SQLite lock cannot be held here")
     watch = scope if scope is not None and scope.is_open() else None
     helper = subprocess.Popen(
-        [sys.executable, "-c", _DATED_LOCK_HELPER, os.fspath(path), str(_DATED_STORE_LOCK_SECONDS)],
+        [sys.executable, "-I", "-S", "-c", _DATED_LOCK_HELPER, os.fspath(path), str(_DATED_STORE_LOCK_SECONDS)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
     try:
