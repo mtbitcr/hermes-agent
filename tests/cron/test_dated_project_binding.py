@@ -2770,3 +2770,76 @@ def test_finding_4771_points_5_11a_lock_helper_starts_isolated(tmp_path, monkeyp
     assert plain_start() == reached | {"pth"}
     helper_start()
     assert sorted(p.name for p in stores.iterdir()) == ["store.db"]
+
+
+# --------------------------------------------------------------------------
+# MASTER_PLAN item 249 (a): the owner's decided edit limit.
+# --------------------------------------------------------------------------
+
+
+def test_item_249a_owner_edit_sets_the_dated_project_and_the_agent_tool_cannot(
+    world, root, runtime, opens, monkeypatch,
+):
+    """Note dated-binding-owner-edit-limit.md, MASTER_PLAN item 249 (a), points
+    2 and 4: the owner's dashboard route (the served PUT) changes a dated
+    job's Project from A to B, and the next dated run reads B, the Project
+    the job names after the edit, and refuses A. The registered agent job
+    tool, asked to set A, builds its update without the Project field: the
+    job still names B, and the tool's schema offers no Project."""
+    from starlette.testclient import TestClient
+
+    from tools import cronjob_tools  # registers cronjob
+
+    a, b = world["A"], world["B"]
+    job = _create_job(a["slug"])
+    client = TestClient(web_server.app)
+    client.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
+    response = client.put(
+        f"/api/cron/jobs/{job['id']}", json={"updates": {"project": b["slug"]}},
+        params={"profile": "default"},
+    )
+    assert response.status_code == 200, response.text
+    edited = cron_jobs.get_job(job["id"])
+    assert response.json()["project"] == edited["project"] == b["slug"]
+    kept = [key for key in _PRESERVED if key != "project"]  # created_at, schedule, deliver, ...
+    assert {key: edited.get(key) for key in kept} == {key: job.get(key) for key in kept}
+
+    built: list = []
+    real_update = cronjob_tools.update_job
+
+    def update_spy(job_id, updates):
+        built.append(dict(updates))
+        return real_update(job_id, updates)
+
+    monkeypatch.setattr(cronjob_tools, "update_job", update_spy)
+    raw = registry.dispatch("cronjob", {
+        "action": "update", "job_id": job["id"], "name": "dated report, renamed", "project": a["slug"],
+    })
+    assert json.loads(raw)["success"] is True, raw
+    [update] = built
+    assert update["name"] == cron_jobs.get_job(job["id"])["name"] == "dated report, renamed"
+    assert "project" not in update
+    assert cron_jobs.get_job(job["id"])["project"] == b["slug"]
+    assert "project" not in registry.get_entry("cronjob").schema["parameters"]["properties"]
+
+    window: list = []
+
+    def script(prompt):
+        start = len(opens)
+        yield _call(b["id"])
+        yield _call(a["id"])
+        window.extend(opens[start:])
+
+    record = _install_agent(monkeypatch, {job["id"]: script})
+    success, _doc, final, error = cron_scheduler.run_job(cron_jobs.get_job(job["id"]))
+
+    assert (success, final, error) == (True, "report written", None)
+    read_b, read_a = record["results"][job["id"]]
+    _assert_reads_only(read_b, world, root, key="B")
+    assert _refused(read_a)
+    _no_trace(read_a, a)
+    prompt = record["prompts"][job["id"]]
+    system = "\n".join(record["systems"][job["id"]])
+    assert b["id"] in system and b["id"] not in prompt
+    _no_trace(prompt + system, a)
+    assert _boards_opened(window) == [_board_db(root, b["board"]).resolve()]
