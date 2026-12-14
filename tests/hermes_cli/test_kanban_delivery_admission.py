@@ -5449,3 +5449,295 @@ def test_review_fence_refuses_a_review_whose_publish_receipt_the_previous_versio
     _dispatch(kb, db, spawned)
     assert [task.id for task, *_ in spawned] == [high, low] and asked == [(card["id"], False)]
     assert _runs(db, card["id"]) == [] and not os.path.lexists(admission.ledger_path())
+
+
+# --- round 5 (F1, security review): a surviving review card keeps its repository when its source card is removed ----
+
+_REMOVALS = ("delete_task", "delete_archived_task")
+_LEDGER_READS = ("ledger_path", "_guard_path", "_took_part", "_enrollment_marker", "_read_ledger", "_open", "_ledger",
+                 "holder_of", "retained", "governs")
+_SOURCE_ROWS = (("tasks", "id"), ("task_events", "task_id"), ("task_comments", "task_id"), ("task_runs", "task_id"),
+                ("task_links", "parent_id"), ("task_links", "child_id"), ("kanban_notify_subs", "task_id"))
+
+
+def _unenrolled(kb, host, root: Path, repo: Path) -> tuple:
+    """A delivery of a repository that never enrolled (published with no admission setting), its review card ready.
+    Returns (db, source, head, pull, card, delivery row id)."""
+    _admission(root)
+    db = root / "kanban.db"
+    tid, head = _approved(kb, repo, "solo")
+    _registered(db, tid, repo)
+    _tick(kb, host, db, "default")
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    [delivery] = _raw(db, "SELECT id FROM kanban_deliveries WHERE source_task_id = ?", tid)
+    return db, tid, head, number, card, delivery["id"]
+
+
+def _removed(kb, db: Path, tid: str, path: str) -> None:
+    """The owner removes the completed source card: delete_task, or archive_task and then delete_archived_task. Its
+    row and every event of it, its publish receipt with them, are gone."""
+    conn = kb.connect(db_path=db)
+    try:
+        if path == "delete_archived_task":
+            assert kb.archive_task(conn, tid)
+        assert getattr(kb, path)(conn, tid) is True
+    finally:
+        conn.close()
+    assert _raw(db, "SELECT id FROM tasks WHERE id = ?", tid) == []
+    assert _raw(db, "SELECT id FROM task_events WHERE task_id = ?", tid) == []
+
+
+def _card_bindings(db: Path, card: str) -> list:
+    return [json.loads(row["payload"]) for row in _raw(
+        db, "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'delivery_review_repository' ORDER BY id", card)]
+
+
+def _bind(db: Path, task: str, payload) -> None:
+    """A ``delivery_review_repository`` event on ``task`` as stored: a dict as JSON, a text verbatim, None as NULL."""
+    _raw(db, "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'delivery_review_repository', ?, "
+         "?)", task, json.dumps(payload) if isinstance(payload, dict) else payload, int(time.time()))
+
+
+def _claims(kb, monkeypatch) -> list:
+    """Each claim of the dispatcher's ready loop: (card, whether the admission module is asked inside it)."""
+    claims, claim = [], kb.claim_task
+
+    def claiming(conn, task_id, **kwargs):
+        claims.append((task_id, "admit" in kwargs))
+        return claim(conn, task_id, **kwargs)
+    monkeypatch.setattr(kb, "claim_task", claiming)
+    return claims
+
+
+def _ledger_reads(monkeypatch) -> list:
+    """Each read of the ledger, the admission-locks directory or a marker from now on, by the function's name."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    touched = []
+    for name in _LEDGER_READS:
+        def tripped(*args, _real=getattr(admission, name), _name=name, **kwargs):
+            touched.append(_name)
+            return _real(*args, **kwargs)
+        monkeypatch.setattr(admission, name, tripped)
+    return touched
+
+
+@pytest.mark.parametrize("path", _REMOVALS)
+def test_review_fence_launches_the_review_of_a_removed_source_of_a_repository_never_named(exact, host, monkeypatch,
+                                                                                          path):
+    """F1 (round 5, security review), points 9 a and 9 c: a delivery of a repository that never enrolled has its
+    review card ready, the owner removes its completed source card (``path``), which strips its publish receipt,
+    another repository is then named in the setting and there is no ledger. One dispatcher pass claims and launches
+    the review as main does, between the two plain cards, with no question and no ledger, admission-locks directory
+    or marker read: the removal bound the review card to its repository as the receipt named it."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    db, tid, head, number, card, delivery = _unenrolled(kb, host, root, repo)
+    _removed(kb, db, tid, path)
+    _admission(root, "other/repo")
+    ledger = admission.ledger_path()
+    assert admission._bounded() and not os.path.lexists(ledger)
+    high, low = _plain(kb, db, card, 1), _plain(kb, db, card, -1)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, claims, spawned = _asked(monkeypatch), _claims(kb, monkeypatch), []
+    touched = _ledger_reads(monkeypatch)
+    _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [high, card["id"], low] and asked == [] and touched == []
+    assert claims == [(high, False), (card["id"], False), (low, False)]
+    assert [run["ended_at"] for run in _runs(db, card["id"])] == [None]
+    assert _card_bindings(db, card["id"]) == [{"delivery_id": delivery, "head": head, "pull_request_number": number,
+                                          "repository": REPO}] and not os.path.lexists(ledger)
+
+
+@pytest.mark.parametrize("path", _REMOVALS)
+@pytest.mark.parametrize("deadline", ["before", "past"])
+def test_review_fence_asks_the_holders_review_whose_source_card_is_removed(exact, host, monkeypatch, caplog, deadline,
+                                                                           path):
+    """F1 (round 5, security review), points 6 and 9 b, the governed control: the holder's review card is ready, the
+    owner removes its completed source card (``path``) and its slot is active, before or past its progress deadline.
+    The card's repository, which the setting names, still governs it: the dispatcher asks inside the claim, and the
+    answer is no, as a delivery whose source card is not done is paused (checked before the deadline). The card is
+    not launched and is unchanged; the plain card below it is claimed."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    [delivery] = _raw(db, "SELECT id FROM kanban_deliveries WHERE source_task_id = ?", tid)
+    _removed(kb, db, tid, path)
+    if deadline == "past":
+        _past_deadline(entry)
+    low = _plain(kb, db, card, -1)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    before, asked, claims, spawned = _card_state(db, card["id"]), _asked(monkeypatch), _claims(kb, monkeypatch), []
+    with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
+        _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [low] and asked == [(card["id"], False)]
+    assert claims == [(card["id"], True), (low, False)]
+    assert _card_state(db, card["id"]) == before and host.of("review_start", number) == []
+    assert f"admission_wait: delivery {delivery['id']} is paused: delivery_paused" in caplog.text
+    assert [(e["state"], e["id"]) for e in _ledger(root)] == [("active", entry["id"])]
+
+
+@pytest.mark.parametrize("path", _REMOVALS)
+@pytest.mark.parametrize("record", ["previous_version", "pruned_receipt", "empty", "nul", "multibyte"])
+def test_review_fence_refuses_the_review_of_a_removed_source_it_cannot_bind(exact, host, monkeypatch, caplog, record,
+                                                                            path):
+    """F1 (round 5, security review), points 7 and 9 c: a review card of a repository that never enrolled, its
+    source card removed (``path``) while admission is on for another repository and there is no ledger, when the
+    removal could bind no trusted repository: the previous version removed it (no binding), the previous version's
+    retention had pruned the publish receipt (nothing to bind), or the receipt names an empty, NUL or multibyte text
+    (bound as stored, no canonical repository). The card cannot be proved outside admission, so it is asked and
+    refused, unchanged; nothing is launched."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    db, tid, head, number, card, delivery = _unenrolled(kb, host, root, repo)
+    named = {"empty": "", "nul": REPO + "\0", "multibyte": "mtbitcr/hermes-agënt"}.get(record)
+    if record == "pruned_receipt":
+        _pruned(kb, db, tid)
+    elif named is not None:
+        _raw(db, "UPDATE task_events SET payload = json_set(payload, '$.repository', ?) WHERE task_id = ? "
+             "AND kind = 'delivery_published'", named, tid)
+    with monkeypatch.context() as patch:
+        if record == "previous_version":
+            patch.setattr(admission, "bind_review_repositories", lambda conn, source_task_id: None, raising=False)
+        _removed(kb, db, tid, path)
+    _admission(root, "other/repo")
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    before, asked, claims, spawned = _card_state(db, card["id"]), _asked(monkeypatch), _claims(kb, monkeypatch), []
+    with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
+        _dispatch(kb, db, spawned)
+    assert spawned == [] and asked == [(card["id"], False)] and claims == [(card["id"], True)]
+    assert _card_state(db, card["id"]) == before and host.of("review_start", number) == []
+    reason = "the ledger cannot be read" if named is None else (
+        f"delivery {delivery} has no publish receipt of a known repository")
+    assert f"review card {card['id']} is not launched now: admission_wait: {reason}" in caplog.text
+    assert [binding["repository"] for binding in _card_bindings(db, card["id"])] == ([] if named is None else [named])
+
+
+_UNPROVED = {"other_delivery": "lost", "other_head": "lost", "zero_number": "lost", "negative_number": "lost",
+             "other_card": "lost", "edited_text": "lost", "missing": "malformed", "empty": "malformed",
+             "not_json": "malformed", "not_object": "malformed", "repository_number": "malformed",
+             "two_repositories": "the repository bindings of the card disagree",
+             "disagrees": "a repository binding of the card disagrees with its publish receipt"}
+
+
+@pytest.mark.parametrize("binding", list(_UNPROVED))
+def test_review_fence_refuses_a_review_its_binding_does_not_prove(exact, host, monkeypatch, caplog, binding):
+    """F1 (round 5, security review), points 6, 9 b and 9 e: the holder's review card is ready and its slot past
+    its progress deadline, its source's publish receipt pruned by the previous version's retention (present for
+    ``disagrees``), and a repository binding that would exempt it (another repository, which the setting does not
+    name) is not proved: of another delivery, head or pull request (zero, negative), on another card, in the card's
+    editable text, malformed (missing, empty, no JSON, no object, no text), one of two that disagree, or one that
+    disagrees with the present receipt. The card is asked and refused as without that binding, unchanged; the
+    plain card below it is claimed. A malformed or disagreeing binding is the refusal's reason."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    [delivery] = _raw(db, "SELECT id FROM kanban_deliveries WHERE source_task_id = ?", tid)
+    _past_deadline(entry)
+    if binding != "disagrees":
+        _pruned(kb, db, tid)
+    low = _plain(kb, db, card, -1)
+    own = {"delivery_id": delivery["id"], "head": head, "pull_request_number": number, "repository": "other/repo"}
+    stored = {"other_delivery": [dict(own, delivery_id=delivery["id"] + 1)], "other_head": [dict(own, head="0" * 40)],
+              "zero_number": [dict(own, pull_request_number=0)], "negative_number": [
+                  dict(own, pull_request_number=-number)], "missing": [None], "empty": ["{}"], "not_json": ["{"],
+              "not_object": [json.dumps([own])], "repository_number": [dict(own, repository=5)],
+              "two_repositories": [dict(own, repository=REPO), own], "disagrees": [own]}.get(binding, [])
+    for payload in stored:
+        _bind(db, card["id"], payload)
+    if binding == "other_card":
+        _bind(db, low, own)
+    elif binding == "edited_text":
+        _edited(kb, db, card["id"], "other/repo", json.dumps(own))
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    before, asked, claims, spawned = _card_state(db, card["id"]), _asked(monkeypatch), _claims(kb, monkeypatch), []
+    with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
+        _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [low] and asked == [(card["id"], False)]
+    assert claims == [(card["id"], True), (low, False)]
+    assert _card_state(db, card["id"]) == before and host.of("review_start", number) == []
+    reason = {"lost": f"admission_lost: delivery {delivery['id']} is past its progress deadline",
+              "malformed": "Unresolved: a repository binding of the card is malformed"}.get(
+                  _UNPROVED[binding], f"Unresolved: {_UNPROVED[binding]}")
+    assert f"review card {card['id']} is not launched now: {reason}" in caplog.text
+
+
+def test_review_fence_retention_keeps_the_repository_binding_of_a_done_review(exact, host, monkeypatch):
+    """F1 (round 5, security review), point 9 c: the review card of a repository that never enrolled, bound to its
+    repository when its source card was removed, is done, and the board's event retention runs once its events are
+    31 days old: every other event of the card is gone and the binding is kept, as a publish receipt is. Made ready
+    again while admission is on for another repository, one dispatcher pass launches it with no question."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db, tid, head, number, card, delivery = _unenrolled(kb, host, root, repo)
+    _removed(kb, db, tid, "delete_task")
+    bound = _card_bindings(db, card["id"])
+    assert [binding["repository"] for binding in bound] == [REPO]
+    _raw(db, "UPDATE tasks SET status = 'done' WHERE id = ?", card["id"])
+    _raw(db, "UPDATE task_events SET created_at = created_at - ? WHERE task_id = ?", 31 * 24 * 3600, card["id"])
+    conn = kb.connect(db_path=db)
+    try:
+        assert kb.gc_events(conn) > 0
+    finally:
+        conn.close()
+    assert [row["kind"] for row in _raw(db, "SELECT kind FROM task_events WHERE task_id = ?", card["id"])] == [
+        "delivery_review_repository"] and _card_bindings(db, card["id"]) == bound
+    _raw(db, "UPDATE tasks SET status = 'ready' WHERE id = ?", card["id"])
+    _admission(root, "other/repo")
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [card["id"]] and asked == []
+
+
+@pytest.mark.parametrize("path", _REMOVALS)
+@pytest.mark.parametrize("failure", ["read", "write"])
+def test_review_fence_source_removal_rolls_back_when_its_binding_fails(exact, host, monkeypatch, failure, path):
+    """F1 (round 5, security review): the binding is written in the removal's own write transaction, so when its read
+    raises (the delivery rows cannot be read) or its write fails after the transaction opened, the removal raises
+    and removes nothing: the source card's row, events, comments, runs, links and subscriptions are as before and
+    no binding is written. Its publish receipt still names the repository, so with admission on for another
+    repository one dispatcher pass launches the review with no question."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db, tid, head, number, card, delivery = _unenrolled(kb, host, root, repo)
+    append = kb._append_event
+
+    def appending(conn, task_id, kind, payload=None, **kwargs):
+        if kind == "delivery_review_repository":
+            raise sqlite3.OperationalError("disk I/O error")
+        return append(conn, task_id, kind, payload, **kwargs)
+    conn = kb.connect(db_path=db)
+    try:
+        if path == "delete_archived_task":
+            assert kb.archive_task(conn, tid)
+        before = [_raw(db, f"SELECT * FROM {table} WHERE {column} = ?", tid) for table, column in _SOURCE_ROWS]
+        assert before[0] and before[1]
+        with monkeypatch.context() as patch:
+            if failure == "write":
+                patch.setattr(kb, "_append_event", appending)
+            else:
+                conn.set_authorizer(lambda action, table, *rest: sqlite3.SQLITE_DENY if table == "kanban_deliveries"
+                                    else sqlite3.SQLITE_OK)
+            with pytest.raises(sqlite3.DatabaseError):
+                getattr(kb, path)(conn, tid)
+    finally:
+        conn.set_authorizer(None)
+        conn.close()
+    assert [_raw(db, f"SELECT * FROM {table} WHERE {column} = ?", tid) for table, column in _SOURCE_ROWS] == before
+    assert _card_bindings(db, card["id"]) == []
+    _admission(root, "other/repo")
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [card["id"]] and asked == []

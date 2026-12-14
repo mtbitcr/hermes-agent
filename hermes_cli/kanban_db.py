@@ -31366,6 +31366,8 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
             (task_id, task_id),
         )
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
+        from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
+        admission.bind_review_repositories(conn, task_id)  # before its publish receipts go with its events
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
@@ -31403,6 +31405,8 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
             return False
         conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
+        from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
+        admission.bind_review_repositories(conn, task_id)  # before its publish receipts go with its events
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
@@ -39347,16 +39351,18 @@ def gc_events(
     history. The latest sandbox lifecycle event for each run is retained
     regardless of age: this bounded one-row fold head classifies deletion and
     cleanup authority, including malformed events that must fail closed.
-    Every ``review_followup_recorded``, ``owner_project_plan_change`` and
-    ``delivery_published`` event is retained regardless of age: lineage keys
-    (``kanban_work_items``) and a delivery's repository for the item's life.
+    Every ``review_followup_recorded``, ``owner_project_plan_change``,
+    ``delivery_published`` and ``delivery_review_repository`` event is retained
+    regardless of age: lineage keys (``kanban_work_items``) and a delivery's
+    repository for the item's life, its review card's once its source is removed.
     """
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
             "(SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
-            "AND kind NOT IN ('review_followup_recorded', 'owner_project_plan_change', 'delivery_published') "
+            "AND kind NOT IN ('review_followup_recorded', 'owner_project_plan_change', 'delivery_published', "
+            "'delivery_review_repository') "
             "AND NOT (run_id IS NOT NULL AND kind IN ("
             " 'sandbox_reserved', 'sandbox_created', "
             " 'sandbox_provisioned', 'sandbox_released'"

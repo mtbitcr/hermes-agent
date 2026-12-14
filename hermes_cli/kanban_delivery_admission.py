@@ -1276,14 +1276,23 @@ def _own_entry(entries: list, board: str, row: dict) -> Optional[dict]:
 # F2 (round 3): the one statement a dispatch tick adds while the setting names a repository, its bounded classifying
 # read: of the tick's own ready cards, the delivery step's, by what no edit changes (their creator and key), each with
 # the repository of every published row of its key's source and head, as their publish receipts (kept by retention)
-# name it. A literal: a trace shows it as written, its one parameter bound.
-_FENCE_LISTING = ("SELECT t.id, t.idempotency_key, (SELECT json_group_array("
+# name it. A literal: a trace shows it as written, its one parameter bound. F1 (round 5, security review): each
+# published row as [id, head, pull request number, whether its receipt is present, the receipt's repository], and the
+# card's own repository bindings, which name the repository of a row whose receipt went with its removed source.
+_RECEIPTED = ("EXISTS (SELECT 1 FROM task_events WHERE task_id = d.source_task_id AND kind = 'delivery_published' "
+              "AND json_extract(payload, '$.head') = d.pull_request_head "
+              "AND json_extract(payload, '$.pull_request_number') = d.pull_request_number)")
+_BINDING, _BOUND_FIELDS = "delivery_review_repository", ("delivery_id", "head", "pull_request_number", "repository")
+_FENCE_LISTING = ("SELECT t.id, t.idempotency_key, (SELECT json_group_array(json_array(d.id, d.pull_request_head, "
+                  "d.pull_request_number, " + _RECEIPTED + ", "
                   "(SELECT json_extract(payload, '$.repository') FROM task_events WHERE task_id = d.source_task_id "
                   "AND kind = 'delivery_published' AND json_extract(payload, '$.head') = d.pull_request_head "
                   "AND json_extract(payload, '$.pull_request_number') = d.pull_request_number "
-                  "ORDER BY id DESC LIMIT 1)) FROM kanban_deliveries AS d WHERE d.pull_request_number IS NOT NULL "
+                  "ORDER BY id DESC LIMIT 1))) FROM kanban_deliveries AS d WHERE d.pull_request_number IS NOT NULL "
                   "AND substr(t.idempotency_key, 1, length(d.source_task_id) + length(d.pull_request_head) + 9) = "
-                  "'review:' || d.source_task_id || ':' || d.pull_request_head || ':') AS repositories FROM tasks AS t "
+                  "'review:' || d.source_task_id || ':' || d.pull_request_head || ':') AS repositories, "
+                  "(SELECT json_group_array(payload) FROM task_events WHERE task_id = t.id AND kind = '" + _BINDING
+                  + "') AS bindings FROM tasks AS t "
                   "WHERE t.created_by = 'kanban-delivery' AND t.id IN (SELECT value FROM json_each(?))")
 
 
@@ -1305,10 +1314,22 @@ def fenced_reviews(conn: sqlite3.Connection, ready_rows=()) -> frozenset:
         return frozenset()
     try:
         return frozenset(row["id"] for row in conn.execute(_FENCE_LISTING, (json.dumps(ids),)) if str(
-            row["idempotency_key"]).startswith(kd.REVIEW_KEY_PREFIX) and not _outside(row["repositories"], setting))
+            row["idempotency_key"]).startswith(kd.REVIEW_KEY_PREFIX) and not _listed_outside(row, setting))
     except sqlite3.Error as error:  # fail closed: each card is asked inside its own claim
         logger.warning("kanban delivery admission: the ready review cards cannot be told apart: %s", error)
         return frozenset(ids)
+
+
+def _listed_outside(listed, setting) -> bool:
+    """F1 (round 5, security review): :func:`_outside` for a row of the listing, its repositories as the kernel's
+    records name them (:func:`_bound`): a row whose publish receipt went with its removed source card is named by
+    the card's own repository bindings. A binding that is not proved, or a malformed listing, proves nothing (False:
+    the card is asked)."""
+    try:
+        names = _bound(json.loads(listed["repositories"]), json.loads(listed["bindings"]))
+    except (TypeError, ValueError, Unresolved):
+        return False
+    return _outside(json.dumps(names), setting)
 
 
 def _outside(repositories, setting) -> bool:
@@ -1323,6 +1344,35 @@ def _outside(repositories, setting) -> bool:
     if not isinstance(names, list) or not names:
         return False
     return all(type(name) is str and canonical(name) is not None and canonical(name) not in setting for name in names)
+
+
+def _bound(published, payloads) -> list:
+    """F1 (round 5, security review): the repository of each published row of a review card's key as the kernel's
+    records name it, from ``published`` (each row's id, head, pull request number, whether its source's publish
+    receipt is present, and the receipt's repository) and ``payloads`` (the stored texts of the card's own
+    repository bindings, :func:`bind_review_repositories`). The receipt wins while present; without it, the row's
+    bindings (the row's delivery, head and pull request) name it when they agree; else None, which proves nothing.
+    Raises :class:`Unresolved` for a malformed binding, the bindings of a row that disagree, or one that disagrees
+    with a present receipt."""
+    bindings = []
+    for text in payloads:
+        try:
+            payload = json.loads(text) if type(text) is str else None
+        except ValueError:
+            payload = None
+        values = tuple(payload.get(field) for field in _BOUND_FIELDS) if isinstance(payload, dict) else ()
+        if tuple(type(value) for value in values) != (int, str, int, str):
+            raise Unresolved("a repository binding of the card is malformed")
+        bindings.append(values)
+    names = []
+    for delivery, head, number, receipted, repository in published:
+        named = {name for *row, name in bindings if row == [delivery, head, number]}
+        if receipted and named - {repository}:
+            raise Unresolved("a repository binding of the card disagrees with its publish receipt")
+        if len(named) > 1:
+            raise Unresolved("the repository bindings of the card disagree")
+        names.append(repository if receipted else next(iter(named), None))
+    return names
 
 
 def review_may_start(conn: sqlite3.Connection, card: str) -> bool:
@@ -1369,7 +1419,7 @@ def _review_refusal(conn: sqlite3.Connection, card: str) -> Optional[str]:
     if type(key) is not str or not key.startswith(kd.REVIEW_KEY_PREFIX):
         return None  # no delivery review card: dispatched as today, with no delivery record read
     listed = conn.execute(_FENCE_LISTING, (json.dumps([card]),)).fetchone()  # F2 (round 3): re-read under the lock
-    if listed is not None and _outside(listed["repositories"], admitted):
+    if listed is not None and _listed_outside(listed, admitted):
         return None  # F1 (round 3): its publish receipts prove a repository with no setting: no ledger or marker read
     path = kb._conn_main_db_path(conn)
     if path is None:
@@ -1406,8 +1456,10 @@ def _reviewed_row(conn: sqlite3.Connection, card: str, key: str) -> dict:
     agreeing with it on source, delivery, head and pull request, and none of that row's own receipts leaving the card
     out (facts point 9 e). F4: a missing receipt is no refusal by itself, as retention prunes it. F4 (round 4): that
     row's own receipts are its source's receipts of its delivery at its head, whatever pull request they name; one at
-    another head is of an earlier head of the same row (publish_delivery moves a row to its new head). Raises
-    :class:`Unresolved` on any conflict, ambiguity or malformed value."""
+    another head is of an earlier head of the same row (publish_delivery moves a row to its new head). F1 (round 5,
+    security review): with no publish receipt (its source card removed), the row's repository is the one the card's
+    own repository bindings name (:func:`_bound`). Raises :class:`Unresolved` on any conflict, ambiguity or
+    malformed value."""
     from hermes_cli import kanban_delivery as kd
 
     parts = key[len(kd.REVIEW_KEY_PREFIX):].split(":")
@@ -1415,9 +1467,9 @@ def _reviewed_row(conn: sqlite3.Connection, card: str, key: str) -> dict:
                                and _SHA.fullmatch(parts[1])):
         raise Unresolved("its key is no review key")
     rows = [dict(found) for found in conn.execute(
-        f"SELECT d.*, {kd._RECEIPT.format('d')} AS repository, t.status AS source_status FROM kanban_deliveries AS d "
-        "LEFT JOIN tasks AS t ON t.id = d.source_task_id WHERE d.source_task_id = ? AND d.pull_request_head = ? "
-        "AND d.pull_request_number IS NOT NULL ORDER BY d.id", (parts[0], parts[1]))]
+        f"SELECT d.*, {kd._RECEIPT.format('d')} AS repository, {_RECEIPTED} AS receipted, t.status AS source_status "
+        "FROM kanban_deliveries AS d LEFT JOIN tasks AS t ON t.id = d.source_task_id WHERE d.source_task_id = ? "
+        "AND d.pull_request_head = ? AND d.pull_request_number IS NOT NULL ORDER BY d.id", (parts[0], parts[1]))]
 
     def typed(values) -> tuple:
         return tuple((type(value), value) for value in values)
@@ -1441,6 +1493,10 @@ def _reviewed_row(conn: sqlite3.Connection, card: str, key: str) -> dict:
             receipt[0] == own[0] and (receipt[1] == own[1] or not _published_before(conn, parts[0], receipt, own))
             for receipt in others):
         raise Unresolved("no one published delivery agrees with its key and its receipts")
+    bindings = [text for (text,) in conn.execute(
+        f"SELECT payload FROM task_events WHERE task_id = ? AND kind = '{_BINDING}' ORDER BY id", (card,))]
+    [picked[0]["repository"]] = _bound([[picked[0][field] for field in (
+        "id", "pull_request_head", "pull_request_number", "receipted", "repository")]], bindings)
     return picked[0]
 
 
@@ -1456,6 +1512,28 @@ def _published_before(conn: sqlite3.Connection, source: str, receipt: tuple, own
                  "json_extract(payload, '$.head') = ? AND json_extract(payload, '$.pull_request_number') = ?)")
     return conn.execute(f"SELECT {published.format('min')} < {published.format('max')}", (
         source, head, number, source, own[1][1], own[2][1])).fetchone()[0] == 1
+
+
+def bind_review_repositories(conn: sqlite3.Connection, source_task_id: str) -> None:
+    """F1 (round 5, security review): the kernel removes the source card ``source_task_id`` with its events, its
+    publish receipts with them (delete_task, delete_archived_task); inside that removal's write transaction, before
+    its events go, each review card of the delivery step generated from it is bound to the repository its source's
+    publish receipt names: one ``delivery_review_repository`` event on the card per published row of its key (as
+    the fence listing matches them), with the row's delivery, head and pull request number and the repository as the
+    receipt stores it. Nothing for a row whose receipt names no repository: the card stays unproved and is asked.
+    One read, and nothing more, when no such card exists. Any error propagates, so the removal rolls back and
+    removes nothing. The one writer of that kind."""
+    from hermes_cli import kanban_delivery as kd
+
+    for found in conn.execute(
+            f"SELECT t.id AS card, d.id, d.pull_request_head, d.pull_request_number, {kd._RECEIPT.format('d')} AS "
+            "repository FROM tasks AS t JOIN kanban_deliveries AS d ON d.source_task_id = ? "
+            "AND d.pull_request_number IS NOT NULL AND substr(t.idempotency_key, 1, length(d.source_task_id) "
+            "+ length(d.pull_request_head) + 9) = 'review:' || d.source_task_id || ':' || d.pull_request_head || ':' "
+            "WHERE t.created_by = 'kanban-delivery' ORDER BY t.id, d.id", (source_task_id,)).fetchall():
+        if type(found["repository"]) is str:
+            kb._append_event(conn, found["card"], _BINDING, dict(zip(_BOUND_FIELDS, (
+                found["id"], found["pull_request_head"], found["pull_request_number"], found["repository"]))))
 
 
 def _read_ledger(repository: Optional[str]) -> list:
