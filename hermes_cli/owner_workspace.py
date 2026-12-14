@@ -79,11 +79,14 @@ import math
 import os
 import re
 import secrets
+import select
 import sqlite3
 import stat
+import subprocess
+import sys
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -5489,6 +5492,470 @@ def _owner_rework_task_ids(conn: sqlite3.Connection, project_id: str) -> set[str
     return rework_ids
 
 
+@dataclass(frozen=True)
+class DatedProjectScope:
+    """The one Project a dated report run may read, proven when the run starts.
+
+    ``project_id`` None is the deny-all state: the run reads no Project.
+    ``actor``/``profile`` are the trusted owner whose receipt proved it, and
+    ``saved_at`` is the job's creation instant in epoch seconds. ``ended`` is
+    set when the fire ends, and ``cancel`` is the scheduler's own signal that
+    the fire was cancelled or lost its claim: once either is set, every
+    context copied from the run refuses, and none becomes unscoped.
+    """
+
+    project_id: Optional[str] = None
+    slug: str = ""
+    actor: str = ""
+    profile: str = ""
+    saved_at: Optional[float] = None
+    ended: threading.Event = field(
+        default_factory=threading.Event, compare=False, repr=False
+    )
+    cancel: Any = field(default=None, compare=False, repr=False)
+
+    def is_open(self) -> bool:
+        """Whether the fire is still open: not ended, not cancelled, its claim
+        still held. A signal that cannot be read counts as closed."""
+        try:
+            return not self.ended.is_set() and not (
+                self.cancel is not None and self.cancel.is_set()
+            )
+        except Exception:
+            return False
+
+
+# Set only inside a cron agent worker (run_in_dated_project_scope); tool
+# dispatch carries it to its worker threads with the rest of the context.
+_dated_project_scope: contextvars.ContextVar[Optional[DatedProjectScope]] = (
+    contextvars.ContextVar("dated_project_scope", default=None)
+)
+# The shape of a registered Project ID: only such an ID enters a run's hint.
+_DATED_PROJECT_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+_SQLITE_SIDE_FILES = ("-wal", "-shm", "-journal")
+
+
+def _sqlite_side_files(path: Path) -> dict:
+    """The SQLite side files beside ``path``, by suffix, with inode and size."""
+    found = {}
+    for suffix in _SQLITE_SIDE_FILES:
+        with contextlib.suppress(FileNotFoundError):
+            stat = os.stat(f"{path}{suffix}")
+            found[suffix] = (stat.st_ino, stat.st_size)
+    return found
+
+
+def _dated_store_state(path: Path) -> tuple:
+    main = os.stat(path)
+    return (main.st_dev, main.st_ino, main.st_size, main.st_mtime_ns), _sqlite_side_files(path)
+
+
+# A dated read holds the store's SQLite SHARED lock in this helper child, not
+# in Hermes: POSIX record locks belong to the process, so opening, locking or
+# closing a store file raw here would drop the locks Hermes's own SQLite
+# connections hold. It locks as SQLite does (the pending byte, then the shared
+# range, then frees the pending byte), within its bound, prints the device
+# and inode it locked, and holds the lock until its stdin closes. It starts
+# isolated with no site (-I -S), so it runs no code Hermes did not approve.
+_DATED_LOCK_HELPER = """
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDONLY)
+deadline = time.monotonic() + float(sys.argv[2])
+while True:
+    try:
+        fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 1, 0x40000000)
+        try:
+            fcntl.lockf(fd, fcntl.LOCK_SH | fcntl.LOCK_NB, 510, 0x40000002)
+        finally:
+            fcntl.lockf(fd, fcntl.LOCK_UN, 1, 0x40000000)
+        break
+    except OSError:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.01)
+st = os.fstat(fd)
+sys.stdout.write("%d %d\\n" % (st.st_dev, st.st_ino))
+sys.stdout.flush()
+sys.stdin.read()
+"""
+_DATED_STORE_LOCK_SECONDS = 5.0
+_DATED_HELPER_START_SECONDS = 10.0
+
+
+def _dated_store_unlock(helper: subprocess.Popen) -> None:
+    """End a lock helper, and with it its lock: close its pipes, kill and reap it."""
+    try:
+        with contextlib.suppress(OSError):
+            helper.stdin.close()
+        helper.kill()
+        helper.wait()
+    finally:
+        helper.stdout.close()
+
+
+def _dated_store_lock(path: Path, scope: Optional[DatedProjectScope]) -> tuple:
+    """Start the helper that holds ``path``'s SHARED lock and return it, with
+    the device and inode it locked, once it holds the lock. ``OSError``, the
+    helper gone, without fcntl, when the helper cannot start or exits, the
+    lock is not given in time, or ``scope``, open when the wait starts,
+    closes while the helper waits (a read admitted before its fire ended
+    keeps its order)."""
+    if fcntl is None:
+        raise OSError(f"{path.name}: its SQLite lock cannot be held here")
+    watch = scope if scope is not None and scope.is_open() else None
+    helper = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", _DATED_LOCK_HELPER, os.fspath(path), str(_DATED_STORE_LOCK_SECONDS)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + _DATED_STORE_LOCK_SECONDS + _DATED_HELPER_START_SECONDS
+        while not select.select([helper.stdout], [], [], _POLL_INTERVAL_SECONDS)[0]:
+            if time.monotonic() >= deadline or (watch is not None and not watch.is_open()):
+                raise OSError(f"{path.name}: its SQLite lock was not given in time")
+        locked = helper.stdout.readline().split()
+        if len(locked) != 2 or (watch is not None and not watch.is_open()):
+            raise OSError(f"{path.name}: its SQLite lock is not held")
+        return helper, (int(locked[0]), int(locked[1]))
+    except BaseException:
+        _dated_store_unlock(helper)
+        raise
+
+
+class _DatedStoreConnection(sqlite3.Connection):
+    """A dated reader's connection: its close raises ``OSError`` when the
+    read may not be whole (the lock helper died, the main file was replaced
+    or, for an immutable read, changed or gained a -wal or -shm), so the read
+    is not used, and always ends the lock helper after the connection."""
+
+    store = None
+
+    def close(self) -> None:
+        store, self.store = self.store, None
+        try:
+            super().close()
+            if store is None:
+                return
+            path, state, helper, wal = store
+            after = _dated_store_state(path)
+            if helper.poll() is not None or (
+                after[0][:2] != state[0][:2] if wal
+                else after[0] != state[0] or {"-wal", "-shm"} & (after[1].keys() - state[1].keys())
+            ):
+                raise OSError(f"{path.name} changed while a dated report read it")
+        finally:
+            if store is not None:
+                _dated_store_unlock(store[2])
+
+
+def _dated_connection(path: Path) -> sqlite3.Connection:
+    """A consistent read-only connection for a dated report that cannot
+    create a file; else ``OSError`` before any open, as for a missing store.
+
+    A -journal, or a -wal with content, refuses at once. Otherwise a helper
+    holds the store's SHARED lock until the connection closes (see
+    ``_DATED_LOCK_HELPER``), and the run's scope closing while it waits
+    refuses. Under that lock no rollback writer writes the main file, no
+    last WAL connection removes the -wal and -shm, and no journal mode
+    changes. With both the -wal and the -shm there, the store is read in one
+    read transaction (WAL commits made meanwhile stay out of it); with
+    neither a -wal nor a -journal, through an immutable read of the main
+    file alone, which raises on close if a WAL writer came meanwhile; any
+    other file set refuses before the open.
+    """
+    state = _dated_store_state(path)
+    side = state[1]
+    if "-journal" in side or side.get("-wal", (0, 0))[1]:
+        raise OSError(f"{path.name}: its commits may not all be in its main file")
+    helper, locked = _dated_store_lock(path, _dated_project_scope.get())
+    conn = None
+    try:
+        state = _dated_store_state(path)
+        side = state[1]
+        wal = "-wal" in side and "-shm" in side and "-journal" not in side
+        if state[0][:2] != locked or not (wal or ("-wal" not in side and "-journal" not in side)):
+            raise OSError(f"{path.name}: its files do not allow a consistent read")
+        conn = sqlite3.connect(
+            path.resolve().as_uri() + ("?mode=ro" if wal else "?mode=ro&immutable=1"),
+            uri=True, factory=_DatedStoreConnection,
+        )
+        conn.store = (path, state, helper, wal)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        if wal:
+            conn.execute("BEGIN")
+        return conn
+    except BaseException:
+        if conn is None or conn.store is None:
+            _dated_store_unlock(helper)
+        if conn is not None:
+            conn.close()
+        raise
+
+
+@contextmanager
+def _dated_store(path: Path):
+    """``_dated_connection`` for a dated report's binding proof."""
+    conn = _dated_connection(path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _dated_register_lock(slug: str):
+    """The board's register lock, which every lifecycle transition of the
+    board takes, held without creating anything: a missing lock file or lock
+    directory raises, as does a lock not held within the register's timeout."""
+    path = kanban_db.register_lock_path(slug)
+    deadline = time.monotonic() + max(0.0, float(kanban_db.REGISTER_LOCK_TIMEOUT_SECONDS))
+    lock_file = path.with_name(path.name + ".init.lock")
+    with open(lock_file, "rb") as handle:
+        while True:
+            try:
+                if fcntl:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:  # pragma: no cover - Windows-only path
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(_POLL_INTERVAL_SECONDS)
+        try:
+            yield
+        finally:
+            if fcntl:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:  # pragma: no cover - Windows-only path
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _dated_binding_project_id(scope: DatedProjectScope) -> Optional[str]:
+    """The ID of the one live, receipt-owned Project on ``scope.slug``, or None.
+
+    Metadata only, over read-only connections that create nothing: from the
+    snapshot's own root registry, the Project row and the owner's committed
+    receipts for that one Project (by their stored association, each through
+    the one receipt validator); from the board register, the board's live
+    entry; then the board's ownership record, which must be positively
+    verified. No board is opened. A removal frees a slug for a new Project,
+    and a re-created Project can carry the same derived ID, so the row must
+    also predate the job (``scope.saved_at``) by a whole second.
+    """
+    if scope.saved_at is None:
+        return None
+    registry = kanban_db.kanban_home() / "projects.db"
+    with _dated_store(registry) as conn:
+        rows = conn.execute(
+            "SELECT id, slug, board_slug, archived, created_at FROM projects "
+            "WHERE slug = ? OR board_slug = ?",
+            (scope.slug, scope.slug),
+        ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        project_id, created_at = row["id"], row["created_at"]
+        # Accepted limit (MASTER_PLAN item 287 (b), 2026-12-14): the predate
+        # check below trusts scope.saved_at, the stored job's created_at, which
+        # the signed-in owner can edit on the owner's dashboard. So an edited
+        # job can pass it for a Project re-created later under the same slug.
+        # Only the owner can make that edit, and the report goes to the owner.
+        # A separate later card adds trusted evidence to the stored job format.
+        if (
+            type(project_id) is not str
+            or not _DATED_PROJECT_ID.fullmatch(project_id)
+            or row["slug"] != scope.slug
+            or row["board_slug"] != scope.slug
+            or bool(row["archived"])
+            or type(created_at) is not int
+            or not 0 < created_at <= scope.saved_at - 1
+        ):
+            return None
+        receipts = conn.execute(
+            "SELECT operation, result_json FROM owner_workspace_receipts "
+            "WHERE actor = ? AND profile = ? AND status = 'committed' "
+            "AND operation IN ('owner_workspace_bootstrap', 'owner_task_graph_commit') "
+            "AND (project_id = ? OR CASE WHEN json_valid(result_json) "
+            "THEN json_extract(result_json, '$.project_id') END = ?)",
+            (scope.actor, scope.profile, project_id, project_id),
+        ).fetchall()
+        # An unreadable receipt raises: the proof cannot be made.
+        if not any(
+            decode_committed_owner_receipt(
+                row["result_json"], str(row["operation"])
+            )["project_id"].strip() == project_id
+            for row in receipts
+        ):
+            return None
+    with _dated_store(kanban_db.register_db_path()) as conn:
+        entries = conn.execute(
+            "SELECT lifecycle FROM board_register WHERE board_name = ?", (scope.slug,),
+        ).fetchall()
+    if [row["lifecycle"] for row in entries] != [kanban_db.BoardLifecycle.LIVE.value]:
+        return None
+    if not kanban_db.board_exists(scope.slug):
+        return None
+    metadata = kanban_db.read_board_metadata(scope.slug)
+    if (
+        metadata.get("ownership_verified") is not True
+        or metadata.get("project_id") != project_id
+    ):
+        return None
+    return project_id
+
+
+def resolve_dated_project_scope(
+    job: dict, agent: Any, cancel: Any = None
+) -> Optional[DatedProjectScope]:
+    """The run-local allowance for one cron job admitted to a run.
+
+    Only a dated (``once``) job is scoped, and always: to the Project saved
+    with it when the stored record proves that binding, else to deny-all. A
+    run whose effective tools (``agent``) do not admit project_steward_snapshot
+    is deny-all before any lookup. ``cancel`` is the scheduler's cancel and
+    claim-loss signal for the fire, which the bound scope's every read checks.
+    Never raises; the stored job is not changed.
+    """
+    schedule = job.get("schedule")
+    if not isinstance(schedule, dict) or schedule.get("kind") != "once":
+        return None
+    slug = job.get("project")
+    try:
+        if (
+            isinstance(slug, str) and projects_db.normalize_slug(slug) == slug
+            and _admits_project_snapshot(agent)
+        ):
+            saved_at = job.get("created_at")
+            saved = datetime.fromisoformat(saved_at)
+            # Exactly as create_job stores it: aware, and no trailing text.
+            if saved.tzinfo is not None and saved.isoformat() == saved_at:
+                with _owner_executor_scope():
+                    owner = resolve_owner_context()
+                claim = DatedProjectScope(
+                    None, slug, owner.actor, owner.profile, saved.timestamp()
+                )
+                project_id = _dated_binding_project_id(claim)
+                if project_id is not None:
+                    return DatedProjectScope(
+                        project_id, slug, owner.actor, owner.profile, claim.saved_at,
+                        cancel=cancel,
+                    )
+    except Exception:  # an unprovable binding reads no Project
+        pass
+    return DatedProjectScope()
+
+
+def _admits_project_snapshot(agent: Any) -> bool:
+    """Whether the agent's own dispatch reaches project_steward_snapshot: as a
+    model-visible tool, or deferred behind the Tool Search bridge's session catalog."""
+    names = getattr(agent, "valid_tool_names", None)
+    if not isinstance(names, (set, frozenset, list, tuple)):
+        return False
+    if "project_steward_snapshot" in names:
+        return True
+    if "tool_call" not in names:
+        return False
+    try:
+        import model_tools
+        from tools import tool_search
+
+        defs = model_tools.get_tool_definitions(
+            enabled_toolsets=getattr(agent, "enabled_toolsets", None),
+            disabled_toolsets=getattr(agent, "disabled_toolsets", None),
+            quiet_mode=True, skip_tool_search_assembly=True,
+        ) or []
+        return "project_steward_snapshot" in tool_search.scoped_deferrable_names(defs)
+    except Exception:
+        return False
+
+
+def add_dated_project_guidance(scope: Optional[DatedProjectScope], agent: Any) -> None:
+    """Give an admitted dated run its transient hint, as the agent's ephemeral prompt.
+
+    Only a dated run whose effective tools (after the job's toolsets,
+    configuration and denylist) admit project_steward_snapshot gets it; any
+    other agent is left unchanged. The ephemeral prompt is added
+    at each API call only: it is not saved with the run or its session.
+    """
+    if scope is None or not _admits_project_snapshot(agent):
+        return
+    if scope.project_id is None:
+        hint = (
+            "The Project saved with this dated report is unavailable. Say so "
+            "plainly, and do not substitute or look up any other Project."
+        )
+    else:
+        hint = (
+            "This dated report covers only the Project with project_id "
+            f"{scope.project_id}: call project_steward_snapshot with exactly "
+            "that project_id. If it is unavailable, say so plainly, and do not "
+            "substitute any other Project."
+        )
+    base = getattr(agent, "ephemeral_system_prompt", None)
+    agent.ephemeral_system_prompt = f"{base}\n\n{hint}" if base else hint
+
+
+def run_in_dated_project_scope(scope: Optional[DatedProjectScope], fn, /, *args, **kwargs):
+    """Call ``fn`` as one run under ``scope``, ended on return, error or cancel.
+
+    ``None`` clears an allowance inherited from a calling run.
+    """
+    token = _dated_project_scope.set(scope)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _dated_project_scope.reset(token)
+        end_dated_project_scope(scope)
+
+
+def end_dated_project_scope(scope: Optional[DatedProjectScope]) -> None:
+    """End a fire's allowance in every context copied from it: they refuse."""
+    if scope is not None:
+        scope.ended.set()
+
+
+@contextmanager
+def _dated_project_admission(scope: DatedProjectScope, project_id: Any):
+    """Admit only the exact proven ID of a live dated run, holding its board.
+
+    Before any registry or board read, a mismatch, an omitted ID, the
+    deny-all state and a closed fire get the refusal an unknown ID gets. A
+    match is rechecked, metadata only, with the proof of the run's start
+    (which reads the register's live entry read-only), under the board's
+    register lock, which every lifecycle transition of the board (its
+    publication and its removal) takes: the read inside sees the incarnation
+    proved here. Neither the proof nor the lock creates a file. The fire must
+    still be open once that proof is done: a fire that ended, was cancelled
+    or lost its claim while the read waited refuses. A missing lock or one
+    that cannot be held, an unreadable register, an entry that is not live,
+    or any other failure refuses the same way.
+    """
+    refusal = OwnerWorkspaceError("project_not_found", "the Project is unavailable")
+    if (
+        scope.project_id is None
+        or not scope.is_open()
+        or type(project_id) is not str
+        or project_id != scope.project_id
+    ):
+        raise refusal
+    try:
+        with _dated_register_lock(scope.slug):
+            try:
+                proven = _dated_binding_project_id(scope)
+            except Exception as exc:
+                raise refusal from exc
+            if proven != scope.project_id or not scope.is_open():
+                raise refusal
+            yield
+    except OwnerWorkspaceError:
+        raise
+    except Exception as exc:  # an unprovable binding reads no Project
+        raise refusal from exc
+
+
 def project_steward_snapshot(
     *, project_id: str, lookback_days: int = 7, owner_waiting: bool = False
 ) -> dict:
@@ -5514,7 +5981,24 @@ def project_steward_snapshot(
     Done work whose delivery is unfinished (card C5) is live active work,
     listed as "Being delivered", so the state never reads ``complete`` while
     any remains. A board with no delivery ledger has none.
+
+    A dated report run reads only the Project saved with its job: any other
+    request in that run is refused before any read.
     """
+    dated_scope = _dated_project_scope.get()
+    if dated_scope is None:
+        return _project_steward_snapshot(project_id, lookback_days, owner_waiting)
+    with _dated_project_admission(dated_scope, project_id):
+        return _project_steward_snapshot(
+            project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
+        )
+
+
+def _project_steward_snapshot(
+    project_id: str, lookback_days: int, owner_waiting: bool,
+    bound_slug: Optional[str] = None,
+) -> dict:
+    """The snapshot read; ``bound_slug`` is a dated run's admitted board."""
     project_id = _bounded_text(project_id, "project_id", limit=100)
     if (
         isinstance(lookback_days, bool)
@@ -5528,7 +6012,11 @@ def project_steward_snapshot(
     # Not projects_db.projects_db_path(): a job running as another profile
     # (a scheduled planning job) holds an empty registry of its own.
     registry = kanban_db.kanban_home() / "projects.db"
-    pconn = _open_read_only_sqlite(registry, label="projects.db")
+    # A dated run's reads create no file (_dated_connection).
+    pconn = (
+        _open_read_only_sqlite(registry, label="projects.db")
+        if bound_slug is None else _dated_connection(registry)
+    )
     try:
         project_columns = {
             row["name"] for row in pconn.execute("PRAGMA table_info(projects)")
@@ -5561,6 +6049,11 @@ def project_steward_snapshot(
         )
 
     board_slug = str(project["board_slug"])
+    if bound_slug is not None and (
+        board_slug != bound_slug or not kanban_db.board_exists(board_slug)
+    ):
+        # A dated run never takes the completed-removal projection below.
+        raise OwnerWorkspaceError("project_not_found", "the Project is unavailable")
     if not kanban_db.board_exists(board_slug):
         # The same root registry, read-only: _completed_removal_state opens
         # the active profile's own through a connector that creates it.
@@ -5586,12 +6079,20 @@ def project_steward_snapshot(
             "the Project board ownership could not be verified",
         ) from exc
     metadata = kanban_db.read_board_metadata(board_slug)
+    if bound_slug is not None and (
+        metadata.get("ownership_verified") is not True
+        or metadata.get("project_id") != project_id
+    ):
+        raise OwnerWorkspaceError("project_not_found", "the Project is unavailable")
     if board_slug == kanban_db.DEFAULT_BOARD:
         board_path = kanban_db.kanban_home() / "kanban.db"
     else:
         board_path = kanban_db.board_dir(board_slug) / "kanban.db"
 
-    kconn = _open_read_only_sqlite(board_path, label="kanban.db")
+    kconn = (
+        _open_read_only_sqlite(board_path, label="kanban.db")
+        if bound_slug is None else _dated_connection(board_path)
+    )
     try:
         task_columns = {
             row["name"] for row in kconn.execute("PRAGMA table_info(tasks)")

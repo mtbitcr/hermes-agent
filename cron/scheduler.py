@@ -5937,6 +5937,11 @@ def run_job(
             session_id=_cron_session_id,
             session_db=_session_db,
         )
+        # A dated report reads only the Project saved with it, or none at all.
+        from hermes_cli.owner_workspace import add_dated_project_guidance, end_dated_project_scope, resolve_dated_project_scope, run_in_dated_project_scope
+        dated_scope = resolve_dated_project_scope(job, agent, cancel_event)
+        add_dated_project_guidance(dated_scope, agent)
+        agent._dated_report = dated_scope is not None  # its activity never reaches a kanban worker's board
         
         # Run the agent with an *inactivity*-based timeout: the job can run
         # for hours if it's actively calling tools / receiving stream tokens,
@@ -5998,7 +6003,7 @@ def run_job(
         # Tag this fire and time the run_conversation call for the usage_audit.jsonl entry.
         _audit_fire_id = uuid.uuid4().hex
         _audit_t_start = time.monotonic()
-        _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
+        _cron_future = _cron_pool.submit(_cron_context.run, run_in_dated_project_scope, dated_scope, agent.run_conversation, prompt)
         _inactivity_timeout = False
         try:
             if _cron_inactivity_limit is None:
@@ -6046,6 +6051,7 @@ def run_job(
             raise
         finally:
             _cron_pool.shutdown(wait=False, cancel_futures=True)
+            end_dated_project_scope(dated_scope)
 
         if _inactivity_timeout:
             # Build diagnostic summary from the agent's activity tracker.
