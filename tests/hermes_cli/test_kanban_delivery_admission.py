@@ -4232,14 +4232,16 @@ def test_review_fence_refuses_a_review_whose_receipt_names_another_head(exact, h
 
 
 def _pruned(kb, db: Path, tid: str) -> None:
-    """Event retention, the real gc_events with its default age, once the done source card's events are 31 days old:
-    its publish and creation receipts are gone."""
+    """Event retention as the previous version ran it, once the done source card's events are 31 days old: the real
+    gc_events with its default age (which, F1 of round 3, keeps the publish receipt), then the publish receipt deleted
+    as that version's retention deleted it: its publish and creation receipts are gone (a record of that version)."""
     _raw(db, "UPDATE task_events SET created_at = created_at - ? WHERE task_id = ?", 31 * 24 * 3600, tid)
     conn = kb.connect(db_path=db)
     try:
         assert kb.gc_events(conn) > 0
     finally:
         conn.close()
+    _raw(db, "DELETE FROM task_events WHERE task_id = ? AND kind = 'delivery_published'", tid)
     assert [kind for kind, _ in _events(kb, tid, db) if kind in (
         "delivery_published", "delivery_review_cards_created")] == []
 
@@ -4766,7 +4768,8 @@ def test_review_fence_admission_off_claims_spawns_and_reads_as_main(exact, host,
     assert opened == [] and touched == []
     assert ran.count(_MAIN_READY) == 1 and [statement for statement in ran if any(word in statement for word in (
         "claim_admission", "created_by", "idempotency_key", "kanban_deliveries AS d", "delivery_review_cards_created"))
-                                           ] == ([admission._FENCE_LISTING] if off == "other_repository" else [])
+                                           ] == ([admission._FENCE_LISTING.replace("?", "'" + json.dumps(
+                                               [high, card["id"], low]) + "'")] if off == "other_repository" else [])
     assert [run["ended_at"] for run in _runs(db, card["id"])] == [None]
 
 
@@ -4775,8 +4778,7 @@ def test_review_fence_launches_a_pruned_review_of_a_repository_never_named(exact
     its genuine review card ready, the board's own event retention has removed its source card's receipts, another
     repository is then named in the setting with PROGRESS_SECONDS set, and there is no shared ledger yet. One
     dispatcher pass launches main's order, the review between the two plain cards, and reads no ledger, admission-
-    locks directory or marker: the card's own repository line, written with it by the delivery step, keeps it on
-    main's path."""
+    locks directory or marker: its publish receipt, which retention keeps (F1, round 3), keeps it on main's path."""
     from hermes_cli import kanban_delivery as kd
     from hermes_cli import kanban_delivery_admission as admission
 
@@ -4787,7 +4789,7 @@ def test_review_fence_launches_a_pruned_review_of_a_repository_never_named(exact
     _registered(db, tid, repo)
     _tick(kb, host, db, "default")
     number, card = _ready_review(kb, host, db, "default", tid, head)
-    _pruned(kb, db, tid)
+    _retained(kb, db, tid)
     _admission(root, "other/repo")
     assert admission._bounded() and not os.path.lexists(admission.ledger_path())
     high, low = _plain(kb, db, card, 1), _plain(kb, db, card, -1)
@@ -4928,15 +4930,17 @@ def _receipt(kb, db: Path, task: str, payload: dict) -> None:
 
 
 @pytest.mark.parametrize("receipt", ["names_it_elsewhere", "omits_it", "unreadable_elsewhere", "masked",
-                                     "other_number"])
+                                     "other_number", "unexplained_head"])
 def test_review_fence_refuses_a_review_its_receipts_disagree_with(exact, host, monkeypatch, receipt):
     """Point 9 e: the holder's review card is ready within its deadline and its key and published row agree, but a
     creation receipt disagrees: one on another card's events names the review card (its key names another source),
     the delivery's own receipt at that head and pull request lists other cards only, one on another card's events
     names the review card and cannot be read, a second receipt of the delivery at the row's head and pull request
-    leaves the card out beside the one that names it (masked), or a receipt of the delivery at the row's head names
-    another pull request and leaves the card out. One dispatcher pass refuses the review and leaves it exactly as it
-    was; the plain card below it is claimed and spawned in the same pass."""
+    leaves the card out beside the one that names it (masked), a receipt of the delivery at the row's head names
+    another pull request and leaves the card out, or (F5, round 3, 78da010b) a receipt of the delivery at another head
+    leaves the card out while no publication of that head before the row's current one explains it. One dispatcher
+    pass refuses the review and leaves it exactly as it was; the plain card below it is claimed and spawned in the
+    same pass."""
     from hermes_cli import kanban_delivery as kd
 
     kb, root, repo, gh = exact
@@ -4952,6 +4956,9 @@ def test_review_fence_refuses_a_review_its_receipts_disagree_with(exact, host, m
     elif receipt in ("masked", "other_number"):
         _receipt(kb, db, tid, {"delivery_id": entry["delivery_id"], "head": head, "pull_request_number": number + (
             receipt == "other_number"), "cards": [plain]})
+    elif receipt == "unexplained_head":
+        _receipt(kb, db, tid, {"delivery_id": entry["delivery_id"], "head": "e" * 40, "pull_request_number": number,
+                               "cards": [plain]})
     else:
         _receipt(kb, db, plain, {"delivery_id": entry["delivery_id"], "head": head, "pull_request_number": number,
                                  "cards": [card["id"]]})
@@ -4968,14 +4975,24 @@ def test_review_fence_launches_the_holders_review_beside_its_earlier_or_pruned_r
                                                                                        receipts):
     """Point 9 e, what the published row proves: the holder's review card is ready within its deadline. The delivery
     keeps a creation receipt of an earlier head, as the delivery step leaves one when it publishes the same row at a
-    new head, which lists that head's card only; or event retention has pruned its source card's receipts. Neither
-    disagrees with the row at its head: one dispatcher pass launches the review."""
+    new head, which lists that head's card only, and (F5, round 3) its source's publish receipt of that head comes
+    before the row's current publication (here re-recorded after it, as the delivery step records each publication);
+    or event retention has pruned its source card's receipts as the previous version did. Neither disagrees with the
+    row at its head: one dispatcher pass launches the review."""
     from hermes_cli import kanban_delivery as kd
 
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
     if receipts == "earlier_head":
+        [published] = [payload for kind, payload in _events(kb, tid, db) if kind == "delivery_published"]
+        conn = kb.connect(db_path=db)
+        try:
+            with kb.write_txn(conn):
+                kb._append_event(conn, tid, "delivery_published", dict(published, head="e" * 40))
+                kb._append_event(conn, tid, "delivery_published", published)
+        finally:
+            conn.close()
         _receipt(kb, db, tid, {"delivery_id": entry["delivery_id"], "head": "e" * 40, "pull_request_number": number,
                                "cards": ["t_earlier"]})
     else:
@@ -4988,56 +5005,52 @@ def test_review_fence_launches_the_holders_review_beside_its_earlier_or_pruned_r
 
 
 @pytest.mark.parametrize("body", ["earlier_layout", "nul", "multibyte", "empty", "missing"])
-def test_review_fence_asks_about_a_review_whose_body_names_no_repository(exact, host, monkeypatch, body):
-    """F2 (round 4) input cases of a review card's own repository line, through the dispatcher: only another repository
-    is named, and the holder's review card's body gives no slot name: a body of an earlier layout with no repository
-    line (a record of a previous version), a NUL or a multibyte character in that line, an empty body, no body. The
-    card is fenced and asked inside its claim, its published row decides (its repository is not named), and it is
-    launched as on main."""
+def test_review_fence_launches_a_review_of_another_repository_whatever_its_body(exact, host, monkeypatch, body):
+    """F1 (round 3) input cases of a review card's description, which is no authority: only another repository is
+    named, and the holder's review card's body is of an earlier layout with no repository line (a record of a
+    previous version), has a NUL or a multibyte character in that line, is empty, or is missing. Its publish receipt
+    proves its repository is not named: one dispatcher pass claims it with no question and launches it as on main."""
     from hermes_cli import kanban_delivery as kd
-    from hermes_cli import kanban_delivery_admission as admission
 
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
-    [task] = _raw(db, "SELECT body, idempotency_key FROM tasks WHERE id = ?", card["id"])
+    [task] = _raw(db, "SELECT body FROM tasks WHERE id = ?", card["id"])
     text, line = task["body"], f"Repository: {REPO}\n"
-    assert line in text and admission._card_repository(task["idempotency_key"], text) == REPO.lower()
+    assert line in text
     changed = {"earlier_layout": text.replace(line, ""), "nul": text.replace(line, f"Repository: {REPO}\0\n"),
                "multibyte": text.replace(line, f"Repository: {REPO}é\n"), "empty": "", "missing": None}[body]
     _raw(db, "UPDATE tasks SET body = ? WHERE id = ?", changed, card["id"])
-    assert admission._card_repository(task["idempotency_key"], changed) is None
     _admission(root, "other/repo")
     monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
     asked, spawned = _asked(monkeypatch), []
     _dispatch(kb, db, spawned)
-    assert [task.id for task, *_ in spawned] == [card["id"]] and asked == [(card["id"], True)]
+    assert [task.id for task, *_ in spawned] == [card["id"]] and asked == []
     assert [run["ended_at"] for run in _runs(db, card["id"])] == [None]
 
 
-def test_review_fence_card_repository_line_input_cases():
-    """F2 (round 4): the repository line is read only as the delivery step writes it, bound to the card's key: its
-    slot name (lowercased) for the kernel's own body, None for any other key or body."""
-    from hermes_cli import kanban_delivery as kd
+def test_review_fence_receipt_classification_input_cases(monkeypatch):
+    """F1 and F2 (round 3) input cases of the classifying read: the publish receipts' repositories prove a review
+    outside admission only when at least one is there and each is a canonical repository the setting does not name;
+    a pruned (NULL), empty, NUL, multibyte, malformed or named value, no published row, or text that is no JSON proves
+    nothing. No ready card reads nothing; a read that raises asks about every ready card."""
     from hermes_cli import kanban_delivery_admission as admission
 
-    source, head = "t_0a1b2c3d", "a" * 40
-    key = kd.review_key(source, head, "R1")
-    body = kd._REVIEW_BODY.format(lens="security", number=7, source=source, head=head, base="b" * 40,
-                                  repository=REPO, branch="b", tier=2, checks="ci") + kd._REVIEW_LINE.format(card="t_c")
-    assert admission._card_repository(key, body) == REPO.lower()
-    assert admission._card_repository(key, body.replace(REPO, REPO.upper())) == REPO.lower()
-    for other_key, other_body in (
-            (key, None), (key, ""), (key, b"bytes"), (key, "\n".join(body.split("\n")[:5])),
-            (key, body.replace(f"Source card: {source}", "Source card: t_other")),
-            (key, body.replace(f"Head: {head}", "Head: " + "c" * 40)),
-            (key, body.replace("Kernel review of a published delivery: ", "Review of: ")),
-            (key, body.replace("Base commit: ", "Base: ")), (key, body.replace(f"Repository: {REPO}", "Repository: ")),
-            (key, body.replace(f"Repository: {REPO}", "Repository: not a repository")),
-            (key, body.replace(f"Repository: {REPO}", f"Repository: {REPO}\0")),
-            (key, body.replace(f"Repository: {REPO}", f"Repository: {REPO}é")),
-            (None, body), ("", body), ("plain:" + key, body), (key + ":extra", body), (kd.review_key(source, head, ""), body)):
-        assert admission._card_repository(other_key, other_body) is None, (other_key, other_body)
+    setting = frozenset({"acme/named"})
+    assert admission._outside(json.dumps(["acme/other"]), setting)
+    assert admission._outside(json.dumps(["Acme/Other", "acme/third"]), setting)
+    for value in (json.dumps([]), json.dumps([None]), json.dumps(["acme/other", None]), json.dumps([""]),
+                  json.dumps(["acme/other\0"]), json.dumps(["acme/othé"]), json.dumps(["acme/named"]),
+                  json.dumps(["ACME/NAMED"]), json.dumps(["acme/other", "acme/named"]), json.dumps([7]),
+                  json.dumps([-1]), json.dumps({"acme/other": True}), "[", "", None, b"[]", 0, -1):
+        assert not admission._outside(value, setting), value
+    monkeypatch.setattr(admission, "_dispatch_setting", lambda: setting)
+
+    class Failing:
+        def execute(self, *args):
+            raise sqlite3.OperationalError("the board cannot be read")
+    assert admission.fenced_reviews(Failing(), []) == frozenset()  # no ready card: no statement
+    assert admission.fenced_reviews(Failing(), [{"id": "t_a"}, {"id": "t_b"}]) == {"t_a", "t_b"}
 
 
 @pytest.mark.parametrize("case", ["missing", "empty", "no_key", "not_a_mapping", "not_true", "nul", "multibyte",
@@ -5056,6 +5069,7 @@ def test_review_fence_dispatch_setting_input_cases(exact, monkeypatch, tmp_path,
     head = "kanban:\n  delivery:\n    enabled: true\n    exact_base: true\n"
     _admission(root, REPO)
     os.utime(path, ns=(path.stat().st_mtime_ns + 10**9,) * 2)  # a new signature for the loaded configuration
+    config.load_config()  # F4 (round 3): the tick loads it before the fence, which reads load_config's own entry
     assert admission._dispatch_setting() == {REPO.lower()}
     if case == "missing":
         path.unlink()
@@ -5073,9 +5087,9 @@ def test_review_fence_dispatch_setting_input_cases(exact, monkeypatch, tmp_path,
     elif case == "multibyte":
         path.write_text(head + f'    admission:\n      "{REPO}é": true\n', encoding="utf-8")
     elif case == "raises":
-        def failing():
+        def failing(*args, **kwargs):
             raise OSError("the loaded configuration fails")
-        monkeypatch.setattr(config, "load_config_readonly", failing)
+        monkeypatch.setattr(config, "get_config_path", failing)
     elif case == "overlay":
         managed = tmp_path / "managed"
         managed.mkdir()
@@ -5088,6 +5102,8 @@ def test_review_fence_dispatch_setting_input_cases(exact, monkeypatch, tmp_path,
     if path.exists():
         os.utime(path, ns=(path.stat().st_mtime_ns + 10**9,) * 2)  # a new signature for the loaded configuration
     expected = {REPO.lower()} if case in ("named", "raises", "overlay") else frozenset()
+    if case != "raises":
+        config.load_config()  # as the tick loads it
     assert admission.admission_repositories() == expected
     if case == "invalid_yaml":
         assert admission._dispatch_setting() >= expected
@@ -5109,13 +5125,327 @@ def test_review_fence_dispatch_setting_holds_under_the_workers_environment(exact
                                              "HERMES_HOME")}
     assert pins["HERMES_HOME"] == str(profile_home) and config.get_config_path() == profile_home / "config.yaml"
     _admission(profile_home)
+    config.load_config()  # F4 (round 3): as the tick loads it, the profile's file
     assert admission._dispatch_setting() == admission.admission_repositories() == {REPO.lower()}
-    _admission(root)
-    _admission(profile_home, REPO)
-    assert admission._dispatch_setting() == admission.admission_repositories() == frozenset()
+    assert admission.ledger_path().is_relative_to(root) and not admission.ledger_path().is_relative_to(profile_home)
     conn = kb.connect(db_path=facts["worker"]["own_db"])
     try:
-        assert admission.fenced_reviews(conn) == frozenset()
+        ready = conn.execute("SELECT id, assignee FROM tasks WHERE status = 'ready'").fetchall()
+        reviews = _raw(facts["worker"]["own_db"], "SELECT id FROM tasks WHERE status = 'ready' AND created_by = "
+                       "'kanban-delivery' AND idempotency_key LIKE 'review:%'")  # the independent count
+        assert admission.fenced_reviews(conn, ready) == {row["id"] for row in reviews}
+        _admission(root)
+        _admission(profile_home, REPO)
+        config.load_config()
+        assert admission._dispatch_setting() == admission.admission_repositories() == frozenset()
+        assert admission.fenced_reviews(conn, ready) == frozenset()
     finally:
         conn.close()
     assert {key: os.environ[key] for key in pins} == pins
+
+
+# --- review round 3 of the replacement card (findings 4836: F1 to F5) -------------------------------------------------
+
+
+def _paused_config(root: Path, pause: str) -> None:
+    """The root's setting still names the repository while the owner has switched delivery or exact base off."""
+    (root / "config.yaml").write_text("\n".join([
+        "kanban:", "  delivery:", f"    enabled: {'false' if pause == 'delivery_off' else 'true'}",
+        f"    exact_base: {'false' if pause == 'exact_base_off' else 'true'}", "    admission:",
+        f'      "{REPO}": true']) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("pause", ["delivery_off", "exact_base_off"])
+@pytest.mark.parametrize("state", ["queued", "parked"])
+def test_review_fence_refuses_a_non_holding_entry_review_while_admission_is_paused(exact, host, monkeypatch, state,
+                                                                                    pause):
+    """F3 (round 3, 3169271d), points 6 and 9 b: the repository is still named in the setting, the delivery's own
+    ledger entry is present but holds no slot (queued, or parked), no entry holds the slot, and the owner has switched
+    delivery or exact base off, so admission does not apply. A known entry is no proof that the delivery drained: one
+    dispatcher pass asks about the review, refuses it and leaves it exactly as it was, and claims and spawns the plain
+    card below it."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    _set_ledger("UPDATE admission SET state = ?, reason = ? WHERE id = ?", state,
+                "progress_deadline" if state == "parked" else None, entry["id"])
+    _paused_config(root, pause)
+    assert [e["state"] for e in _ledger(root)] == [state] and not admission.applies(REPO)
+    plain = _plain(kb, db, card, -1)
+    before = _card_state(db, card["id"])
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [plain] and asked == [(card["id"], False)]
+    assert _card_state(db, card["id"]) == before and host.of("review_start", number) == []
+
+
+def _past_deadline(entry: dict) -> None:
+    """The holder's slot past its progress deadline, before any tick parks it."""
+    _set_ledger("UPDATE admission SET progress_until = ? WHERE id = ?", int(time.time()) - 5, entry["id"])
+
+
+def test_review_fence_asks_a_review_that_left_ready_and_returned_before_its_claim(exact, host, monkeypatch):
+    """F2 (round 3, b2fa44d0), point 9 b: the holder is past its progress deadline. After the tick read its ready
+    cards, its review card leaves ready by the ordinary hold (block_task) and comes back (unblock_task) around the
+    tick's classifying read, before its claim. The classification is by what no edit changes (the card's creator and
+    key), so the review is still asked inside its claim: refused and not launched; the plain card below it is claimed
+    and spawned."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    _past_deadline(entry)
+    plain = _plain(kb, db, card, -1)
+    real, moved = admission.fenced_reviews, []
+
+    def classifying(conn, *args):
+        kb.block_task(conn, card["id"], reason="held by its owner")
+        try:
+            return real(conn, *args)
+        finally:
+            kb.unblock_task(conn, card["id"])
+            moved.append(_raw(db, "SELECT status FROM tasks WHERE id = ?", card["id"])[0]["status"])
+    monkeypatch.setattr(admission, "fenced_reviews", classifying)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert moved == ["ready"] and [task.id for task, *_ in spawned] == [plain] and asked == [(card["id"], False)]
+    assert host.of("review_start", number) == [] and [run["outcome"] for run in _runs(db, card["id"])] == ["blocked"]
+    assert _card_row(db, card["id"]) == [("ready", None, None)]  # only the hold's own run: no claim
+
+
+@pytest.mark.parametrize("section", ["kanban", "delivery"])
+def test_review_fence_holds_when_a_managed_overlay_replaces_a_parent_section(exact, host, monkeypatch, tmp_path,
+                                                                            section):
+    """F2 (round 3, b2fa44d0): the shared root's file names the holder's repository, and a managed overlay replaces
+    the parent section (``kanban``, or ``kanban.delivery``) so the merged configuration holds no admission setting at
+    all. The fence still reads the root's own setting: one dispatcher pass asks about the holder's review (past its
+    progress deadline), refuses it, and claims and spawns the plain card below it."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli.config import load_config
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    _past_deadline(entry)
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    (managed / "config.yaml").write_text(
+        "kanban: managed\n" if section == "kanban" else "kanban:\n  delivery: managed\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    assert admission._setting_in(load_config()) is None and admission.admission_repositories() == {REPO.lower()}
+    plain = _plain(kb, db, card, -1)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [plain] and asked == [(card["id"], False)]
+    assert host.of("review_start", number) == [] and _runs(db, card["id"]) == []
+
+
+def _edited(kb, db: Path, card: str, title: str, body) -> None:
+    """The dashboard's ordinary edit of a card's title and description (plugin_api.update_task): its statement and its
+    'edited' event, in one write transaction; the card's delivery and receipts unchanged."""
+    conn = kb.connect(db_path=db)
+    try:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET title = ?, body = ? WHERE id = ? AND task_kind = 'work'",
+                         (title, body, card))
+            conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
+                         (card, int(time.time())))
+    finally:
+        conn.close()
+
+
+def _retained(kb, db: Path, tid: str) -> None:
+    """Event retention, the real gc_events with its default age, once the source card's events are 31 days old: its
+    creation receipts are gone and its publish receipt, the kernel's record of the delivery's repository, is kept."""
+    _raw(db, "UPDATE task_events SET created_at = created_at - ? WHERE task_id = ?", 31 * 24 * 3600, tid)
+    conn = kb.connect(db_path=db)
+    try:
+        assert kb.gc_events(conn) > 0
+    finally:
+        conn.close()
+    assert [kind for kind, _ in _events(kb, tid, db) if kind in (
+        "delivery_published", "delivery_review_cards_created")] == ["delivery_published"]
+
+
+@pytest.mark.parametrize("direction", ["governed", "exempt"])
+def test_review_fence_body_or_title_edit_does_not_change_admission(exact, host, monkeypatch, direction):
+    """F1 (round 3, 365677e8), points 6, 9 b and 9 c: a review card's title and description are presentation; its
+    repository comes only from the kernel's records (its publish receipt, which event retention keeps). Governed: the
+    holder past its progress deadline, refused on one pass, has its description edited to name a repository the
+    setting does not name and its title changed: the next pass still asks and refuses it. Exempt: the review of a
+    repository never named, its source's receipts through retention, has its description edited to name the one
+    repository the setting names (no ledger exists): one pass claims and launches it with the plain cards, in main's
+    order, with no question and no ledger read."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    if direction == "governed":
+        db, tid, head, entry = _solo(kb, host, root, repo)
+        number, card = _ready_review(kb, host, db, "default", tid, head)
+        _past_deadline(entry)
+    else:
+        _admission(root)
+        db = root / "kanban.db"
+        tid, head = _approved(kb, repo, "solo")
+        _registered(db, tid, repo)
+        _tick(kb, host, db, "default")
+        number, card = _ready_review(kb, host, db, "default", tid, head)
+    _retained(kb, db, tid)
+    high, low = _plain(kb, db, card, 1), _plain(kb, db, card, -1)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, spawned = _asked(monkeypatch), []
+    [task] = _raw(db, "SELECT title, body FROM tasks WHERE id = ?", card["id"])
+    assert f"Repository: {REPO}\n" in task["body"]
+    if direction == "governed":
+        _dispatch(kb, db, spawned)
+        assert asked == [(card["id"], False)]
+        _edited(kb, db, card["id"], "edited: " + task["title"], task["body"].replace(
+            f"Repository: {REPO}\n", "Repository: other/repo\n"))
+        _dispatch(kb, db, spawned)
+        assert asked == [(card["id"], False)] * 2 and [t.id for t, *_ in spawned] == [high, low]
+        assert host.of("review_start", number) == [] and _runs(db, card["id"]) == []
+        return
+    _admission(root, "other/repo")
+    _edited(kb, db, card["id"], "edited: " + task["title"], task["body"].replace(
+        f"Repository: {REPO}\n", "Repository: other/repo\n"))
+    assert admission._bounded() and not os.path.lexists(admission.ledger_path())
+    touched = _untouched(monkeypatch)
+    _dispatch(kb, db, spawned)
+    assert [t.id for t, *_ in spawned] == [high, card["id"], low] and asked == [] and touched == []
+    assert [run["ended_at"] for run in _runs(db, card["id"])] == [None]
+    assert not os.path.lexists(admission.ledger_path())
+
+
+def _traced_pass(kb, db: Path, root: Path) -> dict:
+    """One dispatcher pass of the default board, recorded whole: the cards spawned, each claim (card, asked inside
+    it), every statement run (its shape: each literal as ?), and each open and stat of a path under the root."""
+    import builtins
+    import io
+    import re
+
+    files, spawned, claims, ran = [], [], [], []
+    real = {"open": builtins.open, "stat": os.stat, "lstat": os.lstat}
+    under = str(root)
+
+    def noting(kind):
+        def call(file, *args, **kwargs):
+            if isinstance(file, (str, os.PathLike)) and os.fspath(file).startswith(under):
+                files.append((kind, os.path.relpath(os.fspath(file), under)))
+            return real[kind](file, *args, **kwargs)
+        return call
+    claim = kb.claim_task
+
+    def claiming(conn, task_id, **kwargs):
+        claims.append((task_id, "admit" in kwargs))
+        return claim(conn, task_id, **kwargs)
+    conn = kb.connect(db_path=db)
+    try:
+        conn.set_trace_callback(ran.append)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(builtins, "open", noting("open"))
+            patch.setattr(io, "open", noting("open"))
+            patch.setattr(os, "stat", noting("stat"))
+            patch.setattr(os, "lstat", noting("lstat"))
+            patch.setattr(kb, "claim_task", claiming)
+            kb.dispatch_once(conn, board="default", spawn_fn=lambda *args, **kwargs: spawned.append(args[0].id))
+        conn.set_trace_callback(None)
+    finally:
+        conn.close()
+    return {"spawned": spawned, "claims": claims, "files": files,
+            "statements": [re.sub(r"'(?:[^']|'')*'|\b\d+(?:\.\d+)?\b", "?", statement) for statement in ran]}
+
+
+@pytest.mark.parametrize("off", ["progress_none", "no_setting", "no_setting_profile_home", "mixed"])
+def test_review_fence_admission_off_passes_as_main(exact, host, monkeypatch, off):
+    """F4 (round 3, 374e14dc), point 9 a as clarified, over whole dispatcher passes compared with main's pass of the
+    same board (the fence reads nothing while PROGRESS_SECONDS is None: main's pass, taken after a first pass warmed
+    every cache and restored the board before each pass). The holder's review card is ready between two plain cards,
+    its slot past its deadline. Admission off for all repositories (PROGRESS_SECONDS None, or no repository named with
+    the shared root's dispatcher): the same claims, spawns, statements, opens and stats as main. No repository named
+    with a profile-home dispatcher: the same, but the one residual read of the root's own file (POINT_TABLE
+    Conflicts). Mixed, only another repository named: the same claims in the same order with no question, the same
+    file reads, and one statement more, the bounded classifying read."""
+    import collections
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import config
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    _set_ledger("UPDATE admission SET progress_until = 0 WHERE id = ?", entry["id"])
+    high, low = _plain(kb, db, card, 1), _plain(kb, db, card, -1)
+    _admission(root, *(["other/repo"] if off == "mixed" else []))
+    if off == "no_setting_profile_home":
+        profile_home = root / "profiles" / "dispatcher"
+        profile_home.mkdir(parents=True)
+        _admission(profile_home)
+        monkeypatch.setenv("HERMES_HOME", str(profile_home))
+        assert kb.kanban_home() == root and config.get_config_path() == profile_home / "config.yaml"
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    saved = sqlite3.connect(":memory:")
+    board = sqlite3.connect(db)
+    board.backup(saved)
+    board.close()
+
+    def restored():
+        target = sqlite3.connect(db)
+        saved.backup(target)
+        target.close()
+    passes = []
+    for bounded in (False, False, off != "progress_none"):
+        with pytest.MonkeyPatch.context() as patch:
+            if not bounded:
+                patch.setattr(admission, "PROGRESS_SECONDS", None)
+            passes.append(_traced_pass(kb, db, root))
+        if len(passes) < 3:
+            restored()
+    saved.close()
+    main, this = passes[1], passes[2]
+    assert main["spawned"] == this["spawned"] == [high, card["id"], low]
+    assert main["claims"] == this["claims"] == [(high, False), (card["id"], False), (low, False)]
+    extra_files = sorted((collections.Counter(this["files"]) - collections.Counter(main["files"])).elements())
+    assert collections.Counter(main["files"]) - collections.Counter(this["files"]) == collections.Counter()
+    assert extra_files == ([("open", "config.yaml"), ("stat", "config.yaml")] if off == "no_setting_profile_home"
+                           else [])
+    extra = collections.Counter(this["statements"]) - collections.Counter(main["statements"])
+    assert collections.Counter(main["statements"]) - collections.Counter(this["statements"]) == collections.Counter()
+    assert [statement.startswith(admission._FENCE_LISTING[:40]) for statement in extra.elements()] == (
+        [True] if off == "mixed" else [])
+    assert [run["ended_at"] for run in _runs(db, card["id"])] == [None]
+
+
+def test_review_fence_refuses_a_review_whose_publish_receipt_the_previous_version_pruned(exact, host, monkeypatch):
+    """F1 (round 3), the residual of POINT_TABLE Conflicts: a delivery of a repository never named has its genuine
+    review card ready, the previous version's retention removed its source card's publish receipt (no durable record
+    of its repository is left), another repository is then named and no shared ledger exists. Its repository cannot be
+    proved from kernel records, and no description is evidence: one dispatcher pass asks about it and refuses it
+    (fail closed, facts point 7), and claims and spawns the two plain cards in main's order."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    _admission(root)
+    db = root / "kanban.db"
+    tid, head = _approved(kb, repo, "solo")
+    _registered(db, tid, repo)
+    _tick(kb, host, db, "default")
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    _pruned(kb, db, tid)
+    _admission(root, "other/repo")
+    high, low = _plain(kb, db, card, 1), _plain(kb, db, card, -1)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert [task.id for task, *_ in spawned] == [high, low] and asked == [(card["id"], False)]
+    assert _runs(db, card["id"]) == [] and not os.path.lexists(admission.ledger_path())

@@ -37025,7 +37025,7 @@ def _dispatch_once_locked(
     # Review fence: the ready review cards admission may govern (none, read as main reads, with it off), each
     # claimed only if admission says it may start, asked inside its claim (under its lock); a claimed one runs on.
     from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
-    fenced = admission.fenced_reviews(conn)
+    fenced = admission.fenced_reviews(conn, ready_rows)
     # Per-profile concurrency cap (#21582): when set, track how many
     # workers each assignee already has in flight, and refuse to spawn
     # when this would push that assignee past the cap. Prevents
@@ -39347,16 +39347,16 @@ def gc_events(
     history. The latest sandbox lifecycle event for each run is retained
     regardless of age: this bounded one-row fold head classifies deletion and
     cleanup authority, including malformed events that must fail closed.
-    Every ``review_followup_recorded`` and ``owner_project_plan_change``
-    event is retained regardless of age: these lineage records hold each
-    work item's key (``kanban_work_items``) for the life of the item.
+    Every ``review_followup_recorded``, ``owner_project_plan_change`` and
+    ``delivery_published`` event is retained regardless of age: lineage keys
+    (``kanban_work_items``) and a delivery's repository for the item's life.
     """
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
             "(SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
-            "AND kind NOT IN ('review_followup_recorded', 'owner_project_plan_change') "
+            "AND kind NOT IN ('review_followup_recorded', 'owner_project_plan_change', 'delivery_published') "
             "AND NOT (run_id IS NOT NULL AND kind IN ("
             " 'sandbox_reserved', 'sandbox_created', "
             " 'sandbox_provisioned', 'sandbox_released'"
