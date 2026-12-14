@@ -954,14 +954,18 @@ def _approved(board: str, row: dict, updated: bool = False) -> bool:
 def _grant(repository: str, flying: list) -> Optional[dict]:
     """The oldest queued entry gets the slot, when the repository has no holder, no unresolved entry and no delivery
     in flight that the ledger does not know (published before admission was on). Only an entry whose board the existing
-    activation and pause rules let run now is granted: one that cannot run never occupies the slot. Returns the holder,
-    if any."""
+    activation and pause rules let run now is granted: one that cannot run never occupies the slot. 4877: its pause is
+    read again at the grant, under the repository's operation guard and inside the transaction that grants it; a pause
+    of its board, its delivery or the exact base since the reads before refuses with :class:`Waiting` naming that
+    scope, and nothing is written. Returns the holder, if any."""
+    from hermes_cli import kanban_delivery as kd
+
     with _ledger() as conn:
         ready = {entry["id"] for entry in _entries(conn, repository) if entry["state"] == "queued"}
     ready = {entry_id for entry_id in ready if _runs(repository, entry_id)}  # board reads, no ledger transaction
     now = int(time.time())
     granted = None
-    with _ledger() as conn, _txn(conn):
+    with operation_guard(repository), _ledger() as conn, _txn(conn):
         entries = _entries(conn, repository)
         holders = [entry for entry in entries if entry["state"] in _HOLDING]
         if holders:
@@ -973,6 +977,13 @@ def _grant(repository: str, flying: list) -> Optional[dict]:
         if not queued:
             return None
         first = queued[0]
+        pause = paused(first["board"], _row(first["board"], first["delivery_id"]))  # as it is at the grant
+        if pause is not None:  # paused since the reads before: the transaction rolls back and no slot is held
+            scope = (f"board {first['board']}" if pause in ("board_paused", "board_inactive")
+                     else "exact base" if pause == "delivery_disabled" and not kd.exact_base_settings()
+                     else f"delivery {first['delivery_id']}")
+            detail = f"delivery {first['delivery_id']} is paused at its grant: {pause} ({scope})"
+            raise Waiting("admission_wait", detail)
         if _swap(conn, first, state="active", generation=first["generation"] + 1, granted_at=now,
                  progress_until=now + PROGRESS_SECONDS, reason="granted"):
             granted = dict(first, state="active", generation=first["generation"] + 1, granted_at=now,
