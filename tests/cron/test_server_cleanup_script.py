@@ -15,6 +15,7 @@ import re
 import runpy
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -27,7 +28,7 @@ fcntl = pytest.importorskip("fcntl")
 pwd = pytest.importorskip("pwd")
 
 from cron.scripts import server_cleanup  # noqa: E402
-from hermes_cli import release_cmd  # noqa: E402
+from hermes_cli import kanban_db, release_cmd  # noqa: E402
 from hermes_cli.server_cleanup_room import DOCKER_DF_COMMAND, DOCKER_ROOM_KIB, RoomMargin  # noqa: E402
 from hermes_cli.server_cleanup_worktrees import UNKNOWN, CleanupResult, Kept, Refused, Removed  # noqa: E402
 from hermes_constants import get_hermes_home  # noqa: E402
@@ -172,6 +173,7 @@ class World:
         self.df = [df(5 * 1024 * 1024), df(5 * 1024 * 1024)]
         self.prune = [prune_ok(5_000_000, 5_000_000)]
         self.cleanup = [result()]
+        self.cleanup_saw: list[dict] = []
         for name, items in queues.items():
             setattr(self, name, list(items))
 
@@ -214,6 +216,11 @@ class World:
     def _cleanup(self, *args, **kwargs):
         if args or kwargs:
             self.violations.append("worktree cleanup called with arguments")
+        try:
+            root = kanban_db.kanban_home()  # the folder the real cleanup would take its checkout and boards from
+        except Exception as error:
+            root = error
+        self.cleanup_saw.append({"variable": os.environ.get("HERMES_KANBAN_HOME"), "root": root})
         self._event("worktrees")
         return self._next(self.cleanup, "worktrees")
 
@@ -5362,3 +5369,605 @@ def test_a_home_that_loops_through_links_gives_one_fixed_line_and_nothing_else(t
     before = tree(tmp_path)
     run = job_in_home(tmp_path, loop / "a", bindir, pycache=pycache)
     assert_refused_untouched(run, before, tmp_path, log, pycache)
+
+
+# --- round 7: the worktree cleanup reads its checkout and its boards under the verified home ---
+# The cleanup call takes its checkout, `<kanban root>/hermes-agent`, and every board store from the platform's kanban root,
+# the answer of `hermes_cli.kanban_db.kanban_home()`: HERMES_KANBAN_HOME when that is set, else a root that depends on HOME.
+# The scheduler gives its child another HOME than the account's, and when the home folder of the account is named
+# `profiles` that generic root is the folder ABOVE the account. The job has proved its home (`.hermes` in the home of the
+# user database entry), so during the one cleanup call HERMES_KANBAN_HOME is that home, whatever HOME or an inherited
+# HERMES_KANBAN_HOME says, and afterwards the variable is exactly as it was found. When the platform's resolver does not
+# answer that home, or raises, the cleanup is not called: Server 1 is unknown and Server 2 goes on as usual. The tests in
+# process see what the cleanup call finds (the variable and the resolver's answer) through the fake of the `World`; the
+# tests through the real scheduler run the real cleanup in a fresh interpreter, with the folders of a wrong root beside it.
+
+KANBAN_VARIABLE = "HERMES_KANBAN_HOME"
+DISPATCHER_DECOYS = {  # the variables of a kanban dispatcher, which the cleanup does not read -> a decoy value
+    "HERMES_KANBAN_DB": lambda tmp_path: str(tmp_path / "decoy" / "kanban.db"),
+    "HERMES_KANBAN_BOARD": lambda tmp_path: "decoy-board",
+    "HERMES_KANBAN_TASK": lambda tmp_path: "t_deadbeef",
+    "HERMES_KANBAN_WORKSPACES_ROOT": lambda tmp_path: str(tmp_path / "decoy" / "workspaces"),
+}
+UNKNOWN_SERVER1 = SERVER1_CASES["local error"][1][0]
+KANBAN_ACCOUNTS = {  # the home folder of the account, below `tmp_path`: with the name `profiles` the generic root is above it
+    "a folder named profiles": "profiles",
+    "a folder named profiles below multibyte letters": "ключ-日本語-base/profiles",
+    "an ordinary folder": "account",
+    "an ordinary folder with multibyte letters": "ключ-日本語-home",
+}
+KANBAN_AS_FOUND = {  # HERMES_KANBAN_HOME of the process when the job starts: (tmp_path, verified home) -> its value
+    "unset": lambda tmp_path, home: NOT_SET,
+    "empty": lambda tmp_path, home: "",
+    "blanks only": lambda tmp_path, home: " \t ",
+    "another folder": lambda tmp_path, home: str(tmp_path / "kanban-elsewhere"),
+    "another folder with multibyte letters": lambda tmp_path, home: str(tmp_path / "ключ-日本語-kanban"),
+    "a relative folder": lambda tmp_path, home: "kanban-relative",
+    "a tilde": lambda tmp_path, home: "~/kanban-root",
+    "the verified home": lambda tmp_path, home: str(home),
+    "the verified home with a trailing slash": lambda tmp_path, home: f"{home}/",
+}
+KANBAN_SPELLINGS = {  # HERMES_HOME as the process has it, for the `.hermes` of the account: pathlib reads each as the same folder
+    "a trailing slash": lambda folder: f"{folder}/",
+    "a double slash": lambda folder: f"{folder.parent}//{folder.name}",
+    "a dot component": lambda folder: f"{folder.parent}/./{folder.name}",
+}
+
+
+def kanban_now():
+    return os.environ.get(KANBAN_VARIABLE, NOT_SET)
+
+
+def put_kanban_variable(monkeypatch, value):
+    """The process holds HERMES_KANBAN_HOME as `value` says (NOT_SET: none). The first setenv makes the end of the test put
+    the variable back as the test found it, whatever the job did to it (`delenv` of a variable that is not there records
+    nothing)."""
+    monkeypatch.setenv(KANBAN_VARIABLE, "registered")
+    if value is NOT_SET:
+        monkeypatch.delenv(KANBAN_VARIABLE)
+    else:
+        monkeypatch.setenv(KANBAN_VARIABLE, value)
+
+
+@pytest.fixture(params=list(KANBAN_ACCOUNTS))
+def kanban_world(request, tmp_path, monkeypatch):
+    """The `world`, in the account `KANBAN_ACCOUNTS` names: the user database and HERMES_HOME say so before it is made."""
+    account = tmp_path / KANBAN_ACCOUNTS[request.param]
+    database_says(monkeypatch, account)
+    monkeypatch.setenv("HERMES_HOME", str(account / ".hermes"))
+    built = World(monkeypatch)
+    assert built.home == account / ".hermes"
+    yield built
+    assert built.violations == []
+
+
+def the_cleanup_saw(world):
+    """What the cleanup call finds, once: HERMES_KANBAN_HOME is the verified home, and the platform's resolver answers it."""
+    return [{"variable": str(world.home), "root": world.home}]
+
+
+@pytest.mark.parametrize("found", HOMES_AS_FOUND)
+def test_the_cleanup_call_takes_the_verified_home_as_its_kanban_root_whatever_home_names(
+    kanban_world, capsys, monkeypatch, tmp_path, found
+):
+    world = kanban_world
+    put_home_as_found(monkeypatch, HOMES_AS_FOUND[found](tmp_path, world.home.parent))
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert world.events == FULL_ORDER
+    assert world.cleanup_saw == the_cleanup_saw(world)
+    assert kanban_now() is NOT_SET
+
+
+@pytest.mark.parametrize("found", KANBAN_AS_FOUND)
+def test_an_inherited_kanban_home_does_not_move_the_cleanup_and_is_put_back_as_found(
+    kanban_world, capsys, monkeypatch, tmp_path, found
+):
+    world = kanban_world
+    kept = KANBAN_AS_FOUND[found](tmp_path, world.home)
+    put_home_as_found(monkeypatch, str(tmp_path / "child-home"))
+    put_kanban_variable(monkeypatch, kept)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert world.events == FULL_ORDER
+    assert world.cleanup_saw == the_cleanup_saw(world)
+    assert kanban_now() == kept
+
+
+@pytest.mark.parametrize("found", ["unset", "another folder"])
+def test_the_dispatchers_variables_do_not_move_the_cleanup_and_stay_as_they_are(
+    kanban_world, capsys, monkeypatch, tmp_path, found
+):
+    world = kanban_world
+    kept = KANBAN_AS_FOUND[found](tmp_path, world.home)
+    put_home_as_found(monkeypatch, str(tmp_path / "child-home"))
+    put_kanban_variable(monkeypatch, kept)
+    decoys = {name: make(tmp_path) for name, make in DISPATCHER_DECOYS.items()}
+    for name, value in decoys.items():
+        monkeypatch.setenv(name, value)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert world.events == FULL_ORDER
+    assert world.cleanup_saw == the_cleanup_saw(world)
+    assert kanban_now() == kept
+    assert {name: os.environ.get(name) for name in decoys} == decoys
+    assert not (tmp_path / "decoy").exists()
+
+
+def failing(error):
+    def fail(*args, **kwargs):
+        raise error
+
+    return fail
+
+
+def ends_with_a_result(world, monkeypatch, tmp_path):
+    """The cleanup call returns what the world holds, the empty result."""
+
+
+def ends_with_an_error_of_the_cleanup(error):
+    def end(world, monkeypatch, tmp_path):
+        world.cleanup = [error]
+
+    return end
+
+
+def ends_with_a_resolver_that_names_another_folder(world, monkeypatch, tmp_path):
+    monkeypatch.setattr(server_cleanup, "kanban_home", lambda: tmp_path / "kanban-elsewhere")
+
+
+def ends_with_a_resolver_that_raises(world, monkeypatch, tmp_path):
+    monkeypatch.setattr(server_cleanup, "kanban_home", failing(OSError("the home cannot be resolved")))
+
+
+KANBAN_ENDINGS = {  # how Server 1 ends -> (what that does to the world, whether the cleanup is called)
+    "a result": (ends_with_a_result, True),
+    "an OSError of the cleanup call": (ends_with_an_error_of_the_cleanup(OSError("lock open failed")), True),
+    "a RuntimeError of the cleanup call": (ends_with_an_error_of_the_cleanup(RuntimeError("bug")), True),
+    "a resolver that names another folder": (ends_with_a_resolver_that_names_another_folder, False),
+    "a resolver that raises": (ends_with_a_resolver_that_raises, False),
+}
+
+
+@pytest.mark.parametrize("ending", KANBAN_ENDINGS)
+@pytest.mark.parametrize("found", KANBAN_AS_FOUND)
+def test_the_kanban_variable_is_put_back_as_found_whatever_the_server_1_step_does(
+    kanban_world, capsys, monkeypatch, tmp_path, found, ending
+):
+    world = kanban_world
+    kept = KANBAN_AS_FOUND[found](tmp_path, world.home)
+    put_kanban_variable(monkeypatch, kept)
+    end, called = KANBAN_ENDINGS[ending]
+    end(world, monkeypatch, tmp_path)
+    world.prune = [prune_ok(1_000_000, 2_000_000)]
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert (UNKNOWN_SERVER1 in run.out) == (ending != "a result")
+    assert ("worktrees" in world.events) == called
+    assert world.cleanup_saw == (the_cleanup_saw(world) if called else [])
+    assert kanban_now() == kept
+
+
+@pytest.mark.parametrize("found", KANBAN_AS_FOUND)
+def test_the_kanban_variable_is_the_verified_home_only_during_the_cleanup_call(
+    kanban_world, capsys, monkeypatch, tmp_path, found
+):
+    world = kanban_world
+    kept = KANBAN_AS_FOUND[found](tmp_path, world.home)
+    put_home_as_found(monkeypatch, str(tmp_path / "child-home"))
+    put_kanban_variable(monkeypatch, kept)
+    seen = []
+
+    def seen_by(step, original):
+        def wrapper(*args, **kwargs):
+            seen.append((step, kanban_now()))
+            return original(*args, **kwargs)
+
+        return wrapper
+
+    monkeypatch.setattr(server_cleanup, "_try_lock", seen_by("lock", server_cleanup._try_lock))
+    monkeypatch.setattr(server_cleanup, "_runner_route", seen_by("route", server_cleanup._runner_route))
+    monkeypatch.setattr(server_cleanup, "_g8_reader", seen_by("reader", server_cleanup._g8_reader))
+    for name, nth in (("g8", 1), ("g8", 2), ("df", 1), ("df", 2), ("worktrees", 1), ("prune", 1)):
+        world.hooks[(name, nth)] = lambda step=name: seen.append((step, kanban_now()))
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    steps = ["lock", "lock", "route", "reader", "g8", "df", "worktrees", "prune", "g8", "df"]
+    assert seen == [(step, str(world.home) if step == "worktrees" else kept) for step in steps]
+    assert kanban_now() == kept
+
+
+@pytest.mark.parametrize("spelling", KANBAN_SPELLINGS)
+def test_a_home_spelled_another_way_is_still_the_kanban_root_of_the_cleanup(monkeypatch, tmp_path, capsys, spelling):
+    account = tmp_path / "profiles"
+    database_says(monkeypatch, account)
+    monkeypatch.setenv("HERMES_HOME", KANBAN_SPELLINGS[spelling](account / ".hermes"))
+    world = World(monkeypatch)
+    put_home_as_found(monkeypatch, str(tmp_path / "child-home"))
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert world.events == FULL_ORDER and world.violations == []
+    assert world.home == account / ".hermes"
+    assert world.cleanup_saw == the_cleanup_saw(world)
+
+
+@pytest.mark.parametrize("where", ["the cleanup call", "the scope check"])
+@pytest.mark.parametrize("found", KANBAN_AS_FOUND)
+def test_an_interrupt_in_the_cleanup_call_or_the_scope_check_propagates_and_the_variable_is_put_back(
+    monkeypatch, tmp_path, account, found, where
+):
+    home = account / ".hermes"
+    kept = KANBAN_AS_FOUND[found](tmp_path, home)
+    put_kanban_variable(monkeypatch, kept)
+    seen = []
+
+    def interrupted(*args, **kwargs):
+        seen.append(kanban_now())
+        raise KeyboardInterrupt
+
+    target = "kanban_home" if where == "the scope check" else "remove_finished_worktrees"
+    monkeypatch.setattr(server_cleanup, target, interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        server_cleanup._cleanup(home)
+    assert seen == [str(home)]
+    assert kanban_now() == kept
+
+
+@pytest.mark.parametrize("found", ["unset", "another folder"])
+def test_a_home_that_cannot_be_put_into_the_environment_gives_the_unknown_result_without_a_call(
+    monkeypatch, tmp_path, account, found
+):
+    called = []
+    monkeypatch.setattr(server_cleanup, "remove_finished_worktrees", lambda *args, **kwargs: called.append(1))
+    kept = KANBAN_AS_FOUND[found](tmp_path, account / ".hermes")
+    put_kanban_variable(monkeypatch, kept)
+    assert server_cleanup._cleanup(tmp_path / "ac\x00count" / ".hermes") is None
+    assert called == [] and kanban_now() == kept
+
+
+def test_the_scope_check_asks_the_resolver_of_the_platform():
+    assert server_cleanup.kanban_home is kanban_db.kanban_home
+
+
+@pytest.mark.parametrize("found", ["another folder", "empty"])
+def test_the_generic_kanban_root_is_above_the_account_only_for_a_home_folder_named_profiles(
+    kanban_world, monkeypatch, tmp_path, found
+):
+    home = kanban_world.home
+    put_home_as_found(monkeypatch, HOMES_AS_FOUND[found](tmp_path, home.parent))
+    put_kanban_variable(monkeypatch, NOT_SET)
+    root = kanban_db.kanban_home()
+    if home.parent.name == "profiles":
+        assert root != home and root in home.parents
+    else:
+        assert root == home
+
+
+# The scope check: right after the pin the platform's resolver has to answer exactly the verified home. When it answers
+# another folder, or raises, the cleanup is not called, and Server 1 is the unknown result it is when the call fails. Server 2
+# does what it does in any other run: both room reads on the same route, the prune, both locks in the same order.
+
+KANBAN_WRONG_ROOTS = {  # what a platform resolver that does not agree answers: (tmp_path, verified home) -> its answer
+    "the folder above the account": lambda tmp_path, home: home.parent.parent,
+    "the home of the account": lambda tmp_path, home: home.parent,
+    "a folder inside the home": lambda tmp_path, home: home / "hermes-agent",
+    "a sibling of the home": lambda tmp_path, home: home.parent / ".hermes-x",
+    "another folder": lambda tmp_path, home: tmp_path / "kanban-elsewhere",
+    "a relative folder": lambda tmp_path, home: Path("kanban-relative"),
+    "the root folder": lambda tmp_path, home: Path("/"),
+    "no folder": lambda tmp_path, home: None,
+}
+KANBAN_ERRORS = {  # what a platform resolver that fails raises
+    "an OSError": lambda: OSError("the home cannot be resolved"),
+    "a RuntimeError": lambda: RuntimeError("Could not determine home directory."),
+    "a ValueError": lambda: ValueError("embedded null byte"),
+    "a KeyError": lambda: KeyError("HOME"),
+}
+
+
+def server_2_of(world, run):
+    """What Server 2 did and said in a run, so that two runs can be compared: its steps, the calls it made to the runner,
+    what each step saw of the two locks, the prune line of the report, and both locks free at the end."""
+    return {
+        "steps": [name for name in world.events if name != "worktrees"],
+        "calls": [argv for argv, _ in world.ssh_calls],
+        "locks": {step: held for step, held in world.seen.items() if step[0] != "worktrees"},
+        "prune line": PRUNE_GAIN in run.out,
+        "free": (is_free(world.journeys_lock), is_free(world.job_lock)),
+    }
+
+
+def a_normal_run(world, capsys):
+    """A run whose cleanup call returns a result and whose prune gains: what Server 2 did in it."""
+    world.fresh(prune=[prune_ok(1_000_000, 2_000_000)])
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert world.events == FULL_ORDER
+    return server_2_of(world, run)
+
+
+@pytest.mark.parametrize("answer", KANBAN_WRONG_ROOTS)
+def test_a_resolver_that_names_another_folder_means_no_cleanup_call_an_unknown_server_1_and_a_usual_server_2(
+    kanban_world, capsys, monkeypatch, tmp_path, answer
+):
+    world = kanban_world
+    reference = a_normal_run(world, capsys)
+    world.fresh(prune=[prune_ok(1_000_000, 2_000_000)])
+    asked = []
+
+    def resolver():
+        asked.append(kanban_now())
+        return KANBAN_WRONG_ROOTS[answer](tmp_path, world.home)
+
+    monkeypatch.setattr(server_cleanup, "kanban_home", resolver)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert asked == [str(world.home)]
+    assert "worktrees" not in world.events and world.cleanup_saw == []
+    assert UNKNOWN_SERVER1 in run.out
+    assert server_2_of(world, run) == reference
+    assert kanban_now() is NOT_SET
+
+
+@pytest.mark.parametrize("error", KANBAN_ERRORS)
+def test_a_resolver_that_raises_means_no_cleanup_call_an_unknown_server_1_and_a_usual_server_2(
+    kanban_world, capsys, monkeypatch, tmp_path, error
+):
+    world = kanban_world
+    reference = a_normal_run(world, capsys)
+    world.fresh(prune=[prune_ok(1_000_000, 2_000_000)])
+    asked = []
+
+    def resolver():
+        asked.append(kanban_now())
+        raise KANBAN_ERRORS[error]()
+
+    monkeypatch.setattr(server_cleanup, "kanban_home", resolver)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert asked == [str(world.home)]
+    assert "worktrees" not in world.events and world.cleanup_saw == []
+    assert UNKNOWN_SERVER1 in run.out
+    assert server_2_of(world, run) == reference
+    assert kanban_now() is NOT_SET
+
+
+@pytest.mark.parametrize("ending", KANBAN_ENDINGS)
+def test_server_2_does_the_same_in_a_run_whose_server_1_ended_in_any_way(
+    kanban_world, capsys, monkeypatch, tmp_path, ending
+):
+    world = kanban_world
+    reference = a_normal_run(world, capsys)
+    world.fresh(prune=[prune_ok(1_000_000, 2_000_000)])
+    end, _ = KANBAN_ENDINGS[ending]
+    end(world, monkeypatch, tmp_path)
+    run = go(capsys)
+    assert (run.code, run.err) == (0, "")
+    assert (UNKNOWN_SERVER1 in run.out) == (ending != "a result")
+    assert server_2_of(world, run) == reference
+
+
+# The same through the real scheduler: `cron.scheduler._run_job_script`, the two-line `-B` wrapper in the home, a child whose
+# HOME the scheduler rewrites (mode "real": HERMES_REAL_HOME; mode "profile": `<HERMES_HOME>/home`), and the REAL worktree
+# cleanup (nothing of it is faked). The home folder of the account is named `profiles`, so that the generic kanban root of
+# the child is the folder above the account, or has an ordinary name (the control). The verified home holds the checkout
+# and the boards the cleanup has to read; the folder above the account holds a checkout and boards of its own that the
+# generic root would lead to. That folder must come out exactly as it went in, and the cleanup lock must appear in the
+# checkout of the verified home.
+
+SCHEDULER_ACCOUNTS = {
+    "a folder named profiles": "profiles",
+    "a folder named profiles below multibyte letters": "ключ-日本語-base/profiles",
+    "an ordinary folder": "account",
+}
+THE_ACCOUNTS_THAT_MATTER = ["a folder named profiles", "an ordinary folder"]
+CARD_FOLDER = "t_abcd1234"  # named like a card, so that the cleanup reads every board before it may touch the folder
+NOTHING_REMOVED = "Worktrees: removed 0, kept 0, refused 0.\n"
+KEPT_AS_UNKNOWN = ("Worktrees: removed 0, kept 1, refused 0.\n", "Kept as not eligible for removal: 1.\n")
+BOARD_REFUSED = ("Worktrees: removed 0, kept 0, refused 1.\n", WHOLE_CALL_LINES["board unreadable"])
+BOARD_VARIANTS = {  # the default store and the board `work`, readable or not: (below the home, above the account, report)
+    "readable below the home, unreadable above the account": (
+        {"default": "readable", "work": "readable"},
+        {"default": "unreadable", "work": "unreadable"},
+        KEPT_AS_UNKNOWN,
+    ),
+    "the default store below the home unreadable, readable above the account": (
+        {"default": "unreadable", "work": "readable"},
+        {"default": "readable", "work": "readable"},
+        BOARD_REFUSED,
+    ),
+    "a named store below the home unreadable, readable above the account": (
+        {"default": "readable", "work": "unreadable"},
+        {"default": "readable", "work": "readable"},
+        BOARD_REFUSED,
+    ),
+    "the default store below the home missing, readable above the account": (
+        {"default": "missing", "work": "readable"},
+        {"default": "readable", "work": "readable"},
+        BOARD_REFUSED,
+    ),
+}
+CARRIED_BY_THE_SCHEDULER = {  # what the environment of the scheduler holds when the job starts: tmp_path -> its variables
+    "a kanban home elsewhere": lambda tmp_path: {KANBAN_VARIABLE: str(tmp_path / "kanban-elsewhere")},
+    "an empty kanban home": lambda tmp_path: {KANBAN_VARIABLE: ""},
+    "the variables of a dispatcher": lambda tmp_path: {name: make(tmp_path) for name, make in DISPATCHER_DECOYS.items()},
+}
+
+
+def account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, folder):
+    """The test process plays the scheduler of the account whose home folder is `tmp_path/<folder>`: the user database of the
+    job says so, HERMES_HOME is its `.hermes` and the wrapper sits there, and the scheduler keeps the HOME of the account
+    while its child gets another one in `mode`. Returns (the verified home, the log of the fake `ssh`)."""
+    account = tmp_path / folder
+    home = account / ".hermes"
+    database_says(monkeypatch, account)
+    _, _, _, log = scheduler_that_rewrites_home(
+        monkeypatch, tmp_path, "an absolute HOME", str(home), mode=mode, wrapper_in=home, pycache=pycache, account=account
+    )
+    monkeypatch.setenv("HOME", str(account))
+    home_with(home, ALIAS_LITERAL, cron=True)
+    return home, log
+
+
+def decoys_above(home):
+    """The folder above the account, with a checkout (an empty `.worktrees`) and a `kanban/boards` folder of its own: what the
+    generic kanban root of the child leads to when the home folder of the account is named `profiles`. Returns that folder."""
+    above = home.parent.parent
+    (above / "hermes-agent" / ".worktrees").mkdir(parents=True)
+    (above / "kanban" / "boards").mkdir(parents=True)
+    return above
+
+
+def put_stores(root, kinds):
+    """The board stores of the kanban root `root`: the default one and the board `work`, readable (the platform's own schema,
+    no card in it), unreadable (bytes that are no database) or missing."""
+    for board, kind in kinds.items():
+        store = root / "kanban.db" if board == "default" else root / "kanban" / "boards" / board / "kanban.db"
+        if kind == "missing":
+            continue
+        store.parent.mkdir(parents=True, exist_ok=True)
+        if kind == "readable":
+            with contextlib.closing(sqlite3.connect(store)) as database:
+                database.executescript(kanban_db.SCHEMA_SQL)
+        else:
+            store.write_bytes(b"this is not a database\n" * 10)
+
+
+def run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log):
+    """The job through the real scheduler function and the wrapper in `home`, as the tests of G8 run it: a full run on the alias
+    of the home, no bytecode written, the wrapper as it was. Returns (the output, `outside` as it was before the run)."""
+    wrapper = home / "scripts" / "server-cleanup.sh"
+    written, elsewhere = wrapper.read_bytes(), outside(tmp_path, home)
+    success, output = run_in_the_real_scheduler()
+    assert success is True and HOME_LINE not in output
+    assert_a_full_run_on(log, ALIAS_LITERAL)
+    assert "Build-cache prune: completed." in output
+    assert written_under(pycache) == [] and wrapper.read_bytes() == written
+    return output, elsewhere
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("folder", SCHEDULER_ACCOUNTS)
+def test_the_generic_root_of_the_scheduler_child_is_above_the_account_only_for_a_folder_named_profiles(
+    monkeypatch, tmp_path, pycache, mode, folder
+):
+    home, _ = account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, SCHEDULER_ACCOUNTS[folder])
+    from tools.environments.local import build_subprocess_env
+
+    monkeypatch.setenv("HOME", build_subprocess_env()["HOME"])  # the HOME the child's `Path.home()` reads
+    put_kanban_variable(monkeypatch, NOT_SET)
+    root = kanban_db.kanban_home()
+    if home.parent.name == "profiles":
+        assert root != home and root in home.parents
+    else:
+        assert root == home
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("folder", SCHEDULER_ACCOUNTS)
+def test_the_scheduler_job_cleans_the_checkout_of_the_verified_home_and_none_above_the_account(
+    monkeypatch, tmp_path, pycache, mode, folder
+):
+    home, log = account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, SCHEDULER_ACCOUNTS[folder])
+    (home / "hermes-agent" / ".worktrees").mkdir(parents=True)
+    decoys_above(home)
+    output, elsewhere = run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log)
+    assert NOTHING_REMOVED in output
+    assert (home / "hermes-agent" / ".worktrees" / ".cleanup.lock").is_file()
+    assert outside(tmp_path, home) == elsewhere
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("folder", THE_ACCOUNTS_THAT_MATTER)
+def test_the_scheduler_job_meets_the_cleanup_lock_of_the_verified_home(monkeypatch, tmp_path, pycache, mode, folder):
+    home, log = account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, SCHEDULER_ACCOUNTS[folder])
+    worktrees = home / "hermes-agent" / ".worktrees"
+    worktrees.mkdir(parents=True)
+    decoys_above(home)
+    with hold(worktrees / ".cleanup.lock"):
+        output, elsewhere = run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log)
+    assert NOTHING_REMOVED in output and WHOLE_CALL_LINES["lock held"] in output
+    assert outside(tmp_path, home) == elsewhere
+
+
+@pytest.mark.parametrize("variant", BOARD_VARIANTS)
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("folder", THE_ACCOUNTS_THAT_MATTER)
+def test_the_scheduler_job_reads_the_boards_of_the_verified_home_and_none_above_the_account(
+    monkeypatch, tmp_path, pycache, folder, mode, variant
+):
+    below, above_the_account, lines = BOARD_VARIANTS[variant]
+    home, log = account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, SCHEDULER_ACCOUNTS[folder])
+    above = decoys_above(home)
+    for root in (home, above):
+        (root / "hermes-agent" / ".worktrees" / CARD_FOLDER).mkdir(parents=True, exist_ok=True)
+    put_stores(home, below)
+    put_stores(above, above_the_account)
+    stores = [home / "kanban.db", home / "kanban" / "boards" / "work" / "kanban.db"]
+    written = {store: store.read_bytes() if store.exists() else None for store in stores}
+    output, elsewhere = run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log)
+    for line in lines:
+        assert line in output
+    assert (home / "hermes-agent" / ".worktrees" / CARD_FOLDER).is_dir()
+    assert (home / "hermes-agent" / ".worktrees" / ".cleanup.lock").is_file()
+    assert {store: store.read_bytes() if store.exists() else None for store in stores} == written
+    assert outside(tmp_path, home) == elsewhere
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("folder", SCHEDULER_ACCOUNTS)
+def test_the_scheduler_job_without_a_checkout_in_the_verified_home_makes_nothing_and_reads_nothing_above_the_account(
+    monkeypatch, tmp_path, pycache, mode, folder
+):
+    home, log = account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, SCHEDULER_ACCOUNTS[folder])
+    above = decoys_above(home)
+    (above / "hermes-agent" / ".worktrees" / CARD_FOLDER).mkdir()
+    put_stores(above, {"default": "readable", "work": "readable"})
+    output, elsewhere = run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log)
+    assert NOTHING_REMOVED in output
+    assert not (home / "hermes-agent").exists()
+    assert outside(tmp_path, home) == elsewhere
+
+
+@pytest.mark.parametrize("carried", CARRIED_BY_THE_SCHEDULER)
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("folder", THE_ACCOUNTS_THAT_MATTER)
+def test_what_the_scheduler_carries_into_its_child_does_not_move_the_cleanup(
+    monkeypatch, tmp_path, pycache, folder, mode, carried
+):
+    home, log = account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, SCHEDULER_ACCOUNTS[folder])
+    above = decoys_above(home)
+    carried_root = tmp_path / "kanban-elsewhere"
+    for root in (home, above, carried_root):
+        (root / "hermes-agent" / ".worktrees" / CARD_FOLDER).mkdir(parents=True, exist_ok=True)
+    put_stores(home, {"default": "readable", "work": "readable"})
+    for root in (above, carried_root):
+        put_stores(root, {"default": "unreadable", "work": "unreadable"})
+    variables = CARRIED_BY_THE_SCHEDULER[carried](tmp_path)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    from tools.environments.local import build_subprocess_env
+
+    child = build_subprocess_env()
+    assert {name: child.get(name) for name in variables} == variables  # the scheduler gives them to its child
+    output, elsewhere = run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log)
+    for line in KEPT_AS_UNKNOWN:
+        assert line in output
+    assert (home / "hermes-agent" / ".worktrees" / CARD_FOLDER).is_dir()
+    assert (home / "hermes-agent" / ".worktrees" / ".cleanup.lock").is_file()
+    assert outside(tmp_path, home) == elsewhere
+
+
+@pytest.mark.parametrize("mode", ["real", "profile"])
+@pytest.mark.parametrize("folder", THE_ACCOUNTS_THAT_MATTER)
+def test_a_lock_of_the_verified_checkout_that_cannot_be_opened_gives_the_unknown_result_and_no_fallback_above_the_account(
+    monkeypatch, tmp_path, pycache, mode, folder
+):
+    home, log = account_in_the_scheduler(monkeypatch, tmp_path, pycache, mode, SCHEDULER_ACCOUNTS[folder])
+    lock = home / "hermes-agent" / ".worktrees" / ".cleanup.lock"
+    lock.mkdir(parents=True)  # a folder where the lock file should be: opening it fails, as root too
+    decoys_above(home)
+    output, elsewhere = run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log)
+    assert UNKNOWN_SERVER1 in output and "Worktrees: removed" not in output
+    assert lock.is_dir()
+    assert outside(tmp_path, home) == elsewhere

@@ -25,6 +25,13 @@ The scheduler's child has another HOME (real-home mode: HERMES_REAL_HOME; profil
 the home of the account, the parent of the verified `.hermes`, only while the reader is built, and is put back as it was
 found, unset or empty included. Every other step sees the HOME the job was started with.
 
+The Server 1 cleanup reads its checkout (`hermes-agent`) and its Kanban boards under the verified `.hermes`, never
+under the folder that the platform's generic resolver derives from the HOME of the scheduler's child (a folder above
+the account when the home folder of the account is named `profiles`) or from a HERMES_KANBAN_HOME that the child
+carries. So HERMES_KANBAN_HOME is the verified `.hermes` for that one call only, and is put back as it was found,
+unset or empty included. The job asks the platform resolver for the folder first: if it names any other folder or
+fails, the cleanup is not called and the Server 1 result is unknown, as for a failed call. Server 2 never sees it.
+
 The owner installs the wrapper that the scheduler runs, after the release (this card installs nothing
 and changes no scheduler). It is two lines:
 
@@ -58,6 +65,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Union
 sys.dont_write_bytecode = True
 
 from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees  # noqa: E402
+from hermes_cli.kanban_db import kanban_home  # noqa: E402
 from hermes_constants import get_hermes_home  # noqa: E402
 
 if TYPE_CHECKING:
@@ -298,9 +306,26 @@ def _docker(server_run: Optional[Callable[..., str]]) -> RoomMargin:
     return docker_margin(server_run)
 
 
-def _cleanup() -> Optional[CleanupResult]:
+@contextlib.contextmanager
+def _kanban_root(home: Path):
+    """HERMES_KANBAN_HOME names `home`, which `main` has already proved, until the window ends."""
+    kept = os.environ.get("HERMES_KANBAN_HOME")
+    os.environ["HERMES_KANBAN_HOME"] = str(home)
     try:
-        return remove_finished_worktrees()
+        yield
+    finally:
+        if kept is None:
+            os.environ.pop("HERMES_KANBAN_HOME", None)
+        else:
+            os.environ["HERMES_KANBAN_HOME"] = kept
+
+
+def _cleanup(home: Path) -> Optional[CleanupResult]:
+    try:
+        with _kanban_root(home):
+            if kanban_home() != home:  # fail closed: the cleanup reads exactly where `main` proved, or not at all
+                return None
+            return remove_finished_worktrees()
     except Exception:
         return None
 
@@ -540,7 +565,7 @@ def _run(home: Path, now: Optional[datetime]) -> str:
         reader = _g8_reader_for(home)
         before_g8 = _g8(reader)
         before_docker = _docker(server_run)
-        cleanup = _cleanup()
+        cleanup = _cleanup(home)
         prune = _prune(route, journeys_lock)
     finally:
         if journeys_fd is not None:
