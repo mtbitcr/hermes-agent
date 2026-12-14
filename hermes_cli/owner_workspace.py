@@ -5758,6 +5758,12 @@ def _dated_binding_project_id(scope: DatedProjectScope) -> Optional[str]:
             return None
         row = rows[0]
         project_id, created_at = row["id"], row["created_at"]
+        # Accepted limit (MASTER_PLAN item 287 (b), 2026-12-14): the predate
+        # check below trusts scope.saved_at, the stored job's created_at, which
+        # the signed-in owner can edit on the owner's dashboard. So an edited
+        # job can pass it for a Project re-created later under the same slug.
+        # Only the owner can make that edit, and the report goes to the owner.
+        # A separate later card adds trusted evidence to the stored job format.
         if (
             type(project_id) is not str
             or not _DATED_PROJECT_ID.fullmatch(project_id)
