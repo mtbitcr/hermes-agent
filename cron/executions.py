@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -429,7 +429,7 @@ class RequiredSnapshotCapture:
         self.scope = scope
         self.job_id = job_id
         self._seen: List[tuple] = []  # (kind, call_id) in dispatch order
-        self._witnessed = 0  # the M4 not-found witnesses already spent on a refusal
+        self._witnessed: Dict[str, int] = {}  # per call ID, the M4 not-found witnesses already spent
         self._lock = threading.Lock()
         try:  # pinned when the run starts; a profile that cannot be named stores no receipt
             self.namespace = _profile_namespace()
@@ -440,16 +440,19 @@ class RequiredSnapshotCapture:
         if name != REQUIRED_SNAPSHOT_STEP:
             return
         try:
-            kind = self._classify(args, result)
+            kind = self._classify(call_id, args, result)
         except Exception:  # evidence that cannot be read is unknown
             kind = "unknown"
         if kind is not None:
             with self._lock:
                 self._seen.append((kind, call_id))
 
-    def _classify(self, args: Any, result: Any) -> Optional[str]:
+    def _classify(self, call_id: Any, args: Any, result: Any) -> Optional[str]:
         """``ok``, ``not_found`` or ``unknown`` for the bound Project; ``None``
-        for the guard's refusal of any other Project, which is no lookup of it."""
+        for the guard's refusal of any other Project, which is no lookup of it.
+
+        The hook sees the result as displayed: the tool-loop guardrail may have
+        appended to it, so a not-found rests on the M4 witness of this call."""
         try:
             data = json.loads(result) if isinstance(result, str) else None
         except ValueError:
@@ -461,23 +464,26 @@ class RequiredSnapshotCapture:
         if not self.scope.is_open():  # a closed fire is refused the same way
             return "unknown"
         if refused:
-            return self._witnessed_not_found() if data.get("code") == "project_not_found" else "unknown"
+            return self._witnessed_not_found(call_id) if data.get("code") == "project_not_found" else "unknown"
         if (
             isinstance(data, dict) and type(data.get("schema_version")) is int
             and isinstance(data.get("project"), dict)
         ):
             return "ok"
-        return "unknown"
+        return self._witnessed_not_found(call_id)  # a decorated reply is no longer one JSON value
 
-    def _witnessed_not_found(self) -> str:
-        """``not_found`` only against an unspent M4 witness that it admitted a read
-        of the bound Project and that read itself raised project_not_found. The
-        guard's refusal, or any other failure, gives the same reply: unknown."""
-        witnesses = list(getattr(self.scope, "_lookup_not_found", ())).count(self.scope.project_id)
+    def _witnessed_not_found(self, call_id: Any) -> str:
+        """``not_found`` only against an unspent M4 witness that it admitted this
+        exact call's read of the bound Project and that read itself raised
+        project_not_found. The guard's refusal, another call's miss, or any other
+        failure gives the same reply: unknown."""
+        if type(call_id) is not str or not call_id:
+            return "unknown"
+        witnesses = list(getattr(self.scope, "_lookup_not_found", ())).count((call_id, self.scope.project_id))
         with self._lock:
-            if witnesses <= self._witnessed:
+            if witnesses <= self._witnessed.get(call_id, 0):
                 return "unknown"
-            self._witnessed += 1
+            self._witnessed[call_id] = self._witnessed.get(call_id, 0) + 1
             return "not_found"
 
     def outcome(self) -> tuple:
@@ -558,14 +564,63 @@ def _book_after_receipt(record: Optional[Dict[str, Any]], mark_job_run: Any, job
     return mark_job_run(job_id, completed, error, **mark_kwargs)
 
 
-def _owned_snapshot(agents: Any, owned: Any) -> Dict[str, Any]:
-    """required_snapshot_finish for an exit of a run whose fire ``owned()`` still
-    proves; empty when it does not or cannot, so a lost run keeps no evidence."""
+@contextmanager
+def _terminal_fence(job_id: str, owner: Optional[str]) -> Iterator[bool]:
+    """Hold a claimed fire's native per-job fence and the job store's lock through
+    the ownership decision and the terminal write; yields whether ``owner`` still
+    holds the fire. A removal or another booking of the job waits for the write."""
+    if owner is None:  # an unclaimed run has no fire to lose
+        yield True
+        return
+    from cron.jobs import _fire_job_lock, _jobs_lock, load_jobs
+
+    with _fire_job_lock(job_id) as acquired:
+        if not acquired:  # the fence fails closed
+            yield False
+            return
+        with _jobs_lock():
+            job = next((item for item in load_jobs() if item.get("id") == job_id), None)
+            claim = job.get("fire_claim") if isinstance(job, dict) else None
+            yield isinstance(claim, dict) and claim.get("by") == owner
+
+
+def _finish_fenced(
+    finish: Any, execution_id: str, job_id: str, owner: Optional[str], agents: Any,
+    lost_error: Optional[str] = None, **result: Any,
+) -> tuple:
+    """The terminal write of a run's exit; returns (owned, record). A bound run
+    decides and writes under its fire's fence: with its receipt while ``owner``
+    still holds the fire, else failed (as ``lost_error`` when given) with no
+    receipt. Any other run is written as before."""
     snapshot = required_snapshot_finish(agents)
-    try:
-        return snapshot if snapshot and owned() else {}
-    except Exception:
-        return {}
+    if not snapshot:
+        return True, finish(execution_id, **result)
+    with _terminal_fence(job_id, owner) as owned:
+        if owned:
+            return True, finish(execution_id, **result, **snapshot)
+        return False, finish(execution_id, **(result if lost_error is None else {"success": False, "error": lost_error}))
+
+
+_INTERRUPTED = "Interrupted by shutdown before terminal completion."
+_DISCARDED = "Fire claim ownership lost; stale result was discarded."
+
+
+def _close_interrupted(
+    execution_id: str, job_id: str, owner: Optional[str], agents: Any, probe: Any, book: Any, finish: Any,
+) -> None:
+    """Close a run its shutdown interrupted: failed and booked as interrupted while
+    ``owner`` still holds the fire, else failed as discarded. A bound run writes
+    its receipt under the fire's fence and books once after; any other run keeps
+    its probe, booking and write."""
+    if owner is not None and required_snapshot_finish(agents):
+        owned, _ = _finish_fenced(finish, execution_id, job_id, owner, agents, _DISCARDED, success=False, error=_INTERRUPTED)
+        if owned:
+            book(job_id, False, _INTERRUPTED, expected_fire_owner=owner)
+    elif owner is not None and probe(job_id, expected_owner=owner):
+        book(job_id, False, _INTERRUPTED, expected_fire_owner=owner)
+        finish(execution_id, success=False, error=_INTERRUPTED)
+    else:
+        finish(execution_id, success=False, error=_DISCARDED)
 
 
 def _is_digest(value: Any) -> bool:
@@ -615,11 +670,31 @@ def _record_required_snapshot(
         raise sqlite3.IntegrityError("another required snapshot result is recorded for this run")
 
 
-def _open_ledger_readonly(path: Path) -> sqlite3.Connection:
-    """Open an existing ledger read-only: no directory, file, schema or migration."""
-    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=5)
+def _quiet_ledger(path: Path) -> Optional[tuple]:
+    """The main file's identity when nothing lies beside it, else ``None``: an open or uncleanly
+    closed writer's WAL or journal may hold evidence the main file lacks."""
+    if any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
+        return None
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+@contextmanager
+def _open_ledger_readonly(path: Path) -> Iterator[sqlite3.Connection]:
+    """Read an existing ledger with no directory, file, schema, migration or WAL side file made:
+    immutable, so SQLite opens no WAL or index, and so only a ledger nothing lies beside, before
+    the read and after it. Otherwise the read raises: unknown, never an answer without the WAL."""
+    before = _quiet_ledger(path)
+    if before is None:
+        raise sqlite3.OperationalError("the ledger may have evidence outside its main file")
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+    finally:
+        conn.close()
+    if _quiet_ledger(path) != before:
+        raise sqlite3.OperationalError("the ledger was written while it was read")
 
 
 def _replayed_finish(
@@ -663,7 +738,7 @@ def get_required_snapshot_result(execution_id: str) -> Optional[Dict[str, Any]]:
         path = _ledger_path()
         if not path.is_file():
             return None
-        with closing(_open_ledger_readonly(path)) as conn:
+        with _open_ledger_readonly(path) as conn:
             row = conn.execute(
                 """SELECT r.*, e.job_id AS run_job_id, e.status AS run_status,
                           e.started_at AS started_at, e.finished_at AS finished_at

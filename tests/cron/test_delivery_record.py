@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -822,6 +823,19 @@ def _standalone_ok(**fields):
     return {"success": True, "platform": "telegram", "chat_id": CHAT, **fields}
 
 
+@pytest.fixture()
+def telegram_constants(monkeypatch):
+    """The standalone sender formats with python-telegram-bot's parse modes. Where the package is
+    absent, a stub of them lets its real formatter run; the adapter is imported first, without it."""
+    importlib.import_module("plugins.platforms.telegram.adapter")
+    try:
+        importlib.import_module("telegram.constants")
+    except ImportError:
+        constants = SimpleNamespace(ParseMode=SimpleNamespace(MARKDOWN_V2="MarkdownV2", HTML="HTML"))
+        monkeypatch.setitem(sys.modules, "telegram", SimpleNamespace(constants=constants))
+        monkeypatch.setitem(sys.modules, "telegram.constants", constants)
+
+
 @pytest.mark.parametrize("reply, verified", [
     (_sent_ok(CHAT), 1),
     (_standalone_ok(message_id=201), 1),
@@ -846,7 +860,7 @@ def _standalone_ok(**fields):
     "zero-text-id", "negative-text-id", "negative-id", "multibyte-id", "nul-id", "full-width-digits",
     "boolean-id", "no-message-id", "empty-message-id", "zero-id", "empty-message-ids", "unreadable-ids",
 ])
-def test_standalone_reply_is_verified_only_when_it_names_its_message(reply, verified):
+def test_standalone_reply_is_verified_only_when_it_names_its_message(reply, verified, telegram_constants):
     error, record, standalone = _deliver(_job(CHAT), "Numbers are up.", standalone_reply=reply)
 
     assert error is None
@@ -859,7 +873,7 @@ def test_standalone_reply_is_verified_only_when_it_names_its_message(reply, veri
 
 
 @pytest.mark.parametrize("case", ["multipart-text", "attachment", "other-platform"])
-def test_standalone_reply_that_names_only_one_part_is_never_verified(case, tmp_path):
+def test_standalone_reply_that_names_only_one_part_is_never_verified(case, tmp_path, telegram_constants):
     """The standalone sender's reply names one message only: a report it sent in several parts or
     with an attachment, or a reply from another platform, is delivered but never verified."""
     job, content, config, reply = _job(CHAT), "Numbers are up.", None, _sent_ok(CHAT)
@@ -878,6 +892,146 @@ def test_standalone_reply_that_names_only_one_part_is_never_verified(case, tmp_p
     assert (error, len(standalone)) == (None, 1)
     assert _outcome(record) == ("delivered", None)
     assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+TOPIC = "42"
+
+
+def _topic_reply(fallback, *ids):
+    """The native live sender's reply to a topic send: every chunk's id, the topic it asked for and
+    whether, that topic not being found, it sent to the bare chat instead."""
+    return SendResult(success=True, message_id=ids[0], raw_response={
+        "message_ids": list(ids), "requested_thread_id": int(TOPIC), "thread_fallback": fallback})
+
+
+@pytest.mark.parametrize("thread, reply, verified", [
+    (TOPIC, _topic_reply(True, "101"), 0),
+    (TOPIC, _topic_reply(True, "101", "102"), 0),
+    (TOPIC, _topic_reply(1, "101"), 0),
+    (None, _topic_reply(True, "101"), 0),
+    (TOPIC, _acked("101"), 0),
+    (TOPIC, SendResult(success=True, message_id="101"), 0),
+    (TOPIC, _topic_reply(False, "101"), 1),
+    (TOPIC, _topic_reply(False, "101", "102"), 1),
+    (None, _topic_reply(False, "101"), 1),
+], ids=[
+    "fell-back", "fell-back-every-chunk", "fell-back-flag-not-a-bool", "fell-back-on-a-plain-chat",
+    "reply-silent-on-the-topic", "rich-reply-names-no-topic", "exact-topic", "exact-topic-every-chunk",
+    "exact-plain-chat",
+])
+def test_live_send_is_verified_only_when_its_reply_proves_the_destination(live_loop, thread, reply, verified):
+    fake = FakeTelegram(reply)
+    target = f"{CHAT}:{thread}" if thread else CHAT
+
+    _error, record, standalone = _deliver(
+        _job(target), "Numbers are up.", adapters={Platform.TELEGRAM: fake}, loop=live_loop,
+    )
+
+    assert (record["targets"][0]["thread_id"], fake.sent, standalone) == (thread, ["Numbers are up."], [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", verified)]
+
+
+class _FakeBot:
+    """python-telegram-bot's Bot as the standalone sender drives it: it hands out the given message
+    ids in turn and, as Telegram does, refuses a topic it does not know."""
+
+    def __init__(self, *ids, topics=()):
+        self.ids, self.topics, self.sent = list(ids), topics, []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        thread = kwargs.get("message_thread_id")
+        if thread is not None and str(thread) not in self.topics:
+            raise RuntimeError("Bad Request: message thread not found")
+        self.sent.append((thread, text))
+        return SimpleNamespace(message_id=self.ids.pop(0))
+
+
+def _deliver_natively(job, content, bot):
+    """Run the real _deliver_result through the real standalone Telegram sender, its bot a double."""
+    store = _store()
+    with (
+        patch("gateway.config.load_gateway_config", return_value=_config(Platform.TELEGRAM)),
+        patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+        patch("tools.send_message_senders._telegram_bot", return_value=bot),
+        store.recording("exec-1", job["id"]),
+    ):
+        error = scheduler._deliver_result(job, content, adapters=None, loop=None)
+    return error, store.load("exec-1")
+
+
+@pytest.mark.parametrize("thread, topics, sent_to, verified", [
+    (TOPIC, (), None, 0),
+    (TOPIC, (TOPIC,), int(TOPIC), 0),
+    (None, (), None, 1),
+], ids=["topic-not-found-sent-to-the-chat", "topic-reached-but-not-named", "exact-plain-chat"])
+def test_standalone_topic_send_is_never_verified(thread, topics, sent_to, verified, telegram_constants):
+    """The standalone sender retries a topic it cannot find without it, and its reply names no topic."""
+    bot = _FakeBot(201, topics=topics)
+    target = f"{CHAT}:{thread}" if thread else CHAT
+
+    error, record = _deliver_natively(_job(target), "Numbers are up.", bot)
+
+    assert (error, [to for to, _text in bot.sent]) == (None, [sent_to])
+    assert record["targets"][0]["thread_id"] == thread
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", verified)]
+
+
+def _expanding_table():
+    """About 805 bytes of Markdown table, which the Telegram formatter turns into a labelled block per
+    row: past 4096 UTF-16 units and so two sends, though twice its UTF-8 length is under 4096."""
+    labels = ["Day", "Orders shipped from the north warehouse (units)", "Orders shipped from the south warehouse (units)"]
+    lines = ["| " + " | ".join(labels) + " |", "|---|---|---|"]
+    lines += [f"| D{day + 1} | {(day * 7 + 1) % 10} | {(day * 7 + 2) % 10} |" for day in range(43)]
+    return "\n".join(lines)
+
+
+@pytest.mark.parametrize("content, ids, sends, verified", [
+    (_expanding_table(), (0, 201), 2, 0),
+    (_expanding_table(), (202, 201), 2, 0),
+    ("😀" * 2100, (202, 201), 2, 0),
+    ("数字" * 750, (201,), 1, 1),
+    ("Numbers are up. " * 160, (201,), 1, 1),
+], ids=[
+    "table-queued-first-part", "table-two-accepted-parts", "astral-text-over-the-limit-in-utf16",
+    "multibyte-single-part", "long-single-part",
+])
+def test_standalone_text_is_verified_only_when_the_sender_sends_it_as_one_part(
+    content, ids, sends, verified, telegram_constants,
+):
+    bot = _FakeBot(*ids)
+
+    error, record = _deliver_natively(_job(CHAT), content, bot)
+
+    assert (error, len(bot.sent)) == (None, sends)
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", verified)]
+
+
+def test_the_expanding_table_fixture_is_the_reported_one():
+    table = _expanding_table().encode("utf-8")
+    assert 795 <= len(table) <= 815 and 2 * len(table) <= 4096
+
+
+@pytest.mark.parametrize("text, one", [
+    ("Numbers\x00are up.", True), ("数字" * 750, True), ("", False), ("  \n", False), (None, False),
+    (_expanding_table(), False),
+], ids=["nul-text", "multibyte", "empty", "blank", "missing", "expanding-table"])
+def test_one_part_proof_of_odd_text(text, one, telegram_constants):
+    from cron.delivery_record import _one_telegram_part
+
+    assert _one_telegram_part(text) is one
+
+
+def test_one_part_proof_whose_formatter_raises_is_never_one_part(telegram_constants, monkeypatch):
+    def _raises(_text):
+        raise RuntimeError("formatter unavailable")
+
+    from cron.delivery_record import _one_telegram_part
+
+    monkeypatch.setattr("tools.send_message_senders._telegram_format", _raises)
+    assert _one_telegram_part("Numbers are up.") is False
 
 
 @pytest.mark.parametrize("case", [

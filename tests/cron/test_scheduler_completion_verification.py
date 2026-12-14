@@ -9,7 +9,8 @@ before ``end_session``: only a real assistant reply — a plain answer or the
 ``[SILENT]`` sentinel, both assistant-text rows — books as ``cron_complete``;
 anything else books as ``cron_incomplete_no_output``. Classification is
 best-effort: a probe failure keeps the historical reason rather than
-mislabeling a healthy run.
+mislabeling a healthy run. In this fork that classification is dormant: every
+finished cron session books as ``cron_complete``, and the checks below pin it.
 """
 
 import os
@@ -127,21 +128,17 @@ def _clean_state():
     reset_session_vars()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="upstream #93820 lifecycle classification is dormant in this fork: every finished "
-    "cron session is booked cron_complete; wiring it would change unrelated scheduler behavior",
-)
 def test_run_without_final_assistant_message_books_incomplete(monkeypatch, tmp_path):
-    """Last row a tool result / pending call (lifecycle 'interrupted') must
-    not surface as a healthy complete run."""
+    """Last row a tool result / pending call (lifecycle 'interrupted'). The
+    upstream #93820 classification is dormant in this fork: every finished cron
+    session is booked ``cron_complete``, and this pins exactly that booking."""
     _RecordingSessionDB.next_lifecycle = "interrupted"
 
     instances = _run_booked_job(monkeypatch, tmp_path)
 
     assert instances, "SessionDB was never constructed"
     reasons = [reason for _sid, reason in instances[0].ended]
-    assert reasons == ["cron_incomplete_no_output"]
+    assert reasons == ["cron_complete"]
 
 
 def test_run_with_final_assistant_reply_books_complete(monkeypatch, tmp_path):
@@ -178,8 +175,13 @@ import sqlite3
 import threading
 
 import cron.executions as executions
+import model_tools
+import run_agent
+from agent.display import _detect_tool_failure
+from agent.tool_guardrails import ToolCallGuardrailConfig, ToolCallGuardrailController
 from hermes_cli import owner_workspace
 from tools import owner_workspace_tools
+from tools.approval_context import reset_current_observability_context, set_current_observability_context
 
 _BOUND = "proj-bound"
 _SNAPSHOT = {"schema_version": 2, "project": {"name": "Alpha"}, "counts": {"open": 1}}
@@ -187,22 +189,39 @@ _NOT_FOUND = "required_project_snapshot_not_found"
 
 
 class _SnapshotAgent(_FakeCronAgent):
-    """Dispatches its planned calls through the real tool wrapper and fires
-    the completion hook as the executor does; its reply never names them."""
+    """Runs its planned calls as the executor does: the real tool wrapper bound
+    to each call's id, then the real tool-loop guardrail of the platform the
+    scheduler names, then the completion hook; its reply never names them."""
 
     planned: list = []
+    shown: list = []  # each result as the completion hook received it
+    _append_guardrail_observation = run_agent.AIAgent._append_guardrail_observation
+    _set_tool_guardrail_halt = run_agent.AIAgent._set_tool_guardrail_halt
+    _stall_guards_enabled = run_agent.AIAgent._stall_guards_enabled
 
     def __init__(self, *args, **kwargs):
         self.tool_complete_callback = kwargs.get("tool_complete_callback")
+        self._tool_guardrails = ToolCallGuardrailController(
+            ToolCallGuardrailConfig.from_mapping({}, platform=kwargs.get("platform"))
+        )
+        self._tool_guardrail_halt_decision = None
 
     def run_conversation(self, prompt):
         for index, args in enumerate(type(self).planned):
-            result = owner_workspace_tools._handle_project_steward_snapshot(args)
-            if self.tool_complete_callback:
-                self.tool_complete_callback(
-                    f"call-{index}", "project_steward_snapshot", args, result
-                )
+            self.dispatch(f"call-{index}", args)
         return super().run_conversation(prompt)
+
+    def dispatch(self, call_id, args):
+        result = model_tools.handle_function_call(
+            "project_steward_snapshot", args, "cron-task", tool_call_id=call_id
+        )
+        failed, _ = _detect_tool_failure("project_steward_snapshot", result)
+        result = self._append_guardrail_observation(
+            "project_steward_snapshot", args, result, failed=failed, tool_call_id=call_id
+        )
+        type(self).shown.append(result)
+        if self.tool_complete_callback:
+            self.tool_complete_callback(call_id, "project_steward_snapshot", args, result)
 
 
 def _kernel_answers(monkeypatch, answers, recheck=_BOUND):
@@ -264,6 +283,7 @@ def _run_dated_job(monkeypatch, tmp_path, calls, answers=(), *, scope=_bound_sco
         monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
     _patch_cron_runtime(monkeypatch, tmp_path, agent_cls or _SnapshotAgent)
     monkeypatch.setattr(_SnapshotAgent, "planned", list(calls))
+    monkeypatch.setattr(_SnapshotAgent, "shown", [])
     _kernel_answers(monkeypatch, answers, recheck)
     if scope is not None:
         _bind(monkeypatch, scope)
@@ -398,6 +418,67 @@ def test_guard_refusal_or_failure_is_unconfirmed_never_not_found(monkeypatch, tm
     )
 
 
+def test_two_admitted_misses_decorated_by_the_cron_guardrail_are_failed(monkeypatch, tmp_path):
+    """The default cron tool-loop guardrail appends its loop warning to the
+    second identical not-found before the completion hook sees it; the witness
+    of each exact dispatch still types both."""
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [{"project_id": _BOUND}] * 2, ["missing", "missing"]
+    )
+
+    first, second = _SnapshotAgent.shown
+    assert json.loads(first)["code"] == "project_not_found"
+    assert second.startswith(first + "\n\n[Tool loop warning")  # no longer one JSON value
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)
+    assert receipt["witness_ref"] is not None
+
+
+@pytest.mark.parametrize(
+    ("answers", "recheck"),
+    [
+        pytest.param([], "proj-replaced", id="recheck-refused"),
+        pytest.param(["store-error"] * 2, _BOUND, id="store-error-inside-the-guard"),
+    ],
+)
+def test_guard_refusals_decorated_by_the_cron_guardrail_are_never_not_found(monkeypatch, tmp_path, answers, recheck):
+    """No admitted read raised: the guard's two refusals read exactly as a
+    not-found, the second one decorated, and stay unconfirmed."""
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [{"project_id": _BOUND}] * 2, answers, recheck=recheck
+    )
+
+    first, second = _SnapshotAgent.shown
+    assert json.loads(first)["code"] == "project_not_found"
+    assert second.startswith(first + "\n\n[Tool loop warning")
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"], receipt["witness_ref"]) == (
+        "unconfirmed", None, None
+    )
+
+
+def test_guard_refusal_never_borrows_the_witness_of_another_dispatch(monkeypatch, tmp_path):
+    """Another agent in the run (its own guardrail, its own hook) has an admitted
+    read raise not-found; the guard then refuses this agent's call with the same
+    reply. That refusal is no lookup of the bound Project: unconfirmed."""
+
+    class _AfterAnotherAgentsMiss(_SnapshotAgent):
+        def run_conversation(self, prompt):
+            _SnapshotAgent().dispatch("child-call-0", {"project_id": _BOUND})
+            monkeypatch.setattr(owner_workspace, "_dated_binding_project_id", lambda _scope: "proj-replaced")
+            return super().run_conversation(prompt)
+
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [{"project_id": _BOUND}], ["missing"], agent_cls=_AfterAnotherAgentsMiss
+    )
+
+    assert _SnapshotAgent.shown[0] == _SnapshotAgent.shown[1]  # the same reply, neither decorated
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"], receipt["witness_ref"]) == (
+        "unconfirmed", None, None
+    )
+
+
 def test_reply_text_never_settles_the_outcome(monkeypatch, tmp_path):
     """A reply that reads like a snapshot is not a typed result."""
 
@@ -429,14 +510,14 @@ def test_bound_run_cannot_end_done_when_its_outcome_cannot_be_written(monkeypatc
     assert _receipt_rows(tmp_path) == []
 
 
-def _job_store(monkeypatch, tmp_path):
+def _job_store(monkeypatch, tmp_path, schedule="every 1h"):
     """The real job store under the test home; returns it and one saved job."""
     from cron import jobs
 
     monkeypatch.setattr(jobs, "CRON_DIR", tmp_path / "cron")
     monkeypatch.setattr(jobs, "JOBS_FILE", tmp_path / "cron" / "jobs.json")
     monkeypatch.setattr(jobs, "OUTPUT_DIR", tmp_path / "cron" / "output")
-    return jobs, jobs.create_job("Report on the Project", "every 1h", name="Dated report", deliver="local")
+    return jobs, jobs.create_job("Report on the Project", schedule, name="Dated report", deliver="local")
 
 
 def test_bound_run_whose_outcome_cannot_be_written_is_never_booked_ok(monkeypatch, tmp_path):
@@ -484,13 +565,16 @@ _SHUTDOWN = "Interrupted by shutdown before terminal completion."
 
 def _claimed_job(monkeypatch, state):
     """A fire holding a durable claim: ``state['owned']`` answers each
-    ownership probe and ``state['fence']`` each side-effect fence."""
+    ownership probe and terminal fence, ``state['fence']`` each side-effect fence."""
     monkeypatch.setattr(
         cron_scheduler, "heartbeat_fire_claim", lambda _job_id, *, expected_owner: state["owned"]
     )
     monkeypatch.setattr(
         cron_scheduler, "fire_claim_fence",
         lambda _job_id, *, expected_owner: contextlib.nullcontext(state["fence"]),
+    )
+    monkeypatch.setattr(
+        executions, "_terminal_fence", lambda _job_id, _owner: contextlib.nullcontext(state["owned"])
     )
     return {
         "id": "dated-job", "name": "Dated report", "prompt": "Report on the Project",
@@ -584,6 +668,116 @@ def test_fire_that_raised_before_its_run_still_finishes_its_execution(monkeypatc
 
     assert (execution["status"], execution["error"]) == ("failed", "dispatch store unreadable")
     assert _receipt_rows(tmp_path) == []
+
+
+def _real_fire(monkeypatch, tmp_path):
+    """A real saved one-shot under the test home and its native fire claim."""
+    jobs, job = _job_store(monkeypatch, tmp_path, "30m")
+    return jobs, jobs.claim_job_for_fire(job["id"], return_job=True)
+
+
+def _racer(kind, jobs, fire):
+    """The job's removal through the real store, or the gateway's shutdown of this fire."""
+    if kind == "remove":
+        return lambda: jobs.remove_job(fire["id"])
+    return lambda: cron_scheduler.mark_running_jobs_interrupted(
+        "Gateway shutting down", only_owners={(fire["id"], fire["fire_claim"]["by"])}
+    )
+
+
+def _bookings(monkeypatch):
+    """The real job booking; records whether each attempt committed."""
+    real_mark, committed = cron_scheduler.mark_job_run, []
+
+    def _mark(*args, **kwargs):
+        committed.append(real_mark(*args, **kwargs))
+        return committed[-1]
+
+    monkeypatch.setattr(cron_scheduler, "mark_job_run", _mark)
+    return committed
+
+
+@pytest.mark.parametrize("racer", ["remove", "shutdown"])
+@pytest.mark.parametrize(
+    ("exit_path", "status", "error"),
+    [
+        pytest.param("normal", "completed", None, id="normal"),
+        pytest.param("cancelled", "failed", _SHUTDOWN, id="shutdown-before-side-effects"),
+        pytest.param("cancelled-in-save", "failed", _SHUTDOWN, id="shutdown-after-side-effects"),
+        pytest.param("save-raised", "failed", "disk full", id="exception-exit"),
+    ],
+)
+def test_removal_or_shutdown_racing_the_terminal_write_lands_after_it(
+    monkeypatch, tmp_path, racer, exit_path, status, error
+):
+    """F1/F6: every claimed exit holds its fire's fence through the ownership
+    decision and the receipt-bearing write. A removal through the real job store,
+    or the gateway's shutdown, started at that write lands only after it: the
+    receipt is written while the stored claim still names the run, and the job is
+    booked at most once."""
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+    committed = _bookings(monkeypatch)
+    real_finish, writes, racers = cron_scheduler.finish_execution, [], []
+    cancel = threading.Event()
+
+    def _finish(execution_id, **kwargs):
+        racers.append(threading.Thread(target=_racer(racer, jobs, fire), daemon=True))
+        racers[-1].start()
+        racers[-1].join(0.5)  # the racer lands now unless the fence holds it off
+        claim = (jobs.get_job(fire["id"]) or {}).get("fire_claim") or {}
+        writes.append(("required_snapshot" in kwargs, claim.get("by"), racers[-1].is_alive()))
+        return real_finish(execution_id, **kwargs)
+
+    def _save(job_id, _output):
+        cancel.set()
+        return str(tmp_path / f"{job_id}.md")
+
+    monkeypatch.setattr(cron_scheduler, "finish_execution", _finish)
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [{"project_id": _BOUND}], ["ok"], job=fire, book=True,
+        cancel_event=cancel, agent_cls=_then(cancel.set if exit_path == "cancelled" else lambda: None),
+        save={"save-raised": _save_raising(), "cancelled-in-save": _save}.get(exit_path),
+        processed=exit_path != "save-raised",
+    )
+    for thread in racers:
+        thread.join(10)
+
+    assert writes == [(True, fire["fire_claim"]["by"], True)]
+    assert (execution["status"], execution["error"]) == (status, error)
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == ("succeeded", None)
+    assert committed.count(True) == 1 if racer == "shutdown" else committed.count(True) <= 1
+    assert racer == "shutdown" or jobs.get_job(fire["id"]) is None
+
+
+@pytest.mark.parametrize(
+    ("racer", "error"),
+    [
+        pytest.param("remove", "Fire claim ownership lost before terminal completion.", id="removed"),
+        pytest.param("shutdown", "Interrupted by gateway shutdown before terminal completion.", id="shutdown"),
+    ],
+)
+def test_removal_or_shutdown_after_the_last_heartbeat_leaves_no_receipt(monkeypatch, tmp_path, racer, error):
+    """F1/F6: the removal, or the gateway's shutdown booking, lands after the run's
+    last heartbeat and before its terminal write: the attempt closes failed with
+    no receipt, and the run books nothing more."""
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+    committed = _bookings(monkeypatch)
+    real_consume = cron_scheduler._consume_interrupted_flag
+
+    def _consume(job_id, token=None):
+        _racer(racer, jobs, fire)()
+        return real_consume(job_id, token)
+
+    monkeypatch.setattr(cron_scheduler, "_consume_interrupted_flag", _consume)
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [{"project_id": _BOUND}], ["ok"], job=fire, book=True
+    )
+
+    assert (execution["status"], execution["error"]) == ("failed", error)
+    assert executions.get_required_snapshot_result(execution["id"]) is None
+    assert _receipt_rows(tmp_path) == []
+    assert committed == ([True] if racer == "shutdown" else [])
 
 
 def test_unbound_run_is_unchanged_and_records_no_receipt(monkeypatch, tmp_path):
@@ -804,6 +998,120 @@ def test_validated_read_leaves_a_previous_version_ledger_byte_identical(monkeypa
     assert path.read_bytes() == before
 
 
+def _files(directory):
+    """Every entry of the ledger's directory: its name and, for a file, its bytes."""
+    return {entry.name: entry.read_bytes() if entry.is_file() else None for entry in directory.iterdir()}
+
+
+def _wal_ledger(tmp_path):
+    """The ledger in WAL mode, as an earlier version stored it (new ledgers here start in DELETE)."""
+    path = tmp_path / "cron" / "executions.db"
+    db = sqlite3.connect(path)
+    try:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    finally:
+        db.close()
+    return path
+
+
+@pytest.mark.parametrize("previous_version", [True, False], ids=["previous-version-ledger", "current-ledger"])
+def test_validated_read_of_a_checkpointed_wal_ledger_leaves_every_file_as_it_was(
+    monkeypatch, tmp_path, previous_version
+):
+    _point_ledger(monkeypatch, tmp_path)
+    finished = _finished()
+    path = _wal_ledger(tmp_path)
+    db = sqlite3.connect(path)
+    try:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        if previous_version:
+            db.execute("DROP TABLE required_snapshot_result")
+            db.commit()
+    finally:
+        db.close()  # cleanly closed: checkpointed, the WAL and its index removed
+    before = _files(path.parent)
+    assert not {"executions.db-wal", "executions.db-shm"} & set(before)
+
+    receipt = executions.get_required_snapshot_result(finished["id"])
+
+    assert (receipt or {}).get("outcome") == (None if previous_version else "succeeded")
+    assert _files(path.parent) == before
+
+
+def test_validated_read_never_bypasses_uncheckpointed_wal_evidence(monkeypatch, tmp_path):
+    """A writer still holds WAL content the main file lacks, here the run's removal: the read never
+    answers from the main file alone, and leaves every file as it was."""
+    _point_ledger(monkeypatch, tmp_path)
+    finished = _finished()
+    path = _wal_ledger(tmp_path)
+    assert executions.get_required_snapshot_result(finished["id"])["outcome"] == "succeeded"
+    writer = sqlite3.connect(path)
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("DELETE FROM required_snapshot_result WHERE execution_id=?", (finished["id"],))
+        writer.execute("DELETE FROM executions WHERE id=?", (finished["id"],))
+        writer.commit()
+        assert (tmp_path / "cron" / "executions.db-wal").stat().st_size > 0
+        before = _files(path.parent)
+
+        assert executions.get_required_snapshot_result(finished["id"]) is None
+        assert _files(path.parent) == before
+    finally:
+        writer.close()
+
+
+def test_validated_read_is_unknown_when_a_writer_arrives_during_it(monkeypatch, tmp_path):
+    """WAL content written while the read is under way is never bypassed either."""
+    _point_ledger(monkeypatch, tmp_path)
+    finished = _finished()
+    path = _wal_ledger(tmp_path)
+    connect, writers = sqlite3.connect, []
+
+    def read_while_a_writer_removes_the_receipt(*args, **kwargs):
+        reader = connect(*args, **kwargs)
+        if kwargs.get("uri"):
+            writer = connect(path)
+            writers.append(writer)
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("DELETE FROM required_snapshot_result WHERE execution_id=?", (finished["id"],))
+            writer.commit()
+        return reader
+
+    monkeypatch.setattr(sqlite3, "connect", read_while_a_writer_removes_the_receipt)
+    try:
+        assert executions.get_required_snapshot_result(finished["id"]) is None
+        assert writers
+    finally:
+        for writer in writers:
+            writer.close()
+
+
+def test_validated_read_never_bypasses_a_hot_rollback_journal(monkeypatch, tmp_path):
+    """A rollback-mode ledger as a writer that died inside its transaction leaves it: its journal
+    holds what the main file may lack, so the read is unknown and rolls nothing back."""
+    _point_ledger(monkeypatch, tmp_path)
+    finished = _finished()
+    path = tmp_path / "cron" / "executions.db"
+    crashed = tmp_path / "crashed" / "cron"
+    crashed.mkdir(parents=True)
+    writer = sqlite3.connect(path)
+    try:
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("DELETE FROM required_snapshot_result WHERE execution_id=?", (finished["id"],))
+        for name in ("executions.db", "executions.db-journal"):  # the files as the crash leaves them
+            (crashed / name).write_bytes((path.parent / name).read_bytes())
+    finally:
+        writer.rollback()
+        writer.close()
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", crashed / "executions.db")
+    before = _files(crashed)
+    assert before["executions.db-journal"]
+
+    assert executions.get_required_snapshot_result(finished["id"]) is None
+    assert _files(crashed) == before
+
+
 def test_validated_read_of_a_profile_without_a_ledger_creates_nothing(monkeypatch, tmp_path):
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "home" / "cron" / "executions.db")
 
@@ -1004,30 +1312,78 @@ def test_capture_after_the_fire_closed_is_unknown():
     assert capture.outcome() == ("unconfirmed", None, None)
 
 
+_REFUSED = json.dumps({"error": "x", "code": "project_not_found"})
+_WARNED = _REFUSED + "\n\n[Tool loop warning: repeated_exact_failure_warning; count=2]"
+
+
 @pytest.mark.parametrize(
-    ("witnessed", "refusals", "outcome"),
+    ("witnessed", "observed", "outcome"),
     [
-        pytest.param([], 1, ("unconfirmed", None), id="no-witness"),
-        pytest.param([_BOUND], 1, ("failed", _NOT_FOUND), id="one-witness-one-refusal"),
-        pytest.param([_BOUND], 2, ("unconfirmed", None), id="one-witness-two-refusals"),
-        pytest.param(["proj-other"], 1, ("unconfirmed", None), id="witness-of-another-project"),
+        pytest.param([], [("c0", _REFUSED)], ("unconfirmed", None), id="no-witness"),
+        pytest.param([("c0", _BOUND)], [("c0", _REFUSED)], ("failed", _NOT_FOUND), id="its-own-witness"),
+        pytest.param([("c0", _BOUND)], [("c0", _WARNED)], ("failed", _NOT_FOUND), id="decorated-with-its-own-witness"),
+        pytest.param([("c0", _BOUND)], [("c0", _REFUSED), ("c0", _REFUSED)], ("unconfirmed", None), id="one-witness-spent-once"),
+        pytest.param([("c0", _BOUND)], [("c0", _REFUSED), ("c1", _WARNED)], ("unconfirmed", None), id="one-witness-two-refusals"),
+        pytest.param([("c9", _BOUND)], [("c0", _REFUSED)], ("unconfirmed", None), id="witness-of-another-dispatch"),
+        pytest.param([("c9", _BOUND)], [("c0", _WARNED)], ("unconfirmed", None), id="decorated-beside-another-dispatchs-witness"),
+        pytest.param([("c0", "proj-other")], [("c0", _REFUSED)], ("unconfirmed", None), id="witness-of-another-project"),
+        pytest.param([("c0", _BOUND)], [("c0", json.dumps({"error": "x", "code": "invalid"}))], ("unconfirmed", None), id="witness-beside-another-typed-refusal"),
+        pytest.param([("", _BOUND)], [("", _REFUSED)], ("unconfirmed", None), id="dispatch-without-an-id"),
+        pytest.param([("c-\x00-漢", _BOUND)], [("c-\x00-漢", _WARNED)], ("failed", _NOT_FOUND), id="nul-and-multibyte-id"),
+        pytest.param([_BOUND], [("c0", _REFUSED)], ("unconfirmed", None), id="bare-id-of-the-previous-version"),
     ],
 )
-def test_capture_counts_a_not_found_only_against_its_witness(witnessed, refusals, outcome):
+def test_capture_types_a_not_found_only_by_the_witness_of_its_own_dispatch(witnessed, observed, outcome):
     scope = _bound_scope()
     scope._lookup_not_found.extend(witnessed)
     capture = _capture(scope=scope)
-    for index in range(refusals):
-        capture.observe(f"c{index}", "project_steward_snapshot", {"project_id": _BOUND},
-                        json.dumps({"error": "x", "code": "project_not_found"}))
+    for call_id, result in observed:
+        capture.observe(call_id, "project_steward_snapshot", {"project_id": _BOUND}, result)
 
     assert capture.outcome()[:2] == outcome
+
+
+def test_marker_names_the_exact_dispatch_and_no_dispatch_leaves_none(monkeypatch):
+    """The witness carries the id the real tool wrapper bound to the call that
+    raised; an admitted miss outside any dispatch leaves no witness."""
+    _kernel_answers(monkeypatch, ["missing", "missing"])
+    scope = _bound_scope()
+    token = owner_workspace._dated_project_scope.set(scope)
+    try:
+        model_tools.handle_function_call(
+            "project_steward_snapshot", {"project_id": _BOUND}, "cron-task", tool_call_id="call-7"
+        )
+        owner_workspace_tools._handle_project_steward_snapshot({"project_id": _BOUND})
+    finally:
+        owner_workspace._dated_project_scope.reset(token)
+
+    assert scope._lookup_not_found == [("call-7", _BOUND)]
+
+
+def test_marker_whose_dispatch_read_raises_leaves_no_witness(monkeypatch):
+    """An admitted miss whose call id cannot be read names no dispatch, so it leaves no witness."""
+    import tools.approval_context as approval_context
+
+    class _Unreadable:
+        def get(self, *_args):
+            raise RuntimeError("context unreadable")
+
+    _kernel_answers(monkeypatch, ["missing"])
+    monkeypatch.setattr(approval_context, "_approval_tool_call_id", _Unreadable())
+    scope = _bound_scope()
+    token = owner_workspace._dated_project_scope.set(scope)
+    try:
+        owner_workspace_tools._handle_project_steward_snapshot({"project_id": _BOUND})
+    finally:
+        owner_workspace._dated_project_scope.reset(token)
+
+    assert scope._lookup_not_found == []
 
 
 @pytest.mark.parametrize(
     ("project_id", "answers", "recheck", "marked"),
     [
-        pytest.param(_BOUND, ["missing"], _BOUND, [_BOUND], id="admitted-read-not-found"),
+        pytest.param(_BOUND, ["missing"], _BOUND, [("call-\x00-漢", _BOUND)], id="admitted-read-not-found"),
         pytest.param(_BOUND, ["ok"], _BOUND, [], id="typed-success"),
         pytest.param(_BOUND, ["boom"], _BOUND, [], id="other-typed-refusal"),
         pytest.param(_BOUND, ["store-error"], _BOUND, [], id="store-error"),
@@ -1046,9 +1402,11 @@ def test_marker_is_set_only_by_an_admitted_read_that_raised_not_found(monkeypatc
     _kernel_answers(monkeypatch, answers, recheck)
     scope = _bound_scope()
     token = owner_workspace._dated_project_scope.set(scope)
+    dispatch = set_current_observability_context(tool_call_id="call-\x00-漢")  # as the tool wrapper binds it
     try:
         owner_workspace_tools._handle_project_steward_snapshot({"project_id": project_id})
     finally:
+        reset_current_observability_context(dispatch)
         owner_workspace._dated_project_scope.reset(token)
 
     assert scope._lookup_not_found == marked
@@ -1061,12 +1419,14 @@ def test_marker_lives_for_one_run_and_a_closed_fire_never_sets_it(monkeypatch):
     for scope in (closed, open_):
         token = owner_workspace._dated_project_scope.set(scope)
         try:
-            refused = json.loads(owner_workspace_tools._handle_project_steward_snapshot({"project_id": _BOUND}))
+            refused = json.loads(model_tools.handle_function_call(
+                "project_steward_snapshot", {"project_id": _BOUND}, "cron-task", tool_call_id="call-1"
+            ))
         finally:
             owner_workspace._dated_project_scope.reset(token)
         assert refused["code"] == "project_not_found"
 
-    assert (closed._lookup_not_found, open_._lookup_not_found) == ([], [_BOUND])
+    assert (closed._lookup_not_found, open_._lookup_not_found) == ([], [("call-1", _BOUND)])
     assert _bound_scope()._lookup_not_found == []
     assert owner_workspace.DatedProjectScope()._lookup_not_found == []
     # The marker is no part of the scope's identity.

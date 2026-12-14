@@ -5513,8 +5513,9 @@ class DatedProjectScope:
         default_factory=threading.Event, compare=False, repr=False
     )
     cancel: Any = field(default=None, compare=False, repr=False)
-    # Private, for this one run: the bound ID once per admitted snapshot read that
-    # itself raised project_not_found, so the scheduler can tell it from a refusal.
+    # Private, for this one run: (tool call ID, bound ID) once per admitted snapshot read
+    # that itself raised project_not_found, the call ID being the dispatch the tool wrapper
+    # bound, so the scheduler can tell that exact call from a refusal.
     _lookup_not_found: list = field(default_factory=list, init=False, compare=False, repr=False)
 
     def is_open(self) -> bool:
@@ -5998,7 +5999,14 @@ def project_steward_snapshot(
             )
         except OwnerWorkspaceError as exc:
             if exc.code == "project_not_found":
-                dated_scope._lookup_not_found.append(project_id)
+                try:
+                    from tools.approval_context import _approval_tool_call_id
+
+                    call_id = _approval_tool_call_id.get() or ""
+                except Exception:
+                    call_id = ""
+                if call_id:  # a read outside any dispatch leaves no witness
+                    dated_scope._lookup_not_found.append((call_id, project_id))
             raise
 
 

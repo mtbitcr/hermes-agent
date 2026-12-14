@@ -508,7 +508,7 @@ from cron.jobs import (
     save_job_output,
     use_cron_store,
 )
-from cron.executions import _book_after_receipt, _owned_snapshot, create_execution, finish_execution, mark_execution_running, required_snapshot_finish, watch_required_snapshot
+from cron.executions import _book_after_receipt, _close_interrupted, _finish_fenced, create_execution, finish_execution, mark_execution_running, required_snapshot_finish, watch_required_snapshot
 from cron import delivery_record
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
@@ -6686,25 +6686,10 @@ def _run_one_job_body(
             # would leave fire_claim lingering until TTL and last_status
             # stale. Probe ownership once; if still ours, record the
             # interruption through the owner-fenced terminal write.
-            if fire_owner is not None and heartbeat_fire_claim(
-                job["id"], expected_owner=fire_owner,
-            ):
-                mark_job_run(
-                    job["id"],
-                    False,
-                    "Interrupted by shutdown before terminal completion.",
-                    expected_fire_owner=fire_owner,
-                )
-                finish_execution(
-                    execution_id, success=False, **required_snapshot_finish(_deferred_agents),
-                    error="Interrupted by shutdown before terminal completion.",
-                )
-            else:
-                finish_execution(
-                    execution_id,
-                    success=False,
-                    error="Fire claim ownership lost; stale result was discarded.",
-                )
+            # A bound run decides and writes its receipt under its fire's fence.
+            _close_interrupted(
+                execution_id, job["id"], fire_owner, _deferred_agents, heartbeat_fire_claim, mark_job_run, finish_execution,
+            )
             return True
 
         # Everything from here through delivery runs with the agent still live
@@ -6856,25 +6841,10 @@ def _run_one_job_body(
             # Same transport-cancel distinction as the pre-side-effect path:
             # if WE still own the claim, record the interruption instead of
             # discarding silently (lingering claim + stale last_status).
-            if fire_owner is not None and heartbeat_fire_claim(
-                job["id"], expected_owner=fire_owner,
-            ):
-                mark_job_run(
-                    job["id"],
-                    False,
-                    "Interrupted by shutdown before terminal completion.",
-                    expected_fire_owner=fire_owner,
-                )
-                finish_execution(
-                    execution_id, success=False, **required_snapshot_finish(_deferred_agents),
-                    error="Interrupted by shutdown before terminal completion.",
-                )
-            else:
-                finish_execution(
-                    execution_id,
-                    success=False,
-                    error="Fire claim ownership lost; stale result was discarded.",
-                )
+            # A bound run decides and writes its receipt under its fire's fence.
+            _close_interrupted(
+                execution_id, job["id"], fire_owner, _deferred_agents, heartbeat_fire_claim, mark_job_run, finish_execution,
+            )
             return True
 
         # Treat empty final_response as a soft failure so last_status
@@ -6903,9 +6873,9 @@ def _run_one_job_body(
                         "Failed recording delivery_error for interrupted job %s: %s",
                         job["id"], _rec_err,
                     )
-            finish_execution(
-                execution_id, success=False, **required_snapshot_finish(_deferred_agents),
-                error="Interrupted by gateway shutdown before terminal completion.",
+            _finish_fenced(
+                finish_execution, execution_id, job["id"], fire_owner, _deferred_agents,
+                success=False, error="Interrupted by gateway shutdown before terminal completion.",
             )
             return True
 
@@ -6915,7 +6885,7 @@ def _run_one_job_body(
         if blocked_config:
             mark_kwargs["status"] = "blocked_config"
         snapshot = required_snapshot_finish(_deferred_agents)  # a bound run is booked from its stored receipt
-        marked = (fire_owner is None or heartbeat_fire_claim(job["id"], expected_owner=fire_owner)) if snapshot else mark_job_run(job["id"], success, error, **mark_kwargs)
+        marked = bool(snapshot) or mark_job_run(job["id"], success, error, **mark_kwargs)
         if fire_owner is not None and not marked:
             finish_execution(
                 execution_id,
@@ -6932,10 +6902,12 @@ def _run_one_job_body(
             delivery_outcome = "delivered"
         else:
             delivery_outcome = "suppressed"
-        record = finish_execution(
-            execution_id, success=success, error=error, delivery_outcome=delivery_outcome, **snapshot,
+        owned, record = _finish_fenced(  # a bound run decides and writes under its fire's fence
+            finish_execution, execution_id, job["id"], fire_owner, _deferred_agents,
+            "Fire claim ownership lost before terminal completion.",
+            success=success, error=error, delivery_outcome=delivery_outcome,
         )
-        if snapshot:
+        if snapshot and owned:
             _book_after_receipt(record, mark_job_run, job["id"], **mark_kwargs)
         return True
 
@@ -6988,7 +6960,21 @@ def _run_one_job_body(
                 delivery_outcome = "not_configured"
             elif normalized_deliver != "local":
                 delivery_outcome = "delivered"
-        snapshot = _owned_snapshot(_deferred_agents, lambda: fire_owner is None or heartbeat_fire_claim(job["id"], expected_owner=fire_owner))
+        def _finish_failed() -> None:
+            try:
+                _finish_fenced(
+                    finish_execution, execution_id, job["id"], fire_owner, _deferred_agents,
+                    success=False, error=_err_text, delivery_outcome=delivery_outcome,
+                )
+            except Exception as record_err:
+                logger.error(
+                    "Failed to finish execution record for job %s: %s",
+                    job["id"], record_err,
+                )
+
+        bound = required_snapshot_finish(_deferred_agents)  # decided and written under its fire's fence, then booked
+        if bound:
+            _finish_failed()
         try:
             if not _consume_interrupted_flag(job["id"], execution_token):
                 mark_kwargs = {}
@@ -7003,15 +6989,8 @@ def _run_one_job_body(
                 "Failed to record interrupted run for job %s: %s",
                 job["id"], record_err,
             )
-        try:
-            finish_execution(
-                execution_id, success=False, error=_err_text, delivery_outcome=delivery_outcome, **snapshot,
-            )
-        except Exception as record_err:
-            logger.error(
-                "Failed to finish execution record for job %s: %s",
-                job["id"], record_err,
-            )
+        if not bound:
+            _finish_failed()
         if not isinstance(e, Exception):
             raise
         return False
