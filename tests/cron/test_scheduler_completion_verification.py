@@ -95,7 +95,8 @@ def _patch_cron_runtime(monkeypatch, tmp_path, agent_cls):
         "hermes_constants.resolve_reasoning_config", lambda *_a, **_k: None
     )
     # The runtime key is read from the environment (never a literal here);
-    # AIAgent and SessionDB are fakes above, so the value is never used.
+    # SessionDB is a fake and no agent here has a real model client, so the
+    # value is never used.
     monkeypatch.setenv("HERMES_TEST_RUNTIME_KEY", "unused-placeholder")
 
     def _fake_runtime(**_kwargs):
@@ -165,9 +166,9 @@ def test_classification_probe_failure_keeps_historical_reason(monkeypatch, tmp_p
 # A dated report bound by M4 to its saved Project needs that Project's
 # project_steward_snapshot. Its terminal execution records exactly one typed
 # outcome (succeeded / failed / unconfirmed), taken from the real tool
-# wrapper's result through the agent's own tool-completion hook, never from
-# the reply text. The kernel's store reads are fakes; the M4 guard and the
-# tool wrapper are real.
+# wrapper's result through the agent's own tool hooks, never from the reply
+# text. The kernel's store reads are fakes; the M4 guard and the tool wrapper
+# are real.
 
 import contextlib
 import json
@@ -175,6 +176,8 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
+from unittest import mock
 
 import cron.executions as executions
 import model_tools
@@ -885,6 +888,146 @@ def test_terminal_fence_answers_owned_only_under_the_cross_process_store_lock(mo
         assert owned is (store_lock == "free")
 
 
+# The real job store as the fire's terminal read finds it. The first states make
+# that read raise, as root too; the others hold no claim of the fire's owner.
+_STORE_READ_FAILS = ["unreadable", "truncated", "cut-multibyte-and-nul", "not-a-record", "not-an-object"]
+_STORE_CLAIM_NOT_PROVED = [
+    "empty", "missing", "zero-owner", "negative-owner", "nul-owner", "multibyte-owner", "previous-version-record",
+]
+
+
+def _store_at_the_terminal_read(jobs, fire, state):
+    """Leave the real job store in ``state``; returns how to put the saved store back."""
+    path = jobs._current_cron_store().jobs_file
+    saved = path.read_bytes()
+    data = json.loads(saved)
+    record = next(item for item in data["jobs"] if item["id"] == fire["id"])
+    path.unlink()
+    if state == "unreadable":
+        path.mkdir()  # opening it raises, whoever reads
+    elif state == "truncated":
+        path.write_bytes(saved[: len(saved) // 2])
+    elif state == "cut-multibyte-and-nul":
+        path.write_bytes(b'{"jobs": ["\xe6\xbc\x00"]}')
+    elif state == "not-a-record":
+        path.write_text(json.dumps({"jobs": ["not-a-record"]}))
+    elif state == "not-an-object":
+        path.write_text(json.dumps("jobs"))
+    elif state == "empty":
+        path.write_text(json.dumps({"jobs": []}))
+    elif state != "missing":
+        if state == "previous-version-record":  # stored before fires were claimed
+            del record["fire_claim"]
+        else:
+            owner = record["fire_claim"]["by"]
+            record["fire_claim"]["by"] = {
+                "zero-owner": 0, "negative-owner": -1, "nul-owner": owner + "\x00", "multibyte-owner": owner + "漢",
+            }[state]
+        path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    def _restore():
+        if path.is_dir():
+            path.rmdir()
+        path.write_bytes(saved)
+
+    return _restore
+
+
+@pytest.mark.parametrize("state", _STORE_READ_FAILS)
+def test_claimed_run_whose_terminal_jobs_read_fails_closes_failed_without_a_receipt(monkeypatch, tmp_path, state):
+    """74436db0: after the run's last store read before its terminal fence, the
+    real job store can no longer be read there. Ownership is unproved: the
+    execution, whose ledger stays writable, closes failed with no receipt, and
+    nothing is booked; the stored claim is left as it was."""
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+    committed = _bookings(monkeypatch)
+    real_consume, restore = cron_scheduler._consume_interrupted_flag, []
+
+    def _consume(job_id, token=None):
+        flagged = real_consume(job_id, token)
+        restore.append(_store_at_the_terminal_read(jobs, fire, state))
+        return flagged
+
+    monkeypatch.setattr(cron_scheduler, "_consume_interrupted_flag", _consume)
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [{"project_id": _BOUND}], ["ok"], job=fire, book=True
+    )
+    assert len(restore) == 1
+    restore[0]()
+
+    assert (execution["status"], execution["error"]) == (
+        "failed", "Fire claim ownership lost before terminal completion."
+    )
+    assert executions.get_required_snapshot_result(execution["id"]) is None
+    assert _receipt_rows(tmp_path) == []
+    assert committed == []
+    stored = jobs.get_job(fire["id"])
+    assert (stored["fire_claim"]["by"], stored.get("last_status")) == (fire["fire_claim"]["by"], None)
+
+
+@pytest.mark.parametrize("state", _STORE_READ_FAILS + _STORE_CLAIM_NOT_PROVED)
+def test_terminal_fence_answers_unproved_when_the_claim_cannot_be_read_or_is_not_the_owners(
+    monkeypatch, tmp_path, state
+):
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+    restore = _store_at_the_terminal_read(jobs, fire, state)
+
+    with executions._terminal_fence(fire["id"], fire["fire_claim"]["by"]) as owned:
+        assert owned is False
+    restore()
+    with executions._terminal_fence(fire["id"], fire["fire_claim"]["by"]) as owned:
+        assert owned is True  # the saved store, readable again, proves it
+
+
+def test_terminal_fence_that_cannot_be_taken_answers_unproved(monkeypatch, tmp_path):
+    """The fire's own fence cannot be set up (its directory cannot be made): no
+    ownership is established under it."""
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+
+    def _refused():
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(jobs, "ensure_dirs", _refused)
+    with executions._terminal_fence(fire["id"], fire["fire_claim"]["by"]) as owned:
+        assert owned is False
+
+
+def test_terminal_fence_never_takes_an_error_of_the_write_for_unproved_ownership(monkeypatch, tmp_path):
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        with executions._terminal_fence(fire["id"], fire["fire_claim"]["by"]) as owned:
+            assert owned is True
+            raise sqlite3.OperationalError("disk I/O error")
+    with executions._terminal_fence(fire["id"], fire["fire_claim"]["by"]) as owned:
+        assert owned is True  # both locks were let go
+
+
+def test_claimed_run_whose_receipt_cannot_be_written_is_never_a_lost_claim(monkeypatch, tmp_path):
+    """The fence proves ownership and the receipt write then fails: the run is
+    closed and booked once on the receipt's failure, not on an unproved claim."""
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+    real_mark, booked = cron_scheduler.mark_job_run, []
+
+    def _mark(job_id, success, error=None, *args, **kwargs):
+        booked.append((success, error, real_mark(job_id, success, error, *args, **kwargs)))
+        return booked[-1][-1]
+
+    def _refuse(conn, execution_id, job_id, capture):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(cron_scheduler, "mark_job_run", _mark)
+    monkeypatch.setattr(executions, "_record_required_snapshot", _refuse)
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [{"project_id": _BOUND}], ["ok"], job=fire, book=True
+    )
+
+    unrecorded = "The required Project snapshot result could not be recorded."
+    assert (execution["status"], execution["error"]) == ("failed", unrecorded)
+    assert _receipt_rows(tmp_path) == []
+    assert booked == [(False, unrecorded, True)]
+
+
 def test_unbound_run_is_unchanged_and_records_no_receipt(monkeypatch, tmp_path):
     """A recurring job is never scoped (the real resolver): no hook, no receipt."""
     agents = []
@@ -1569,3 +1712,298 @@ def test_watch_keeps_an_earlier_hook_and_ignores_runs_without_a_bound_project():
         assert executions.required_snapshot_finish([bare]) == {}
     assert executions.required_snapshot_finish(None) == {}
     assert executions.required_snapshot_finish([]) == {}
+
+
+# --- a read whose result the hook sees late, or never: its own witness settles it ---
+
+
+@pytest.mark.parametrize(
+    ("witnessed", "shown", "outcome"),
+    [
+        pytest.param([("c0", _BOUND)], _REFUSED, ("failed", _NOT_FOUND), id="its-own-witness"),
+        pytest.param([("c0", _BOUND)], _WARNED, ("failed", _NOT_FOUND), id="decorated-with-its-own-witness"),
+        pytest.param([("c9", _BOUND)], _REFUSED, ("unconfirmed", None), id="witness-of-another-dispatch"),
+        pytest.param([], _REFUSED, ("unconfirmed", None), id="refused-by-the-closed-fire"),
+        pytest.param([], json.dumps(_SNAPSHOT), ("unconfirmed", None), id="success-shown-after-close"),
+    ],
+)
+def test_capture_keeps_the_witness_of_a_read_admitted_before_the_fire_closed(witnessed, shown, outcome):
+    """35334e0f: the fire closes after the read and before its result is shown."""
+    scope = _bound_scope()
+    scope._lookup_not_found.extend(witnessed)
+    capture = _capture(scope=scope)
+    scope.ended.set()
+    capture.observe("c0", "project_steward_snapshot", {"project_id": _BOUND}, shown)
+
+    assert capture.outcome()[:2] == outcome
+
+
+@pytest.mark.parametrize(
+    ("witnessed", "started", "shown", "outcome"),
+    [
+        pytest.param([("c0", _BOUND)], ["c0"], [], ("failed", _NOT_FOUND), id="witnessed-never-shown"),
+        pytest.param([], ["c0"], [], ("unconfirmed", None), id="unwitnessed-never-shown"),
+        pytest.param([("c0", _BOUND)], [], [], ("unconfirmed", None), id="witness-of-a-call-never-started"),
+        pytest.param([("c9", _BOUND)], ["c0"], [], ("unconfirmed", None), id="witness-of-another-dispatch"),
+        pytest.param([("c0", "proj-other")], ["c0"], [], ("unconfirmed", None), id="witness-of-another-project"),
+        pytest.param([("c0", _BOUND)], ["c0", "c1"], [], ("unconfirmed", None), id="miss-beside-an-unfinished-call"),
+        pytest.param([("c1", _BOUND)], ["c0", "c1"], [("c0", json.dumps(_SNAPSHOT))], ("unconfirmed", None),
+                     id="success-then-an-unshown-miss"),
+        pytest.param([], ["c0", "c1"], [("c0", json.dumps(_SNAPSHOT))], ("succeeded", None),
+                     id="success-beside-an-unfinished-call"),
+        pytest.param([("c0", _BOUND)], ["c0"], [("c0", _REFUSED)], ("failed", _NOT_FOUND), id="shown-counts-once"),
+        pytest.param([("c0", _BOUND)], ["c0", "c0"], [], ("unconfirmed", None), id="one-witness-two-starts"),
+        pytest.param([("c0", _BOUND)] * 2, ["c0", "c0"], [("c0", _WARNED)], ("failed", _NOT_FOUND),
+                     id="two-witnesses-one-shown"),
+        pytest.param([("c-\x00-漢", _BOUND)], ["c-\x00-漢"], [], ("failed", _NOT_FOUND), id="nul-and-multibyte-id"),
+        pytest.param([("", _BOUND)], [""], [], ("unconfirmed", None), id="empty-id"),
+        pytest.param([(0, _BOUND)], [0], [], ("unconfirmed", None), id="zero-id"),
+        pytest.param([(-1, _BOUND)], [-1], [], ("unconfirmed", None), id="negative-id"),
+        pytest.param([(None, _BOUND)], [None], [], ("unconfirmed", None), id="missing-id"),
+        pytest.param([_BOUND], ["c0"], [], ("unconfirmed", None), id="bare-id-of-the-previous-version"),
+    ],
+)
+def test_capture_settles_a_started_call_it_never_saw_only_by_its_own_witness(witnessed, started, shown, outcome):
+    """35334e0f: a call started for the bound Project whose result the hook never
+    saw (its session write failed, or the run ended first) is a miss only on the
+    witness of its own read; anything else about it is unknown."""
+    scope = _bound_scope()
+    scope._lookup_not_found.extend(witnessed)
+    capture = _capture(scope=scope)
+    for call_id in started:
+        capture._note_start(call_id, "project_steward_snapshot", {"project_id": _BOUND})
+    for call_id, result in shown:
+        capture.observe(call_id, "project_steward_snapshot", {"project_id": _BOUND}, result)
+
+    assert capture.outcome()[:2] == outcome
+    assert capture.outcome() == capture.outcome()  # reading it spends nothing
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        pytest.param("project_steward_snapshot", {"project_id": "proj-other"}, id="other-project"),
+        pytest.param("project_steward_snapshot", {"project_id": _BOUND + "\x00"}, id="nul-id"),
+        pytest.param("project_steward_snapshot", {"project_id": "проект-漢字"}, id="multibyte-id"),
+        pytest.param("project_steward_snapshot", {"project_id": ""}, id="empty-id"),
+        pytest.param("project_steward_snapshot", {"project_id": 0}, id="zero-id"),
+        pytest.param("project_steward_snapshot", {"project_id": -1}, id="negative-id"),
+        pytest.param("project_steward_snapshot", {}, id="missing-id"),
+        pytest.param("project_steward_snapshot", None, id="no-args"),
+        pytest.param("other_tool", {"project_id": _BOUND}, id="other-tool"),
+    ],
+)
+def test_capture_never_settles_a_start_that_is_no_lookup_of_the_bound_project(name, args):
+    scope = _bound_scope()
+    scope._lookup_not_found.append(("c0", _BOUND))
+    capture = _capture(scope=scope)
+    capture._note_start("c0", name, args)
+
+    assert capture.outcome() == ("unconfirmed", None, None)
+
+
+@pytest.mark.parametrize(("witnessed", "outcome"), [([("c0", _BOUND)], "failed"), ([], "unconfirmed")])
+def test_capture_settles_a_start_whose_arguments_cannot_be_read_only_by_its_witness(witnessed, outcome):
+    scope = _bound_scope()
+    scope._lookup_not_found.extend(witnessed)
+    capture = _capture(scope=scope)
+    capture._note_start("c0", "project_steward_snapshot", _UnreadableArgs(project_id=_BOUND))
+
+    assert capture.outcome()[0] == outcome
+
+
+class _UnreadableWitnesses(list):
+    """A witness list whose read raises."""
+
+    def __iter__(self):
+        raise RuntimeError("witnesses unreadable")
+
+
+def test_capture_whose_witnesses_cannot_be_read_infers_no_miss():
+    scope = _bound_scope()
+    object.__setattr__(scope, "_lookup_not_found", _UnreadableWitnesses([("c0", _BOUND), ("c1", _BOUND)]))
+    capture = _capture(scope=scope)
+    for call_id in ("c0", "c1"):
+        capture._note_start(call_id, "project_steward_snapshot", {"project_id": _BOUND})
+    capture.observe("c1", "project_steward_snapshot", {"project_id": _BOUND}, _REFUSED)
+
+    assert capture.outcome() == ("unconfirmed", None, None)
+
+
+def test_watch_notes_each_start_and_keeps_an_earlier_start_hook():
+    began = []
+
+    class _Agent:
+        tool_start_callback = staticmethod(lambda *a: began.append(a))
+        tool_complete_callback = None
+
+    scope = _bound_scope()
+    scope._lookup_not_found.append(("c0", _BOUND))
+    agent = _Agent()
+    capture = executions.watch_required_snapshot(scope, agent, "job-1")
+    agent.tool_start_callback("c0", "project_steward_snapshot", {"project_id": _BOUND})
+
+    assert began == [("c0", "project_steward_snapshot", {"project_id": _BOUND})]
+    assert capture.outcome()[:2] == ("failed", _NOT_FOUND)
+    agent.tool_complete_callback("c0", "project_steward_snapshot", {"project_id": _BOUND}, _WARNED)
+    assert capture.outcome()[:2] == ("failed", _NOT_FOUND)  # shown late, still the one call
+    for unbound in (None, owner_workspace.DatedProjectScope()):
+        bare = _Agent()
+        assert executions.watch_required_snapshot(unbound, bare, "job-1") is None
+        assert vars(bare) == {}
+
+
+_AIAgent = run_agent.AIAgent  # the real agent; a run swaps run_agent.AIAgent for the class it is given
+_SNAPSHOT_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "project_steward_snapshot",
+        "description": "The saved Project's snapshot.",
+        "parameters": {"type": "object", "properties": {"project_id": {"type": "string"}}},
+    },
+}
+
+
+def _model_reply(content, tool_calls=None):
+    message = SimpleNamespace(content=content, tool_calls=tool_calls)
+    choice = SimpleNamespace(message=message, finish_reason="tool_calls" if tool_calls else "stop")
+    return SimpleNamespace(choices=[choice], model="test/model", usage=None)
+
+
+def _executor_agent(tmp_path, flush, earlier):
+    """The real agent and its real tool executor for one dated run: the model asks
+    once for the bound Project's snapshot (call ``call-real``), then answers.
+    ``flush(messages)`` is its session write (False: the write failed);
+    ``earlier`` is a completion hook it already had. ``finished`` is set when
+    its turn is over."""
+    home = tmp_path / "agent-home"
+    (home / "logs").mkdir(parents=True, exist_ok=True)
+
+    class _ExecutorAgent(_AIAgent):
+        finished = threading.Event()
+
+        def __init__(self, *args, **kwargs):
+            with contextlib.ExitStack() as patched:
+                for target, value in (
+                    ("model_tools.get_tool_definitions", mock.Mock(return_value=[_SNAPSHOT_TOOL])),
+                    ("model_tools.check_toolset_requirements", mock.Mock(return_value={})),
+                    ("agent.process_bootstrap.OpenAI", mock.MagicMock()),
+                    ("run_agent._hermes_home", home),
+                    ("agent.model_metadata.fetch_model_metadata", mock.Mock(return_value={})),
+                ):
+                    patched.enter_context(mock.patch(target, value))
+                super().__init__(
+                    api_key=kwargs.get("api_key"), base_url="https://openrouter.ai/api/v1",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True,
+                    skip_background_review=True, platform=kwargs.get("platform"),
+                    session_id=kwargs.get("session_id"),
+                )
+            call = SimpleNamespace(id="call-real", type="function", function=SimpleNamespace(
+                name="project_steward_snapshot", arguments=json.dumps({"project_id": _BOUND}),
+            ))
+            self.client = mock.MagicMock()
+            self.client.chat.completions.create.side_effect = [_model_reply("", [call]), _model_reply("done")]
+            self._cached_system_prompt = "You write the dated report."
+            self._use_prompt_caching = False
+            self.compression_enabled = False
+            self.save_trajectories = False
+            self._flush_messages_to_session_db = lambda messages, conversation_history=None: flush(messages)
+            self.tool_complete_callback = earlier
+
+        def run_conversation(self, *args, **kwargs):
+            try:
+                return super().run_conversation(*args, **kwargs)
+            finally:
+                type(self).finished.set()
+
+    return _ExecutorAgent
+
+
+def _holds_a_tool_result(messages):
+    return any(isinstance(message, dict) and message.get("role") == "tool" for message in messages)
+
+
+def test_failed_session_write_of_an_admitted_miss_still_settles_it(monkeypatch, tmp_path):
+    """35334e0f: through the real agent loop and tool executor, the session write
+    of the admitted miss's result fails, so the executor never shows that result
+    to the completion hook; the witness of the read itself settles the outcome."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    scopes, shown = [], []
+
+    def _scope(cancel=None):
+        scopes.append(_bound_scope(cancel))
+        return scopes[-1]
+
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [], ["missing"], scope=_scope,
+        agent_cls=_executor_agent(
+            tmp_path, lambda messages: not _holds_a_tool_result(messages), lambda *call: shown.append(call)
+        ),
+    )
+
+    assert execution["status"] == "failed"
+    assert "session storage could not be written" in execution["error"]
+    assert shown == []
+    assert scopes[0]._lookup_not_found == [("call-real", _BOUND)]
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)
+    assert receipt["witness_ref"] is not None
+
+
+def test_cancel_between_the_read_and_its_observation_keeps_the_witnessed_miss(monkeypatch, tmp_path):
+    """35334e0f: the transport cancels the claimed fire after the admitted read
+    returned and before the hook observes its result, so the hook sees it from
+    a closed fire; the read's own witness still settles the outcome."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    cancel, shown = threading.Event(), []
+
+    def _flush(messages):
+        if _holds_a_tool_result(messages):
+            cancel.set()
+        return True
+
+    agent_cls = _executor_agent(tmp_path, _flush, lambda *call: shown.append(cancel.is_set()))
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [], ["missing"], job=_claimed_job(monkeypatch, {"owned": True, "fence": True}),
+        cancel_event=cancel, agent_cls=agent_cls,
+    )
+    assert agent_cls.finished.wait(30)
+
+    assert (execution["status"], execution["error"]) == ("failed", _SHUTDOWN)
+    assert shown == [True]  # observed only after the fire closed
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)
+
+
+def test_fire_closed_and_written_before_the_reads_observation_keeps_its_witness(monkeypatch, tmp_path):
+    """35334e0f: the scheduler closes the cancelled fire and writes its receipt
+    while the executor still holds the admitted miss's result, which the hook
+    sees only afterwards. The receipt settles on the read's own witness."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    cancel, written, shown = threading.Event(), threading.Event(), []
+    real_finish = cron_scheduler.finish_execution
+
+    def _finish(execution_id, **kwargs):
+        try:
+            return real_finish(execution_id, **kwargs)
+        finally:
+            written.set()
+
+    def _flush(messages):
+        if _holds_a_tool_result(messages) and not cancel.is_set():
+            cancel.set()
+            written.wait(30)  # the scheduler's next poll closes the fire and writes
+        return True
+
+    agent_cls = _executor_agent(tmp_path, _flush, lambda *call: shown.append(written.is_set()))
+    monkeypatch.setattr(cron_scheduler, "finish_execution", _finish)
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [], ["missing"], job=_claimed_job(monkeypatch, {"owned": True, "fence": True}),
+        cancel_event=cancel, agent_cls=agent_cls,
+    )
+    assert agent_cls.finished.wait(30)
+
+    assert (execution["status"], execution["error"]) == ("failed", _SHUTDOWN)
+    assert shown == [True]  # shown only after the terminal write
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)

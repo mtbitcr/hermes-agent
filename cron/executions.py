@@ -420,9 +420,11 @@ def _profile_namespace() -> str:
 class RequiredSnapshotCapture:
     """What one run M4 bound to its saved Project saw of that Project's snapshot.
 
-    Fed only by the run agent's own tool-completion hook with each dispatched
-    ``project_steward_snapshot`` result, never by reply text or session history.
-    The Project, owner and profile come from the M4 scope, never from tool input.
+    Fed only by the run agent's own tool hooks, with each dispatched
+    ``project_steward_snapshot`` call as it starts and its result as it is shown,
+    never by reply text or session history. A call that started but was never
+    shown settles only on the M4 witness of its own read. The Project, owner and
+    profile come from the M4 scope, never from tool input.
     """
 
     def __init__(self, scope: Any, job_id: str):
@@ -430,30 +432,55 @@ class RequiredSnapshotCapture:
         self.job_id = job_id
         self._seen: List[tuple] = []  # (kind, call_id) in dispatch order
         self._witnessed: Dict[str, int] = {}  # per call ID, the M4 not-found witnesses already spent
+        self._started: List[Any] = []  # IDs of the calls started for the bound Project, in start order
+        self._shown: List[Any] = []  # IDs of those calls whose result the hook has shown
         self._lock = threading.Lock()
         try:  # pinned when the run starts; a profile that cannot be named stores no receipt
             self.namespace = _profile_namespace()
         except Exception:
             self.namespace = None
 
+    def _note_start(self, call_id: Any, name: Any, args: Any) -> None:
+        """Note a call for the bound Project as it is dispatched, before its result
+        can be decorated, lost to a failed session write, or outlived by the fire."""
+        if name == REQUIRED_SNAPSHOT_STEP and self._names_it(args):
+            with self._lock:
+                self._started.append(call_id)
+
+    def _names_it(self, args: Any) -> bool:
+        """Whether a call's own arguments name the bound Project, or cannot be read."""
+        try:
+            requested = args.get("project_id") if isinstance(args, dict) else None
+        except Exception:
+            return True
+        return type(requested) is str and requested == self.scope.project_id
+
     def observe(self, call_id: Any, name: Any, args: Any, result: Any) -> None:
         if name != REQUIRED_SNAPSHOT_STEP:
             return
         try:
-            kind = self._classify(call_id, args, result)
+            kind = self._classify(args, result)
         except Exception:  # evidence that cannot be read is unknown
             kind = "unknown"
-        if kind is not None:
-            with self._lock:
+        names_it = self._names_it(args)
+        with self._lock:
+            if kind == "witnessed":
+                kind = self._spend_witness(call_id, self._witnessed)
+            if kind is not None:
                 self._seen.append((kind, call_id))
+            if names_it:
+                self._shown.append(call_id)
 
-    def _classify(self, call_id: Any, args: Any, result: Any) -> Optional[str]:
-        """``ok``, ``not_found`` or ``unknown`` for the bound Project; ``None`` for
+    def _classify(self, args: Any, result: Any) -> Optional[str]:
+        """``ok``, ``witnessed`` or ``unknown`` for the bound Project; ``None`` for
         a call whose arguments name another Project, whatever it displays, and for
         the guard's refusal of a call that names none: neither is a lookup of it.
 
         The hook sees the result as displayed: the tool-loop guardrail may have
-        appended to it, so a not-found rests on the M4 witness of this call."""
+        appended to it, so a not-found rests on the M4 witness of this call. M4
+        sets that witness only for a read it admitted while the fire was open, so
+        it holds when the fire closes before the result is shown; a success shown
+        after the fire closed is unknown."""
         requested = args.get("project_id") if isinstance(args, dict) else None
         if type(requested) is str and requested != self.scope.project_id:
             return None  # addressed to another Project by its own arguments, whatever it displays
@@ -464,39 +491,47 @@ class RequiredSnapshotCapture:
         refused = isinstance(data, dict) and "error" in data
         if type(requested) is not str or requested != self.scope.project_id:
             return None if refused else "unknown"
-        if not self.scope.is_open():  # a closed fire is refused the same way
-            return "unknown"
         if refused:
-            return self._witnessed_not_found(call_id) if data.get("code") == "project_not_found" else "unknown"
+            return "witnessed" if data.get("code") == "project_not_found" else "unknown"
         if (
             isinstance(data, dict) and type(data.get("schema_version")) is int
             and isinstance(data.get("project"), dict)
         ):
-            return "ok"
-        return self._witnessed_not_found(call_id)  # a decorated reply is no longer one JSON value
+            return "ok" if self.scope.is_open() else "unknown"
+        return "witnessed"  # a decorated reply is no longer one JSON value
 
-    def _witnessed_not_found(self, call_id: Any) -> str:
-        """``not_found`` only against an unspent M4 witness that it admitted this
-        exact call's read of the bound Project and that read itself raised
-        project_not_found. The guard's refusal, another call's miss, or any other
-        failure gives the same reply: unknown."""
+    def _spend_witness(self, call_id: Any, spent: Dict[str, int]) -> str:
+        """``not_found`` only against an M4 witness, not yet in ``spent``, that it
+        admitted this exact call's read of the bound Project and that read itself
+        raised project_not_found. The guard's refusal, another call's miss, or any
+        other failure gives the same reply: unknown."""
         if type(call_id) is not str or not call_id:
             return "unknown"
-        witnesses = list(getattr(self.scope, "_lookup_not_found", ())).count((call_id, self.scope.project_id))
-        with self._lock:
-            if witnesses <= self._witnessed.get(call_id, 0):
-                return "unknown"
-            self._witnessed[call_id] = self._witnessed.get(call_id, 0) + 1
-            return "not_found"
+        try:
+            witnesses = list(getattr(self.scope, "_lookup_not_found", ())).count((call_id, self.scope.project_id))
+        except Exception:  # witnesses that cannot be read prove nothing
+            return "unknown"
+        if witnesses <= spent.get(call_id, 0):
+            return "unknown"
+        spent[call_id] = spent.get(call_id, 0) + 1
+        return "not_found"
 
     def outcome(self) -> tuple:
         """(outcome, failure code, the settling call's id) from what was seen.
 
+        A call that started but was never shown counts after those shown: a
+        not-found only by an unspent M4 witness of its own read, else unknown.
         A typed success not followed by a not-found settles ``succeeded``; only
         not-found results settle ``failed``; anything else is ``unconfirmed``.
         """
         with self._lock:
-            seen = list(self._seen)
+            seen, started, shown = list(self._seen), list(self._started), list(self._shown)
+            spent = dict(self._witnessed)
+        for call_id in started:
+            if call_id in shown:
+                shown.remove(call_id)
+            else:
+                seen.append((self._spend_witness(call_id, spent), call_id))
         kinds = [kind for kind, _ in seen]
         if "ok" in kinds:
             last_ok = len(kinds) - 1 - kinds[::-1].index("ok")
@@ -532,18 +567,25 @@ def watch_required_snapshot(
     """Attach a capture to the agent of a run M4 bound to its saved Project.
 
     Any other run (no scope, or the deny-all scope) is left exactly as it was.
-    An earlier completion hook of the agent still runs after the capture.
+    An earlier start or completion hook of the agent still runs after the capture.
     """
     if scope is None or getattr(scope, "project_id", None) is None or agent is None:
         return None
     capture = RequiredSnapshotCapture(scope, job_id)
+    began = getattr(agent, "tool_start_callback", None)
     earlier = getattr(agent, "tool_complete_callback", None)
+
+    def _start(call_id, name, args):
+        capture._note_start(call_id, name, args)
+        if began is not None:
+            began(call_id, name, args)
 
     def _observe(call_id, name, args, result):
         capture.observe(call_id, name, args, result)
         if earlier is not None:
             earlier(call_id, name, args, result)
 
+    agent.tool_start_callback = _start
     agent.tool_complete_callback = _observe
     agent._required_snapshot = capture
     return capture
@@ -572,24 +614,25 @@ def _terminal_fence(job_id: str, owner: Optional[str]) -> Iterator[bool]:
     """Hold a claimed fire's native per-job fence and the job store's cross-process
     lock through the ownership decision and the terminal write; yields whether
     ``owner`` still holds the fire. A removal or another booking of the job, in any
-    process, waits for the write; a store lock held only in-process yields False."""
+    process, waits for the write. A fence that cannot be taken, a store lock held
+    only in-process, or a claim that cannot be read yields False; an error of the
+    write itself is never taken for unproved ownership."""
     if owner is None:  # an unclaimed run has no fire to lose
         yield True
         return
     from cron.jobs import _fire_job_lock, _jobs_lock, load_jobs
 
-    with _fire_job_lock(job_id) as acquired, ExitStack() as held:
-        if acquired:
-            try:  # a removal in another process takes only the store's lock
-                held.enter_context(_jobs_lock(require_file=True))
-            except OSError:  # held in-process only
-                acquired = False
-        if not acquired:  # the fence fails closed
-            yield False
-            return
-        job = next((item for item in load_jobs() if item.get("id") == job_id), None)
-        claim = job.get("fire_claim") if isinstance(job, dict) else None
-        yield isinstance(claim, dict) and claim.get("by") == owner
+    with ExitStack() as held:
+        owned = False
+        try:
+            if held.enter_context(_fire_job_lock(job_id)):  # the fence fails closed
+                held.enter_context(_jobs_lock(require_file=True))  # another process removes under this lock only
+                job = next((item for item in load_jobs() if item.get("id") == job_id), None)
+                claim = job.get("fire_claim") if isinstance(job, dict) else None
+                owned = isinstance(claim, dict) and claim.get("by") == owner
+        except Exception:  # unproved ownership; the fire's run is still closed, as failed
+            owned = False
+        yield owned
 
 
 def _finish_fenced(
