@@ -226,7 +226,8 @@ def _names_message(reply: Any, topic: Optional[str] = None, *, every_part_listed
     It must also prove the destination. The live sender reports sending to the bare chat when the
     topic was not found; for a target saved with ``topic`` only its report that it did not, and
     that it routed to exactly that topic, proves the topic (it sends the General topic, 1, to the
-    bare chat). The standalone sender retries a missing topic without it and its reply names no topic."""
+    bare chat); for a bare chat a topic it names is not that chat. The standalone sender retries a
+    missing topic without it and its reply names no topic."""
     try:
         if isinstance(reply, dict):
             if topic:
@@ -236,7 +237,11 @@ def _names_message(reply: Any, topic: Optional[str] = None, *, every_part_listed
             raw = getattr(reply, "raw_response", None)
             fallback = raw.get("thread_fallback") if isinstance(raw, dict) else None
             route = raw.get("requested_thread_id") if isinstance(raw, dict) else None
-            if fallback or (topic and (fallback is not False or not _positive_id(route) or str(route) != topic)):
+            if topic:
+                shown = fallback is False and _positive_id(route) and str(route) == topic
+            else:
+                shown = not fallback and route is None
+            if not shown:
                 return False
             first = getattr(reply, "message_id", None)
             listed = [
@@ -249,6 +254,18 @@ def _names_message(reply: Any, topic: Optional[str] = None, *, every_part_listed
             ids is None or (isinstance(ids, (list, tuple)) and len(ids) > 0 and all(map(_positive_id, ids)))
             for ids in listed
         )
+    except Exception:
+        return False
+
+
+def _same_destination(saved: Any, sent_to: Any) -> bool:
+    """Whether ``sent_to``, the chat and topic (None: no topic) a send used, is the target's saved
+    chat and topic, a bare chat's being none. A route not shown, or that cannot be read, proves nothing."""
+    try:
+        if not (isinstance(sent_to, tuple) and len(sent_to) == 2 and sent_to[0]):
+            return False
+        chat, topic = sent_to
+        return saved == (str(chat), None if topic is None else str(topic))
     except Exception:
         return False
 
@@ -337,7 +354,7 @@ class _Recorder:
         self._sent_text: Optional[str] = None
         self._acknowledged = False  # the current target's platform reply named the message it made
         self._telegram: list = []  # per target: whether it is a Telegram chat
-        self._topic: list = []  # per target: the topic of its chat it names, else None
+        self._saved: list = []  # per target: its chat and the topic of it it names, else None
         self._attachments = False  # the run sends attachments beside its text
 
     def _text_only_telegram(self) -> bool:
@@ -345,8 +362,8 @@ class _Recorder:
         it names the text's messages, never an attachment sent beside them."""
         return not self._attachments and 0 <= self._index < len(self._telegram) and self._telegram[self._index]
 
-    def _topic_target(self) -> Optional[str]:
-        return self._topic[self._index] if 0 <= self._index < len(self._topic) else None
+    def _saved_target(self) -> Optional[tuple]:
+        return self._saved[self._index] if 0 <= self._index < len(self._saved) else None
 
     def _write(self, sql: str, params: tuple) -> None:
         if self._path is None:
@@ -392,7 +409,7 @@ class _Recorder:
             for position, target in enumerate(targets)
         ]
         self._telegram, self._attachments = [row[2] == "telegram" for row in rows], bool(attachments)
-        self._topic = [row[4] for row in rows]
+        self._saved = [(row[3], row[4]) for row in rows]
         with _transaction(self._path) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO records (execution_id, job_id, created_at, text, attachments) "
@@ -448,14 +465,17 @@ class _Recorder:
         self._settle()
 
     @_guarded
-    def note_sent(self, complete: bool, reply: Any = None) -> None:
+    def note_sent(self, complete: bool, reply: Any = None, *, sent_to: Any = None) -> None:
         """The live adapter took the target's text, and every attachment when ``complete``.
         ``reply`` is the native adapter's reply to the text when that adapter carried it; None when
-        no text was sent or another route carried it (a Relay connector's reply proves no part)."""
+        no text was sent or another route carried it (a Relay connector's reply proves no part).
+        ``sent_to`` is the chat and topic the send used: only the target's saved ones can be proved."""
         if complete:
             self._note("delivered", None)
-            self._acknowledged = self._text_only_telegram() and _names_message(
-                reply, self._topic_target(), every_part_listed=True
+            saved = self._saved_target()
+            self._acknowledged = (
+                self._text_only_telegram() and _same_destination(saved, sent_to)
+                and _names_message(reply, saved[1], every_part_listed=True)
             )
         else:
             self._note("unknown", "partly_sent")
@@ -486,9 +506,12 @@ class _Recorder:
         self._settle()
 
     @_guarded
-    def standalone_result(self, result: Any, text: str, platform: Any, media_files: list) -> None:
+    def standalone_result(
+        self, result: Any, text: str, platform: Any, media_files: list, *, sent_to: Any = None
+    ) -> None:
         """Classify the standalone sender's reply. Its refusal shows nothing was sent only with no
-        message id, no attachment and text that went out as a single part."""
+        message id, no attachment and text that went out as a single part. ``sent_to`` is the chat
+        and topic the send used, its reply naming neither."""
         from gateway.dead_targets import classify_dead_error
 
         if not isinstance(result, dict) or not (result.get("error") or result.get("success")):
@@ -504,10 +527,12 @@ class _Recorder:
             outcome = ("unknown", "partly_sent")
         else:
             outcome = ("delivered", None)
-            # The standalone sender names only its last part: only text it sends as one can be proved.
+            # The standalone sender names only its last part: only text it sends as one can be proved,
+            # and only at the saved chat and topic its route shows.
+            saved = self._saved_target()
             self._acknowledged = (
-                self._text_only_telegram() and not media_files
-                and _names_message(result, self._topic_target()) and _one_telegram_part(text)
+                self._text_only_telegram() and not media_files and _same_destination(saved, sent_to)
+                and _names_message(result, saved[1]) and _one_telegram_part(text)
             )
         self._note(*outcome)
         self._settle()

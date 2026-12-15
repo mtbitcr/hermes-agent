@@ -914,11 +914,11 @@ def _topic_reply(fallback, *ids):
     (TOPIC, SendResult(success=True, message_id="101"), 0),
     (TOPIC, _topic_reply(False, "101"), 1),
     (TOPIC, _topic_reply(False, "101", "102"), 1),
-    (None, _topic_reply(False, "101"), 1),
+    (None, _topic_reply(False, "101"), 0),
 ], ids=[
     "fell-back", "fell-back-every-chunk", "fell-back-flag-not-a-bool", "fell-back-on-a-plain-chat",
     "reply-silent-on-the-topic", "rich-reply-names-no-topic", "exact-topic", "exact-topic-every-chunk",
-    "exact-plain-chat",
+    "plain-chat-reply-names-a-topic",
 ])
 def test_live_send_is_verified_only_when_its_reply_proves_the_destination(live_loop, thread, reply, verified):
     fake = FakeTelegram(reply)
@@ -1346,7 +1346,7 @@ def _note_live_reply(reply):
         recorder.begin("Numbers are up.", [], [{"platform": "telegram", "chat_id": CHAT}])
         recorder.next_target()
         recorder.handing_over("Numbers are up.")
-        recorder.note_sent(True, reply)
+        recorder.note_sent(True, reply, sent_to=(CHAT, None))
     return _acceptance("exec-1")
 
 
@@ -1446,15 +1446,18 @@ def _relay(edge):
     return RelayAdapter(PlatformConfig(enabled=True), descriptor, transport=edge)
 
 
-def _claimed_fire(monkeypatch, tmp_path, report):
+def _claimed_fire(monkeypatch, tmp_path, report, **settings):
     """A real job saved under the test home and claimed for one fire as the ticker claims it; its
-    run answers ``report``, while its output save and booking stay real."""
+    run answers ``report``, while its output save and booking stay real. ``settings`` are the job's
+    own, as the cronjob tool saves them."""
     from cron import jobs
 
     monkeypatch.setattr(jobs, "CRON_DIR", tmp_path / "cron")
     monkeypatch.setattr(jobs, "JOBS_FILE", tmp_path / "cron" / "jobs.json")
     monkeypatch.setattr(jobs, "OUTPUT_DIR", tmp_path / "cron" / "output")
-    saved = jobs.create_job("Report on the numbers", "30m", name="Daily report", deliver=f"telegram:{CHAT}")
+    saved = jobs.create_job(
+        "Report on the numbers", "30m", name="Daily report", **{"deliver": f"telegram:{CHAT}", **settings},
+    )
     fire = jobs.claim_job_for_fire(saved["id"], return_job=True)
     assert fire["fire_claim"]["by"]
     monkeypatch.setattr(scheduler, "run_job", lambda job, **_kwargs: (True, "output", report, None))
@@ -1548,3 +1551,211 @@ def test_claimed_fire_the_relay_carries_after_the_native_adapter_is_dropped_is_n
     assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
     assert _outcome(_store().load(execution["id"])) == ("delivered", None)
     assert _acceptance(execution["id"]) == [(0, "delivered", 0)]
+
+
+# --- the destination the send used: a topic opened for a report saved for the bare chat ---------
+
+OPENED = 77  # the topic Telegram gives the one the scheduler opens for a continuable report
+CONTINUED = {"deliver": "origin", "origin": {"platform": "telegram", "chat_id": CHAT}, "attach_to_session": True}
+
+
+class _ForumBot(_LiveBot):
+    """The live bot of a forum chat: it opens each topic asked for as ``topic`` (refusing, as a chat
+    without topics does, when that is None) and, out of message ids, fails each send."""
+
+    def __init__(self, *ids, topic=OPENED):
+        super().__init__(*ids)
+        self.topic, self.opened = topic, []
+
+    async def create_forum_topic(self, chat_id, name, **_kwargs):
+        self.opened.append(chat_id)
+        if self.topic is None:
+            raise RuntimeError("Bad Request: the chat is not a forum")
+        return SimpleNamespace(message_thread_id=self.topic)
+
+    async def send_message(self, chat_id, text, **kwargs):
+        if self.ids:
+            return await super().send_message(chat_id, text, **kwargs)
+        self.sent.append(kwargs.get("message_thread_id"))
+        raise RuntimeError("Internal Server Error")
+
+
+@pytest.mark.parametrize("settings, topic, verified", [
+    (CONTINUED, OPENED, 0), (CONTINUED, None, 1), ({}, None, 1),
+], ids=["sent-into-the-topic-opened-for-it", "no-topic-opened", "continuation-off"])
+def test_claimed_fire_sent_live_into_a_topic_opened_for_it_is_never_verified(
+        tmp_path, monkeypatch, live_loop, settings, topic, verified):
+    """A report saved for the bare chat of its Telegram origin, continuation on: the scheduler opens a
+    topic for it and sends every part there, and the live sender's reply, each part accepted, names
+    that topic. The saved bare chat did not take the report, so it is delivered as before but never
+    verified; the same report sent to the bare chat (no topic opened, continuation off) stays verified."""
+    fire = _claimed_fire(monkeypatch, tmp_path, REPORT, **settings)
+    bot = _ForumBot(101, 102, topic=topic)
+
+    execution, standalone = _fire_over(
+        fire, {Platform.TELEGRAM: _live_telegram(bot, monkeypatch)}, live_loop, Platform.TELEGRAM,
+    )
+
+    record = _store().load(execution["id"])
+    assert [(target["chat_id"], target["thread_id"]) for target in record["targets"]] == [(CHAT, None)]
+    assert (bot.opened, bot.sent, bot.ids, standalone) == ([int(CHAT)] if settings else [], [topic, topic], [], [])
+    assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance(execution["id"]) == [(0, "delivered", verified)]
+
+
+def _fire_natively(fire, adapters, loop, bot):
+    """Run the claimed fire as ``_fire_over`` does, its standalone sends made by the real Telegram
+    sender with ``bot`` as its bot; returns the fire's execution."""
+    from cron.executions import list_executions
+
+    with (
+        patch("gateway.config.load_gateway_config", return_value=_config(Platform.TELEGRAM)),
+        patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+        patch("tools.send_message_senders._telegram_bot", return_value=bot),
+    ):
+        assert scheduler.run_one_job(fire, adapters=adapters, loop=loop) is True
+    [execution] = list_executions(job_id=fire["id"])
+    return execution
+
+
+def _refuse_first_standalone_run(monkeypatch):
+    """``asyncio.run`` refuses the first standalone send before starting it, as in a thread whose loop
+    runs, so the scheduler sends it again on a fresh thread; returns the refused sends."""
+    run, refused = asyncio.run, []
+
+    def run_unless_first_send(coro, **kwargs):
+        if getattr(coro, "__name__", None) == "_send_to_platform" and not refused:
+            refused.append(coro)
+            raise RuntimeError("asyncio.run() cannot be called from a running event loop")
+        return run(coro, **kwargs)
+
+    monkeypatch.setattr(scheduler.asyncio, "run", run_unless_first_send)
+    return refused
+
+
+@pytest.mark.parametrize("fresh_thread", [False, True], ids=["first-try", "fresh-thread-retry"])
+@pytest.mark.parametrize("settings, topic, verified", [
+    (CONTINUED, OPENED, 0), (CONTINUED, None, 1), ({}, None, 1),
+], ids=["sent-into-the-topic-opened-for-it", "no-topic-opened", "continuation-off"])
+def test_claimed_fire_sent_standalone_into_a_topic_opened_for_it_is_never_verified(
+        tmp_path, monkeypatch, live_loop, telegram_constants, settings, topic, verified, fresh_thread):
+    """The live send into the topic opened for the report fails, and the standalone sender, handed
+    that topic, sends the report there, on its first try or its retry on a fresh thread. Its reply
+    names no topic: the report is delivered as before but never verified, while one sent to the saved
+    bare chat stays verified."""
+    fire = _claimed_fire(monkeypatch, tmp_path, "Numbers are up.", **settings)
+    live, bot = _ForumBot(topic=topic), _FakeBot(201, topics=(str(OPENED),))
+    refused = _refuse_first_standalone_run(monkeypatch) if fresh_thread else []
+
+    execution = _fire_natively(fire, {Platform.TELEGRAM: _live_telegram(live, monkeypatch)}, live_loop, bot)
+
+    record = _store().load(execution["id"])
+    assert [(target["chat_id"], target["thread_id"]) for target in record["targets"]] == [(CHAT, None)]
+    assert (live.opened, live.sent) == ([int(CHAT)] if settings else [], [topic])
+    assert ([to for to, _text in bot.sent], bot.ids, len(refused)) == ([topic], [], int(fresh_thread))
+    assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance(execution["id"]) == [(0, "delivered", verified)]
+
+
+def _routed(route, *ids):
+    """The native live sender's reply to a send it routed to topic ``route`` (None: no topic), each
+    chunk named by its id."""
+    return SendResult(success=True, message_id=ids[0], raw_response={
+        "message_ids": list(ids), "requested_thread_id": route, "thread_fallback": False})
+
+
+class _UnreadableChat:
+    """A route's chat that raises when read."""
+
+    def __str__(self):
+        raise RuntimeError("chat unreadable")
+
+
+def _note_sent_to(thread, sent_to, reply):
+    """The recorder as the scheduler drives it for one Telegram chat saved with topic ``thread`` (None:
+    the bare chat) whose send used ``sent_to``, a chat and topic, and answered ``reply``: the standalone
+    sender's when a dict, else the live sender's. Returns the stored targets."""
+    store = _store()
+    with store.recording("exec-1", "job-report"):
+        recorder = store.active_recorder()
+        recorder.begin("Numbers are up.", [], [{"platform": "telegram", "chat_id": CHAT, "thread_id": thread}])
+        recorder.next_target()
+        recorder.handing_over("Numbers are up.")
+        if isinstance(reply, dict):
+            recorder.standalone_result(reply, "Numbers are up.", Platform.TELEGRAM, [], sent_to=sent_to)
+        else:
+            recorder.note_sent(True, reply, sent_to=sent_to)
+    return _acceptance("exec-1")
+
+
+@pytest.mark.parametrize("thread, sent_to, reply, verified", [
+    (None, (CHAT, None), _acked("101"), 1),
+    (None, (CHAT, None), _routed(None, "101"), 1),
+    (TOPIC, (CHAT, TOPIC), _routed(int(TOPIC), "101"), 1),
+    (None, (CHAT, str(OPENED)), _routed(OPENED, "101"), 0),
+    (None, (CHAT, str(OPENED)), _routed(None, "101"), 0),
+    (None, (CHAT, None), _routed(OPENED, "101"), 0),
+    (TOPIC, (CHAT, None), _routed(None, "101"), 0),
+    (TOPIC, (CHAT, str(OPENED)), _routed(OPENED, "101"), 0),
+    (TOPIC, (CHAT, str(OPENED)), _routed(int(TOPIC), "101"), 0),
+    (None, (OTHER_CHAT, None), _routed(None, "101"), 0),
+    (TOPIC, (OTHER_CHAT, TOPIC), _routed(int(TOPIC), "101"), 0),
+    (None, None, _routed(None, "101"), 0),
+    (None, (CHAT,), _routed(None, "101"), 0),
+    (None, (CHAT, None, None), _routed(None, "101"), 0),
+    (None, [CHAT, None], _routed(None, "101"), 0),
+    (None, (None, None), _routed(None, "101"), 0),
+    (None, ("", None), _routed(None, "101"), 0),
+    (None, (_UnreadableChat(), None), _routed(None, "101"), 0),
+    (None, (CHAT, None), SendResult(success=True, message_id="101", raw_response=_UnreadableRoute(
+        {"message_ids": ["101"], "requested_thread_id": None, "thread_fallback": False})), 0),
+    (None, (CHAT, None), _routed(0, "101"), 0),
+    (None, (CHAT, None), _routed("", "101"), 0),
+    (None, (CHAT, None), _routed(-OPENED, "101"), 0),
+    (None, (CHAT, None), _routed("４２", "101"), 0),
+    (None, (CHAT, None), _routed(TOPIC + "\x00", "101"), 0),
+    (None, (CHAT, 0), _routed(None, "101"), 0),
+    (None, (CHAT, ""), _routed(None, "101"), 0),
+    (None, (CHAT, str(-OPENED)), _routed(-OPENED, "101"), 0),
+    (TOPIC, (CHAT, "４２"), _routed(int(TOPIC), "101"), 0),
+    (None, (CHAT + "\x00", None), _routed(None, "101"), 0),
+    (TOPIC, (CHAT, TOPIC + "\x00"), _routed(int(TOPIC), "101"), 0),
+    (None, (CHAT, None), SendResult(success=True, message_id="101", raw_response={
+        "message_ids": ["101"], "requested_thread_id": None, "thread_fallback": True}), 0),
+], ids=[
+    "bare-chat-reply-names-no-route", "bare-chat", "exact-topic", "bare-chat-against-a-topic",
+    "bare-chat-against-a-topic-the-reply-does-not-name", "bare-chat-reply-names-a-topic", "topic-against-bare-chat",
+    "another-topic", "another-topic-reply-names-the-saved-one", "another-chat", "another-chat-same-topic",
+    "route-missing", "route-too-short", "route-too-long", "route-not-a-pair", "route-chat-missing",
+    "route-chat-empty", "route-chat-unreadable", "reply-route-unreadable", "reply-route-zero", "reply-route-empty",
+    "reply-route-negative", "reply-route-multibyte-digits", "reply-route-with-nul", "route-topic-zero",
+    "route-topic-empty", "route-topic-negative",
+    "route-topic-multibyte-digits", "route-chat-with-nul", "route-topic-with-nul", "reply-fell-back",
+])
+def test_recorder_verifies_a_live_send_only_at_its_saved_chat_and_topic(thread, sent_to, reply, verified):
+    """The chat and topic the live send used, and the topic its reply names, must be the target's
+    saved chat and topic, a bare chat's being none: a topic opened for a bare chat, the bare chat for
+    a topic, another topic or chat, or a route that is not shown or cannot be read proves nothing."""
+    assert _note_sent_to(thread, sent_to, reply) == [(0, "delivered", verified)]
+
+
+@pytest.mark.parametrize("thread, sent_to, verified", [
+    (None, (CHAT, None), 1),
+    (None, (CHAT, str(OPENED)), 0),
+    (TOPIC, (CHAT, None), 0),
+    (TOPIC, (CHAT, TOPIC), 0),
+    (TOPIC, (CHAT, str(OPENED)), 0),
+    (None, (OTHER_CHAT, None), 0),
+    (None, None, 0),
+    (None, (_UnreadableChat(), None), 0),
+    (None, (CHAT + "\x00", None), 0),
+], ids=[
+    "bare-chat", "bare-chat-against-a-topic", "topic-against-bare-chat", "topic-reply-names-no-topic",
+    "another-topic", "another-chat", "route-missing", "route-chat-unreadable", "route-chat-with-nul",
+])
+def test_recorder_verifies_a_standalone_send_only_at_its_saved_bare_chat(thread, sent_to, verified, telegram_constants):
+    """The standalone sender's reply names no topic: only a send that used the saved bare chat, as its
+    route shows, can be verified, never one into a topic opened for it."""
+    assert _note_sent_to(thread, sent_to, _sent_ok(CHAT)) == [(0, "delivered", verified)]

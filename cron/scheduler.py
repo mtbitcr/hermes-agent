@@ -3103,7 +3103,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None, *, resend
                         # Only the native adapter resolved above, when it carried the send itself, can prove
                         # every part: never a Relay connector's reply, its success and one message id.
                         native = not transport.is_relay and bool(carried) and carried[-1] is runtime_adapter
-                        recorder.note_sent(media_complete, send_result if native else None)
+                        recorder.note_sent(media_complete, send_result if native else None, sent_to=(chat_id, thread_id))
                     logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
                     delivered = True
                     # Seed the thread session only now that delivery into it
@@ -3258,7 +3258,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None, *, resend
                 delivery_errors.extend(target_errors)
                 continue
 
-            recorder.standalone_result(result, cleaned_delivery_content, platform, media_files)
+            recorder.standalone_result(result, cleaned_delivery_content, platform, media_files, sent_to=(chat_id, thread_id))
             if result and result.get("error"):
                 # Include target context (platform/chat) so a bare error string
                 # like "Discord send failed: TimeoutError: " is attributable.
