@@ -17,20 +17,22 @@ with no call to Server 2, and the lock file stays.
 Every Server 2 step is ``ssh <runner> <one command>``, two arguments, with a deadline. stack_up.sh
 versions proves the host and the stack's ownership label, and the five roles the layout; one read
 proves each of the five there, made by stack_up.sh, running and healthy, and the app and the gateway
-configured as stack_up.sh makes them; docker info and df -Pk prove rootless Docker and 20 GiB free
-before the load and the build. The running stack app's exact image ID, reference and revision are
-pinned, with its gateway's image, settings digest and namespace, and that baseline must read back
-before any write. APP_NEW, by its exact ID, is shipped with docker save into ssh docker load only
-when Server 2 lacks it, then checked, tagged as the stack's base and given the stack's CA layer by
-stack_up.sh build app; the candidate must carry APP_NEW's revision and the baseline's CA. The moves
-are card 6's (`APP_MOVES`); each makes the app and the gateway alone again, as stack_up.sh makes
-them, from the exact pinned images already on Server 2, the gateway in the new app's namespace, and
-touches no other role and no free space margin; each is read back with card 6's four checks
-(`APP_READBACKS`) plus the exact image and the gateway, with card 6's readback budget. After
-forward-repeat, or after any failure from the first move on, one such move returns the prior image
-under a restore allowance of its own, and the same proof tells the prior state from an unconfirmed
-one; a write whose end is unknown (its deadline, an interrupt, ssh's own failure) leaves it
-unconfirmed whatever the proof reads. A failed rehearsal refuses production either way.
+configured as stack_up.sh makes them (docker run --detach, or docker create on a first reset); the
+staged stack-app.settings is proved usable to make the app again; docker info and df -Pk, fresh each
+time, prove rootless Docker and 20 GiB free before the baseline, the load and the build. The running
+stack app's exact image ID, reference and revision are pinned, with its gateway's image, settings
+digest and namespace, and that baseline must read back before any write. APP_NEW, by its exact ID,
+is shipped with docker save into ssh docker load only when Server 2 lacks it, then checked, tagged
+as the stack's base and given the stack's CA layer by stack_up.sh build app; the candidate must
+carry APP_NEW's revision and the baseline's CA. The moves are card 6's (`APP_MOVES`); each makes the
+app and the gateway alone again, as stack_up.sh makes them, from the exact pinned images already on
+Server 2, the gateway in the new app's namespace, and touches no other role and no free space
+margin; each is read back with card 6's four checks (`APP_READBACKS`) plus the exact image and the
+gateway, running and healthy, with card 6's readback budget. After forward-repeat, or after any
+failure from the first move on, one such move returns the prior image under a restore allowance of
+its own, and the same proof tells the prior state from an unconfirmed one; a write whose end is
+unknown (its deadline, an interrupt, a signal, ssh's own failure) leaves it unconfirmed whatever the
+proof reads. A failed rehearsal refuses production either way.
 
 No value of journeys/settings but the two named is used, and none reaches a command; no output of
 ssh or docker, no probe answer and no exception text is printed: only fixed stage and result words.
@@ -106,7 +108,9 @@ _APP_RECORD = (
     '{{.Id}} {{.Image}} {{.Config.Image}} {{index .Config.Labels "%s"}} {{.State.Status}} {{.RestartCount}}'
     " {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
 ) % REVISION_LABEL
-_GATEWAY_RECORD = "{{.Image}} {{.HostConfig.NetworkMode}} {{.State.Running}}"
+_GATEWAY_RECORD = (  # with its own health (round 3 finding F-3): a running gateway can be unhealthy
+    "{{.Image}} {{.HostConfig.NetworkMode}} {{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
+)
 # Read only, before any write (review finding B): each of the five roles is there, made by stack_up.sh,
 # running and healthy, as the stack's own answer requires; and the app and the gateway are configured
 # as stack_up.sh makes them, which is how a move and the restore make them again. No value is read.
@@ -117,22 +121,60 @@ _ROLE_STATE = (
 _GATEWAY_CHECK = "curl --silent --fail --max-time 5 127.0.0.1:8642/health > /dev/null"
 _MADE = '{{.Names}} {{.ID}} {{if eq (.Label "raphael-journeys.made-by") "stack_up"}}owned{{else}}foreign{{end}}'
 _MOVED = "rehearsal: moved"
+# Round 3 finding F-1: the staged stack-app.settings that every move and the restore hand to docker,
+# proved on Server 2 before any load, tag or build, read only and with stack_up.sh's own rules
+# (guard_settings): there and readable, NAME=value lines (blank and # lines skipped) of the owner app's
+# names on the template, each once, the proxy's own issuer present, token files under the token folder;
+# then stack_up.sh's own token helper (tokens_ready) on the pinned gateway image, network none, the
+# token volume read only, the file through --env-file: every token file is there and not empty. Each
+# producer's status decides; no value is printed or put on a command line.
+_STAGED_LINE = "rehearsal: staged"
+_STAGED = r"""cd '<scripts>' || exit 3
+test -f stack-app.settings && test -r stack-app.settings || exit 4
+i=$(sed -n 's/^ISSUER = "\(.*\)"$/\1/p' synthetic_proxy.py) || exit 5
+test -n "$i" || exit 5
+k=$(sed -n '/^\[env raphael-journeys-app\]$/,/^\[/p' stack.env.template) || exit 6
+test -n "$k" || exit 6
+s=' ' t=''
+while IFS= read -r l || test -n "$l"; do
+  case $l in *[![:space:]]*) ;; *) continue ;; esac
+  case $l in '#'*) continue ;; esac
+  n=${l%%=*} v=${l#*=}
+  test "$n" != "$l" || exit 7
+  case $n in '' | [!A-Za-z_]* | *[!A-Za-z0-9_]*) exit 7 ;; esac
+  case $k in "$n" | "$n"[[:space:]]* | *[[:space:]]"$n" | *[[:space:]]"$n"[[:space:]]*) ;; *) exit 8 ;; esac
+  case $s in *" $n "*) exit 9 ;; esac
+  s="$s$n "
+  case $n in
+    RAPHAEL_ACCESS_ISSUER) test "$v" = "$i" || exit 10 ;;
+    HERMES_*_TOKEN_FILE) case $v in /var/lib/raphael-tokens/*) t="$t test -s \"\$$n\" &&" ;; *) exit 11 ;; esac ;;
+  esac
+done < stack-app.settings
+case $s in *' RAPHAEL_ACCESS_ISSUER '*) ;; *) exit 12 ;; esac
+docker run --rm --pull never --label raphael-journeys.made-by=stack_up --network none --user 0 --entrypoint sh \
+  --mount type=volume,source=raphael-journeys-tokens,target=/var/lib/raphael-tokens,readonly --env-file stack-app.settings \
+  '<image>' -c "$t true" > /dev/null 2>&1 || exit 13
+echo 'rehearsal: staged'"""
 _MOUNTS = "{{range .HostConfig.Mounts}}{{.Type}}:{{.Source}}:{{.Target}}:{{.ReadOnly}};{{end}}"
 _APP_FORM = (
     '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{with index .NetworkSettings.Networks "raphael-journeys-net"}}'
     '{{range .Aliases}}{{if eq . "workspace"}}workspace{{end}}{{end}}{{end}} ' + _MOUNTS
-    + " {{.HostConfig.RestartPolicy.Name}} {{.Config.AttachStdout}}"
+    + " {{.HostConfig.RestartPolicy.Name}} {{.Config.AttachStdout}} {{.Config.AttachStderr}}"
 )
-_APP_FORMED = "raphael-journeys-net 1 workspace volume:raphael-journeys-tokens:/var/lib/raphael-tokens:false; unless-stopped false"
+_APP_FORMED = "raphael-journeys-net 1 workspace volume:raphael-journeys-tokens:/var/lib/raphael-tokens:false; unless-stopped {attach}"
 _GATEWAY_FORM = (
     '{{.Config.Image}}|{{join .Config.Cmd " "}}|{{with .Config.Healthcheck}}{{join .Test " "}} {{.Interval}}'
     " {{.Timeout}} {{.StartPeriod}} {{.Retries}}{{end}}|" + _MOUNTS + "|{{.HostConfig.RestartPolicy.Name}}"
-    ' {{.Config.AttachStdout}} {{range .Config.Env}}{{if eq . "HERMES_HOME=/opt/data"}}home{{end}}{{end}}'
+    ' {{.Config.AttachStdout}} {{.Config.AttachStderr}} {{range .Config.Env}}{{if eq . "HERMES_HOME=/opt/data"}}home{{end}}{{end}}'
 )
 _GATEWAY_FORMED = (
-    "raphael-journeys-platform:{}|gateway run|CMD-SHELL " + _GATEWAY_CHECK
-    + " 5s 10s 20s 3|volume:raphael-journeys-home:/opt/data:false;|unless-stopped false home"
+    "raphael-journeys-platform:{platform}|gateway run|CMD-SHELL " + _GATEWAY_CHECK
+    + " 5s 10s 20s 3|volume:raphael-journeys-home:/opt/data:false;|unless-stopped {attach} home"
 )
+# The two ways stack_up.sh makes a container (round 3 finding F-2), told by its attached outputs:
+# docker run --detach (attached: no), or docker create on a first reset whose token files are missing,
+# which attaches standard output and error, and a later reset starts that same container.
+_ATTACHED = {"false false": False, "true true": True}
 # The gateway's effective settings, digested on Server 2 once their inspect itself succeeded: only
 # the digest comes back, never a value. Left out: the network mode, the namespace proved apart, and
 # the host name the gateway takes from that namespace (review finding E).
@@ -322,6 +364,7 @@ class _Rehearsal:
         self.images: dict[str, str] = {}  # revision -> the exact image the stack app must run
         self.base = self.platform = self.ca = ""
         self.gateway: dict[str, str] = {}
+        self.created: dict[str, bool] = {}  # container -> made by docker create (round 3 finding F-2)
         self.unsettled = False  # a write whose end on Server 2 is unknown (review finding F)
 
     def run(self) -> str | None:
@@ -330,6 +373,7 @@ class _Rehearsal:
             self._check(NOT_PROVED, self._roles)
             self._check(NO_ROOM, self._room)
             self._check(NOT_PROVED, self._baseline)
+            self._check(NOT_PROVED, self._staged)
             print(STARTED_LINE.format(self.new, self.base))
             self._check(NOT_SHIPPED, self._ship)
             self._check(NOT_SHIPPED, self._candidate)
@@ -356,6 +400,8 @@ class _Rehearsal:
     def _check(reason: str, stage: Callable[[], bool]) -> None:
         try:
             held = stage()
+        except _Refused:  # a gate inside the stage refused in its own words
+            raise
         except Exception:  # a refused, failed, late or unreadable step: fixed words only
             held = False
         if not held:
@@ -366,15 +412,16 @@ class _Rehearsal:
 
     def _write(self, command: str, limit: float) -> tuple[int, bytes]:
         """A step that changes the stack. Only the command's own exit status tells that it ended: at
-        its deadline, on an interrupt or on ssh's own failure (255) it may still run or apply later,
-        so the stack stays unconfirmed whatever a later proof reads (review finding F)."""
+        its deadline, on an interrupt, on ssh's own failure (255) or on a signal to the local ssh
+        client (a negative status, round 3 finding F-7) it may still run or apply later, so the
+        stack stays unconfirmed whatever a later proof reads (review finding F)."""
         timeout = self.clock.left(limit)  # late here: nothing was sent
         try:
             status, out = _call(["ssh", self.runner, command], timeout)
         except BaseException:
             self.unsettled = True
             raise
-        if status == 255:
+        if status == 255 or status < 0:
             self.unsettled = True
         return status, out
 
@@ -436,8 +483,8 @@ class _Rehearsal:
         if app["ref"] != f"{APP_CONTAINER}:{self.base}-{self.ca}" or app["label"] != self.base:
             return False
         self.images[self.base] = app["image"]
-        image, mode, running = self._gateway_record()
-        if mode != f"container:{app['id']}" or running != "true":
+        image, mode, running, health = self._gateway_record()
+        if mode != f"container:{app['id']}" or running != "true" or health != "healthy":
             return False
         # Review finding B: the two are configured as they are made again, and their references name
         # the exact images they run, so the restore can bring both back as they were.
@@ -447,17 +494,31 @@ class _Rehearsal:
             f" && docker image inspect --format '{{{{.Id}}}}' 'raphael-journeys-platform:{self.platform}'",
             READ_SECONDS,
         )
-        if status != 0 or out.decode("ascii") != f"{_APP_FORMED}\n{_GATEWAY_FORMED.format(self.platform)}\n{image}\n":
+        lines = out.decode("ascii").split("\n")
+        if status != 0 or len(lines) != 4 or lines[2:] != [image, ""]:
             return False
+        for name, line, formed in ((APP_CONTAINER, lines[0], _APP_FORMED), (GATEWAY_CONTAINER, lines[1], _GATEWAY_FORMED)):
+            shapes = [made for attach, made in _ATTACHED.items() if line == formed.format(platform=self.platform, attach=attach)]
+            if len(shapes) != 1:
+                return False
+            self.created[name] = shapes[0]
         if self._image(app["ref"]) != (app["image"], self.base):
             return False
         self.gateway = {"image": image, "settings": self._gateway_settings()}
         return _read_back(self, self.base, [], [], _STACK_READBACKS).ok  # type: ignore[arg-type]
 
+    def _staged(self) -> bool:
+        """The staged stack-app.settings is usable to make the app again (``_STAGED``)."""
+        command = _STAGED.replace("<scripts>", self.scripts).replace("<image>", self.gateway["image"])
+        status, out = self._remote(command, READ_SECONDS)
+        return status == 0 and out == f"{_STAGED_LINE}\n".encode()
+
     def _ship(self) -> bool:
-        """APP_NEW by its exact ID: shipped when Server 2 lacks it, then checked and tagged."""
+        """APP_NEW by its exact ID: shipped when Server 2 lacks it, after a fresh capacity check
+        (round 3 finding F-4), then checked and tagged."""
         found = self._image(self.new_id)
         if found is None:
+            self._check(NO_ROOM, self._room)
             produced, received = _pipe(
                 ["docker", "save", self.new_id], ["ssh", self.runner, "docker load"], self.clock.left(LOAD_SECONDS)
             )
@@ -470,7 +531,9 @@ class _Rehearsal:
         return status == 0
 
     def _candidate(self) -> bool:
-        """The stack's CA layer on APP_NEW, built by stack_up.sh, with the baseline's CA."""
+        """The stack's CA layer on APP_NEW, built by stack_up.sh, with the baseline's CA, after a
+        fresh capacity check of its own (round 3 finding F-4): the script's guard drops df's status."""
+        self._check(NO_ROOM, self._room)
         status, out = self._remote(self._stack_up("build app", self.new), BUILD_SECONDS)
         if status != 0 or _last_line(out) != f"stack_up: built app {self.new}-{self.ca}":
             return False
@@ -515,23 +578,31 @@ class _Rehearsal:
     def _move(self, revision: str) -> None:
         """The app at ``revision`` and the gateway made again as stack_up.sh makes them, the gateway
         in the new app's namespace; no other role is read or written, nothing is built or pulled
-        and the free space is not looked at. One command: it writes nothing unless both references
-        still name the pinned images, and removes only the two containers just read, by their IDs.
+        and the free space is not looked at. One command: it writes nothing unless both inspects
+        succeed and both references still name the pinned images, and removes only the two
+        containers just read, by their IDs.
         Anything but its success line raises."""
         found = self._made()
         app_ref, platform_ref = f"{APP_CONTAINER}:{revision}-{self.ca}", f"raphael-journeys-platform:{self.platform}"
-        made = "docker run --detach --pull never --label raphael-journeys.made-by=stack_up --restart unless-stopped"
+        flags = "--pull never --label raphael-journeys.made-by=stack_up --restart unless-stopped"
+        # Each made again as stack_up.sh made it (round 3 finding F-2), its new ID checked before use:
+        # docker run --detach, or docker create then docker start of that same ID.
+        made, start = {}, {}
+        for name, value in ((APP_CONTAINER, "n"), (GATEWAY_CONTAINER, "g")):
+            made[name] = f"docker create {flags}" if self.created[name] else f"docker run --detach {flags}"
+            start[name] = (f""" && test "${{#{value}}}" -eq 64 && case ${value} in *[!0-9a-f]*) false ;; esac"""
+                           + (f""" && docker start "${value}" > /dev/null""" if self.created[name] else ""))
         status, out = self._write(
-            f"""test "$(docker image inspect --format '{{{{.Id}}}}' '{app_ref}')" = '{self.images[revision]}'"""
-            f""" && test "$(docker image inspect --format '{{{{.Id}}}}' '{platform_ref}')" = '{self.gateway["image"]}'"""
+            f"""a=$(docker image inspect --format '{{{{.Id}}}}' '{app_ref}') && test "$a" = '{self.images[revision]}'"""
+            f""" && p=$(docker image inspect --format '{{{{.Id}}}}' '{platform_ref}') && test "$p" = '{self.gateway["image"]}'"""
             + "".join(f" && docker rm --force {found[name]} > /dev/null" for name in (GATEWAY_CONTAINER, APP_CONTAINER) if found[name])
-            + f" && n=$({made} --name {APP_CONTAINER} --network raphael-journeys-net --network-alias workspace"
+            + f" && n=$({made[APP_CONTAINER]} --name {APP_CONTAINER} --network raphael-journeys-net --network-alias workspace"
             " --mount type=volume,source=raphael-journeys-tokens,target=/var/lib/raphael-tokens"
-            f" --env-file '{self.scripts}/stack-app.settings' '{app_ref}')"
-            f""" && {made} --name {GATEWAY_CONTAINER} --network "container:$n" """
+            f" --env-file '{self.scripts}/stack-app.settings' '{app_ref}')" + start[APP_CONTAINER]
+            + f""" && g=$({made[GATEWAY_CONTAINER]} --name {GATEWAY_CONTAINER} --network "container:$n" """
             "--mount type=volume,source=raphael-journeys-home,target=/opt/data --env HERMES_HOME=/opt/data"
             f" --health-cmd {shlex.quote(_GATEWAY_CHECK)} --health-interval 5s --health-timeout 10s --health-retries 3"
-            f" --health-start-period 20s '{platform_ref}' gateway run > /dev/null && echo '{_MOVED}'",
+            f" --health-start-period 20s '{platform_ref}' gateway run)" + start[GATEWAY_CONTAINER] + f" && echo '{_MOVED}'",
             MOVE_SECONDS,
         )
         if status != 0 or _last_line(out) != _MOVED:
@@ -561,19 +632,23 @@ class _Rehearsal:
             raise RuntimeError("unreadable app record")
         return dict(zip(("id", "image", "ref", "label", "status", "restarts", "health"), words))
 
-    def _gateway_record(self) -> tuple[str, str, str]:
+    def _gateway_record(self) -> tuple[str, str, str, str]:
         status, out = self._remote(
             f"docker inspect --type container --format '{_GATEWAY_RECORD}' {GATEWAY_CONTAINER}", READ_SECONDS
         )
         words = out.decode("ascii").removesuffix("\n").split(" ")
-        if status != 0 or len(words) != 3 or not _IMAGE_ID_RE.fullmatch(words[0]):
+        if status != 0 or len(words) != 4 or not _IMAGE_ID_RE.fullmatch(words[0]):
             raise RuntimeError("unreadable gateway record")
-        return words[0], words[1], words[2]
+        return words[0], words[1], words[2], words[3]
 
     def _gateway_settings(self) -> str:
+        # Every producer's own status decides and its value is checked before the next step uses
+        # it (round 3 finding F-6): the inspect, then the normalization, then the hash.
         status, out = self._remote(
-            f"s=$(docker inspect --type container --format '{_GATEWAY_SETTINGS}' {GATEWAY_CONTAINER})"
-            f""" && printf '%s\\n' "$s" | {_GATEWAY_VOLATILE} | sha256sum""",
+            f"s=$(docker inspect --type container --format '{_GATEWAY_SETTINGS}' {GATEWAY_CONTAINER}) || exit 3"
+            f"""; case "$s" in '{{'*'}} {{'*'}}') ;; *) exit 4;; esac"""
+            f"""; t=$(printf '%s\\n' "$s" | {_GATEWAY_VOLATILE}) || exit 5"""
+            f"""; case "$t" in '{{'*'}} {{'*'}}') ;; *) exit 6;; esac; printf '%s\\n' "$t" | sha256sum""",
             READ_SECONDS,
         )
         found = _DIGEST_RE.fullmatch(out.decode("ascii").removesuffix("\n"))
@@ -609,12 +684,12 @@ class _Rehearsal:
         return self._reads(lambda: commit in self.images and self._app()["image"] == self.images[commit])
 
     def gateway_ok(self) -> bool:
-        """The gateway runs its original image and settings in the current app's namespace."""
+        """The gateway runs, healthy, its original image and settings in the current app's namespace."""
 
         def holds() -> bool:
-            image, mode, running = self._gateway_record()
+            image, mode, running, health = self._gateway_record()
             return (
-                image == self.gateway["image"] and running == "true"
+                image == self.gateway["image"] and running == "true" and health == "healthy"
                 and mode == f"container:{self._app()['id']}"
                 and self._gateway_settings() == self.gateway["settings"]
             )

@@ -14,6 +14,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -50,10 +51,10 @@ APP_C, GW_C = "raphael-journeys-app", "raphael-journeys-gateway"
 CONTAINERS = tuple(f"raphael-journeys-{role}" for role in ("proxy", "app", "dashboard", "gateway", "browser"))
 PASSED = rehearsal.PASSED_LINE
 # The app's and the gateway's configuration as Docker prints it for a stack that stack_up.sh made.
-APP_FORMED = "raphael-journeys-net 1 workspace volume:raphael-journeys-tokens:/var/lib/raphael-tokens:false; unless-stopped false"
+APP_FORMED = "raphael-journeys-net 1 workspace volume:raphael-journeys-tokens:/var/lib/raphael-tokens:false; unless-stopped false false"
 GATEWAY_FORMED = (
     f"raphael-journeys-platform:{PLATFORM}|gateway run|CMD-SHELL curl --silent --fail --max-time 5"
-    " 127.0.0.1:8642/health > /dev/null 5s 10s 20s 3|volume:raphael-journeys-home:/opt/data:false;|unless-stopped false home"
+    " 127.0.0.1:8642/health > /dev/null 5s 10s 20s 3|volume:raphael-journeys-home:/opt/data:false;|unless-stopped false false home"
 )
 
 
@@ -68,8 +69,8 @@ class Stack:
     (the app's or the gateway's configuration line), base_tag_moved, rootful, root, avail (KiB answer or "short"), local,
     present (an unreadable answer), producer, consumer, loaded_label, tag, build, ca, cand_label,
     move_fail ({number: kind}), gateway_stale (move numbers), wrong_image (move numbers),
-    unhealthy (revisions), baseline_mode, settings_drift (move numbers), read_fault (a role), listing,
-    space_drop, raise_at (command part). A held ``lock`` path is probed at every command."""
+    unhealthy (revisions), created (containers stack_up.sh made with docker create), gateway_unhealthy (move numbers: running, its own health check failing), baseline_mode, settings_drift (move numbers), read_fault (a role), listing,
+    space_drop, raise_at (command part), status_at ((command part, status)), staged (the staged settings check's answer). A held ``lock`` path is probed at every command."""
 
     def __init__(self, **faults):
         self.faults = faults
@@ -84,7 +85,8 @@ class Stack:
             self.s2[WRONG_ID] = BASE_REV
             self.tags[f"raphael-journeys-app:{BASE_REV}-{CA}"] = WRONG_ID
         self.app = {"id": _app_id(1), "image": BASE_ID, "ref": f"raphael-journeys-app:{BASE_REV}-{CA}"}
-        self.gateway = {"id": _app_id(201), "image": GW_IMAGE, "mode": f"container:{_app_id(1)}", "running": "true", "sha": SETTINGS_SHA}
+        self.gateway = {"id": _app_id(201), "image": GW_IMAGE, "mode": f"container:{_app_id(1)}", "running": "true",
+                        "health": "healthy", "sha": SETTINGS_SHA}
         if "baseline_mode" in faults:
             self.gateway["mode"] = "container:" + _app_id(99)
         self.raw = f"Error: {SENTINEL} in some raw answer\n".encode()  # raw output that must never be printed
@@ -111,6 +113,10 @@ class Stack:
         assert 0 < timeout <= 3600
         if (part := self.faults.get("raise_at")) and part in " ".join(argv):
             raise subprocess.TimeoutExpired(argv, timeout)
+        if (fault := self.faults.get("status_at")) and fault[0] in " ".join(argv):  # (part, status or "oserror")
+            if fault[1] == "oserror":
+                raise OSError("ssh could not start")
+            return fault[1], (self.local(argv) if argv[0] == "docker" else self.answer(argv[2]))[1]
         if argv[0] == "docker":
             return self.local(argv)
         assert argv[0] == "ssh" and len(argv) == 3, argv
@@ -147,10 +153,11 @@ class Stack:
             return (1, self.raw) if "root" in faults else (0, f"{ROOT_DIR}\n".encode())
         if command.startswith("df -Pk"):
             assert command == f"df -Pk '{ROOT_DIR}'"
-            avail = 9 if "space_drop" in faults and self.moves else faults.get("avail", ENOUGH + 1)
+            status, avail = 0, (9 if "space_drop" in faults and self.moves else faults.get("avail", ENOUGH + 1))
+            status, avail = faults.get("df_at", {}).get(len(self.remote("df -Pk")), (status, avail))  # (status, KiB) of that df
             if avail == "short":
-                return 0, b"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdb1 9"
-            return 0, f"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdb1 99 9 {avail} 9% /home\n".encode()
+                return status, b"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdb1 9"
+            return status, f"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/sdb1 99 9 {avail} 9% /home\n".encode()
         if command.startswith("docker image inspect"):
             name = re.search(r"'([^']+)' 2>&1$", command).group(1)
             if "present" in faults and name == NEW_ID:
@@ -186,6 +193,9 @@ class Stack:
             others = [f"{name} {_app_id(80 + n)} owned" for n, name in enumerate(CONTAINERS) if name not in (APP_C, GW_C)]
             ours = [f"{name} {made['id']} owned" for name, made in ((APP_C, self.app), (GW_C, self.gateway)) if made["id"]]
             return 0, "".join(f"{line}\n" for line in others + ours).encode()
+        if command.endswith("echo 'rehearsal: staged'"):  # the staged settings, read only (round 3 finding F-1)
+            assert command.startswith(f"cd '{SCRIPTS}' || exit 3\n") and f" '{GW_IMAGE}' -c " in command
+            return faults.get("staged", (0, b"rehearsal: staged\n"))
         if "--name raphael-journeys-app " in command:
             return self.move(command)
         if command.startswith("docker exec"):
@@ -206,13 +216,15 @@ class Stack:
             return (1 if None in roles.values() else 0), lines.encode()
         if "AttachStdout" in command:  # the app's and the gateway's configuration, read only
             assert command.endswith(f" && docker image inspect --format '{{{{.Id}}}}' 'raphael-journeys-platform:{PLATFORM}'")
-            form = {"app": APP_FORMED, "gateway": GATEWAY_FORMED, "platform": GW_IMAGE} | faults.get("form", {})
+            made = {name: _attached(formed) if name in faults.get("created", ()) else formed
+                    for name, formed in ((APP_C, APP_FORMED), (GW_C, GATEWAY_FORMED))}
+            form = {"app": made[APP_C], "gateway": made[GW_C], "platform": GW_IMAGE} | faults.get("form", {})
             return 0, f"{form['app']}\n{form['gateway']}\n{form['platform']}\n".encode()
         if GW_C in command and "sha256sum" in command:
             return 0, f"{self.gateway['sha']}  -\n".encode()
         if command.startswith("docker inspect --type container") and command.endswith(f" {GW_C}"):
             gate = self.gateway
-            return 0, f"{gate['image']} {gate['mode']} {gate['running']}\n".encode()
+            return 0, f"{gate['image']} {gate['mode']} {gate['running']} {gate['health']}\n".encode()
         raise AssertionError(f"unexpected command {command!r}")
 
     def move(self, command: str):
@@ -221,14 +233,19 @@ class Stack:
         then the app is made from its reference and the gateway in its namespace. Every write names
         the app or the gateway, and none is a converge, a build or a pull."""
         found = re.match(
-            rf"""test "\$\(docker image inspect --format '{{{{\.Id}}}}' 'raphael-journeys-app:([0-9a-f]{{40}})-{CA}'\)" = '(sha256:[0-9a-f]{{64}})'"""
-            rf""" && test "\$\(docker image inspect --format '{{{{\.Id}}}}' 'raphael-journeys-platform:{PLATFORM}'\)" = '([^']*)' && """,
+            rf"""a=\$\(docker image inspect --format '{{{{\.Id}}}}' 'raphael-journeys-app:([0-9a-f]{{40}})-{CA}'\) && test "\$a" = '(sha256:[0-9a-f]{{64}})'"""
+            rf""" && p=\$\(docker image inspect --format '{{{{\.Id}}}}' 'raphael-journeys-platform:{PLATFORM}'\) && test "\$p" = '([^']*)' && """,
             command,
         )
         assert found, command
         revision, pinned, platform_image = found.groups()
-        assert re.findall(r"--name (\S+)", command) == [APP_C, GW_C] and command.count("docker run --detach --pull never") == 2
-        assert not re.search(r"stack_up\.sh|docker (create|start|restart|stop|kill|rename|update|network|volume|build|tag|pull|load|rmi|image rm)\b", command)
+        assert re.findall(r"--name (\S+)", command) == [APP_C, GW_C]
+        created = self.faults.get("created", ())  # round 3 finding F-2: each made again in the shape stack_up.sh gave it
+        made = re.findall(r"=\$\(docker (run --detach|create) --pull never --label raphael-journeys\.made-by=stack_up"
+                          r" --restart unless-stopped --name (\S+) ", command)
+        assert made == [("create" if name in created else "run --detach", name) for name in (APP_C, GW_C)], command
+        assert re.findall(r'docker start "\$(\w)" > /dev/null', command) == [v for name, v in ((APP_C, "n"), (GW_C, "g")) if name in created]
+        assert not re.search(r"stack_up\.sh|docker (restart|stop|kill|rename|update|network|volume|build|tag|pull|load|rmi|image rm)\b", command)
         assert f" --env-file '{SCRIPTS}/stack-app.settings' 'raphael-journeys-app:{revision}-{CA}')" in command
         assert f""" --network "container:$n" """ in command and command.endswith(" && echo 'rehearsal: moved'")
         removed = re.findall(r"docker rm --force ([0-9a-f]{64}) > /dev/null && ", command)
@@ -237,6 +254,8 @@ class Stack:
         kind = self.faults.get("move_fail", {}).get(number)
         ref = f"raphael-journeys-app:{revision}-{CA}"
         present = [made["id"] for made in (self.gateway, self.app) if made["id"]]
+        if kind == "killed":  # the local ssh client was killed by a signal: no terminal reply, nothing seen applied
+            return -9, b""
         if kind == "before" or self.tags.get(ref) != pinned or platform_image != GW_IMAGE or removed != present:
             return 1, self.raw  # the shell stops before its first write
         if kind == "half":  # both removed, then the app could not be made
@@ -247,6 +266,7 @@ class Stack:
             self.s2[WRONG_ID] = revision
         self.app = {"id": _app_id(number + 1), "image": image, "ref": ref}
         self.gateway["id"] = _app_id(number + 201)
+        self.gateway["health"] = "unhealthy" if number in self.faults.get("gateway_unhealthy", ()) else "healthy"
         if number not in self.faults.get("gateway_stale", ()):
             self.gateway["mode"] = f"container:{self.app['id']}"
         if number in self.faults.get("settings_drift", ()):
@@ -255,7 +275,16 @@ class Stack:
             return 1, self.raw
         if kind == "lost":  # applied, then ssh itself failed: no answer of the command came back
             return 255, b""
+        if kind == "killed_applied":  # applied, then the local ssh client was killed by a signal
+            return -9, b""
         return 0, b"rehearsal: moved\n"
+
+
+def _attached(formed: str) -> str:
+    """A configuration line of a container stack_up.sh made with docker create (its first reset, the
+    token files missing): docker create attaches standard output and error, docker run --detach not."""
+    assert formed.count("unless-stopped false false") == 1
+    return formed.replace("unless-stopped false false", "unless-stopped true true")
 
 
 def _lock_free(path: Path) -> bool:
@@ -566,7 +595,8 @@ def test_finding_b_an_absent_stopped_unhealthy_or_foreign_role_refuses_before_an
     [{"form": {"app": APP_FORMED.replace(" workspace ", " ")}},
      {"form": {"app": APP_FORMED.replace("raphael-journeys-net 1", "raphael-journeys-net 2")}},
      {"form": {"app": APP_FORMED.replace(":false;", ":true;")}},
-     {"form": {"app": APP_FORMED.replace("unless-stopped false", "unless-stopped true")}},
+     {"form": {"app": APP_FORMED.replace("unless-stopped false false", "unless-stopped true false")}},
+     {"form": {"gateway": GATEWAY_FORMED.replace("unless-stopped false false", "unless-stopped false true")}},
      {"form": {"gateway": GATEWAY_FORMED.replace("gateway run", "gateway run --replace")}},
      {"form": {"gateway": GATEWAY_FORMED.replace(" 5s ", " 30s ")}},
      {"form": {"gateway": GATEWAY_FORMED.replace("raphael-journeys-home", "raphael-journeys-tokens")}},
@@ -574,7 +604,8 @@ def test_finding_b_an_absent_stopped_unhealthy_or_foreign_role_refuses_before_an
      {"form": {"gateway": GATEWAY_FORMED.replace("unless-stopped", "always")}},
      {"form": {"platform": WRONG_ID}},
      {"base_tag_moved": True}],
-    ids=["app-alias", "app-second-network", "app-read-only-tokens", "app-made-attached", "gateway-command",
+    ids=["app-alias", "app-second-network", "app-read-only-tokens", "app-half-attached", "gateway-half-attached",
+         "gateway-command",
          "gateway-health-check", "gateway-volume", "gateway-home", "gateway-restart", "gateway-image-tag",
          "app-tag-moved"],
 )
@@ -698,8 +729,158 @@ def test_f3_docker_not_rootless_or_too_little_space_refuses_before_load_or_build
     assert stack.streams == [] and stack.remote("build app") == [] and stack.moves == []
 
 
+_SCRIPTS_SOURCE = Path(__file__).resolve().parents[2] / "scripts" / "journeys"
+_STAGED_FILES = ("stack-app.settings", "synthetic_proxy.py", "stack.env.template")
+
+
+def _staged_on_server_2(tmp_path, monkeypatch, change=None, *, helper="exit 0", sed=None):
+    """The staged settings check run by a real shell in a copy of the scripts folder; ``change``
+    edits the copied stack-app.settings (None: kept; "absent": removed); the stand-in docker notes
+    the helper's arguments and runs ``helper``. Answers (proved, the helper calls)."""
+    scripts = tmp_path / "raphael-journeys"
+    scripts.mkdir(parents=True)
+    for name in _STAGED_FILES:
+        (scripts / name).write_bytes((_SCRIPTS_SOURCE / name).read_bytes())
+    settings = scripts / "stack-app.settings"
+    if change == "absent":
+        settings.unlink()
+    elif change is not None:
+        settings.write_text(change(settings.read_text()))
+    log = tmp_path / "docker.log"
+    log.touch()
+    stand_ins = {"docker": f'printf "%s\\n" "$*" >> {log}\n{helper}'}
+    if sed is not None:
+        stand_ins["sed"] = sed.format(real=shutil.which("sed"))
+    _shell_with(tmp_path, monkeypatch, **stand_ins)
+    stack = rehearsal._Rehearsal(RUNNER, str(scripts), NEW_ID, APP_NEW)
+    stack.platform, stack.gateway = PLATFORM, {"image": GW_IMAGE, "settings": SETTINGS_SHA}
+    try:
+        proved = stack._staged()
+    except Exception:
+        proved = False
+    return proved, log.read_text().splitlines()
+
+
+def _line_of(name: str, text: str) -> str:
+    return next(line for line in text.splitlines() if line.startswith(f"{name}="))
+
+
+_STAGED_FAULTS = {
+    "absent": "absent",
+    "not-name-value": lambda text: text + "not a setting\n",
+    "not-on-template": lambda text: text + "RAPHAEL_UNLISTED=1\n",
+    "named-twice": lambda text: text + _line_of("PORT", text) + "\n",
+    "issuer-not-the-proxy-s": lambda text: text.replace(_line_of("RAPHAEL_ACCESS_ISSUER", text),
+                                                        "RAPHAEL_ACCESS_ISSUER=https://team.example.invalid"),
+    "token-file-outside": lambda text: text.replace(_line_of("HERMES_API_TOKEN_FILE", text), "HERMES_API_TOKEN_FILE=/tmp/t"),
+    "no-issuer": lambda text: text.replace(_line_of("RAPHAEL_ACCESS_ISSUER", text) + "\n", ""),
+    "empty": lambda text: "",
+}
+
+
+@pytest.mark.parametrize("change", list(_STAGED_FAULTS.values()), ids=list(_STAGED_FAULTS))
+def test_finding_f1_missing_or_invalid_staged_settings_are_not_proved(tmp_path, monkeypatch, change):
+    """Round 3 finding F-1: the staged stack-app.settings that every move and the restore hand to
+    docker is proved on Server 2, read only, with stack_up.sh's own rules: there, NAME=value lines
+    of the owner app's template names, each once, the proxy's own issuer, token files under the
+    token folder. A fault refuses with no helper started."""
+    proved, helper = _staged_on_server_2(tmp_path, monkeypatch, change)
+    assert not proved and helper == []
+
+
+def test_finding_f1_the_stack_s_own_settings_are_proved_and_values_stay_on_server_2(tmp_path, monkeypatch):
+    plain = _staged_on_server_2(tmp_path / "a", monkeypatch)
+    spaced = _staged_on_server_2(tmp_path / "b", monkeypatch, lambda text: "# a note\n\n   \n" + text + "\n")
+    for proved, helper in (plain, spaced):
+        assert proved and len(helper) == 1
+        assert helper[0].startswith("run --rm --pull never --label raphael-journeys.made-by=stack_up --network none --user 0 ")
+        assert "target=/var/lib/raphael-tokens,readonly --env-file stack-app.settings " + GW_IMAGE + " -c " in helper[0]
+        assert "https://" not in helper[0] and "/var/lib/raphael-tokens/" not in helper[0]  # names only, no value
+        assert helper[0].count("test -s ") == 7
+
+
+@pytest.mark.parametrize(
+    "helper, sed",
+    [("exit 1", None), ("echo plausible; exit 125", None), ("exit 0", '{real} "$@"; exit 1'), ("exit 0", "exit 0"),
+     ("exit 0", 'case "$*" in *stack.env.template*) {real} "$@"; exit 1 ;; esac; exec {real} "$@"')],
+    ids=["token-files-missing", "helper-fails-after-output", "sed-fails-after-output", "sed-gives-nothing",
+         "template-read-fails-after-output"],
+)
+def test_finding_f1_every_producer_of_the_staged_proof_must_succeed(tmp_path, monkeypatch, helper, sed):
+    proved, _helper = _staged_on_server_2(tmp_path, monkeypatch, helper=helper, sed=sed)
+    assert not proved
+
+
+def test_finding_f1_unproved_staged_settings_refuse_before_any_write(home, monkeypatch, capsys):
+    stack = Stack(staged=(4, b"")).install(monkeypatch)
+    assert _rehearse() == rehearsal.NOT_PROVED
+    _no_write(stack)
+    assert stack.app["id"] == _app_id(1) and stack.gateway["id"] == _app_id(201)
+    assert stack.remote("df -Pk") == [f"df -Pk '{ROOT_DIR}'"]  # nothing past the first checks
+    _assert_no_secret(stack, capsys.readouterr().out)
+
+
+def test_finding_f1_unproved_staged_settings_refuse_the_registered_release(root, monkeypatch, capsys, sent, journeys):
+    stack = Stack(staged=(1, b"rehearsal: staged\n"))  # the right line, then a failure: not proved
+    batch_id, code, host, app, _stack = _entry(monkeypatch, root, "app", stack=stack)
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and stack.moves == [] and stack.streams == []
+    assert f"Refused: {rehearsal.NOT_PROVED}." in capsys.readouterr().out.splitlines()
+
+
 def test_f3_exactly_20_gib_passes(home, monkeypatch):
     assert Stack(avail=ENOUGH).install(monkeypatch) and _rehearse() is None
+
+
+@pytest.mark.parametrize(
+    "df_at, loaded",
+    [({2: (0, ENOUGH - 1)}, False), ({2: (1, ENOUGH + 1)}, False), ({3: (0, ENOUGH - 1)}, True), ({3: (1, ENOUGH + 1)}, True)],
+    ids=["space-drop-before-load", "failed-df-before-load", "space-drop-before-build", "failed-df-before-build"],
+)
+def test_finding_f4_a_fresh_capacity_check_gates_the_load_and_the_build(home, monkeypatch, df_at, loaded):
+    """Round 3 finding F-4: the free space falls under 20 GiB after the first check, during the
+    baseline probes, or df prints a plausible row and exits 1. A fresh check of its own right before
+    the load and right before the build refuses there; the build script's guard is not relied on."""
+    stack = Stack(df_at=df_at).install(monkeypatch)
+    assert _rehearse() == rehearsal.NO_ROOM
+    assert stack.remote("build app") == [] and stack.moves == []
+    assert stack.streams == ([(["docker", "save", NEW_ID], ["ssh", RUNNER, "docker load"])] if loaded else [])
+    assert len(stack.remote("df -Pk")) == max(df_at) and len(stack.remote("SecurityOptions")) == max(df_at)
+
+
+def _shell_with(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **stand_ins: str) -> Path:
+    """Each ssh command runs in a local sh, as Server 2's shell runs it, with these stand-in programs
+    (sh scripts) first on PATH."""
+    folder = tmp_path / "server-2"
+    folder.mkdir(exist_ok=True)
+    for name, body in stand_ins.items():
+        (folder / name).write_text(f"#!/bin/sh\n{body}\n")
+        (folder / name).chmod(0o755)
+
+    def call(argv, timeout):
+        assert argv[:2] == ["ssh", RUNNER] and len(argv) == 3 and SENTINEL not in argv[2]
+        done = subprocess.run(["sh", "-c", argv[2]], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                              env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"})
+        return done.returncode, done.stdout
+
+    monkeypatch.setattr(rehearsal, "_call", call)
+    return folder
+
+
+_INFO = f"""case "$*" in
+  *SecurityOptions*) echo name=seccomp,profile=builtin; echo name=rootless ;;
+  *DockerRootDir*) echo {ROOT_DIR} ;;
+  *) exit 2 ;;
+esac"""
+
+
+@pytest.mark.parametrize("status", [0, 1, 2])
+def test_finding_f4_a_df_that_prints_a_plausible_row_then_fails_is_no_room(tmp_path, monkeypatch, status):
+    """df's own status decides, in a real shell: a row with room enough, then a failure, is no room."""
+    _shell_with(tmp_path, monkeypatch, docker=_INFO, df=(
+        f"echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'; echo '/dev/sdb1 99 9 {ENOUGH + 1} 9% /home'; exit {status}"
+    ))
+    assert rehearsal._Rehearsal(RUNNER, SCRIPTS, NEW_ID, APP_NEW)._room() is (status == 0)
 
 
 # --- point 19, F4, rule 4: shipment and candidate --------------------------------------------------------
@@ -743,7 +924,8 @@ def test_rules_5_and_6_the_card_6_moves_run_then_the_exact_prior_image_is_proved
     # forward, back, forward, forward-repeat, then the restore of the stack's own prior revision.
     assert stack.moves == [APP_NEW, BASE_REV, APP_NEW, APP_NEW, BASE_REV]
     assert stack.app["image"] == BASE_ID and stack.app["ref"] == f"raphael-journeys-app:{BASE_REV}-{CA}"
-    gateway = {"id": _app_id(206), "image": GW_IMAGE, "mode": f"container:{stack.app['id']}", "running": "true", "sha": SETTINGS_SHA}
+    gateway = {"id": _app_id(206), "image": GW_IMAGE, "mode": f"container:{stack.app['id']}", "running": "true",
+               "health": "healthy", "sha": SETTINGS_SHA}
     assert stack.gateway == gateway  # made again by the restore, in the restored app's namespace
     out = capsys.readouterr().out
     assert out.splitlines()[-1] == PASSED
@@ -849,11 +1031,12 @@ def _gateway_inspect(**changes) -> dict:
     """The gateway's inspect document, as the stack makes the gateway, with ``changes``."""
     fields = {
         "hostname": "0123456789ab", "mode": f"container:{_app_id(1)}", "interval": 5000000000,
-        "restart": "unless-stopped", "home": "HERMES_HOME=/opt/data",
+        "restart": "unless-stopped", "home": "HERMES_HOME=/opt/data", "attached": False,
     } | changes
     return {
         "Config": {
             "Hostname": fields["hostname"], "Domainname": "", "Env": ["PATH=/usr/bin", fields["home"]],
+            "AttachStdout": fields["attached"], "AttachStderr": fields["attached"],
             "Cmd": ["gateway", "run"], "Entrypoint": None, "Image": f"raphael-journeys-platform:{PLATFORM}",
             "Healthcheck": {"Test": ["CMD-SHELL", "curl --silent --fail 127.0.0.1:8642/health"],
                             "Interval": fields["interval"], "Retries": 3},
@@ -884,9 +1067,25 @@ def test_finding_e_bytes_followed_by_a_failed_inspect_give_no_fingerprint(tmp_pa
 
 
 @pytest.mark.parametrize(
+    "tool, stand_in",
+    [("sed", "exit 1"), ("sed", '{real} "$@"; exit 1'), ("sed", "exit 0"), ("sha256sum", '{real} "$@"; exit 1')],
+    ids=["normalize-fails-silent", "normalize-fails-after-output", "normalize-gives-nothing", "hash-fails-after-output"],
+)
+def test_finding_f6_every_producer_of_the_fingerprint_must_succeed_with_a_value(tmp_path, monkeypatch, tool, stand_in):
+    """Round 3 finding F-6: the normalization (sed) or the hash fails, before or after printing, or
+    the normalization succeeds with nothing. No digest of what was printed is a fingerprint."""
+    real = shutil.which(tool)
+    _server_2_shell(tmp_path, monkeypatch, _gateway_inspect(), 0)
+    (tmp_path / "server-2" / tool).write_text(f"#!/bin/sh\n{stand_in.format(real=real)}\n")
+    (tmp_path / "server-2" / tool).chmod(0o755)
+    with pytest.raises(RuntimeError):
+        rehearsal._Rehearsal(RUNNER, SCRIPTS, NEW_ID, APP_NEW)._gateway_settings()
+
+
+@pytest.mark.parametrize(
     "change",
-    [{"interval": 60000000000}, {"restart": "no"}, {"home": "HERMES_HOME=/root"}],
-    ids=["health-check", "restart-policy", "environment"],
+    [{"interval": 60000000000}, {"restart": "no"}, {"home": "HERMES_HOME=/root"}, {"attached": True}],
+    ids=["health-check", "restart-policy", "environment", "creation-shape"],
 )
 def test_finding_e_changed_gateway_settings_change_the_fingerprint(tmp_path, monkeypatch, change):
     original = _fingerprint(tmp_path, monkeypatch, _gateway_inspect())
@@ -899,6 +1098,27 @@ def test_finding_e_the_namespace_and_the_hostname_it_gives_are_left_out_of_the_f
     original = _fingerprint(tmp_path, monkeypatch, _gateway_inspect())
     again = _gateway_inspect(hostname="ba9876543210", mode=f"container:{_app_id(6)}")
     assert _fingerprint(tmp_path, monkeypatch, again) == original
+
+
+@pytest.mark.parametrize(
+    "number, result", [(1, rehearsal.RESTORED), (3, rehearsal.RESTORED), (5, rehearsal.UNCONFIRMED)],
+    ids=["first-forward", "second-forward", "final-restore"],
+)
+def test_finding_f3_a_running_but_unhealthy_gateway_fails_the_move_s_proof(home, monkeypatch, capsys, number, result):
+    """Round 3 finding F-3: the gateway's container runs while its own health check fails after a
+    forward move or after the final restore. Its health is read back with its image, settings and
+    namespace, within the readback budget: the rehearsal refuses, never passes."""
+    stack = Stack(gateway_unhealthy=(number,)).install(monkeypatch)
+    assert _rehearse() == result
+    assert PASSED not in capsys.readouterr().out
+    assert stack.moves[-1] == BASE_REV and stack.app["image"] == BASE_ID
+
+
+def test_finding_f3_an_unhealthy_restored_gateway_refuses_the_registered_release(root, monkeypatch, capsys, sent, journeys):
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", stack=Stack(gateway_unhealthy=(5,)))
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and "runner" not in app.calls
+    assert f"Refused: {rehearsal.UNCONFIRMED}." in capsys.readouterr().out.splitlines()
 
 
 def test_f6_a_failed_final_restore_refuses_even_when_the_prior_image_reads_back(home, monkeypatch, capsys):
@@ -935,6 +1155,28 @@ def test_finding_f_a_write_answered_by_ssh_s_own_failure_is_unconfirmed(home, mo
     stack = Stack(move_fail={number: "lost"}).install(monkeypatch)
     assert _rehearse() == rehearsal.UNCONFIRMED
     assert stack.moves[-1] == BASE_REV and stack.app["image"] == BASE_ID
+
+
+@pytest.mark.parametrize(
+    "number, kind", [(1, "killed"), (2, "killed"), (5, "killed_applied")], ids=["first-move", "move", "final-restore"]
+)
+def test_finding_f7_a_write_whose_ssh_client_was_killed_is_unconfirmed(home, monkeypatch, capsys, number, kind):
+    """Round 3 finding F-7: a negative status is a local signal to the ssh client, not a reply of the
+    remote shell; the command may still run. The prior stack reading back after it is no restoration."""
+    stack = Stack(move_fail={number: kind}).install(monkeypatch)
+    assert _rehearse() == rehearsal.UNCONFIRMED
+    assert stack.moves[-1] == BASE_REV and stack.app["image"] == BASE_ID
+    assert PASSED not in capsys.readouterr().out
+
+
+def test_finding_f7_a_killed_first_write_is_unconfirmed_at_the_registered_release(
+    root, monkeypatch, capsys, sent, journeys
+):
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", stack=Stack(move_fail={1: "killed"}))
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and "runner" not in app.calls
+    out = capsys.readouterr().out.splitlines()
+    assert f"Refused: {rehearsal.UNCONFIRMED}." in out and f"Refused: {rehearsal.RESTORED}." not in out
 
 
 def test_finding_f_a_known_failed_move_still_reads_back_as_restored(home, monkeypatch):
@@ -978,14 +1220,27 @@ elif args[:2] == ["image", "inspect"]:
     if args[-1] not in state["images"]:
         sys.exit(1)
     print(state["images"][args[-1]])
+    if args[-1] in state["lying"]:  # the right ID printed, then a failed inspect
+        sys.exit(1)
 elif args[:2] == ["rm", "--force"]:
     del made[next(name for name, one in made.items() if one["id"] == args[2])]
-elif args[0] == "run":
+elif args[0] in ("run", "create"):
     name = args[args.index("--name") + 1]
     if name in made:
         sys.exit(125)
-    made[name] = {{"id": format(len(open(log).readlines()), "064x"), "owned": True, "args": args}}
+    made[name] = {{"id": format(len(open(log).readlines()), "064x"), "owned": True, "args": args, "running": args[0] == "run"}}
+    if state["bad_made"].get(name) == "not-an-id":
+        print("WARNING: plausible")
     print(made[name]["id"])
+    if state["bad_made"].get(name) == "fails-after-id":
+        json.dump(state, open(path, "w"))
+        sys.exit(1)
+elif args[0] == "start":
+    name = next((name for name, one in made.items() if one["id"] == args[1]), None)
+    if name is None:
+        sys.exit(1)
+    made[name]["running"] = True
+    print(args[1])
 else:
     sys.exit(2)
 json.dump(state, open(path, "w"))
@@ -994,7 +1249,8 @@ _WRITES = {"rm", "run", "create", "start", "restart", "stop", "kill", "rename", 
            "build", "tag", "pull", "load", "rmi", "container", "compose", "system"}
 
 
-def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), foreign=(), images=None):
+def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), foreign=(), images=None, lying=(), created=(),
+                      bad_made=None):
     """The rehearsal's move of ``revision``, its commands run by a real shell against a stand-in
     docker that notes every call: (moved, the calls that write, by the container they name, the
     containers after it)."""
@@ -1002,7 +1258,7 @@ def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), 
     folder.mkdir()
     made = {name: {"id": _app_id(60 + n), "owned": name not in foreign} for n, name in enumerate(CONTAINERS) if name not in absent}
     named = {one["id"]: name for name, one in made.items()}
-    state = {"containers": made, "faulty": list(faulty), "images": {
+    state = {"containers": made, "faulty": list(faulty), "lying": list(lying), "bad_made": bad_made or {}, "images": {
         f"raphael-journeys-app:{APP_NEW}-{CA}": CAND_ID, f"raphael-journeys-app:{BASE_REV}-{CA}": BASE_ID,
         f"raphael-journeys-platform:{PLATFORM}": GW_IMAGE} | (images or {})}
     (folder / "state").write_text(json.dumps(state))
@@ -1020,6 +1276,7 @@ def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), 
     stack = rehearsal._Rehearsal(RUNNER, SCRIPTS, NEW_ID, APP_NEW)
     stack.base, stack.ca, stack.platform = BASE_REV, CA, PLATFORM
     stack.images, stack.gateway = {BASE_REV: BASE_ID, APP_NEW: CAND_ID}, {"image": GW_IMAGE, "settings": SETTINGS_SHA}
+    stack.created = {APP_C: APP_C in created, GW_C: GW_C in created}
     try:
         stack._move(revision)
     except RuntimeError:
@@ -1027,9 +1284,73 @@ def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), 
     else:
         moved = True
     calls = [json.loads(line) for line in (folder / "log").read_text().splitlines()]
-    writes = [(args[0], args[args.index("--name") + 1] if args[0] == "run" else named.get(args[-1], args[-1]))
+    after = json.loads((folder / "state").read_text())["containers"]
+    named |= {one["id"]: name for name, one in after.items()}
+    writes = [(args[0], args[args.index("--name") + 1] if args[0] in ("run", "create") else named.get(args[-1], args[-1]))
               for args in calls if args[0] in _WRITES or args[:2] == ["image", "rm"]]
-    return moved, writes, json.loads((folder / "state").read_text())["containers"]
+    return moved, writes, after
+
+
+@pytest.mark.parametrize(
+    "ref", [f"raphael-journeys-app:{APP_NEW}-{CA}", f"raphael-journeys-platform:{PLATFORM}"], ids=["app-pin", "platform-pin"]
+)
+def test_finding_f5_a_pin_inspect_that_prints_the_pinned_id_then_fails_writes_nothing(tmp_path, monkeypatch, ref):
+    """Round 3 finding F-5: the inspect behind either image pin prints the exact pinned ID, then
+    exits 1. Its own status decides: nothing is removed or made and the move fails."""
+    moved, writes, after = _move_on_server_2(tmp_path, monkeypatch, APP_NEW, lying=(ref,))
+    assert not moved and writes == []
+    assert {name: one["id"] for name, one in after.items()} == {name: _app_id(60 + n) for n, name in enumerate(CONTAINERS)}
+
+
+@pytest.mark.parametrize("created", [(APP_C,), (GW_C,), (APP_C, GW_C)], ids=["app", "gateway", "both"])
+def test_finding_f2_a_stack_made_by_the_first_reset_passes_and_keeps_its_shape(home, monkeypatch, capsys, created):
+    """Round 3 finding F-2: the first reset, its token files missing, makes the app and the gateway
+    with docker create (standard output and error attached) and a later reset starts the same IDs.
+    That healthy stack is supported: every move and the restore make each again in its own shape."""
+    stack = Stack(created=created).install(monkeypatch)
+    assert _rehearse() is None and capsys.readouterr().out.splitlines()[-1] == PASSED
+    assert stack.moves == [APP_NEW, BASE_REV, APP_NEW, APP_NEW, BASE_REV] and stack.app["image"] == BASE_ID
+
+
+@pytest.mark.parametrize("created", [(), (APP_C,), (GW_C,), (APP_C, GW_C)], ids=["none", "app", "gateway", "both"])
+def test_finding_f2_a_move_run_by_a_shell_makes_each_again_in_its_own_shape(tmp_path, monkeypatch, created):
+    moved, writes, after = _move_on_server_2(tmp_path, monkeypatch, APP_NEW, created=created)
+    made = [step for name in (APP_C, GW_C) for step in ((("create", name), ("start", name)) if name in created else (("run", name),))]
+    assert moved and writes == [("rm", GW_C), ("rm", APP_C), *made]
+    assert all(after[name]["running"] for name in (APP_C, GW_C))
+    assert all(("--detach" in after[name]["args"]) is (name not in created) for name in (APP_C, GW_C))
+    assert after[GW_C]["args"][after[GW_C]["args"].index("--network") + 1] == f"container:{after[APP_C]['id']}"
+
+
+@pytest.mark.parametrize("created", [(), (APP_C, GW_C)], ids=["run", "create"])
+@pytest.mark.parametrize("bad", ["fails-after-id", "not-an-id"])
+@pytest.mark.parametrize("name", [APP_C, GW_C], ids=["app", "gateway"])
+def test_class_audit_a_made_container_s_id_must_come_from_a_successful_docker_call(tmp_path, monkeypatch, created, bad, name):
+    """Class audit of the move's producers n and g: docker run or create prints a plausible ID and
+    then fails, or prints more than an ID. No later step uses it and the move fails."""
+    moved, writes, _after = _move_on_server_2(tmp_path, monkeypatch, APP_NEW, created=created, bad_made={name: bad})
+    first = ("create" if created else "run", name)
+    assert not moved and writes[-1] == first and ("start", name) not in writes
+    if name == APP_C:
+        assert all(step[1] != GW_C for step in writes[2:])
+
+
+_READS = {
+    "versions": "stack_up.sh versions", "rootless": "SecurityOptions", "root-dir": "DockerRootDir", "df": "df -Pk",
+    "roles": "raphael-journeys-browser", "app-record": "{{.RestartCount}}", "gateway-record": "{{.HostConfig.NetworkMode}} {{.State.Running}}",
+    "form": "AttachStdout", "settings": "sha256sum", "staged": "rehearsal: staged", "image": "docker image inspect --format '{{.Id}} {{index",
+    "local-image": "raphael-workspace:", "containers": "docker ps --all", "probe": "node -e",
+}
+
+
+@pytest.mark.parametrize("status", [255, -9, 1, "oserror"], ids=["ssh-255", "signal", "nonzero", "oserror"])
+@pytest.mark.parametrize("part", list(_READS.values()), ids=list(_READS))
+def test_class_audit_a_read_answered_by_ssh_s_failure_a_signal_or_an_oserror_refuses(home, monkeypatch, capsys, part, status):
+    """Class audit of every Python subprocess result of a read: its plausible answer with ssh's own
+    255, a negative status or any other failure, or an OSError, is a failed read that refuses."""
+    stack = Stack(status_at=(part, status)).install(monkeypatch)
+    assert _rehearse() is not None and any(part in " ".join(argv) for argv in stack.calls)  # that read was asked
+    assert PASSED not in capsys.readouterr().out and stack.app["image"] == BASE_ID
 
 
 @pytest.mark.parametrize("faulty", [(), *((role,) for role in _OTHERS)], ids=["none", *_OTHERS])
@@ -1072,7 +1393,7 @@ def test_finding_d_free_space_falling_after_the_first_move_does_not_stop_the_res
     stack = Stack(space_drop=True, **faults).install(monkeypatch)
     assert _rehearse() == (None if not faults else rehearsal.RESTORED)
     assert stack.moves[-1] == BASE_REV and stack.app["image"] == BASE_ID
-    assert len(stack.remote("df -Pk")) == 1 and len(stack.remote("SecurityOptions")) == 1  # before the load only
+    assert len(stack.remote("df -Pk")) == 3 and len(stack.remote("SecurityOptions")) == 3  # before the baseline, load, build
 
 
 def test_finding_d_the_restore_runs_only_the_exact_pinned_prior_image(home, monkeypatch):
@@ -1091,7 +1412,7 @@ def test_finding_d_the_restore_runs_only_the_exact_pinned_prior_image(home, monk
     stack.install(monkeypatch)
     assert _rehearse() == rehearsal.UNCONFIRMED
     restore = stack.remote("--name raphael-journeys-app ")[-1]
-    assert f"'raphael-journeys-app:{BASE_REV}-{CA}')\" = '{BASE_ID}'" in restore and "--pull never" in restore
+    assert f"'raphael-journeys-app:{BASE_REV}-{CA}') && test \"$a\" = '{BASE_ID}'" in restore and "--pull never" in restore
     assert stack.app["image"] != WRONG_ID
 
 
@@ -1171,6 +1492,22 @@ def test_rule_8_a_passed_rehearsal_with_an_older_config_admits_the_production_ru
     assert stack.moves == [APP_NEW, BASE_REV, APP_NEW, APP_NEW, BASE_REV]
     out = capsys.readouterr().out.splitlines()
     assert out.index(PASSED) < len(out) and _batch(batch_id)["state"] == "released"
+
+
+def test_finding_f2_a_first_reset_stack_admits_the_production_runner_at_the_registered_release(
+    root, monkeypatch, capsys, sent, journeys
+):
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", stack=Stack(created=(APP_C, GW_C)), result=None)
+    assert code == 0 and sent == [RELEASED.format(batch_id)] and journeys == [1]
+    assert stack.moves == [APP_NEW, BASE_REV, APP_NEW, APP_NEW, BASE_REV] and PASSED in capsys.readouterr().out.splitlines()
+
+
+def test_finding_f4_a_failed_df_before_the_build_refuses_the_registered_release(root, monkeypatch, capsys, sent, journeys):
+    stack = Stack(df_at={3: (1, ENOUGH + 1)})  # a plausible row, then df failed
+    batch_id, code, host, app, _stack = _entry(monkeypatch, root, "app", stack=stack)
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and stack.remote("build app") == [] and stack.moves == []
+    assert f"Refused: {rehearsal.NO_ROOM}." in capsys.readouterr().out.splitlines()
 
 
 def test_rule_8_false_skips_the_rehearsal_and_keeps_the_release_of_before(root, monkeypatch, sent, journeys):
