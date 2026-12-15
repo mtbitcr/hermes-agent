@@ -5513,11 +5513,12 @@ class DatedProjectScope:
         default_factory=threading.Event, compare=False, repr=False
     )
     cancel: Any = field(default=None, compare=False, repr=False)
-    # Private, for this one run: (tool call ID, bound ID, "not_found" or "ok") once per admitted
-    # snapshot read of the bound Project as it settled, the call ID being the dispatch the tool
-    # wrapper bound: "not_found" when the read itself raised project_not_found, "ok" when it
-    # returned its snapshot and the fire was still open. The scheduler types the outcome from
-    # these alone, never from the result as shown, and can tell that exact call from a refusal.
+    # Private, for this one run: each snapshot read of exactly the bound ID, by any agent sharing
+    # the run's scope, appends ("attempt", token, tool call ID or "", bound ID) as it begins, before
+    # its admission, then ("settled", token, "not_found" or "ok") once it settles: "not_found" when
+    # the admitted read itself raised project_not_found, "ok" when it returned its snapshot and the
+    # fire was still open. The token is that read's own object(), never a model-supplied ID; the
+    # scheduler counts an attempt left unsettled (refused, failed otherwise, unfinished) unknown.
     _lookup_settled: list = field(default_factory=list, init=False, compare=False, repr=False)
 
     def is_open(self) -> bool:
@@ -5994,7 +5995,19 @@ def project_steward_snapshot(
     dated_scope = _dated_project_scope.get()
     if dated_scope is None:
         return _project_steward_snapshot(project_id, lookback_days, owner_waiting)
-    settled = None
+    attempt = settled = None
+    try:  # a read of exactly the bound ID is noted as it begins, before its admission
+        if type(project_id) is str and dated_scope.project_id is not None and project_id == dated_scope.project_id:
+            attempt, call_id = object(), ""  # this read's own token, never a model-supplied ID
+            with contextlib.suppress(Exception):
+                from tools.approval_context import _approval_tool_call_id
+
+                call_id = _approval_tool_call_id.get() or ""
+            dated_scope._lookup_settled.append(
+                ("attempt", attempt, call_id if type(call_id) is str else "", project_id)
+            )
+    except Exception:  # noting never changes the read, its result or who is admitted
+        pass
     try:
         with _dated_project_admission(dated_scope, project_id):
             try:
@@ -6009,13 +6022,9 @@ def project_steward_snapshot(
             settled = "ok"
         return snapshot
     finally:
-        if settled is not None:
+        if attempt is not None and settled is not None:
             try:
-                from tools.approval_context import _approval_tool_call_id
-
-                call_id = _approval_tool_call_id.get() or ""
-                if call_id:  # a read outside any dispatch leaves no note
-                    dated_scope._lookup_settled.append((call_id, project_id, settled))
+                dated_scope._lookup_settled.append(("settled", attempt, settled))
             except Exception:  # noting never changes the read's own result
                 pass
 

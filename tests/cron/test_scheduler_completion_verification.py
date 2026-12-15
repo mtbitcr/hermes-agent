@@ -1106,7 +1106,8 @@ def _capture(job_id="job-1", scope=None):
 
 
 def _succeeded(capture):
-    capture.scope._lookup_settled.append(("call-0", _BOUND, "ok"))  # as the admitted read notes it
+    token = object()  # as the admitted read records it
+    capture.scope._lookup_settled.extend([("attempt", token, "call-0", _BOUND), ("settled", token, "ok")])
     return capture
 
 
@@ -1525,13 +1526,6 @@ def test_retention_drops_a_receipt_with_its_run(monkeypatch, tmp_path):
 # --- the capture: only the bound Project's typed result counts ---
 
 
-class _UnreadableArgs(dict):
-    """Tool arguments whose read raises."""
-
-    def get(self, *_args):
-        raise RuntimeError("arguments unreadable")
-
-
 class _Uncomparable(str):
     """Text whose comparison raises."""
 
@@ -1544,99 +1538,135 @@ class _Uncomparable(str):
 _REFUSED = json.dumps({"error": "x", "code": "project_not_found"})
 _WARNED = _REFUSED + "\n\n[Tool loop warning: repeated_exact_failure_warning; count=2]"
 _OK, _MISS = "ok", "not_found"
+_T0, _T1 = object(), object()  # the tokens of two reads, as M4 makes them
 
 
-def _noted(*notes):
-    """A bound scope whose one-run marker already holds ``notes``."""
+def _began(token, call_id="c0", project_id=_BOUND):
+    """The record M4 makes as a read of ``project_id`` begins."""
+    return ("attempt", token, call_id, project_id)
+
+
+def _noted(*records):
+    """A bound scope whose one-run marker already holds ``records``."""
     scope = _bound_scope()
-    scope._lookup_settled.extend(notes)
+    scope._lookup_settled.extend(records)
     return scope
 
 
+def _shape(marker):
+    """The marker with each read's token replaced by its number, the reads numbered in
+    the order they began; every token is a plain object() of its own."""
+    tokens, shaped = [], []
+    for record in marker:
+        assert type(record[1]) is object
+        if not any(record[1] is token for token in tokens):
+            tokens.append(record[1])
+        shaped.append((record[0], next(n for n, token in enumerate(tokens) if token is record[1]), *record[2:]))
+    return shaped
+
+
+def _snapshot_in(scope, project_id=_BOUND, call_id=None):
+    """The real tool handler's reply to one read inside ``scope``: with ``call_id``, in a
+    dispatch the tool wrapper bound to it, else outside any, as execute_code's RPC reads."""
+    token = owner_workspace._dated_project_scope.set(scope)
+    dispatch = None if call_id is None else set_current_observability_context(tool_call_id=call_id)
+    try:
+        return owner_workspace_tools._handle_project_steward_snapshot({"project_id": project_id})
+    finally:
+        if dispatch is not None:
+            reset_current_observability_context(dispatch)
+        owner_workspace._dated_project_scope.reset(token)
+
+
 @pytest.mark.parametrize(
-    ("notes", "started", "outcome"),
+    ("records", "outcome"),
     [
-        pytest.param([("c0", _BOUND, _OK)], ["c0"], ("succeeded", None), id="success-note"),
-        pytest.param([("c0", _BOUND, _MISS)], ["c0"], ("failed", _NOT_FOUND), id="not-found-note"),
-        pytest.param([], ["c0"], ("unconfirmed", None), id="started-without-a-note"),
-        pytest.param([], [], ("unconfirmed", None), id="no-call"),
-        pytest.param([("c0", _BOUND, _MISS)], [], ("failed", _NOT_FOUND), id="note-without-a-start"),
-        pytest.param([("c0", _BOUND, _OK)], [], ("succeeded", None), id="success-note-without-a-start"),
-        pytest.param([("c9", _BOUND, _MISS)], ["c0"], ("unconfirmed", None), id="note-of-another-dispatch"),
-        pytest.param([("c0", "proj-other", _OK)], ["c0"], ("unconfirmed", None), id="note-of-another-project"),
-        pytest.param([("c0", _BOUND + "\x00", _MISS)], ["c0"], ("unconfirmed", None), id="nul-project-id"),
-        pytest.param([("c0", "проект-漢字", _OK)], ["c0"], ("unconfirmed", None), id="multibyte-project-id"),
-        pytest.param([("c0", "", _OK)], ["c0"], ("unconfirmed", None), id="empty-project-id"),
-        pytest.param([("c-\x00-漢", _BOUND, _OK)], ["c-\x00-漢"], ("succeeded", None), id="nul-and-multibyte-call-id"),
-        pytest.param([("c-\x00-漢", _BOUND, _MISS)], ["c-\x00-漢"], ("failed", _NOT_FOUND), id="nul-and-multibyte-miss"),
-        pytest.param([("", _BOUND, _OK)], [""], ("unconfirmed", None), id="empty-call-id"),
-        pytest.param([(0, _BOUND, _OK)], [0], ("unconfirmed", None), id="zero-call-id"),
-        pytest.param([(-1, _BOUND, _MISS)], [-1], ("unconfirmed", None), id="negative-call-id"),
-        pytest.param([(None, _BOUND, _OK)], [None], ("unconfirmed", None), id="missing-call-id"),
-        pytest.param([("c0", _BOUND, "succeeded")], ["c0"], ("unconfirmed", None), id="unknown-kind"),
-        pytest.param([("c0", _BOUND, _Uncomparable("ok"))], ["c0"], ("unconfirmed", None), id="kind-that-is-no-plain-str"),
-        pytest.param([("c0", _BOUND, _MISS)] * 2, ["c0", "c0"], ("failed", _NOT_FOUND), id="repeated-call-id"),
-        pytest.param([("c0", _BOUND, _MISS)], ["c0", "c0"], ("unconfirmed", None), id="one-note-two-starts"),
-        pytest.param([("c0", _BOUND, _OK)], ["c0", "c1"], ("succeeded", None), id="success-beside-an-unfinished-call"),
-        pytest.param([("c0", _BOUND, _MISS)], ["c0", "c1"], ("unconfirmed", None), id="miss-beside-an-unfinished-call"),
-        pytest.param([("c0", _BOUND, _OK), ("c1", _BOUND, _MISS)], ["c0", "c1"], ("unconfirmed", None),
-                     id="success-then-a-miss"),
-        pytest.param([("c0", _BOUND, _MISS), ("c1", _BOUND, _OK)], ["c0", "c1"], ("succeeded", None),
-                     id="miss-then-a-success"),
-        pytest.param([("c0", _BOUND)], ["c0"], ("unconfirmed", None), id="pair-of-the-previous-version"),
-        pytest.param([_BOUND], ["c0"], ("unconfirmed", None), id="bare-id-of-the-previous-version"),
-        pytest.param([("c0", _BOUND, _OK, "extra")], ["c0"], ("unconfirmed", None), id="longer-note"),
+        pytest.param([_began(_T0), ("settled", _T0, _OK)], ("succeeded", None), id="success"),
+        pytest.param([_began(_T0), ("settled", _T0, _MISS)], ("failed", _NOT_FOUND), id="not-found"),
+        pytest.param([_began(_T0)], ("unconfirmed", None), id="attempt-left-unsettled"),
+        pytest.param([], ("unconfirmed", None), id="no-read"),
+        pytest.param([("settled", _T0, _MISS)], ("unconfirmed", None), id="settlement-of-no-recorded-attempt"),
+        pytest.param([("settled", _T0, _MISS), _began(_T0)], ("unconfirmed", None), id="settlement-before-its-attempt"),
+        pytest.param([_began(_T0), ("settled", _T1, _MISS)], ("unconfirmed", None), id="settlement-of-another-read"),
+        pytest.param([_began(_T1), ("settled", _T1, _MISS), ("settled", _T0, _OK)], ("failed", _NOT_FOUND),
+                     id="success-of-no-recorded-attempt-beside-a-miss"),
+        pytest.param([_began(_T0), ("settled", _T0, _MISS), ("settled", _T0, _OK)], ("failed", _NOT_FOUND),
+                     id="repeated-settlement"),
+        pytest.param([_began(_T0), _began(_T1), ("settled", _T1, _MISS)], ("unconfirmed", None),
+                     id="same-call-id-one-settled"),
+        pytest.param([_began(_T0), _began(_T1), ("settled", _T0, _MISS), ("settled", _T1, _MISS)],
+                     ("failed", _NOT_FOUND), id="same-call-id-both-settled"),
+        pytest.param([_began(_T0), _began(_T0), ("settled", _T0, _MISS)], ("unconfirmed", None),
+                     id="one-token-begun-twice"),
+        pytest.param([_began(_T0), _began(_T1, "c1"), ("settled", _T0, _OK)], ("succeeded", None),
+                     id="success-beside-an-unfinished-read"),
+        pytest.param([_began(_T0), _began(_T1, "c1"), ("settled", _T0, _MISS)], ("unconfirmed", None),
+                     id="miss-beside-an-unfinished-read"),
+        pytest.param([_began(_T0), _began(_T1, "c1"), ("settled", _T0, _OK), ("settled", _T1, _MISS)],
+                     ("unconfirmed", None), id="success-then-a-miss"),
+        pytest.param([_began(_T0), _began(_T1, "c1"), ("settled", _T0, _MISS), ("settled", _T1, _OK)],
+                     ("succeeded", None), id="miss-then-a-success"),
+        pytest.param([_began(_T0), _began(_T1, "c1"), ("settled", _T1, _OK), ("settled", _T0, _MISS)],
+                     ("unconfirmed", None), id="settled-in-another-order-than-begun"),
+        pytest.param([_began(_T0, project_id="proj-other"), ("settled", _T0, _OK)], ("unconfirmed", None),
+                     id="attempt-of-another-project"),
+        pytest.param([_began(_T0, project_id=_BOUND + "\x00"), ("settled", _T0, _MISS)], ("unconfirmed", None),
+                     id="nul-project-id"),
+        pytest.param([_began(_T0, project_id="проект-漢字"), ("settled", _T0, _OK)], ("unconfirmed", None),
+                     id="multibyte-project-id"),
+        pytest.param([_began(_T0, project_id=""), ("settled", _T0, _OK)], ("unconfirmed", None), id="empty-project-id"),
+        pytest.param([_began(_T0, "c-\x00-漢"), ("settled", _T0, _OK)], ("succeeded", None),
+                     id="nul-and-multibyte-call-id"),
+        pytest.param([_began(_T0, "c-\x00-漢"), ("settled", _T0, _MISS)], ("failed", _NOT_FOUND),
+                     id="nul-and-multibyte-miss"),
+        pytest.param([_began(_T0, ""), ("settled", _T0, _MISS)], ("failed", _NOT_FOUND), id="empty-call-id"),
+        pytest.param([_began(_T0, 0), ("settled", _T0, _OK)], ("unconfirmed", None), id="zero-call-id"),
+        pytest.param([_began(_T0, -1), ("settled", _T0, _MISS)], ("unconfirmed", None), id="negative-call-id"),
+        pytest.param([_began(_T0, None), ("settled", _T0, _OK)], ("unconfirmed", None), id="missing-call-id"),
+        pytest.param([("attempt", "t0", "c0", _BOUND), ("settled", "t0", _OK)], ("unconfirmed", None),
+                     id="token-that-is-no-plain-object"),
+        pytest.param([_began(_T0), ("settled", _T0, "succeeded")], ("unconfirmed", None), id="unknown-kind"),
+        pytest.param([_began(_T0), ("settled", _T0, _Uncomparable("ok"))], ("unconfirmed", None),
+                     id="kind-that-is-no-plain-str"),
+        pytest.param([(_Uncomparable("attempt"), _T0, "c0", _BOUND), ("settled", _T0, _OK)], ("unconfirmed", None),
+                     id="record-name-that-is-no-plain-str"),
+        pytest.param([(*_began(_T0), "extra"), ("settled", _T0, _OK)], ("unconfirmed", None), id="longer-attempt"),
+        pytest.param([_began(_T0), ("settled", _T0, _OK, "extra")], ("unconfirmed", None), id="longer-settlement"),
+        pytest.param([(), None, "attempt", _began(_T0), ("settled", _T0, _MISS)], ("failed", _NOT_FOUND),
+                     id="malformed-records-beside-a-miss"),
+        pytest.param([("c0", _BOUND, _MISS)], ("unconfirmed", None), id="miss-note-of-the-previous-version"),
+        pytest.param([("c0", _BOUND, _OK)], ("unconfirmed", None), id="success-note-of-the-previous-version"),
+        pytest.param([("c0", _BOUND)], ("unconfirmed", None), id="pair-of-an-older-version"),
+        pytest.param([_BOUND], ("unconfirmed", None), id="bare-id-of-an-older-version"),
     ],
 )
-def test_capture_types_only_the_notes_of_admitted_reads(notes, started, outcome):
-    """9a29e31d: only the note M4's admitted read made settles; each note counts
-    once; a started call for the bound Project with no note left is unknown."""
-    capture = _capture(scope=_noted(*notes))
-    for call_id in started:
-        capture._note_start(call_id, "project_steward_snapshot", {"project_id": _BOUND})
+def test_capture_types_only_the_settlements_of_recorded_attempts(records, outcome):
+    """c6c75ec6 / f8d44fee: each attempt M4 recorded is one read; only the first
+    settlement carrying that read's own token, by identity, decides it, whatever call
+    id it carries; an attempt left unsettled is unknown; nothing else is evidence."""
+    capture = _capture(scope=_noted(*records))
 
     assert capture.outcome()[:2] == outcome
     assert capture.outcome() == capture.outcome()  # reading it spends nothing
 
 
+def test_capture_names_the_settling_read_by_its_place_and_call_id():
+    """The witness is the settling read's place among the settled reads, in the
+    order they settled, and its call id; the outcome rule is unchanged."""
+    scope = _noted(_began(_T0, "c0"), _began(_T1, "c1"), ("settled", _T1, _MISS), ("settled", _T0, _MISS))
+
+    assert _capture(scope=scope).outcome() == ("failed", _NOT_FOUND, (1, "c0"))
+    scope._lookup_settled[2:] = [("settled", _T1, _OK)]
+    assert _capture(scope=scope).outcome() == ("succeeded", None, (0, "c1"))
+
+
 def test_capture_after_the_fire_closed_keeps_its_notes():
-    """f6228d91: a note made at settlement holds when the fire closes later."""
-    scope = _noted(("c0", _BOUND, _OK))
+    """f6228d91: a settlement made as the read settled holds when the fire closes later."""
+    scope = _noted(_began(_T0), ("settled", _T0, _OK))
     capture = _capture(scope=scope)
-    capture._note_start("c0", "project_steward_snapshot", {"project_id": _BOUND})
     scope.ended.set()
 
     assert capture.outcome()[:2] == ("succeeded", None)
-
-
-@pytest.mark.parametrize(
-    ("name", "args"),
-    [
-        pytest.param("project_steward_snapshot", {"project_id": "proj-other"}, id="other-project"),
-        pytest.param("project_steward_snapshot", {"project_id": _BOUND + "\x00"}, id="nul-id"),
-        pytest.param("project_steward_snapshot", {"project_id": "проект-漢字"}, id="multibyte-id"),
-        pytest.param("project_steward_snapshot", {"project_id": ""}, id="empty-id"),
-        pytest.param("project_steward_snapshot", {"project_id": 0}, id="zero-id"),
-        pytest.param("project_steward_snapshot", {"project_id": -1}, id="negative-id"),
-        pytest.param("project_steward_snapshot", {}, id="missing-id"),
-        pytest.param("project_steward_snapshot", None, id="no-args"),
-        pytest.param("other_tool", {"project_id": _BOUND}, id="other-tool"),
-    ],
-)
-def test_capture_never_counts_a_start_that_is_no_lookup_of_the_bound_project(name, args):
-    capture = _capture(scope=_noted(("c1", _BOUND, _MISS)))
-    capture._note_start("c0", name, args)
-    capture._note_start("c1", "project_steward_snapshot", {"project_id": _BOUND})
-
-    assert capture.outcome()[:2] == ("failed", _NOT_FOUND)  # c0 adds no unknown
-
-
-@pytest.mark.parametrize(("notes", "outcome"), [([("c0", _BOUND, _MISS)], "failed"), ([], "unconfirmed")])
-def test_capture_counts_a_start_whose_arguments_cannot_be_read(notes, outcome):
-    capture = _capture(scope=_noted(*notes))
-    capture._note_start("c0", "project_steward_snapshot", _UnreadableArgs(project_id=_BOUND))
-
-    assert capture.outcome()[0] == outcome
 
 
 class _UnreadableWitnesses(list):
@@ -1648,29 +1678,28 @@ class _UnreadableWitnesses(list):
 
 @pytest.mark.parametrize(
     "marker",
-    [_UnreadableWitnesses([("c0", _BOUND, _MISS), ("c1", _BOUND, _OK)]), None, "c0"],
+    [_UnreadableWitnesses([_began(_T0), ("settled", _T0, _MISS)]), None, "c0"],
     ids=["read-raises", "missing", "not-a-list"],
 )
 def test_capture_whose_marker_cannot_be_read_infers_nothing(marker):
     scope = _bound_scope()
     object.__setattr__(scope, "_lookup_settled", marker)
     capture = _capture(scope=scope)
-    for call_id in ("c0", "c1"):
-        capture._note_start(call_id, "project_steward_snapshot", {"project_id": _BOUND})
 
     assert capture.outcome() == ("unconfirmed", None, None)
-    object.__delattr__(scope, "_lookup_settled")  # a scope of the previous version has none
+    object.__delattr__(scope, "_lookup_settled")  # a scope of an older version has none
     assert capture.outcome() == ("unconfirmed", None, None)
 
 
-def test_marker_names_the_exact_dispatch_and_no_dispatch_leaves_none(monkeypatch):
-    """Each note carries the id the real tool wrapper bound to the call that
-    settled; an admitted read outside any dispatch leaves no note."""
+def test_every_read_of_the_bound_project_is_recorded_under_its_own_token(monkeypatch):
+    """Each read of the bound Project, in a dispatch or outside any (as execute_code's
+    RPC reads), records its attempt with the call id bound to it ("" outside a dispatch)
+    and its settlement under its own token: two reads with one call id get two tokens."""
     _kernel_answers(monkeypatch, ["missing", "missing", "ok", "ok"])
     scope = _bound_scope()
     token = owner_workspace._dated_project_scope.set(scope)
     try:
-        for call_id in ("call-7", None, "call-8", None):
+        for call_id in ("call-7", None, "call-7", None):
             if call_id:
                 model_tools.handle_function_call(
                     "project_steward_snapshot", {"project_id": _BOUND}, "cron-task", tool_call_id=call_id
@@ -1680,42 +1709,67 @@ def test_marker_names_the_exact_dispatch_and_no_dispatch_leaves_none(monkeypatch
     finally:
         owner_workspace._dated_project_scope.reset(token)
 
-    assert scope._lookup_settled == [("call-7", _BOUND, _MISS), ("call-8", _BOUND, _OK)]
+    assert _shape(scope._lookup_settled) == [
+        ("attempt", 0, "call-7", _BOUND), ("settled", 0, _MISS), ("attempt", 1, "", _BOUND), ("settled", 1, _MISS),
+        ("attempt", 2, "call-7", _BOUND), ("settled", 2, _OK), ("attempt", 3, "", _BOUND), ("settled", 3, _OK),
+    ]
 
 
-@pytest.mark.parametrize("answer", ["missing", "ok"])
-def test_marker_whose_dispatch_read_raises_leaves_no_note(monkeypatch, answer):
-    """A settled read whose call id cannot be read names no dispatch: no note,
-    and the read's own result is unchanged."""
+def test_attempt_is_recorded_before_the_admission_runs(monkeypatch):
+    """The attempt is on the marker when the guard's admission is entered, so a read
+    the admission refuses or that fails inside it is still counted."""
+    real = owner_workspace._dated_project_admission
+    held = []
+
+    def _admission(scope, project_id):
+        held.append(_shape(scope._lookup_settled))
+        return real(scope, project_id)
+
+    _kernel_answers(monkeypatch, ["boom"])
+    monkeypatch.setattr(owner_workspace, "_dated_project_admission", _admission)
+    scope = _bound_scope()
+    reply = json.loads(_snapshot_in(scope, call_id="call-1"))
+
+    assert held == [[("attempt", 0, "call-1", _BOUND)]]
+    assert _shape(scope._lookup_settled) == [("attempt", 0, "call-1", _BOUND)]
+    assert reply["code"] == "invalid_argument"
+
+
+@pytest.mark.parametrize("call_id", ["unreadable", 7], ids=["call-id-read-raises", "call-id-that-is-no-str"])
+def test_read_whose_call_id_cannot_be_read_is_still_recorded(monkeypatch, call_id):
+    """A read whose call id cannot be read, or is no str, still records its attempt and
+    settlement, with the empty call id; the read's own result is unchanged."""
     import tools.approval_context as approval_context
 
     class _Unreadable:
         def get(self, *_args):
             raise RuntimeError("context unreadable")
 
-    _kernel_answers(monkeypatch, [answer, answer])
+    _kernel_answers(monkeypatch, ["missing", "missing"])
+    plain = _snapshot_in(_bound_scope())
     scope = _bound_scope()
-    token = owner_workspace._dated_project_scope.set(scope)
-    try:
-        plain = owner_workspace_tools._handle_project_steward_snapshot({"project_id": _BOUND})
+    if call_id == "unreadable":
         monkeypatch.setattr(approval_context, "_approval_tool_call_id", _Unreadable())
-        result = owner_workspace_tools._handle_project_steward_snapshot({"project_id": _BOUND})
-    finally:
-        owner_workspace._dated_project_scope.reset(token)
+        result = _snapshot_in(scope)
+    else:
+        result = _snapshot_in(scope, call_id=call_id)
 
-    assert scope._lookup_settled == []
+    assert _shape(scope._lookup_settled) == [("attempt", 0, "", _BOUND), ("settled", 0, _MISS)]
     assert result == plain
+
+
+_ATTEMPT = ("attempt", 0, "call-\x00-漢", _BOUND)
 
 
 @pytest.mark.parametrize(
     ("project_id", "answers", "recheck", "marked"),
     [
-        pytest.param(_BOUND, ["missing"], _BOUND, [("call-\x00-漢", _BOUND, _MISS)], id="admitted-read-not-found"),
-        pytest.param(_BOUND, ["ok"], _BOUND, [("call-\x00-漢", _BOUND, _OK)], id="typed-success"),
-        pytest.param(_BOUND, ["boom"], _BOUND, [], id="other-typed-refusal"),
-        pytest.param(_BOUND, ["store-error"], _BOUND, [], id="store-error"),
-        pytest.param(_BOUND, [], "proj-replaced", [], id="recheck-refused"),
-        pytest.param(_BOUND, [], None, [], id="recheck-finds-none"),
+        pytest.param(_BOUND, ["missing"], _BOUND, [_ATTEMPT, ("settled", 0, _MISS)], id="admitted-read-not-found"),
+        pytest.param(_BOUND, ["ok"], _BOUND, [_ATTEMPT, ("settled", 0, _OK)], id="typed-success"),
+        pytest.param(_BOUND, ["boom"], _BOUND, [_ATTEMPT], id="other-typed-refusal"),
+        pytest.param(_BOUND, ["store-error"], _BOUND, [_ATTEMPT], id="store-error"),
+        pytest.param(_BOUND, [], "proj-replaced", [_ATTEMPT], id="recheck-refused"),
+        pytest.param(_BOUND, [], None, [_ATTEMPT], id="recheck-finds-none"),
         pytest.param("proj-other", [], _BOUND, [], id="other-project"),
         pytest.param(_BOUND + "\x00", [], _BOUND, [], id="nul-id"),
         pytest.param("проект-漢字", [], _BOUND, [], id="multibyte-id"),
@@ -1726,32 +1780,26 @@ def test_marker_whose_dispatch_read_raises_leaves_no_note(monkeypatch, answer):
     ],
 )
 def test_marker_is_set_only_by_an_admitted_read_that_settled(monkeypatch, project_id, answers, recheck, marked):
-    """Only the admitted read of the bound Project inside a dispatch notes its own
-    settlement; the note never changes what the tool returns or raises."""
+    """Only a read of exactly the bound ID records its attempt, admitted or not; only
+    its admitted read that settled records a settlement; recording never changes what
+    the tool returns or raises, or who is admitted."""
     _kernel_answers(monkeypatch, answers * 2, recheck)
-    scope = _bound_scope()
-    token = owner_workspace._dated_project_scope.set(scope)
-    dispatch = set_current_observability_context(tool_call_id="call-\x00-漢")  # as the tool wrapper binds it
-    try:
-        result = owner_workspace_tools._handle_project_steward_snapshot({"project_id": project_id})
-    finally:
-        reset_current_observability_context(dispatch)
-    try:
-        plain = owner_workspace_tools._handle_project_steward_snapshot({"project_id": project_id})
-    finally:
-        owner_workspace._dated_project_scope.reset(token)
+    scope, again = _bound_scope(), _bound_scope()
+    result = _snapshot_in(scope, project_id, "call-\x00-漢")
+    plain = _snapshot_in(again, project_id)  # the same read outside any dispatch
 
-    assert scope._lookup_settled == marked
-    assert result == plain  # the same read without a dispatch: no note, the same reply
-    if marked and marked[0][2] == _OK:
+    assert _shape(scope._lookup_settled) == marked
+    assert _shape(again._lookup_settled) == [(*r[:2], "", r[3]) if r[0] == "attempt" else r for r in marked]
+    assert result == plain
+    if marked[1:] == [("settled", 0, _OK)]:
         assert json.loads(result) == _SNAPSHOT
 
 
 @pytest.mark.parametrize("close", ["ended", "cancel"])
-@pytest.mark.parametrize(("answer", "marked"), [("ok", []), ("missing", [("call-1", _BOUND, _MISS)])])
+@pytest.mark.parametrize(("answer", "marked"), [("ok", []), ("missing", [("settled", 0, _MISS)])])
 def test_success_note_needs_the_fire_open_when_the_read_returns(monkeypatch, close, answer, marked):
-    """f6228d91: a read in flight when the fire closes notes no success (the
-    not-found note is unchanged); what the tool returns is unchanged."""
+    """f6228d91: a read in flight when the fire closes settles no success (the
+    not-found settlement is unchanged); what the tool returns is unchanged."""
     cancel = threading.Event()
     scope = _bound_scope(cancel)
 
@@ -1768,7 +1816,7 @@ def test_success_note_needs_the_fire_open_when_the_read_returns(monkeypatch, clo
     finally:
         owner_workspace._dated_project_scope.reset(token)
 
-    assert scope._lookup_settled == marked
+    assert _shape(scope._lookup_settled) == [("attempt", 0, "call-1", _BOUND)] + marked
     assert result == (_SNAPSHOT if answer == "ok" else {**result, "code": "project_not_found"})
 
 
@@ -1779,9 +1827,9 @@ class _Unappendable(list):
         raise RuntimeError("marker unwritable")
 
 
-@pytest.mark.parametrize("answer", ["ok", "missing"])
+@pytest.mark.parametrize("answer", ["ok", "missing", "boom"])
 def test_noting_never_changes_the_read(monkeypatch, answer):
-    """A marker that cannot be written loses the note, never the read's result."""
+    """A marker that cannot be written loses the records, never the read's result."""
     _kernel_answers(monkeypatch, [answer, answer])
     scope = _bound_scope()
     token = owner_workspace._dated_project_scope.set(scope)
@@ -1800,7 +1848,9 @@ def test_noting_never_changes_the_read(monkeypatch, answer):
     assert result == plain
 
 
-def test_marker_lives_for_one_run_and_a_closed_fire_never_sets_it(monkeypatch):
+def test_marker_lives_for_one_run_and_a_closed_fire_settles_nothing(monkeypatch):
+    """A closed fire refuses each read of the bound Project; each leaves its attempt
+    unsettled. The marker is the run's own and holds nothing of the snapshot."""
     _kernel_answers(monkeypatch, ["missing", "ok"])
     closed, open_ = _bound_scope(), _bound_scope()
     closed.ended.set()
@@ -1814,18 +1864,23 @@ def test_marker_lives_for_one_run_and_a_closed_fire_never_sets_it(monkeypatch):
             owner_workspace._dated_project_scope.reset(token)
         assert replies[0]["code"] == "project_not_found"
 
-    assert closed._lookup_settled == []
-    assert open_._lookup_settled == [("call-1", _BOUND, _MISS), ("call-2", _BOUND, _OK)]
+    assert _shape(closed._lookup_settled) == [("attempt", 0, "call-1", _BOUND), ("attempt", 1, "call-2", _BOUND)]
+    assert _shape(open_._lookup_settled) == [
+        ("attempt", 0, "call-1", _BOUND), ("settled", 0, _MISS), ("attempt", 1, "call-2", _BOUND), ("settled", 1, _OK),
+    ]
     assert _bound_scope()._lookup_settled == []
     assert owner_workspace.DatedProjectScope()._lookup_settled == []
     # The marker is no part of the scope's identity, and holds nothing of the snapshot.
     assert open_ == _bound_scope() and repr(open_) == repr(_bound_scope())
 
 
-def test_watch_wraps_only_the_start_hook_and_ignores_runs_without_a_bound_project():
-    """9a29e31d: the result as shown (completion hook, guardrail) is no evidence:
-    the capture wraps neither; an earlier start hook still runs."""
+def test_watch_wraps_no_hook_and_ignores_runs_without_a_bound_project():
+    """c6c75ec6 / f8d44fee / 9a29e31d: the capture wraps and reads no hook of the
+    agent (start, completion, guardrail); only the reads' own records settle."""
     began, shown = [], []
+
+    def start(*call):
+        began.append(call)
 
     def complete(*call):
         shown.append(call)
@@ -1834,7 +1889,7 @@ def test_watch_wraps_only_the_start_hook_and_ignores_runs_without_a_bound_projec
         return result
 
     class _Agent:
-        tool_start_callback = staticmethod(lambda *a: began.append(a))
+        tool_start_callback = staticmethod(start)
         tool_complete_callback = staticmethod(complete)
         _append_guardrail_observation = staticmethod(guardrail)
 
@@ -1844,12 +1899,15 @@ def test_watch_wraps_only_the_start_hook_and_ignores_runs_without_a_bound_projec
     agent.tool_start_callback("c0", "project_steward_snapshot", {"project_id": _BOUND})
     agent.tool_complete_callback("c0", "project_steward_snapshot", {"project_id": _BOUND}, json.dumps(_SNAPSHOT))
 
-    assert began == [("c0", "project_steward_snapshot", {"project_id": _BOUND})] and len(shown) == 1
-    assert set(vars(agent)) == {"tool_start_callback", "_required_snapshot"}
-    assert capture.outcome()[:2] == ("unconfirmed", None)  # a shown success is no evidence
-    scope._lookup_settled.append(("c0", _BOUND, _OK))
+    assert len(began) == 1 and len(shown) == 1 and agent.tool_start_callback is start
+    assert set(vars(agent)) == {"_required_snapshot"}
+    assert capture.outcome()[:2] == ("unconfirmed", None)  # a start or a shown success is no evidence
+    scope._lookup_settled.extend([_began(_T0), ("settled", _T0, _OK)])
     assert capture.outcome()[:2] == ("succeeded", None)
     assert executions.required_snapshot_finish([agent]) == {"required_snapshot": capture}
+    hookless = SimpleNamespace()
+    assert executions.watch_required_snapshot(scope, hookless, "job-1") is not None
+    assert set(vars(hookless)) == {"_required_snapshot"}
     for unbound in (None, owner_workspace.DatedProjectScope()):
         bare = _Agent()
         assert executions.watch_required_snapshot(unbound, bare, "job-1") is None
@@ -1962,7 +2020,7 @@ def test_failed_session_write_of_an_admitted_miss_still_settles_it(monkeypatch, 
     assert execution["status"] == "failed"
     assert "session storage could not be written" in execution["error"]
     assert shown == []
-    assert scopes[0]._lookup_settled == [("call-real", _BOUND, "not_found")]
+    assert _shape(scopes[0]._lookup_settled) == [("attempt", 0, "call-real", _BOUND), ("settled", 0, "not_found")]
     receipt = executions.get_required_snapshot_result(execution["id"])
     assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)
     assert receipt["witness_ref"] is not None
@@ -2066,7 +2124,9 @@ def test_failed_session_write_after_a_typed_success_still_records_succeeded(
         assert shown == []
     else:
         assert [call[:2] for call in shown] == [("call-real", "project_steward_snapshot")]
-    assert scopes[0]._lookup_settled == [("call-real", _BOUND, "not_found" if "missing" in answers else "ok")]
+    assert _shape(scopes[0]._lookup_settled) == [
+        ("attempt", 0, "call-real", _BOUND), ("settled", 0, "not_found" if "missing" in answers else "ok"),
+    ]
     receipt = executions.get_required_snapshot_result(execution["id"])
     assert (receipt["outcome"], receipt["failure_code"]) == (outcome, code)
     assert receipt["witness_ref"] is not None
@@ -2147,7 +2207,9 @@ def test_only_the_admitted_reads_own_note_settles_whatever_is_shown(
     assert (receipt["outcome"], receipt["failure_code"]) == (outcome, code)
     assert (receipt["witness_ref"] is None) == (outcome == "unconfirmed")
     kind = {"ok": "ok", "missing": "not_found"}.get(answers[0]) if answers else None
-    assert scopes[0]._lookup_settled == ([("call-real", _BOUND, kind)] if kind else [])
+    assert _shape(scopes[0]._lookup_settled) == [("attempt", 0, "call-real", _BOUND)] + (
+        [("settled", 0, kind)] if kind else []
+    )
 
 
 @pytest.mark.parametrize(
@@ -2219,13 +2281,16 @@ def test_success_settled_before_a_cooperative_cancel_is_kept(monkeypatch, tmp_pa
         assert (execution["status"], execution["error"]) == ("failed", _SHUTDOWN)
     receipt = executions.get_required_snapshot_result(execution["id"])
     assert (receipt["outcome"], receipt["failure_code"]) == (outcome, None)
-    assert scopes[0]._lookup_settled == ([("call-real", _BOUND, "ok")] if outcome == "succeeded" else [])
+    assert _shape(scopes[0]._lookup_settled) == [("attempt", 0, "call-real", _BOUND)] + (
+        [("settled", 0, "ok")] if outcome == "succeeded" else []
+    )
 
 
 @pytest.mark.parametrize("parallel", [True, False], ids=["concurrent-path", "sequential-path"])
-def test_both_executor_paths_start_each_call_before_its_read(monkeypatch, tmp_path, parallel):
-    """Both executor paths fire the start hook before each dispatch: an admitted
-    miss beside a refused call of the same turn stays unconfirmed on either."""
+def test_both_executor_paths_record_each_read_before_its_admission(monkeypatch, tmp_path, parallel):
+    """On both executor paths each read records its attempt before the guard's
+    admission: an admitted miss beside a refused read of the same turn stays
+    unconfirmed on either; the agent's own start hook is left as it was."""
     import tools.approval_context as approval_context
     from agent import tool_dispatch_helpers
 
@@ -2256,7 +2321,11 @@ def test_both_executor_paths_start_each_call_before_its_read(monkeypatch, tmp_pa
     assert sorted(began) == ["call-a", "call-b"]
     receipt = executions.get_required_snapshot_result(execution["id"])
     assert (receipt["outcome"], receipt["failure_code"]) == ("unconfirmed", None)
-    assert scopes[0]._lookup_settled == [("call-a", _BOUND, "not_found")]
+    marker = scopes[0]._lookup_settled
+    attempts = {record[2]: record[1] for record in marker if record[0] == "attempt"}
+    assert sorted(attempts) == ["call-a", "call-b"] and attempts["call-a"] is not attempts["call-b"]
+    assert [record[3] for record in marker if record[0] == "attempt"] == [_BOUND, _BOUND]
+    assert [record for record in marker if record[0] == "settled"] == [("settled", attempts["call-a"], "not_found")]
 
 
 def test_handler_failure_after_the_read_returned_is_typed_by_the_read(monkeypatch, tmp_path):
@@ -2273,3 +2342,243 @@ def test_handler_failure_after_the_read_returned_is_typed_by_the_read(monkeypatc
     assert "internal error" in _SnapshotAgent.shown[0]
     receipt = executions.get_required_snapshot_result(execution["id"])
     assert (receipt["outcome"], receipt["failure_code"]) == ("succeeded", None)
+
+
+_DELEGATE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "delegate_task",
+        "description": "Delegate one goal to a child agent.",
+        "parameters": {"type": "object", "properties": {"goal": {"type": "string"}}},
+    },
+}
+
+
+def _delegating_agent(tmp_path, parent, child=None, *, after=None):
+    """The real agent and its real executor for one dated run. Its model asks, one call
+    per turn, for the bound Project's snapshot for each (call id, lookback_days) in
+    ``parent``; with ``child``, it then asks the real delegate_task tool for one child,
+    which that tool builds as this same real agent and runs in a copy of the run's
+    context, and the child's model asks for each pair in ``child``. ``after()`` runs in
+    the parent's own context when its turns are over. ``agents`` lists each agent built."""
+    home = tmp_path / "agent-home"
+    (home / "logs").mkdir(parents=True, exist_ok=True)
+
+    def _turn(name, call_id, args):
+        return _model_reply("", [SimpleNamespace(id=call_id, type="function", function=SimpleNamespace(
+            name=name, arguments=json.dumps(args),
+        ))])
+
+    class _DelegatingAgent(_AIAgent):
+        agents = []
+
+        def __init__(self, *args, **kwargs):
+            delegated = kwargs.get("platform") == "subagent"
+            with contextlib.ExitStack() as patched:
+                for target, value in (
+                    ("model_tools.get_tool_definitions", mock.Mock(return_value=[_SNAPSHOT_TOOL, _DELEGATE_TOOL])),
+                    ("model_tools.check_toolset_requirements", mock.Mock(return_value={})),
+                    ("agent.process_bootstrap.OpenAI", mock.MagicMock()),
+                    ("run_agent._hermes_home", home),
+                    ("agent.model_metadata.fetch_model_metadata", mock.Mock(return_value={})),
+                ):
+                    patched.enter_context(mock.patch(target, value))
+                super().__init__(
+                    api_key=kwargs.get("api_key"), base_url="https://openrouter.ai/api/v1",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True,
+                    skip_background_review=True, platform=kwargs.get("platform"),
+                    session_id=kwargs.get("session_id"),
+                )
+            turns = [
+                _turn("project_steward_snapshot", call_id, {"project_id": _BOUND, "lookback_days": days})
+                for call_id, days in (child if delegated else parent)
+            ]
+            if child and not delegated:
+                turns.append(_turn("delegate_task", "call-delegate", {"goal": "Read the Project snapshot again."}))
+            self.client = mock.MagicMock()
+            self.client.chat.completions.create.side_effect = turns + [_model_reply("done")]
+            self._cached_system_prompt = "You write the dated report."
+            self._use_prompt_caching = False
+            self.compression_enabled = False
+            self.save_trajectories = False
+            self._flush_messages_to_session_db = lambda messages, conversation_history=None: True
+            type(self).agents.append(self)
+
+        def run_conversation(self, *args, **kwargs):
+            try:
+                return super().run_conversation(*args, **kwargs)
+            finally:
+                if after is not None and self is type(self).agents[0]:
+                    after()
+
+    return _DelegatingAgent
+
+
+def _answered_by(log, answer):
+    """An answer of _kernel_answers that logs the call id of the read it answers."""
+    import tools.approval_context as approval_context
+
+    def _answer():
+        log.append(approval_context._approval_tool_call_id.get())
+        return answer
+
+    return _answer
+
+
+def _delegated_fire(monkeypatch, tmp_path, parent, child, answers, *, recheck=_BOUND, after=None):
+    """One saved, claimed one-shot through the real scheduler, run by _delegating_agent;
+    returns its receipt's (outcome, failure code), the run's scope and the agent class."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    _jobs, fire = _real_fire(monkeypatch, tmp_path)
+    scopes = []
+
+    def _scope(cancel=None):
+        scopes.append(_bound_scope(cancel))
+        return scopes[-1]
+
+    agent_cls = _delegating_agent(tmp_path, parent, child, after=after)
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [], answers, scope=_scope, job=fire, recheck=recheck, agent_cls=agent_cls,
+    )
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    return (receipt["outcome"], receipt["failure_code"]), scopes[0], agent_cls
+
+
+@pytest.mark.parametrize(
+    ("parent", "child", "answers", "outcome"),
+    [
+        ([("call-p", 7)], [("call-c", 8)], ["missing", "boom"], ("unconfirmed", None)),
+        ([("call-p", 7), ("call-c", 8)], None, ["missing", "boom"], ("unconfirmed", None)),
+        ([("call-p", 7)], [("call-c", 8)], ["missing", "missing"], ("failed", _NOT_FOUND)),
+    ],
+    ids=["delegated-retry-fails-otherwise", "same-retry-in-the-parent", "parent-and-delegated-miss"],
+)
+def test_delegated_lookup_of_the_bound_project_is_an_attempt_of_the_run(
+    monkeypatch, tmp_path, parent, child, answers, outcome
+):
+    """c6c75ec6: the parent's admitted lookup raised project_not_found; the same
+    Project's retry, made by a child the real delegate_task tool built and ran in a
+    copy of the run's context, was admitted and raised invalid_argument. That retry is
+    an unsettled attempt of the run, as the same retry made by the parent is."""
+    read = []
+    got, scope, agents = _delegated_fire(
+        monkeypatch, tmp_path, parent, child, [_answered_by(read, answer) for answer in answers]
+    )
+
+    assert got == outcome
+    assert read == ["call-p", "call-c"]  # both reads were admitted and ran
+    assert len(agents.agents) == (2 if child else 1)
+    if child:
+        assert agents.agents[1]._delegate_depth == 1 and agents.agents[1].platform == "subagent"
+    attempts = [record for record in scope._lookup_settled if record[0] == "attempt"]
+    assert [(record[2], record[3]) for record in attempts] == [("call-p", _BOUND), ("call-c", _BOUND)]
+
+
+def test_delegated_lookup_refused_by_the_guard_is_an_unsettled_attempt(monkeypatch, tmp_path):
+    """c6c75ec6: after the parent's admitted miss, the guard refuses the delegated
+    child's lookup of the bound Project (the binding recheck fails): unconfirmed."""
+    import tools.approval_context as approval_context
+
+    def _recheck(_scope):  # the guard admits the parent's call only
+        return _BOUND if approval_context._approval_tool_call_id.get() == "call-p" else "proj-replaced"
+
+    got, scope, agents = _delegated_fire(
+        monkeypatch, tmp_path, [("call-p", 7)], [("call-c", 8)], ["missing"], recheck=_recheck
+    )
+
+    assert got == ("unconfirmed", None)
+    assert len(agents.agents) == 2
+    assert [record[2] for record in scope._lookup_settled if record[0] == "attempt"] == ["call-p", "call-c"]
+    assert [record[2] for record in scope._lookup_settled if record[0] == "settled"] == ["not_found"]
+
+
+@pytest.mark.parametrize(
+    ("ids", "answers", "outcome"),
+    [
+        (("call-shared", "call-shared"), ["boom", "missing"], ("unconfirmed", None)),
+        (("call-p", "call-c"), ["boom", "missing"], ("unconfirmed", None)),
+        (("call-shared", "call-shared"), ["missing", "missing"], ("failed", _NOT_FOUND)),
+    ],
+    ids=["reused-call-id", "distinct-call-ids", "reused-call-id-both-miss"],
+)
+def test_a_lookup_is_settled_only_by_its_own_dispatch_whatever_call_id_it_shares(
+    monkeypatch, tmp_path, ids, answers, outcome
+):
+    """f8d44fee: the parent's admitted lookup raised invalid_argument and the delegated
+    child's admitted lookup raised project_not_found, the two model sessions having
+    supplied the same tool call id or distinct ones. The child's miss never settles the
+    parent's lookup: unconfirmed either way; two misses are failed."""
+    read = []
+    got, scope, _agents = _delegated_fire(
+        monkeypatch, tmp_path, [(ids[0], 7)], [(ids[1], 8)], [_answered_by(read, answer) for answer in answers]
+    )
+
+    assert got == outcome
+    assert read == list(ids)
+    tokens = [record[1] for record in scope._lookup_settled if record[0] == "attempt"]
+    assert len(tokens) == 2 and tokens[0] is not tokens[1]
+
+
+def test_execute_code_lookup_of_the_bound_project_is_an_attempt_of_the_run(monkeypatch, tmp_path):
+    """After the parent's admitted miss, a read of the bound Project made as
+    execute_code's RPC makes it (handle_function_call with no tool call id) inside
+    the run's scope raises invalid_argument: unconfirmed."""
+    from tools.code_execution_rpc import _default_dispatch
+
+    replies = []
+
+    def _rpc():
+        replies.append(_default_dispatch("cron-task")("project_steward_snapshot", {"project_id": _BOUND, "lookback_days": 9}))
+
+    got, scope, _agents = _delegated_fire(monkeypatch, tmp_path, [("call-p", 7)], None, ["missing", "boom"], after=_rpc)
+
+    assert "invalid_argument" in replies[0]
+    assert got == ("unconfirmed", None)
+    assert [record[2] for record in scope._lookup_settled if record[0] == "attempt"] == ["call-p", ""]
+
+
+def test_worker_read_of_the_bound_project_records_its_attempt_and_settlement(tmp_path, monkeypatch):
+    """In a planning worker pinned to its own board, with its profile home under the
+    root, the dated branch reads the bound Project on another board from the root
+    registry, as the stores read directly prove, and writes none of them; the read's
+    attempt and settlement are on the marker and the capture types it succeeded."""
+    import time
+    from pathlib import Path
+
+    from hermes_cli import projects_db
+    from tests.hermes_cli import test_owner_steward_root_registry as registry
+
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    ctx = owner_workspace.OwnerContext(actor="default", profile="default", session="run_owt")
+    project = registry._bootstrap(ctx, "Garden Plan")
+    registry._fill_board(project)
+    worker = registry._bootstrap(ctx, "Planning Desk")
+    task_id = registry._planning_task(worker)
+    profile_home = root / "profiles" / registry.PLANNER
+    profile_home.mkdir(parents=True)
+    with projects_db.connect_closing(profile_home / "projects.db"):
+        pass
+    registry._enter_planning_worker(monkeypatch, root, worker["board"], task_id)
+    stores = [
+        root / "projects.db", profile_home / "projects.db",
+        registry._board_db(root, project["board"]), registry._board_db(root, worker["board"]),
+    ]
+    before = [path.stat().st_mtime_ns for path in stores]
+    scope = owner_workspace.DatedProjectScope(
+        project["project_id"], project["board"], "default", "default", time.time() + 5
+    )
+
+    reply = json.loads(_snapshot_in(scope, project["project_id"], "call-worker"))
+
+    assert Path(os.environ["HERMES_KANBAN_DB"]).resolve() == registry._board_db(root, worker["board"]).resolve()
+    assert os.environ["HERMES_KANBAN_BOARD"] == worker["board"] and os.environ["HERMES_KANBAN_TASK"] == task_id
+    assert Path(os.environ["HERMES_HOME"]) == profile_home
+    registry._assert_snapshot_matches_stores(reply, root, project["project_id"])
+    assert [path.stat().st_mtime_ns for path in stores] == before
+    assert _shape(scope._lookup_settled) == [
+        ("attempt", 0, "call-worker", project["project_id"]), ("settled", 0, "ok"),
+    ]
+    assert _capture(scope=scope).outcome()[:2] == ("succeeded", None)
