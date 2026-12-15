@@ -991,15 +991,20 @@ def _app_digest(env: bytes) -> str:
 
 
 def _release_with_staged_shell(tmp_path, monkeypatch, root, *, change=None, absent=(), empty=(), running=None, inspect=0,
-                               stack=None, **app):
+                               stack=None, tools=None, **app):
     """The registered release with the actual staged settings check run by a real local sh in a copy
     of the staged files, its docker a stand-in that notes every call: exec runs in the running app as
     docker would, the token folder a local one; inspect gives the running app's settings (by default
     those the unchanged file made); any other docker call fails. ``change`` edits the staged file's
-    bytes. The Stack answers every other command. Answers _entry's five and the docker calls."""
+    bytes; ``tools`` adds stand-in programs and the staged shell's exit status is kept in the folder's
+    ``status`` (review 4). The Stack answers every other command. Answers _entry's five and the docker
+    calls."""
     scripts, folder, tokens = (tmp_path / name for name in ("raphael-journeys", "server-2", "tokens"))
     for path in (scripts, folder, tokens):
         path.mkdir(parents=True)
+    for name, body in (tools or {}).items():
+        (folder / name).write_text(f"#!/bin/sh\n{body}\n")
+        (folder / name).chmod(0o755)
     for name in _STAGED_FILES:
         (scripts / name).write_bytes((_SCRIPTS_SOURCE / name).read_bytes())
     made_with = (scripts / "stack-app.settings").read_bytes()
@@ -1024,6 +1029,7 @@ def _release_with_staged_shell(tmp_path, monkeypatch, root, *, change=None, abse
         assert command.startswith(f"cd '{SCRIPTS}' ")
         done = subprocess.run(["sh", "-c", command.replace(f"cd '{SCRIPTS}' ", f"cd '{scripts}' ", 1)], stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=60, env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"})
+        (folder / "status").write_text(f"{done.returncode}\n")
         return done.returncode, done.stdout
 
     stack.answer = staged_in_sh
@@ -1244,6 +1250,146 @@ def test_review_3_finding_1_a_move_whose_staged_file_no_longer_gives_the_pin_wri
     assert done is moved and (writes != []) is moved
     if not moved:
         assert {name: after[name]["id"] for name in (APP_C, GW_C)} == {APP_C: _app_id(61), GW_C: _app_id(63)}
+
+
+# Review 4: each producer of the settings proof, by its program and the test that tells its own call from
+# any other use of that program: the two wc by what they read (the filtered bytes' count a pipe, the file's
+# own count the file), the settings sed by the file it reads. Sort and sha256sum also serve the running
+# app's settings, read after the file's digest: the staged shell's exit status tells which use refused.
+_PRODUCERS = {
+    "tr-filter": ("tr", "true"),
+    "wc-counting-the-pipe": ("wc", "test -p /dev/stdin"),
+    "wc-counting-the-file": ("wc", "test -f /dev/stdin"),
+    "settings-sed": ("sed", 'case "$*" in *stack-app.settings*) true ;; *) false ;; esac'),
+    "sort": ("sort", "true"),
+    "sha256sum": ("sha256sum", "true"),
+}
+
+
+def _producers(fault=None) -> dict[str, str]:
+    """Stand-ins for the programs of the settings proof: each notes its name in the folder's
+    ``called`` and runs the real program; on ``fault``'s own call, that program prints exactly
+    its normal output, notes ``<fault>-failed`` and exits 1."""
+    stand_ins = {tool: f'echo {tool} >> "${{0%/*}}/called"\nexec {shutil.which(tool)} "$@"' for tool, _own in _PRODUCERS.values()}
+    if fault is not None:
+        tool, own = _PRODUCERS[fault]
+        real = shutil.which(tool)
+        stand_ins[tool] = (f'echo {tool} >> "${{0%/*}}/called"\n{own} || exec {real} "$@"\n'
+                           f'{real} "$@"\necho {fault}-failed >> "${{0%/*}}/called"\nexit 1')
+    return stand_ins
+
+
+@pytest.mark.parametrize("producer", list(_PRODUCERS))
+def test_review_4_a_settings_proof_producer_failing_after_its_output_refuses_the_registered_release_before_any_write(
+    tmp_path, root, monkeypatch, capsys, sent, journeys, producer
+):
+    """Review 4: through the registered release, one producer of the actual staged shell's settings
+    proof (the tr filter, the wc of its pipe, the wc of the file, the settings sed, the sort or the
+    sha256sum) prints exactly its normal output and then exits 1. Its own status decides: refused
+    with no transfer, tag, build or move, the pair unchanged and no production runner."""
+    batch_id, code, host, app, stack, docker = _release_with_staged_shell(tmp_path, monkeypatch, root, tools=_producers(producer))
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and "runner" not in app.calls
+    _no_write(stack)
+    assert (stack.app["id"], stack.app["image"], stack.gateway["id"]) == (_app_id(1), BASE_ID, _app_id(201))
+    # The refusal is the settings proof's own: its fault fired once, and the staged shell stopped at the file's
+    # digest (its exit 14), after the token test and before the running app's settings were read.
+    assert (tmp_path / "server-2" / "called").read_text().split().count(f"{producer}-failed") == 1
+    assert (tmp_path / "server-2" / "status").read_text() == "14\n" and [args[0] for args in docker] == ["exec"]
+    out = capsys.readouterr().out
+    assert f"Refused: {rehearsal.NOT_PROVED}." in out.splitlines() and SENTINEL not in out
+
+
+def test_review_4_control_every_producer_of_the_settings_proof_succeeding_the_registered_release_passes(
+    tmp_path, root, monkeypatch, capsys, sent, journeys
+):
+    """The same stand-ins, each succeeding: the release rehearses, passes and admits the production runner."""
+    batch_id, code, host, _app, stack, docker = _release_with_staged_shell(tmp_path, monkeypatch, root, tools=_producers(), result=None)
+    assert code == 0 and sent == [RELEASED.format(batch_id)] and journeys == [1] and "app runner" in host.journal
+    assert stack.moves == _ALL_MOVES and [args[0] for args in docker] == ["exec", "inspect"]
+    assert (tmp_path / "server-2" / "status").read_text() == "0\n"
+    assert set((tmp_path / "server-2" / "called").read_text().split()) == {"tr", "wc", "sed", "sort", "sha256sum"}
+    out = capsys.readouterr().out
+    assert PASSED in out.splitlines() and SENTINEL not in out
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["forward-move", "restore"])
+@pytest.mark.parametrize("producer", list(_PRODUCERS))
+def test_review_4_a_settings_proof_producer_failing_after_its_output_stops_the_move_and_the_restore_before_any_removal(
+    tmp_path, monkeypatch, producer, restore
+):
+    """Review 4: the actual forward move's shell and the actual restore's, run by a real shell; one
+    producer of the settings proof fails after printing its normal output, on its own call, the only
+    use of its program in the move's shell. No docker rm, create, run or start is recorded and every
+    container stays."""
+    moved, writes, after = _move_on_server_2(tmp_path, monkeypatch, BASE_REV if restore else APP_NEW,
+                                             tools=_producers(producer), restore=restore)
+    assert not moved and writes == []
+    assert {name: one["id"] for name, one in after.items()} == {name: _app_id(60 + n) for n, name in enumerate(CONTAINERS)}
+    assert (tmp_path / "server-2" / "called").read_text().split().count(f"{producer}-failed") == 1
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["forward-move", "restore"])
+def test_review_4_control_every_producer_succeeding_the_move_and_the_restore_make_the_two_again(tmp_path, monkeypatch, restore):
+    """The same stand-ins, each succeeding: the move and the restore remove and make the two again."""
+    revision = BASE_REV if restore else APP_NEW
+    moved, writes, after = _move_on_server_2(tmp_path, monkeypatch, revision, tools=_producers(), restore=restore)
+    assert moved and writes == [("rm", GW_C), ("rm", APP_C), ("run", APP_C), ("run", GW_C)]
+    assert after[APP_C]["args"][-1] == f"raphael-journeys-app:{revision}-{CA}"
+    assert {"tr", "wc", "sed", "sort", "sha256sum"} <= set((tmp_path / "server-2" / "called").read_text().split())
+
+
+def _digest_in_sh(tmp_path: Path, data: bytes) -> tuple[int, bytes]:
+    """The settings proof's digest of a staged file holding ``data``, run by a real sh: its exit
+    status and what it printed, the digest once the file's bytes are proved."""
+    staged = tmp_path / "stack-app.settings"
+    staged.write_bytes(data)
+    done = subprocess.run(["sh", "-c", rehearsal._SETTINGS_DIGEST.replace("<file>", shlex.quote(str(staged))) + ' && echo "$h"'],
+                          stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+    return done.returncode, done.stdout
+
+
+_COUNTED = {  # (an edit of the staged file's bytes, whether its bytes are proved, the staged proof's answer): as before review 4
+    "empty": (lambda data: b"", True, "by-the-line-rules"),
+    "no-final-newline": (lambda data: data.rstrip(b"\n"), True, "proved"),
+    "several-final-newlines": (lambda data: data + b"\n\n\n", True, "proved"),
+    "the-last-byte-a-dot-in-a-comment": (lambda data: data + b"# a note.", True, "proved"),
+    "the-last-byte-a-dot-in-a-value": (lambda data: data.rstrip(b"\n") + b".", True, "proved"),
+    "a-dot-alone": (lambda data: b".", True, "by-the-line-rules"),
+    "multibyte-utf-8": (lambda data: data.replace(b"PORT=3000", "PORT=3000-rapha\u00ebl-\u65e5\u672c".encode()), True, "proved"),
+    "a-nul-in-a-value": (lambda data: data.replace(b"PORT=3000", b"PORT=3000\0"), False, "by-the-file-s-own-digest"),
+    "a-nul-the-last-byte": (lambda data: data + b"\0", False, "by-the-file-s-own-digest"),
+    "a-nul-in-a-comment": (lambda data: b"# a\0note\n" + data, False, "by-the-file-s-own-digest"),
+    "a-nul-alone": (lambda data: b"\0", False, "by-the-line-rules"),
+}
+# The docker calls the staged shell makes before each answer: the line rules refuse before the token test.
+_ANSWERED = {"by-the-line-rules": [], "by-the-file-s-own-digest": ["exec"], "proved": ["exec", "inspect"]}
+
+
+@pytest.mark.parametrize("name", list(_COUNTED))
+def test_review_4_the_byte_check_counts_every_byte_of_the_staged_file_as_before(tmp_path, name):
+    """The changed byte check, run by a real sh: the filtered bytes, kept whole with their last
+    newlines and a last dot, are counted against the file's own count. A NUL anywhere still
+    refuses; any other file is proved as before, with the digest of its settings lines."""
+    edit, proved, _answer = _COUNTED[name]
+    data = edit((_SCRIPTS_SOURCE / "stack-app.settings").read_bytes())
+    status, out = _digest_in_sh(tmp_path, data)
+    lines = [line for line in data.split(b"\n") if line.strip() and not line.startswith(b"#")]
+    if proved:  # no settings line at all digests the one empty line the shell prints
+        assert (status, out) == (0, f"{_digest(lines or [b''])}  -\n".encode())
+    else:
+        assert status != 0 and out == b""
+
+
+@pytest.mark.parametrize("name", list(_COUNTED))
+def test_review_4_the_staged_proof_answers_every_edge_file_as_before_with_the_running_app_made_with_it(tmp_path, monkeypatch, name):
+    """The same files through the actual staged shell, the running app made with each: proved as
+    before, multibyte values too; a NUL refused at the file's own digest, before the running app is
+    read; an empty file and a lone dot or NUL refused by the line rules, as before."""
+    edit, _proved, answer = _COUNTED[name]
+    data = edit((_SCRIPTS_SOURCE / "stack-app.settings").read_bytes())
+    found, docker = _staged_on_server_2(tmp_path, monkeypatch, lambda _text: data.decode(), running=_running_env(data))
+    assert found is (answer == "proved") and [call.split(" ")[0] for call in docker] == _ANSWERED[answer]
 
 
 def test_f3_exactly_20_gib_passes(home, monkeypatch):
@@ -1740,14 +1886,19 @@ _WRITES = {"rm", "run", "create", "start", "restart", "stop", "kill", "rename", 
 
 
 def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), foreign=(), images=None, lying=(), created=(),
-                      bad_made=None, edit=None):
+                      bad_made=None, edit=None, tools=None, restore=False):
     """The rehearsal's move of ``revision``, its commands run by a real shell against a stand-in
     docker that notes every call, the staged settings in a copy of the scripts folder and their
     digest pinned; ``edit`` changes the file's bytes after the proof (None from it: removed) (review
-    3, finding 1): (moved, the calls that write, by the container they name, the containers after it)."""
+    3, finding 1); ``tools`` adds stand-in programs and ``restore`` runs the actual restore instead,
+    its move back to the prior revision and its proof's reads (review 4): (moved, the calls that
+    write, by the container they name, the containers after it)."""
     folder, scripts = tmp_path / "server-2", tmp_path / "raphael-journeys"
     folder.mkdir()
     scripts.mkdir()
+    for name, body in (tools or {}).items():
+        (folder / name).write_text(f"#!/bin/sh\n{body}\n")
+        (folder / name).chmod(0o755)
     staged = (_SCRIPTS_SOURCE / "stack-app.settings").read_bytes()
     if (now := staged if edit is None else edit(staged)) is not None:
         (scripts / "stack-app.settings").write_bytes(now)
@@ -1772,12 +1923,15 @@ def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), 
     stack.base, stack.ca, stack.platform, stack.settings = BASE_REV, CA, PLATFORM, _staged_digest(staged)
     stack.images, stack.gateway = {BASE_REV: BASE_ID, APP_NEW: CAND_ID}, {"image": GW_IMAGE, "settings": SETTINGS_SHA}
     stack.created = {APP_C: APP_C in created, GW_C: GW_C in created}
-    try:
-        stack._move(revision)
-    except RuntimeError:
-        moved = False
+    if restore:
+        moved = stack._restore()[0]
     else:
-        moved = True
+        try:
+            stack._move(revision)
+        except RuntimeError:
+            moved = False
+        else:
+            moved = True
     calls = [json.loads(line) for line in (folder / "log").read_text().splitlines()]
     after = json.loads((folder / "state").read_text())["containers"]
     named |= {one["id"]: name for name, one in after.items()}

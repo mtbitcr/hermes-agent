@@ -139,10 +139,12 @@ test -n "$k" || exit 6
 # Review 3, finding 1: the settings as docker hands them to the app, a digest of their sorted lines,
 # blank and # lines skipped: of the staged file (``<file>``; a NUL refuses, as a shell's read drops
 # it), and of the running app's config for the template's app names (``k``), the image's own others
-# left out. A name on one side only differs.
+# left out. A name on one side only differs. Review 4: each producer's own status decides, none hidden
+# by a pipe or by test: the filter's bytes are kept (a dot keeps their last newlines), then counted.
 _SETTINGS_DIGEST = (
-    r"""f=$(LC_ALL=C sed -e '/^#/d' -e '/^[[:space:]]*$/d' <file>) && test "$(tr -d '\000' < <file> | wc -c)" -eq"""
-    r""" "$(wc -c < <file>)" && f=$(printf '%s\n' "$f" | LC_ALL=C sort) && h=$(printf '%s\n' "$f" | sha256sum)"""
+    r"""f=$(LC_ALL=C sed -e '/^#/d' -e '/^[[:space:]]*$/d' <file>) && z=$(tr -d '\000' < <file> && echo .)"""
+    r""" && c=$(printf '%s' "${z%.}" | wc -c) && b=$(wc -c < <file>) && test "$c" -eq "$b" && f=$(printf '%s\n' "$f" | LC_ALL=C sort)"""
+    r""" && h=$(printf '%s\n' "$f" | sha256sum)"""
 )
 _APP_SETTINGS = r"""e=$(docker inspect --type container --format '{{range .Config.Env}}{{println .}}{{end}}' raphael-journeys-app) || exit 15
 r=$(printf '%s\n' "$e" | while IFS= read -r l; do
