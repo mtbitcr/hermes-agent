@@ -215,10 +215,13 @@ def _positive_id(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _names_message(reply: Any, topic: Optional[str] = None) -> bool:
+def _names_message(reply: Any, topic: Optional[str] = None, *, every_part_listed: bool = False) -> bool:
     """Whether a Telegram reply names every message it made by a positive id: its message id and
     each id it lists (every chunk the native sender sent, any continuation). The proof that the
-    platform accepted all of it; a reply that cannot be read proves nothing.
+    platform accepted all of it; a reply that cannot be read proves nothing. With
+    ``every_part_listed`` the reply must list every part it sent, as the native live sender does: one
+    that names a single id and lists nothing (a Relay connector's, a single rich message) cannot show
+    how many parts were accepted.
 
     It must also prove the destination. The live sender reports sending to the bare chat when the
     topic was not found; for a target saved with ``topic`` only its report that it did not, and
@@ -240,6 +243,8 @@ def _names_message(reply: Any, topic: Optional[str] = None) -> bool:
                 raw.get("message_ids") if isinstance(raw, dict) else None,
                 getattr(reply, "continuation_message_ids", None) or None,
             ]
+        if every_part_listed and listed[0] is None:
+            return False
         return _positive_id(first) and all(
             ids is None or (isinstance(ids, (list, tuple)) and len(ids) > 0 and all(map(_positive_id, ids)))
             for ids in listed
@@ -445,10 +450,13 @@ class _Recorder:
     @_guarded
     def note_sent(self, complete: bool, reply: Any = None) -> None:
         """The live adapter took the target's text, and every attachment when ``complete``.
-        ``reply`` is the platform's reply to the text, None when no text was sent."""
+        ``reply`` is the native adapter's reply to the text when that adapter carried it; None when
+        no text was sent or another route carried it (a Relay connector's reply proves no part)."""
         if complete:
             self._note("delivered", None)
-            self._acknowledged = self._text_only_telegram() and _names_message(reply, self._topic_target())
+            self._acknowledged = self._text_only_telegram() and _names_message(
+                reply, self._topic_target(), every_part_listed=True
+            )
         else:
             self._note("unknown", "partly_sent")
         self._settle()

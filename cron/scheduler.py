@@ -2911,10 +2911,14 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None, *, resend
                 recorder.handing_over(text_to_send)
                 adapter_ok = True
                 timed_out = False
+                carried = []  # the adapter that carried the text send
                 if text_to_send:
                     from agent.async_utils import safe_schedule_threadsafe
 
                     router = DeliveryRouter(router_config, target_adapters)
+                    # The router caps the text with the adapter of the route it resolved itself: keep it.
+                    cap = router._cap_oversized_output
+                    router._cap_oversized_output = lambda adapter, *rest: carried.append(adapter) or cap(adapter, *rest)
                     if resend is not None:
                         # A re-send hands over its exact text: never cut to size or given a footer.
                         router._cap_oversized_output = lambda _adapter, text, _job_id: text
@@ -3096,7 +3100,10 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None, *, resend
 
                 if adapter_ok:
                     if not timed_out:  # an in-flight timeout stays unknown
-                        recorder.note_sent(media_complete, send_result if text_to_send else None)
+                        # Only the native adapter resolved above, when it carried the send itself, can prove
+                        # every part: never a Relay connector's reply, its success and one message id.
+                        native = not transport.is_relay and bool(carried) and carried[-1] is runtime_adapter
+                        recorder.note_sent(media_complete, send_result if native else None)
                     logger.info("Job '%s': delivered to %s:%s via live adapter", job["id"], platform_name, chat_id)
                     delivered = True
                     # Seed the thread session only now that delivery into it

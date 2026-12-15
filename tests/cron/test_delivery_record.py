@@ -25,7 +25,9 @@ import yaml
 from cron import scheduler
 from cron.scheduler_preflight import SharedRouteAdapters, _primary_profile_routes_for_current_home
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.base import SendResult
+from gateway.platforms.base import BasePlatformAdapter, SendResult, utf16_len
+from gateway.relay.adapter import RelayAdapter
+from gateway.relay.descriptor import CONTRACT_VERSION, CapabilityDescriptor
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -712,9 +714,8 @@ class _AcksOnly(FakeTelegram):
 @pytest.mark.parametrize("reply", [
     _acked("101"),
     _acked("101", "102"),
-    SendResult(success=True, message_id="101"),
-    SendResult(success=True, message_id=101),
-], ids=["one-chunk", "every-chunk-positive", "one-rich-message", "integer-id"])
+    SendResult(success=True, message_id=101, raw_response={"message_ids": [101]}),
+], ids=["one-chunk", "every-chunk-positive", "integer-id"])
 def test_live_reply_naming_its_message_marks_acceptance_verified(live_loop, reply):
     error, record, standalone = _deliver(
         _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(reply)}, loop=live_loop,
@@ -1303,3 +1304,247 @@ def test_a_store_of_the_previous_version_gains_no_marker_and_keeps_what_it_holds
     assert _outcome(record) == ("delivered", None)
     assert held() == before
     assert _acceptance("exec-old") == [(0, "delivered", 0)]
+
+
+# --- the route that carried the send: only the native sender's list of every part proves acceptance --
+
+REPORT = ("📈 Numbers are up.\n" * 220).strip()  # one Relay frame, two Telegram parts on either route
+
+
+class _UnreadableList(dict):
+    """A raw response whose list of the parts sent raises when read."""
+
+    def get(self, key, default=None):
+        if key == "message_ids":
+            raise RuntimeError("unreadable list")
+        return super().get(key, default)
+
+
+class _UnreadableRaw:
+    """A successful live reply naming a positive message id whose raw response raises when read."""
+
+    success = True
+    error = None
+    message_id = "101"
+
+    @property
+    def raw_response(self):
+        raise RuntimeError("unreadable reply")
+
+
+def _listing(*ids):
+    """A live reply naming message 101 whose list of the parts sent holds ``ids``."""
+    return SendResult(success=True, message_id="101", raw_response={"message_ids": list(ids)})
+
+
+def _note_live_reply(reply):
+    """The recorder as the scheduler drives it for one Telegram chat whose live send took the text
+    and answered ``reply``; returns the stored targets."""
+    store = _store()
+    with store.recording("exec-1", "job-report"):
+        recorder = store.active_recorder()
+        recorder.begin("Numbers are up.", [], [{"platform": "telegram", "chat_id": CHAT}])
+        recorder.next_target()
+        recorder.handing_over("Numbers are up.")
+        recorder.note_sent(True, reply)
+    return _acceptance("exec-1")
+
+
+@pytest.mark.parametrize("reply, verified", [
+    (_acked("101"), 1),
+    (_acked("101", "102"), 1),
+    (_acked(101, 102), 1),
+    (SendResult(success=True, message_id="101"), 0),
+    (SendResult(success=True, message_id=101), 0),
+    (SendResult(success=True, message_id="101", raw_response={"requested_thread_id": None,
+                                                               "thread_fallback": False}), 0),
+    (SendResult(success=True, message_id="101", raw_response={"message_ids": None}), 0),
+    (SendResult(success=True, message_id="101", raw_response=["101"]), 0),
+    (SendResult(success=True, message_id="101", continuation_message_ids=("102",)), 0),
+    (SendResult(success=True, message_id="201", raw_response={"success": True, "message_id": "201"}), 0),
+    ({"success": True, "message_id": "101"}, 0),
+    (SendResult(success=True, message_id="101", raw_response={"message_ids": ()}), 0),
+    (_listing(), 0),
+    (_listing("101", 0), 0),
+    (_listing("101", "0"), 0),
+    (_listing("101", "-102"), 0),
+    (_listing("101", -102), 0),
+    (_listing("101", "m2"), 0),
+    (_listing("101", "１０２"), 0),
+    (_listing("101", "消息-7"), 0),
+    (_listing("101", "\x00"), 0),
+    (_listing("101", "102\x00"), 0),
+    (_listing("101", None), 0),
+    (_listing("101", True), 0),
+    (SendResult(success=True, message_id="101", raw_response=_UnreadableList(message_ids=["101"])), 0),
+    (_UnreadableRaw(), 0),
+], ids=[
+    "every-part-listed", "every-part-listed-two", "every-part-listed-integers", "one-rich-message",
+    "integer-id", "raw-without-a-list", "list-none", "raw-not-a-dict", "continuation-only",
+    "relay-connector-reply", "dict-reply", "empty-tuple", "empty-list", "listed-zero", "listed-zero-text",
+    "listed-negative-text", "listed-negative", "listed-not-numeric", "listed-multibyte-digits",
+    "listed-multibyte-text", "listed-nul", "listed-nul-suffix", "listed-none", "listed-boolean",
+    "list-unreadable", "reply-unreadable",
+])
+def test_recorder_verifies_a_live_reply_only_when_it_lists_every_part_by_a_positive_id(reply, verified):
+    """A live reply proves acceptance only by listing every part it sent by a positive id: one that
+    names a single id and lists nothing (a Relay connector's, a single rich message's) proves
+    nothing, nor does a list that is empty, holds an id that is not positive, or cannot be read."""
+    assert _note_live_reply(reply) == [(0, "delivered", verified)]
+
+
+def test_a_live_send_whose_carrying_route_is_not_shown_is_never_verified(live_loop, monkeypatch):
+    """A router that sends without showing the adapter it resolved for the send: its reply cannot be
+    taken for the native sender's, so the chat reads delivered and is never verified."""
+    import gateway.delivery as delivery
+
+    class _Unshown(delivery.DeliveryRouter):
+        async def _deliver_to_platform(self, target, content, metadata):
+            return await self.adapters[target.platform].send(target.chat_id, content, metadata=metadata)
+
+    monkeypatch.setattr(delivery, "DeliveryRouter", _Unshown)
+    fake = FakeTelegram()  # its reply lists every part by a positive id
+
+    error, record, standalone = _deliver(
+        _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: fake}, loop=live_loop,
+    )
+
+    assert (error, standalone, fake.sent) == (None, [], ["Numbers are up."])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+class _TelegramEdge:
+    """A Relay connector's transport fronting Telegram, as the gateway holds it: its Telegram edge
+    sends each text in Telegram's parts, giving each the next of ``ids`` (0: queued, not accepted),
+    and the connector answers with its documented send result, success and one message id.
+    ``lists`` adds an id for every part, which that contract does not promise."""
+
+    _identities = [("telegram", "hermes")]
+
+    def __init__(self, *ids, lists=False):
+        self.ids, self.lists, self.sent = list(ids), lists, []
+
+    def descriptor_for_platform(self, _platform):
+        return None
+
+    async def send_outbound(self, frame, platform=None):
+        parts = BasePlatformAdapter.truncate_message(frame["content"], 4096, len_fn=utf16_len)
+        ids = [self.ids.pop(0) for _part in parts]
+        self.sent.append((platform, frame["chat_id"], frame["content"], len(parts)))
+        result = {"success": True, "message_id": str(max(ids))}
+        return {**result, "message_ids": [str(part_id) for part_id in ids]} if self.lists else result
+
+
+def _relay(edge):
+    """The real Relay adapter the gateway runs over ``edge``."""
+    descriptor = CapabilityDescriptor(
+        contract_version=CONTRACT_VERSION, platform="telegram", label="Telegram", max_message_length=4096,
+        supports_draft_streaming=False, supports_edit=True, supports_threads=True,
+        markdown_dialect="markdown", len_unit="utf16",
+    )
+    return RelayAdapter(PlatformConfig(enabled=True), descriptor, transport=edge)
+
+
+def _claimed_fire(monkeypatch, tmp_path, report):
+    """A real job saved under the test home and claimed for one fire as the ticker claims it; its
+    run answers ``report``, while its output save and booking stay real."""
+    from cron import jobs
+
+    monkeypatch.setattr(jobs, "CRON_DIR", tmp_path / "cron")
+    monkeypatch.setattr(jobs, "JOBS_FILE", tmp_path / "cron" / "jobs.json")
+    monkeypatch.setattr(jobs, "OUTPUT_DIR", tmp_path / "cron" / "output")
+    saved = jobs.create_job("Report on the numbers", "30m", name="Daily report", deliver=f"telegram:{CHAT}")
+    fire = jobs.claim_job_for_fire(saved["id"], return_job=True)
+    assert fire["fire_claim"]["by"]
+    monkeypatch.setattr(scheduler, "run_job", lambda job, **_kwargs: (True, "output", report, None))
+    return fire
+
+
+def _fire_over(fire, adapters, loop, *platforms):
+    """Run the claimed fire through the real run body and delivery path, the gateway's settings
+    enabling ``platforms``; returns the fire's execution and what the standalone sender was handed."""
+    from cron.executions import list_executions
+
+    standalone = []
+
+    async def fake_send(platform, pconfig, chat_id, message, thread_id=None, media_files=None, **_kwargs):
+        standalone.append(message)
+        return _sent_ok(chat_id)
+
+    with (
+        patch("gateway.config.load_gateway_config", return_value=_config(*platforms)),
+        patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}),
+        patch("tools.send_message_tool._send_to_platform", new=fake_send),
+    ):
+        assert scheduler.run_one_job(fire, adapters=adapters, loop=loop) is True
+    [execution] = list_executions(job_id=fire["id"])
+    return execution, standalone
+
+
+@pytest.mark.parametrize("ids, lists", [
+    ((201, 0), False), ((201, 202), False), ((201, 202), True),
+], ids=["one-part-queued", "every-part-accepted", "connector-lists-every-part"])
+def test_claimed_fire_over_a_telegram_relay_is_delivered_but_never_verified(
+        tmp_path, monkeypatch, live_loop, ids, lists):
+    """Over a Relay fronting Telegram the report is delivered, but the connector's reply, success and
+    one message id, cannot show that its edge accepted every part: the original target keeps its
+    delivered state, the report goes out once, and no marker is stored."""
+    fire = _claimed_fire(monkeypatch, tmp_path, REPORT)
+    edge = _TelegramEdge(*ids, lists=lists)
+
+    execution, standalone = _fire_over(fire, {Platform.RELAY: _relay(edge)}, live_loop, Platform.RELAY)
+
+    assert (edge.sent, edge.ids, standalone) == ([("telegram", CHAT, REPORT, 2)], [], [])
+    assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
+    assert _outcome(_store().load(execution["id"])) == ("delivered", None)
+    assert _acceptance(execution["id"]) == [(0, "delivered", 0)]
+
+
+@pytest.mark.parametrize("ids, verified", [
+    ((101, 0), 0), ((101, 102), 1),
+], ids=["one-part-queued", "every-part-accepted"])
+def test_claimed_fire_over_direct_telegram_is_verified_only_when_every_part_is_accepted(
+        tmp_path, monkeypatch, live_loop, ids, verified):
+    """The control: the native live sender lists every part it sent, so the same two-part report is
+    verified exactly when Telegram accepted each of its parts."""
+    fire = _claimed_fire(monkeypatch, tmp_path, REPORT)
+    bot = _LiveBot(*ids)
+
+    execution, standalone = _fire_over(
+        fire, {Platform.TELEGRAM: _live_telegram(bot, monkeypatch)}, live_loop, Platform.TELEGRAM,
+    )
+
+    assert (bot.sent, bot.ids, standalone) == ([None, None], [], [])
+    assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
+    assert _outcome(_store().load(execution["id"])) == ("delivered", None)
+    assert _acceptance(execution["id"]) == [(0, "delivered", verified)]
+
+
+@pytest.mark.parametrize("lists", [False, True], ids=["documented-reply", "connector-lists-every-part"])
+def test_claimed_fire_the_relay_carries_after_the_native_adapter_is_dropped_is_never_verified(
+        tmp_path, monkeypatch, live_loop, lists):
+    """The scheduler resolves the native Telegram adapter, which the gateway then drops from its
+    adapters (as after a fatal error) before the router resolves its own route: the Relay carries
+    the send, and its reply proves nothing, whatever it lists."""
+    import gateway.delivery as delivery
+
+    fire = _claimed_fire(monkeypatch, tmp_path, REPORT)
+    native, edge = FakeTelegram(), _TelegramEdge(201, 202, lists=lists)
+    adapters = {Platform.TELEGRAM: native, Platform.RELAY: _relay(edge)}
+    resolve = delivery.resolve_delivery_transport
+
+    def resolve_then_drop(platform, config, live_adapters):
+        transport = resolve(platform, config, live_adapters)
+        if transport is not None and transport.adapter is native:
+            live_adapters.pop(Platform.TELEGRAM)
+        return transport
+
+    monkeypatch.setattr(delivery, "resolve_delivery_transport", resolve_then_drop)
+
+    execution, standalone = _fire_over(fire, adapters, live_loop, Platform.TELEGRAM, Platform.RELAY)
+
+    assert (native.sent, edge.sent, standalone) == ([], [("telegram", CHAT, REPORT, 2)], [])
+    assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
+    assert _outcome(_store().load(execution["id"])) == ("delivered", None)
+    assert _acceptance(execution["id"]) == [(0, "delivered", 0)]
