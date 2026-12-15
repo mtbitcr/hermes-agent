@@ -33,7 +33,7 @@ from agent import estop
 from hermes_cli import (
     release_job_script, release_owner_app_build, release_owner_app_cleanup, release_owner_app_guards,
     release_owner_app_host, release_owner_app_page_check, release_owner_app_reader,
-    release_owner_app_runner, release_owner_app_source, release_runner, release_unit,
+    release_owner_app_rehearsal, release_owner_app_runner, release_owner_app_source, release_runner, release_unit,
 )
 from hermes_cli import release_ledger as ledger
 from hermes_cli.kanban_delivery_github import GitHubTransportError
@@ -271,6 +271,9 @@ class App:
     folders_at_first_move: list | None = None
     modules_at_move: set | None = None
     backup: str = ""
+    # Card 11: the journeys rehearsal; None passes it unnoted (test_release_owner_app_rehearsal.py).
+    rehearsal: Callable[..., str | None] | None = None
+    rehearsed: list = field(default_factory=list)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> App:
         from hermes_cli import release_cmd
@@ -288,7 +291,12 @@ class App:
             monkeypatch.setattr(module, name, getattr(self, name))
         # The merged runner asks the owner app guards through its own name: here they all pass.
         monkeypatch.setattr(release_owner_app_runner, "prepare", self.passing)
+        monkeypatch.setattr(release_owner_app_rehearsal, "rehearse", self.rehearsal or self.rehearse)
         return self
+
+    def rehearse(self, image, pins, settings, journey_settings):
+        """Card 11's rehearsal passes, out of the journal, so each order and outcome here stays."""
+        self.rehearsed.append((image, pins))
 
     def _called(self, name: str, *args, **kwargs) -> None:
         self.calls.setdefault(name, []).append((args, kwargs))
