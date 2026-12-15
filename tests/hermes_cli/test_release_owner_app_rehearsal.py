@@ -10,6 +10,7 @@ registered command with test_release_owner_app_run's App, given the real rehears
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -19,6 +20,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -990,15 +992,30 @@ def _app_digest(env: bytes) -> str:
     return _digest(line for line in env.split(b"\n") if line.partition(b"=")[0] in names)
 
 
+_REAL_TIME = {name: getattr(time, name) for name in ("sleep", "monotonic", "time")}  # as the module loads: no fake clock yet
+
+
+@contextlib.contextmanager
+def _real_time():
+    """The time module's real clock around a stand-in Server 2's own child process, and what was there
+    back after: subprocess sleeps until it can reap the child, and the release's fake clock would move
+    the rehearsal's box on a day at each of those sleeps (the code host's CI, run 49562596001)."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name, real in _REAL_TIME.items():
+            patch.setattr(time, name, real)
+        yield
+
+
 def _release_with_staged_shell(tmp_path, monkeypatch, root, *, change=None, absent=(), empty=(), running=None, inspect=0,
-                               stack=None, tools=None, **app):
+                               stack=None, tools=None, unreaped=None, **app):
     """The registered release with the actual staged settings check run by a real local sh in a copy
     of the staged files, its docker a stand-in that notes every call: exec runs in the running app as
     docker would, the token folder a local one; inspect gives the running app's settings (by default
     those the unchanged file made); any other docker call fails. ``change`` edits the staged file's
     bytes; ``tools`` adds stand-in programs and the staged shell's exit status is kept in the folder's
-    ``status`` (review 4). The Stack answers every other command. Answers _entry's five and the docker
-    calls."""
+    ``status`` (review 4). With ``unreaped``, a list, the staged shell's child reads as not yet reaped
+    at its first os.WNOHANG poll, as on the code host's loaded runner, and the list notes its pid. The
+    Stack answers every other command. Answers _entry's five and the docker calls."""
     scripts, folder, tokens = (tmp_path / name for name in ("raphael-journeys", "server-2", "tokens"))
     for path in (scripts, folder, tokens):
         path.mkdir(parents=True)
@@ -1027,8 +1044,19 @@ def _release_with_staged_shell(tmp_path, monkeypatch, root, *, change=None, abse
         if not command.endswith("echo 'rehearsal: staged'"):
             return answer(command)
         assert command.startswith(f"cd '{SCRIPTS}' ")
-        done = subprocess.run(["sh", "-c", command.replace(f"cd '{SCRIPTS}' ", f"cd '{scripts}' ", 1)], stdin=subprocess.DEVNULL,
-                              capture_output=True, timeout=60, env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"})
+        reap = os.waitpid
+
+        def first_poll_unreaped(pid, options):  # the child's pipes ended before the child could be reaped
+            if options & os.WNOHANG and pid not in unreaped:
+                unreaped.append(pid)
+                return 0, 0
+            return reap(pid, options)
+
+        with _real_time(), pytest.MonkeyPatch.context() as patch:
+            if unreaped is not None:
+                patch.setattr(os, "waitpid", first_poll_unreaped)
+            done = subprocess.run(["sh", "-c", command.replace(f"cd '{SCRIPTS}' ", f"cd '{scripts}' ", 1)], stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=60, env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"})
         (folder / "status").write_text(f"{done.returncode}\n")
         return done.returncode, done.stdout
 
@@ -1309,6 +1337,25 @@ def test_review_4_control_every_producer_of_the_settings_proof_succeeding_the_re
     assert stack.moves == _ALL_MOVES and [args[0] for args in docker] == ["exec", "inspect"]
     assert (tmp_path / "server-2" / "status").read_text() == "0\n"
     assert set((tmp_path / "server-2" / "called").read_text().split()) == {"tr", "wc", "sed", "sort", "sha256sum"}
+    out = capsys.readouterr().out
+    assert PASSED in out.splitlines() and SENTINEL not in out
+
+
+@pytest.mark.parametrize("producers", [False, True], ids=["unchanged-settings", "every-producer"])
+def test_ci_timing_a_staged_shell_child_not_yet_reaped_at_its_first_poll_moves_no_release_clock_and_the_control_passes(
+    tmp_path, root, monkeypatch, capsys, sent, journeys, producers
+):
+    """The code host's timing (CI run 49562596001, slice 3/12): the staged shell's pipes end before
+    its child can be reaped, so subprocess's wait for the child sleeps once. That wait is the
+    stand-in's own: the release's fake clock, a day a sleep, must not see it, and the controls pass
+    as on the build machine."""
+    unreaped = []
+    batch_id, code, host, _app, stack, _docker = _release_with_staged_shell(
+        tmp_path, monkeypatch, root, tools=_producers() if producers else None, unreaped=unreaped, result=None
+    )
+    assert len(unreaped) == 1  # the child read as not yet reaped at its first poll: the code host's timing happened
+    assert code == 0 and sent == [RELEASED.format(batch_id)] and journeys == [1] and "app runner" in host.journal
+    assert stack.moves == _ALL_MOVES
     out = capsys.readouterr().out
     assert PASSED in out.splitlines() and SENTINEL not in out
 
