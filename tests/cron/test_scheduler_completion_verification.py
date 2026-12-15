@@ -234,14 +234,17 @@ class _SnapshotAgent(_FakeCronAgent):
             self.tool_complete_callback(call_id, "project_steward_snapshot", args, result)
 
 
-def _kernel_answers(monkeypatch, answers, recheck=_BOUND, lock=None):
+def _kernel_answers(monkeypatch, answers, recheck=_BOUND, lock=None, after_read=None):
     """The bound Project's reads answer in order: 'ok', 'missing', 'boom' (a
     typed refusal other than not-found) or 'store-error'; a callable answer is
-    called as the read runs and answers with what it returns. ``recheck`` is
-    what the guard's binding proof finds when a call is admitted (a callable is
-    called with the scope). ``lock`` is the board's register lock (_native_lock),
-    by default none."""
-    queue = list(answers)
+    called as the read runs and answers with what it returns. As the native read
+    does, a read given ``settle`` notes its success or not-found through it as it
+    completes, before it hands that back. ``recheck`` is what the guard's binding
+    proof finds when a call is admitted (a callable is called with the scope).
+    ``lock`` is the board's register lock (_native_lock), by default none.
+    ``after_read(n)`` runs on the reading thread once the n-th read returned or
+    raised, before the guard sees it."""
+    queue, done = list(answers), []
     monkeypatch.setattr(
         owner_workspace, "_dated_register_lock", lock or (lambda _slug: contextlib.nullcontext())
     )
@@ -250,11 +253,13 @@ def _kernel_answers(monkeypatch, answers, recheck=_BOUND, lock=None):
         lambda scope: recheck(scope) if callable(recheck) else recheck,
     )
 
-    def _read(project_id, lookback_days, owner_waiting, bound_slug=None):
+    def _read(project_id, lookback_days, owner_waiting, bound_slug=None, settle=None):
         answer = queue.pop(0)
         if callable(answer):
             answer = answer()
         if answer == "missing":
+            if settle:
+                settle("not_found")
             raise owner_workspace.OwnerWorkspaceError(
                 "project_not_found", "the Project is unavailable"
             )
@@ -264,9 +269,18 @@ def _kernel_answers(monkeypatch, answers, recheck=_BOUND, lock=None):
             )
         if answer == "store-error":
             raise RuntimeError("store exploded")
+        if settle:
+            settle("ok")
         return dict(_SNAPSHOT)
 
-    monkeypatch.setattr(owner_workspace, "_project_steward_snapshot", _read)
+    def _returned(*args, **kwargs):
+        try:
+            return _read(*args, **kwargs)
+        finally:
+            done.append(threading.get_ident())
+            after_read(len(done))
+
+    monkeypatch.setattr(owner_workspace, "_project_steward_snapshot", _returned if after_read else _read)
 
 
 def _bind(monkeypatch, scope_factory):
@@ -289,20 +303,23 @@ def _bound_scope(cancel=None):
 
 def _run_dated_job(monkeypatch, tmp_path, calls, answers=(), *, scope=_bound_scope,
                    job_id="dated-job", agent_cls=None, recheck=_BOUND, job=None,
-                   ledger=True, book=False, cancel_event=None, processed=True, save=None, lock=None):
+                   ledger=True, book=False, cancel_event=None, processed=True, save=None, lock=None,
+                   after_read=None):
     """One fire through the real run_one_job and run_job; returns its execution.
 
     ``job`` replaces the fire's job record; ``ledger`` False keeps the
     profile's own execution ledger; ``book`` keeps the real job booking;
     ``cancel_event`` is the transport's cancel; ``processed`` is what
     run_one_job answers (False when the fire raised); ``save`` replaces the
-    output save; ``lock`` is the board's register lock (_kernel_answers)."""
+    output save; ``lock`` and ``after_read`` are those of _kernel_answers;
+    ``answers`` None keeps the real register lock, binding proof and read."""
     if ledger:
         monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
     _patch_cron_runtime(monkeypatch, tmp_path, agent_cls or _SnapshotAgent)
     monkeypatch.setattr(_SnapshotAgent, "planned", list(calls))
     monkeypatch.setattr(_SnapshotAgent, "shown", [])
-    _kernel_answers(monkeypatch, answers, recheck, lock)
+    if answers is not None:
+        _kernel_answers(monkeypatch, answers, recheck, lock, after_read)
     if scope is not None:
         _bind(monkeypatch, scope)
     monkeypatch.setattr(
@@ -1935,10 +1952,10 @@ def _model_reply(content, tool_calls=None):
     return SimpleNamespace(choices=[choice], model="test/model", usage=None)
 
 
-def _executor_agent(tmp_path, flush, earlier, *, began=None, calls=("call-real",)):
+def _executor_agent(tmp_path, flush, earlier, *, began=None, calls=("call-real",), project_id=_BOUND):
     """The real agent and its real tool executor for one dated run: the model asks
-    in one turn for the bound Project's snapshot once per id in ``calls``, then
-    answers. ``flush(messages)`` is its session write (False: the write failed);
+    in one turn for the bound Project's (``project_id``) snapshot once per id in
+    ``calls``, then answers. ``flush(messages)`` is its session write (False: the write failed);
     ``earlier`` and ``began`` are a completion and a start hook it already had.
     ``finished`` is set when its turn is over; ``paths`` names the executor path
     each tool batch took."""
@@ -1975,7 +1992,7 @@ def _executor_agent(tmp_path, flush, earlier, *, began=None, calls=("call-real",
                 )
             asked = [SimpleNamespace(id=call_id, type="function", function=SimpleNamespace(
                 name="project_steward_snapshot",  # distinct arguments, so no call is dropped as a repeat
-                arguments=json.dumps({"project_id": _BOUND, **({"lookback_days": index} if index else {})}),
+                arguments=json.dumps({"project_id": project_id, **({"lookback_days": index} if index else {})}),
             )) for index, call_id in enumerate(calls)]
             self.client = mock.MagicMock()
             self.client.chat.completions.create.side_effect = [_model_reply("", asked), _model_reply("done")]
@@ -2822,3 +2839,228 @@ def test_result_settled_before_a_shutdown_in_the_release_gap_is_kept(monkeypatch
     else:
         assert (execution["status"], execution["error"]) == ("failed", _SHUTDOWN)
         assert (receipt["outcome"], receipt["failure_code"]) == (outcome, code)
+
+
+# --- 44223b9e: the admitted native read publishes its own result as it completes ---
+
+
+@pytest.mark.parametrize(
+    ("answers", "paused", "outcome"),
+    [
+        pytest.param(["ok"], "completed", ("succeeded", None), id="lone-success-paused-once-returned"),
+        pytest.param(["missing"], "completed", ("failed", _NOT_FOUND), id="lone-not-found-paused-once-raised"),
+        pytest.param(["ok", "missing"], "completed", ("unconfirmed", None), id="success-then-not-found-paused-once-raised"),
+        pytest.param(["missing", "ok"], "completed", ("succeeded", None), id="not-found-then-success-paused-once-returned"),
+        pytest.param(["ok"], "unfinished", ("unconfirmed", None), id="lone-success-paused-unfinished"),
+        pytest.param(["missing"], "unfinished", ("unconfirmed", None), id="lone-not-found-paused-unfinished"),
+        pytest.param(["ok", "missing"], "unfinished", ("succeeded", None), id="success-then-not-found-paused-unfinished"),
+        pytest.param(["missing", "ok"], "unfinished", ("unconfirmed", None), id="not-found-then-success-paused-unfinished"),
+    ],
+)
+def test_result_the_native_read_published_as_it_completed_counts_against_a_shutdown_under_its_lock(
+    monkeypatch, tmp_path, answers, paused, outcome
+):
+    """44223b9e: a saved, claimed one-shot through the real scheduler, agent loop and tool
+    executor, the model asking for the bound Project's snapshot once per answer; each
+    admitted read holds the board's native register lock. Cooperative shutdown is
+    signalled on the reading thread while the last read is paused, still holding that
+    lock, and the reader is held until the scheduler has closed the fire and written,
+    which it does without waiting for the read. Paused once the native read returned or
+    raised, the result it published as it completed counts; paused before it completed,
+    that read is unfinished and does not count."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    _jobs, fire = _real_fire(monkeypatch, tmp_path)
+    cancel, written, held, scopes, order = threading.Event(), threading.Event(), [], [], []
+    real_finish, last = cron_scheduler.finish_execution, len(answers)
+    calls = tuple(f"call-{number}" for number in range(1, last + 1))
+
+    def _finish(execution_id, **kwargs):
+        try:
+            return real_finish(execution_id, **kwargs)
+        finally:
+            written.set()
+
+    def _shutdown():
+        cancel.set()
+        held.append(written.wait(30))  # the reader, holding the lock, is held until the scheduler has written
+        order.append("written")
+
+    def _unfinished(answer):
+        def _read():
+            _shutdown()  # the native read has not completed
+            return answer
+        return _read
+
+    def _scope(fire_cancel=None):
+        scopes.append(_bound_scope(fire_cancel))
+        return scopes[-1]
+
+    reads = answers[:-1] + [_unfinished(answers[-1]) if paused == "unfinished" else answers[-1]]
+    monkeypatch.setattr(cron_scheduler, "finish_execution", _finish)
+    lock = _native_lock(monkeypatch, tmp_path, lambda number: order.append(f"released-{number}"))
+    agent_cls = _executor_agent(tmp_path, lambda _messages: True, None, calls=calls)
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [], reads, scope=_scope, job=fire, cancel_event=cancel, agent_cls=agent_cls,
+        lock=lock, after_read=lambda number: _shutdown() if paused == "completed" and number == last else None,
+    )
+    assert agent_cls.finished.wait(30)
+
+    assert held == [True] and order[-2:] == ["written", f"released-{last}"]  # written under the reader's lock
+    assert agent_cls.paths == ["sequential"]
+    assert (execution["status"], execution["error"]) == ("failed", _SHUTDOWN)
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == outcome
+    assert [record[2] for record in scopes[0]._lookup_settled if record[0] == "attempt"] == list(calls)
+
+
+@pytest.mark.parametrize(
+    ("archived", "kind", "outcome"),
+    [
+        pytest.param(False, "ok", ("succeeded", None), id="real-read-returned"),
+        pytest.param(True, "not_found", ("failed", _NOT_FOUND), id="real-read-raised-not-found"),
+    ],
+)
+def test_real_read_in_a_worker_publishes_its_result_before_it_returns_or_raises(
+    monkeypatch, tmp_path, archived, kind, outcome
+):
+    """44223b9e, in the dispatcher's worker env (its kanban DB and board pinned to its own
+    board, its task set, its profile home under the root): a saved, claimed one-shot
+    through the real scheduler, agent loop and tool executor, with the real admission,
+    binding proof, board register lock and snapshot read. The real inner read is wrapped,
+    never faked: right after it returned the bound Project's snapshot, or raised its typed
+    not-found (the Project archived once the proof had admitted the read), cooperative
+    shutdown is signalled and the reader, still holding the lock, is held until the
+    scheduler has closed the fire and written. The read had published its result as it
+    completed, so the receipt keeps it. The snapshot came from the bound Project's board
+    and the root registry, as the stores read directly prove."""
+    import time
+    from pathlib import Path
+
+    from hermes_cli import projects_db
+    from tests.hermes_cli import test_owner_steward_root_registry as registry
+
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    ctx = owner_workspace.OwnerContext(actor="default", profile="default", session="run_owt")
+    project = registry._bootstrap(ctx, "Garden Plan")
+    registry._fill_board(project)
+    worker = registry._bootstrap(ctx, "Planning Desk")
+    task_id = registry._planning_task(worker)
+    profile_home = root / "profiles" / registry.PLANNER
+    profile_home.mkdir(parents=True)
+    with projects_db.connect_closing(profile_home / "projects.db"):
+        pass
+    registry._enter_planning_worker(monkeypatch, root, worker["board"], task_id)
+    stores = [
+        root / "projects.db", profile_home / "projects.db",
+        registry._board_db(root, project["board"]), registry._board_db(root, worker["board"]),
+    ]
+    before = [path.stat().st_mtime_ns for path in stores]
+    _jobs, fire = _real_fire(monkeypatch, tmp_path)
+    cancel, written, held, scopes, order, seen = threading.Event(), threading.Event(), [], [], [], []
+    real_finish, real_lock = cron_scheduler.finish_execution, owner_workspace._dated_register_lock
+    real_read = owner_workspace._project_steward_snapshot
+
+    def _finish(execution_id, **kwargs):
+        try:
+            return real_finish(execution_id, **kwargs)
+        finally:
+            written.set()
+
+    @contextlib.contextmanager
+    def _lock(slug):
+        try:
+            with real_lock(slug):
+                yield
+        finally:
+            order.append("released")
+
+    def _read(*args, **kwargs):
+        if archived:  # the proof has admitted the read
+            with contextlib.closing(sqlite3.connect(root / "projects.db")) as conn, conn:
+                conn.execute("UPDATE projects SET archived = 1 WHERE id = ?", (project["project_id"],))
+        try:
+            seen.append(json.loads(json.dumps(real_read(*args, **kwargs))))
+            return seen[-1]
+        finally:  # right after the real read returned or raised, still inside its admission
+            seen.append(_shape(scopes[0]._lookup_settled))
+            cancel.set()
+            held.append(written.wait(30))
+            order.append("written")
+
+    def _scope(fire_cancel=None):
+        scopes.append(owner_workspace.DatedProjectScope(
+            project["project_id"], project["board"], "default", "default", time.time() + 5, cancel=fire_cancel,
+        ))
+        return scopes[-1]
+
+    monkeypatch.setattr(cron_scheduler, "finish_execution", _finish)
+    monkeypatch.setattr(owner_workspace, "_dated_register_lock", _lock)
+    monkeypatch.setattr(owner_workspace, "_project_steward_snapshot", _read)
+    agent_cls = _executor_agent(tmp_path, lambda _messages: True, None, project_id=project["project_id"])
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [], None, scope=_scope, job=fire, cancel_event=cancel, agent_cls=agent_cls,
+    )
+    assert agent_cls.finished.wait(30)
+
+    assert Path(os.environ["HERMES_KANBAN_DB"]).resolve() == registry._board_db(root, worker["board"]).resolve()
+    assert os.environ["HERMES_KANBAN_BOARD"] == worker["board"] and os.environ["HERMES_KANBAN_TASK"] == task_id
+    assert Path(os.environ["HERMES_HOME"]) == profile_home and worker["board"] != project["board"]
+    assert held == [True] and order == ["written", "released"]  # written under the reader's lock
+    assert seen[-1] == [("attempt", 0, "call-real", project["project_id"]), ("settled", 0, kind)]
+    assert (execution["status"], execution["error"]) == ("failed", _SHUTDOWN)
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == outcome
+    if archived:
+        assert len(seen) == 1
+    else:
+        registry._assert_snapshot_matches_stores(seen[0], root, project["project_id"])
+        assert [path.stat().st_mtime_ns for path in stores] == before
+
+
+@pytest.mark.parametrize(
+    ("change", "marked", "outcome"),
+    [
+        pytest.param("archived", [("settled", 0, "not_found")], ("failed", _NOT_FOUND), id="real-not-found"),
+        pytest.param("unreadable-board", [], ("unconfirmed", None), id="real-other-failure"),
+    ],
+)
+def test_real_read_notes_its_own_not_found_and_never_another_failure(monkeypatch, tmp_path, change, marked, outcome):
+    """44223b9e, the real inner read once the proof admitted it: a Project archived before
+    its row is read makes it note its own typed not-found as it raises; a board store that
+    cannot be read (bytes with a NUL and multibyte text) fails it otherwise, which is never
+    noted, whatever code the guard then replies with."""
+    import time
+    from pathlib import Path
+
+    from tests.hermes_cli import test_owner_steward_root_registry as registry
+
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    ctx = owner_workspace.OwnerContext(actor="default", profile="default", session="run_owt")
+    project = registry._bootstrap(ctx, "Garden Plan")
+    registry._fill_board(project)
+    real_read = owner_workspace._project_steward_snapshot
+
+    def _read(*args, **kwargs):
+        if change == "archived":
+            with contextlib.closing(sqlite3.connect(root / "projects.db")) as conn, conn:
+                conn.execute("UPDATE projects SET archived = 1 WHERE id = ?", (project["project_id"],))
+        else:
+            registry._board_db(root, project["board"]).write_bytes("not a store \x00 漢".encode())
+        return real_read(*args, **kwargs)
+
+    monkeypatch.setattr(owner_workspace, "_project_steward_snapshot", _read)
+    scope = owner_workspace.DatedProjectScope(
+        project["project_id"], project["board"], "default", "default", time.time() + 5
+    )
+    reply = json.loads(_snapshot_in(scope, project["project_id"], "call-1"))
+
+    assert "error" in reply and (reply["code"] == "project_not_found" if marked else True)
+    assert _shape(scope._lookup_settled) == [("attempt", 0, "call-1", project["project_id"])] + marked
+    assert _capture(scope=scope).outcome()[:2] == outcome
