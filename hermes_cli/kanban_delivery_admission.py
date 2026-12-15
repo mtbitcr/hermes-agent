@@ -978,7 +978,8 @@ def _grant(repository: str, flying: list) -> Optional[dict]:
                 return again
             if again != first:
                 return None  # not the entry the boundary was taken for: nothing is granted this pass
-            pause = paused(first["board"], _row(first["board"], first["delivery_id"], board))  # as it is at the grant
+            row = None if board is None else _row(first["board"], first["delivery_id"], board)  # never opens a store
+            pause = paused(first["board"], row)  # as it is at the grant
             if pause is not None:  # paused before the boundary: the transaction rolls back and no slot is held
                 scope = (f"board {first['board']}" if pause in ("board_paused", "board_inactive")
                          else "exact base" if pause == "delivery_disabled" and not kd.exact_base_settings()
@@ -1008,41 +1009,67 @@ def _first(entries: list, flying: list, ready: set) -> Optional[dict]:
 def _boundary(board: str) -> Iterator[Optional[sqlite3.Connection]]:
     """4877: the serialization boundary a grant shares with the supported pause writers of ``board``, taken in the
     route fence's order: the process's configuration lock and the active profile's route lock (the writers of the
-    delivery, exact base and activation settings), the board's dispatch lock (its owner's pause, resume, deactivation
-    and archive) and a write lock of its store that writes nothing (each transition of a source card), at the root
-    registry's path, never a worker's pin. Each part is waited for at most ``OPERATION_LOCK_SECONDS``, except the route
-    lock, which waits as its writers do. Yields the connection holding the board's write lock; None for a board with
-    no store, whose row then reads None (paused). Raises :class:`Waiting` naming a part that is busy or refused;
-    everything taken is released on every exit."""
-    from hermes_cli.config import _CONFIG_LOCK, get_config_path
+    delivery, exact base and activation settings, of any profile), the board's dispatch lock (its owner's pause,
+    resume, deactivation and archive) and a write lock of its store that writes nothing (each transition of a source
+    card), at the root registry's path, never a worker's pin. Each part is waited for at most
+    ``OPERATION_LOCK_SECONDS``, except the route lock, which waits as its writers do. fa45b373: the store is opened
+    and prepared first, under the operation guard and before the configuration lock, in the order of every other open
+    (the store-init mutex, then the configuration read of its journal mode); under the configuration lock no store is
+    opened and no store-init mutex is taken, and once the locks are held a store that is no longer the board's
+    canonical one refuses. Yields the connection holding the board's write lock; None for a board with no store, whose
+    row then reads None (paused). Raises :class:`Waiting` naming a part that is busy, refused or changed; everything
+    taken is released on every exit."""
+    from hermes_cli.config import _CONFIG_LOCK, _ROUTE_LOCKS_HELD, get_config_path
     from hermes_cli.owner_workspace import OwnerWorkspaceError, profile_route_lock
     from hermes_cli.profiles import profile_name_for_home
 
+    def unlocked(error):
+        return Waiting("admission_wait", f"the store of board {board} cannot be locked: {type(error).__name__}")
+
     with contextlib.ExitStack() as held:
+        path, conn = board_store(board), None
+        if path is not None:
+            try:
+                identity = _identity(path)  # before the open: a store replaced after it no longer matches
+                conn = held.enter_context(contextlib.closing(kb.connect(db_path=path)))
+                conn.execute(f"PRAGMA busy_timeout = {int(OPERATION_LOCK_SECONDS * 1000)}")
+            except (sqlite3.Error, OSError, ValueError, kb.BoardFenceClosedError) as error:
+                raise unlocked(error) from None
         if not _CONFIG_LOCK.acquire(timeout=OPERATION_LOCK_SECONDS):
             raise Waiting("admission_wait", f"the configuration lock is busy at the grant on board {board}")
         held.callback(_CONFIG_LOCK.release)
-        profile = profile_name_for_home(get_config_path().parent)
+        config_path = get_config_path()
+        profile = profile_name_for_home(config_path.parent)
         try:
             held.enter_context(profile_route_lock(profile))
         except OwnerWorkspaceError:
             raise Waiting("admission_wait", f"the route lock of profile {profile} is refused at the grant on board "
                           f"{board}") from None
-        path = board_store(board)
-        if path is None:
+        # Nothing in here writes the configuration; a route write of it would re-enter this lock, never wait on it.
+        held.callback(_ROUTE_LOCKS_HELD.reset, _ROUTE_LOCKS_HELD.set(_ROUTE_LOCKS_HELD.get() | {str(config_path)}))
+        if conn is None:
             yield None
             return
         if not held.enter_context(kb._dispatch_tick_lock(path, wait_seconds=OPERATION_LOCK_SECONDS, fail_open=False)):
             raise Waiting("admission_wait", f"the dispatch lock of board {board} is busy")
         try:
-            conn = held.enter_context(contextlib.closing(kb.connect(db_path=path)))
-            conn.execute(f"PRAGMA busy_timeout = {int(OPERATION_LOCK_SECONDS * 1000)}")
             conn.execute("BEGIN IMMEDIATE")  # raw: it writes nothing, so no removal fence or delegated-child check
-        except (sqlite3.Error, OSError, ValueError, kb.BoardFenceClosedError) as error:
-            raise Waiting("admission_wait", f"the store of board {board} cannot be locked: {type(error).__name__}"
-                          ) from None
+        except sqlite3.Error as error:
+            raise unlocked(error) from None
         held.callback(lambda: conn.in_transaction and conn.execute("ROLLBACK"))
+        try:
+            same = board_store(board) == path and _identity(path) == identity
+        except OSError:
+            same = False
+        if not same:
+            raise Waiting("admission_wait", f"the store of board {board} changed at the grant")
         yield conn
+
+
+def _identity(path: Path) -> tuple:
+    """The file a store's path names now, as the kernel tells files apart."""
+    found = path.stat()
+    return found.st_dev, found.st_ino
 
 
 def _release(repository: str, holder: dict) -> None:

@@ -2587,9 +2587,11 @@ def profile_route_write(
     unrestricted. Enrollment is never inferred from the current route.
 
     A profile that is not an admitted Raphael role id, with no stated revision,
-    keeps the historical behaviour exactly: no lock, no fence, no validation.
-    Such a profile can never become governed, because enrollment only ever
-    records an admitted id.
+    keeps the historical behaviour otherwise: no fence, no validation, no
+    compare-and-swap. It still takes ``_CONFIG_LOCK`` and then this profile's
+    lock, so its writes serialize with a delivery admission grant that holds
+    both through its ledger commit. Such a profile can never become governed,
+    because enrollment only ever records an admitted id.
 
     An admitted id is different: whether it is enrolled can change under an
     unlocked reader. Answering that question outside the lock and then writing
@@ -2607,14 +2609,27 @@ def profile_route_write(
     profile = profile_name_for_home(config_path.parent)
     if governed is None:
         governed = _profile_under_policy(profile)
-    if not governed and expected_revision is None and not _profile_is_admitted(profile):
-        yield False
-        return
+    ordinary = not governed and expected_revision is None and not _profile_is_admitted(profile)
 
     from hermes_cli.owner_workspace import profile_route_lock
 
     held = _ROUTE_LOCKS_HELD.get()
     key = str(config_path)
+    if ordinary:
+        # The locks only: the admission grant reads this profile's settings
+        # under both, so a write of them lands before its read or after its
+        # commit. Re-entered like any other boundary when already held.
+        if key in held:
+            yield False
+            return
+        token = _ROUTE_LOCKS_HELD.set(held | {key})
+        try:
+            with _CONFIG_LOCK:
+                with profile_route_lock(profile):
+                    yield False
+        finally:
+            _ROUTE_LOCKS_HELD.reset(token)
+        return
     if key in held:
         # An enclosing frame (the multi-role batch) already holds this
         # profile's lock. Taking the same kernel lock on a second descriptor

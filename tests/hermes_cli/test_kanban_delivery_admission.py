@@ -6159,10 +6159,25 @@ def _route_lock_path(root: Path, profile: str = "default") -> Path:
     return root / "kanban" / "locks" / f"profile-route-{profile}.lock"
 
 
+def _route_free(root: Path, profile: str = "default") -> bool:
+    """A zero-wait attempt of ``profile``'s route lock through the repository's native lock helper (flock on POSIX,
+    the guard's byte on Windows): True when taken at once."""
+    from hermes_cli.kanban_db_connect import _try_lock_nb, _unlock
+
+    path = _route_lock_path(root, profile)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as handle:
+        try:
+            taken = _try_lock_nb(handle)
+        except OSError:  # Windows: the byte is locked elsewhere
+            return False
+        if taken:
+            _unlock(handle)
+        return taken
+
+
 def _parts(facts: dict, store: Path = None) -> dict:
     """Each part of alpha's boundary as a zero-wait attempt of its real lock finds it now: True when taken at once."""
-    import fcntl
-
     from hermes_cli import config as cfg
     from hermes_cli import kanban_delivery_admission as admission
     from hermes_cli.sqlite_util import InitLockUnavailable, cross_process_init_lock
@@ -6180,15 +6195,7 @@ def _parts(facts: dict, store: Path = None) -> dict:
     other = threading.Thread(target=config)
     other.start()
     other.join(WAIT)
-    path = _route_lock_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+", encoding="utf-8") as handle:
-        try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(handle, fcntl.LOCK_UN)
-            found["route"] = True
-        except BlockingIOError:
-            found["route"] = False
+    found["route"] = _route_free(root)
     with kb._dispatch_tick_lock(store, wait_seconds=0, fail_open=False) as held:
         found["dispatch"] = held
     for name, path in (("board", store), ("ledger", admission.ledger_path())):
@@ -6492,10 +6499,20 @@ def test_4877_boundary_a_busy_part_refuses_and_writes_nothing(exact, host, monke
     def first(*args):  # right before the boundary: the run reads are done, the guard is held
         if not armed:
             armed.append(True)
-            if part in ("config", "dispatch", "board"):
+            if part in ("dispatch", "board"):
                 busy.enter_context(_held_elsewhere(part, facts, tick))
         return real_first(*args)
     monkeypatch.setattr(admission, "_first", first)
+    if part == "config":  # fa45b373: taken once alpha's store is open, before the lock (the open reads the configuration)
+        opened = kb.connect
+
+        def connect(*args, **kwargs):
+            conn = opened(*args, **kwargs)
+            if armed and len(armed) == 1 and Path(kwargs.get("db_path") or "") == Path(facts["dbs"]["alpha"]):
+                armed.append(True)
+                busy.enter_context(_held_elsewhere(part, facts, tick))
+            return conn
+        monkeypatch.setattr(kb, "connect", connect)
     with busy, pytest.raises(admission.Waiting) as waiting:
         admission._grant(REPO.lower(), flying)
     detail = {"config": "the configuration lock is busy at the grant on board alpha",
@@ -6509,8 +6526,7 @@ def test_4877_boundary_a_busy_part_refuses_and_writes_nothing(exact, host, monke
                                    "-guard"],
                       "board": ["guard", "config", "route", "dispatch:True", "board", "-dispatch", "-route", "-config",
                                 "-guard"],
-                      "store": ["guard", "config", "route", "dispatch:True", "-dispatch", "-route", "-config",
-                                "-guard"]}[part]
+                      "store": ["guard", "-guard"]}[part]  # fa45b373: the store is opened before the locks
     assert _parts(facts) == _ALL_FREE and _ledger(root) == before
 
 
@@ -6568,10 +6584,9 @@ def test_4877_boundary_a_worker_pass_locks_the_other_boards_own_locks(exact, hos
 def test_4877_boundary_waits_for_a_held_route_lock(exact, host, monkeypatch, tmp_path):
     """Test 2, the route lock: it is waited for as its writers wait for it (its guard has no bound). While a route
     writer holds it, the grant holds the configuration lock and writes nothing; once it is freed the grant is made."""
-    import fcntl
-
     from hermes_cli import kanban_delivery_admission as admission
     from hermes_cli import owner_workspace as ow
+    from hermes_cli.kanban_db_connect import _try_lock_nb, _unlock
 
     facts = _two_deliveries(exact, monkeypatch, tmp_path)
     root = facts["root"]
@@ -6586,7 +6601,7 @@ def test_4877_boundary_waits_for_a_held_route_lock(exact, host, monkeypatch, tmp
         return real(profile)
     monkeypatch.setattr(ow, "profile_route_lock", route)
     with open(path, "a+", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        assert _try_lock_nb(handle)  # a route writer's hold, through the native lock helper of either host
         grant = threading.Thread(target=lambda: result.append(admission._grant(REPO.lower(), flying)))
         grant.start()
         try:
@@ -6595,7 +6610,7 @@ def test_4877_boundary_waits_for_a_held_route_lock(exact, host, monkeypatch, tmp
             assert grant.is_alive() and _ledger(root) == before
             assert _parts(facts) == dict(_ALL_FREE, config=False, route=False, guard=False)
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            _unlock(handle)
         grant.join(WAIT)
     assert not grant.is_alive() and result[0]["board"] == "alpha"
     assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -6677,3 +6692,334 @@ def test_4877_boundary_edges(exact, host, monkeypatch, tmp_path, edge):
             assert (held["id"], held["board"], held["state"], held["generation"]) == (
                 before[0]["id"], "alpha", "active", 1)
     assert _parts(facts) == _ALL_FREE
+
+
+# --- card 4877 (rework 2): the ordinary profile's settings CLI, a concurrent board open, the ordinary writer ---------
+# The profile whose configuration the grant reads is an ordinary named one (neither admitted nor enrolled). Its
+# supported writer of the three settings, the settings CLI in a process of its own, takes the configuration lock and the
+# profile's route lock as the grant does: it lands before the grant's boundary (the pause wins) or after its ledger
+# COMMIT (the grant wins). The grant opens its board's store before the configuration lock, so an ordinary open of
+# another board in the same process (the store-init mutex, then the configuration) never waits on it in a cycle.
+_SETTINGS = {"kanban.delivery.enabled": ("false", False, "delivery_disabled", "delivery {}"),
+             "kanban.delivery.exact_base": ("false", False, "delivery_disabled", "exact base"),
+             "kanban.dispatch_require_board_activation": ("true", True, "board_inactive", "board alpha")}
+
+
+def _ordinary(facts: dict, monkeypatch) -> Path:
+    """The deliveries' profile made an ordinary named one: its home under the root's profiles, its configuration with
+    admission on, the deliveries' project in its registry, and alpha not activated (strict activation on pauses it)."""
+    from hermes_cli import config as cfg
+    from hermes_cli.profiles import profile_name_for_home
+
+    kb, root = facts["kb"], facts["root"]
+    home = root / "profiles" / "ordinary"
+    home.mkdir(parents=True)
+    _admission(home, REPO)
+    for name, (tid, _) in (("alpha", facts["a"]), ("beta", facts["b"])):
+        _registered(facts["dbs"][name], tid, facts["repo"], home=home)
+    kb.write_board_dispatch_state("alpha", dispatch_enabled=False)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    assert root == Path.home() / ".hermes" and kb.kanban_home() == root
+    assert cfg.get_config_path() == home / "config.yaml" and profile_name_for_home(home) == "ordinary"
+    assert not cfg._profile_is_admitted("ordinary") and not cfg._profile_under_policy("ordinary")
+    return home
+
+
+def _settings_cli(root: Path, home: Path, key: str, value: str):
+    """``hermes config set <key> <value>`` in a process of its own, as the owner runs it for ``home``'s profile: an
+    explicit environment naming its home, its Hermes home and the root's kanban home."""
+    import subprocess
+    import sys
+
+    env = dict(os.environ, HOME=str(root.parent), USERPROFILE=str(root.parent), HERMES_HOME=str(home),
+               HERMES_KANBAN_HOME=str(root))
+    env.pop("HERMES_PROFILE", None)
+    return subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "config", "set", key, value],
+                            cwd=Path(__file__).resolve().parents[2], env=env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def _setting_of(home: Path, key: str):
+    """``key`` as ``home``'s configuration file holds it now, read apart from the process's configuration cache."""
+    import yaml
+
+    value = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8")) or {}
+    for part in key.split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
+def _waits_on(pid: int, path: Path):
+    """Whether process ``pid`` now waits on the kernel lock of ``path`` (a blocked request in /proc/locks); None where
+    the kernel's lock table cannot be read."""
+    try:
+        lines, inode = Path("/proc/locks").read_text(encoding="utf-8").splitlines(), path.stat().st_ino
+    except OSError:
+        return None
+    return any(len(fields) > 6 and fields[1] == "->" and fields[5] == str(pid)
+               and fields[6].rsplit(":", 1)[-1] == str(inode) for fields in (line.split() for line in lines))
+
+
+def _blocked(cli, path: Path):
+    """Waits, bounded, until ``cli`` waits on ``path``'s kernel lock (True) or exits (False). Where the lock table
+    cannot be read, a bounded wait in which a CLI that takes no lock lands and exits (None)."""
+    import subprocess
+
+    deadline = time.monotonic() + WAIT
+    while cli.poll() is None and time.monotonic() < deadline:
+        waits = _waits_on(cli.pid, path)
+        if waits is None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                cli.wait(20)
+            return None
+        if waits:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize("order", ["pause_wins", "grant_wins"])
+@pytest.mark.parametrize("key", list(_SETTINGS))
+def test_4877_cli_setting_of_an_ordinary_profile_against_the_grant(exact, host, monkeypatch, tmp_path, key, order):
+    """Finding 2a692661: the settings CLI of an ordinary named profile, run for real in a process of its own, writes
+    each setting to its pausing value (delivery off, exact base off, strict activation on) in either order against
+    the grant of A (alpha), queued before B (beta). The pause wins: run to completion (exit 0) after the grant's run
+    reads and before its boundary, the grant reads the pause there and refuses; an independent read of the ledger
+    shows A and B queued, generation 0. The grant wins: started after the grant's pause read inside the boundary and
+    before its ledger COMMIT, the CLI waits on the profile's route lock, has not exited and the file holds the old
+    value; once the grant commits it exits 0 with the new value saved, and the ledger shows A active, generation 1,
+    and B queued."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    root = facts["root"]
+    home = _ordinary(facts, monkeypatch)
+    value, saved, typed, named = _SETTINGS[key]
+    old = _setting_of(home, key)
+    flying = _both_queued(facts)
+    clis, seen = [], []
+    real_first, real_swap = admission._first, admission._swap
+
+    def first(*args):  # the run reads are done and the guard is held; the boundary is not taken yet
+        if not clis:
+            clis.append(_settings_cli(root, home, key, value))
+            seen.append(clis[0].communicate(timeout=WAIT)[0])
+        return real_first(*args)
+
+    def swap(conn, entry, **changes):  # after the grant's pause read, before its ledger COMMIT
+        if changes.get("state") == "active" and not clis:
+            clis.append(_settings_cli(root, home, key, value))
+            seen.append((_blocked(clis[0], _route_lock_path(root, "ordinary")), clis[0].poll(), _setting_of(home, key)))
+        return real_swap(conn, entry, **changes)
+    monkeypatch.setattr(admission, "_first" if order == "pause_wins" else "_swap",
+                        first if order == "pause_wins" else swap)
+    try:
+        if order == "pause_wins":
+            with pytest.raises(admission.Waiting) as waiting:
+                admission._grant(REPO.lower(), flying)
+        else:
+            granted = admission._grant(REPO.lower(), flying)
+        out = clis[0].communicate(timeout=WAIT)[0] if order == "grant_wins" else seen[0]
+    finally:
+        for cli in clis:
+            if cli.poll() is None:
+                cli.kill()
+                cli.wait(WAIT)
+    assert clis[0].returncode == 0, out
+    assert _setting_of(home, key) == saved != old
+    entries = _ledger(root)
+    a_id = entries[0]["delivery_id"]
+    if order == "pause_wins":
+        assert (waiting.value.code, waiting.value.detail) == (
+            "admission_wait", f"delivery {a_id} is paused at its grant: {typed} ({named.format(a_id)})")
+        assert [(e["board"], e["state"], e["generation"]) for e in entries] == [("alpha", "queued", 0),
+                                                                                  ("beta", "queued", 0)]
+        return
+    [(blocked, running, during)] = seen
+    assert blocked is not False and running is None and during == old  # waiting on the route lock, nothing saved
+    assert (granted["board"], granted["state"], granted["generation"]) == ("alpha", "active", 1)
+    assert [(e["board"], e["state"], e["reason"], e["generation"]) for e in entries] == [
+        ("alpha", "active", "granted", 1), ("beta", "queued", None, 0)]
+
+
+def test_4877_boundary_a_concurrent_board_open_does_not_deadlock_the_grant(exact, host, monkeypatch, tmp_path):
+    """Finding fa45b373: in one process, while the grant is inside its boundary (the configuration lock held, the route
+    lock next), another thread opens beta's store by the ordinary open path and is inside the store-init mutex, about
+    to read its journal settings under the configuration lock. The grant prepared alpha's store before the
+    configuration lock, so it waits on nothing the open holds: both finish (daemon threads, each joined within 30
+    seconds), A is granted (active, generation 1) and B stays queued."""
+    import hermes_state_wal
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import owner_workspace as ow
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root = facts["kb"], facts["dbs"], facts["root"]
+    flying = _both_queued(facts)
+    in_boundary, in_open, opener, result, opened = threading.Event(), threading.Event(), [], [], []
+    real_route, real_mode = ow.profile_route_lock, hermes_state_wal.resolve_journal_mode
+
+    def route(profile):  # the grant holds the configuration lock: the other open is let into the store-init mutex
+        in_boundary.set()
+        in_open.wait(30)
+        return real_route(profile)
+
+    def mode(*args, **kwargs):  # the other open holds the store-init mutex; its journal read takes the configuration
+        if threading.get_ident() in opener:
+            in_open.set()
+        return real_mode(*args, **kwargs)
+    monkeypatch.setattr(ow, "profile_route_lock", route)
+    monkeypatch.setattr(hermes_state_wal, "resolve_journal_mode", mode)
+
+    def other():
+        opener.append(threading.get_ident())
+        conn = kb.connect(db_path=dbs["beta"])
+        try:
+            opened.append(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+        finally:
+            conn.close()
+    grant = threading.Thread(target=lambda: result.append(admission._grant(REPO.lower(), flying)), daemon=True)
+    grant.start()
+    assert in_boundary.wait(30)
+    reader = threading.Thread(target=other, daemon=True)
+    reader.start()
+    grant.join(30)
+    reader.join(30)
+    assert (grant.is_alive(), reader.is_alive(), in_open.is_set()) == (False, False, True)
+    assert (result[0]["board"], result[0]["state"], result[0]["generation"]) == ("alpha", "active", 1)
+    assert len(opened) == 1
+    assert [(e["board"], e["state"], e["generation"]) for e in _ledger(root)] == [("alpha", "active", 1),
+                                                                                  ("beta", "queued", 0)]
+
+
+def _ordinary_home(tmp_path, monkeypatch) -> tuple:
+    """A root of its own whose Hermes home is an ordinary named profile under it: ``(root, profile home)``."""
+    from hermes_cli import config as cfg
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.profiles import profile_name_for_home
+
+    root = tmp_path / ".hermes"
+    home = root / "profiles" / "ordinary"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _admission(home, REPO)
+    assert kb.kanban_home() == root and profile_name_for_home(home) == "ordinary"
+    assert not cfg._profile_is_admitted("ordinary") and not cfg._profile_under_policy("ordinary")
+    return root, home
+
+
+def _config_free() -> bool:
+    """A zero-wait attempt of the configuration lock from another thread: True when taken at once."""
+    from hermes_cli import config as cfg
+
+    found = []
+
+    def attempt():
+        found.append(cfg._CONFIG_LOCK.acquire(blocking=False))
+        if found[0]:
+            cfg._CONFIG_LOCK.release()
+    other = threading.Thread(target=attempt, daemon=True)
+    other.start()
+    other.join(WAIT)
+    return found == [True]
+
+
+_ORDINARY_WRITERS = {
+    "save_shared_config_key": lambda cfg, path: cfg.save_shared_config_key(path, "kanban.delivery.enabled", False),
+    "config_set_unset": lambda cfg, path: cfg._write_user_config_guarded(
+        path, {"kanban": {"delivery": {"enabled": False}}}),
+    "save_config": lambda cfg, path: cfg.save_config({"kanban": {"delivery": {"enabled": False}}}),
+}
+
+
+@pytest.mark.parametrize("writer", list(_ORDINARY_WRITERS))
+def test_4877_ordinary_writer_fails_closed_without_its_route_lock(tmp_path, monkeypatch, writer):
+    """Finding 2a692661: each supported writer of the settings for an ordinary profile takes its route lock; when that
+    lock cannot be taken (its lock directory is a file), the write is refused and the configuration is unchanged."""
+    from hermes_cli import config as cfg
+    from hermes_cli.owner_workspace import OwnerWorkspaceError
+
+    root, home = _ordinary_home(tmp_path, monkeypatch)
+    (root / "kanban").mkdir()
+    (root / "kanban" / "locks").write_text("not a directory\n", encoding="utf-8")
+    before = (home / "config.yaml").read_bytes()
+    with pytest.raises(OwnerWorkspaceError):
+        _ORDINARY_WRITERS[writer](cfg, home / "config.yaml")
+    assert (home / "config.yaml").read_bytes() == before
+
+
+def test_4877_ordinary_writer_takes_the_locks_and_nothing_else(tmp_path, monkeypatch):
+    """Finding 2a692661, the ordinary path: it answers False and runs no fence, validation or compare-and-swap (the
+    route decision is never entered), while it holds the configuration lock (another thread cannot take it) and the
+    profile's route lock (a zero-wait attempt fails), its path recorded as held so a nested write of the same path
+    re-enters instead of blocking; all of it freed after. Run in a daemon thread joined within 30 seconds."""
+    from hermes_cli import config as cfg
+
+    root, home = _ordinary_home(tmp_path, monkeypatch)
+    path, seen = home / "config.yaml", {}
+
+    def decision(*args, **kwargs):
+        raise AssertionError("the ordinary path runs no validation or compare-and-swap")
+    monkeypatch.setattr(cfg, "_route_write_decision", decision)
+
+    def write():
+        with cfg.profile_route_write(path) as answer:
+            seen.update(answer=answer, held=str(path) in cfg._ROUTE_LOCKS_HELD.get(),
+                        route=_route_free(root, "ordinary"), config=_config_free())
+            with cfg.profile_route_write(path) as nested:
+                seen["nested"] = nested
+        seen["after"] = str(path) in cfg._ROUTE_LOCKS_HELD.get()
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(30)
+    assert not writer.is_alive()
+    assert seen == {"answer": False, "held": True, "route": False, "config": False, "nested": False, "after": False}
+    assert _route_free(root, "ordinary") and _config_free()
+
+
+@pytest.mark.parametrize("change", ["moved", "replaced", "unreadable"])
+def test_4877_boundary_a_store_changed_after_its_open_refuses(exact, host, monkeypatch, tmp_path, change):
+    """Finding fa45b373, the canonical store: alpha's store is prepared before the locks, so once they are held it is
+    checked again. The registry no longer names that path, the path names another file than the one opened (its
+    identity differs) or the path cannot be read: each refuses with admission_wait, writes nothing and frees every
+    part in reverse, the guard last."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, root, store = facts["kb"], facts["root"], facts["dbs"]["alpha"]
+    flying = _both_queued(facts)
+    before = _ledger(root)
+    events = _record(monkeypatch, facts)
+    real_first, real_store, real_identity = admission._first, admission.board_store, admission._identity
+    recorded, armed, opened = kb.connect, [], []
+
+    def first(*args):  # the run reads are done: the next open of alpha's store is the boundary's own
+        armed.append(True)
+        return real_first(*args)
+
+    def connect(*args, **kwargs):
+        conn = recorded(*args, **kwargs)
+        if armed and Path(kwargs.get("db_path") or "") == Path(store):
+            opened.append(True)
+        return conn
+
+    def identity(path):  # after the open: another file at the path, or a path that cannot be read
+        if not opened:
+            return real_identity(path)
+        if change == "unreadable":
+            raise PermissionError(13, "the store's path cannot be read")
+        dev, ino = real_identity(path)
+        return dev, ino + 1
+    monkeypatch.setattr(admission, "_first", first)
+    monkeypatch.setattr(kb, "connect", connect)
+    if change == "moved":
+        monkeypatch.setattr(admission, "board_store", lambda board: None if opened else real_store(board))
+    else:
+        monkeypatch.setattr(admission, "_identity", identity)
+    with pytest.raises(admission.Waiting) as waiting:
+        admission._grant(REPO.lower(), flying)
+    assert (waiting.value.code, waiting.value.detail) == ("admission_wait",
+                                                          "the store of board alpha changed at the grant")
+    assert opened == [True] and events == ["guard", "config", "route", "dispatch:True", "board", "-board", "-dispatch",
+                                           "-route", "-config", "-guard"]
+    assert _ledger(root) == before and _parts(facts) == _ALL_FREE
