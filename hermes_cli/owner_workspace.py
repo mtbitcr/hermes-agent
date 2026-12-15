@@ -5513,10 +5513,12 @@ class DatedProjectScope:
         default_factory=threading.Event, compare=False, repr=False
     )
     cancel: Any = field(default=None, compare=False, repr=False)
-    # Private, for this one run: (tool call ID, bound ID) once per admitted snapshot read
-    # that itself raised project_not_found, the call ID being the dispatch the tool wrapper
-    # bound, so the scheduler can tell that exact call from a refusal.
-    _lookup_not_found: list = field(default_factory=list, init=False, compare=False, repr=False)
+    # Private, for this one run: (tool call ID, bound ID, "not_found" or "ok") once per admitted
+    # snapshot read of the bound Project as it settled, the call ID being the dispatch the tool
+    # wrapper bound: "not_found" when the read itself raised project_not_found, "ok" when it
+    # returned its snapshot and the fire was still open. The scheduler types the outcome from
+    # these alone, never from the result as shown, and can tell that exact call from a refusal.
+    _lookup_settled: list = field(default_factory=list, init=False, compare=False, repr=False)
 
     def is_open(self) -> bool:
         """Whether the fire is still open: not ended, not cancelled, its claim
@@ -5992,22 +5994,30 @@ def project_steward_snapshot(
     dated_scope = _dated_project_scope.get()
     if dated_scope is None:
         return _project_steward_snapshot(project_id, lookback_days, owner_waiting)
-    with _dated_project_admission(dated_scope, project_id):
-        try:
-            return _project_steward_snapshot(
-                project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
-            )
-        except OwnerWorkspaceError as exc:
-            if exc.code == "project_not_found":
-                try:
-                    from tools.approval_context import _approval_tool_call_id
+    settled = None
+    try:
+        with _dated_project_admission(dated_scope, project_id):
+            try:
+                snapshot = _project_steward_snapshot(
+                    project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
+                )
+            except OwnerWorkspaceError as exc:
+                if exc.code == "project_not_found":
+                    settled = "not_found"
+                raise
+        if dated_scope.is_open():  # a read that returns after its fire closed proves nothing
+            settled = "ok"
+        return snapshot
+    finally:
+        if settled is not None:
+            try:
+                from tools.approval_context import _approval_tool_call_id
 
-                    call_id = _approval_tool_call_id.get() or ""
-                except Exception:
-                    call_id = ""
-                if call_id:  # a read outside any dispatch leaves no witness
-                    dated_scope._lookup_not_found.append((call_id, project_id))
-            raise
+                call_id = _approval_tool_call_id.get() or ""
+                if call_id:  # a read outside any dispatch leaves no note
+                    dated_scope._lookup_settled.append((call_id, project_id, settled))
+            except Exception:  # noting never changes the read's own result
+                pass
 
 
 def _project_steward_snapshot(

@@ -420,23 +420,20 @@ def _profile_namespace() -> str:
 class RequiredSnapshotCapture:
     """What one run M4 bound to its saved Project saw of that Project's snapshot.
 
-    Fed only by the run agent's own tool hooks, with each dispatched
-    ``project_steward_snapshot`` call as it starts and its result as it is shown,
-    and by that agent's own guardrail observation, which holds the raw result
-    before the session write, never by reply text or session history. A
-    started call settles there on a typed success. A call that started but was never
-    shown settles only on the M4 witness of its own read. The Project, owner and
-    profile come from the M4 scope, never from tool input.
+    Settled only by the notes M4's admitted read of the bound Project makes on
+    the run's scope as it settles: a typed success returned while the fire was
+    open, or the read's own project_not_found, each for the exact dispatch that
+    made it. The run agent's start hook counts the calls dispatched for the
+    bound Project; one with no note is unknown. Nothing presented (the result as
+    transformed, decorated by the guardrail, written to the session or shown),
+    the reply text and session history never settle or unsettle anything. The
+    Project, owner and profile come from the M4 scope, never from tool input.
     """
 
     def __init__(self, scope: Any, job_id: str):
         self.scope = scope
         self.job_id = job_id
-        self._seen: List[tuple] = []  # (kind, call_id) in dispatch order
-        self._witnessed: Dict[str, int] = {}  # per call ID, the M4 not-found witnesses already spent
         self._started: List[Any] = []  # IDs of the calls started for the bound Project, in start order
-        self._shown: List[Any] = []  # IDs of those calls whose result the hook has shown
-        self._settled: List[Any] = []  # IDs settled on their typed success before the hook shows them
         self._lock = threading.Lock()
         try:  # pinned when the run starts; a profile that cannot be named stores no receipt
             self.namespace = _profile_namespace()
@@ -444,8 +441,8 @@ class RequiredSnapshotCapture:
             self.namespace = None
 
     def _note_start(self, call_id: Any, name: Any, args: Any) -> None:
-        """Note a call for the bound Project as it is dispatched, before its result
-        can be decorated, lost to a failed session write, or outlived by the fire."""
+        """Note a call for the bound Project as it is dispatched, so a call whose
+        read never settles inside the fire is counted as unknown."""
         if name == REQUIRED_SNAPSHOT_STEP and self._names_it(args):
             with self._lock:
                 self._started.append(call_id)
@@ -458,105 +455,32 @@ class RequiredSnapshotCapture:
             return True
         return type(requested) is str and requested == self.scope.project_id
 
-    def _note_result(self, call_id: Any, name: Any, args: Any, result: Any) -> None:
-        """Settle a started call for the bound Project on the typed success its read
-        returned, as the executor holds it before the session write and the display:
-        either may fail or decorate it before the hook shows it. Anything else waits
-        for the hook or the M4 witness."""
-        try:
-            if name != REQUIRED_SNAPSHOT_STEP or type(call_id) is not str or not call_id:
-                return
-            if self._classify(args, result) != "ok":
-                return
-            with self._lock:
-                if self._started.count(call_id) > self._shown.count(call_id):
-                    self._seen.append(("ok", call_id))
-                    self._shown.append(call_id)
-                    self._settled.append(call_id)
-        except Exception:  # evidence that cannot be read settles nothing here
-            return
-
-    def observe(self, call_id: Any, name: Any, args: Any, result: Any) -> None:
-        if name != REQUIRED_SNAPSHOT_STEP:
-            return
-        with self._lock:  # only exact str IDs are ever settled
-            if type(call_id) is str and call_id in self._settled:  # settled before it was shown
-                self._settled.remove(call_id)
-                return
-        try:
-            kind = self._classify(args, result)
-        except Exception:  # evidence that cannot be read is unknown
-            kind = "unknown"
-        names_it = self._names_it(args)
-        with self._lock:
-            if kind == "witnessed":
-                kind = self._spend_witness(call_id, self._witnessed)
-            if kind is not None:
-                self._seen.append((kind, call_id))
-            if names_it:
-                self._shown.append(call_id)
-
-    def _classify(self, args: Any, result: Any) -> Optional[str]:
-        """``ok``, ``witnessed`` or ``unknown`` for the bound Project; ``None`` for
-        a call whose arguments name another Project, whatever it displays, and for
-        the guard's refusal of a call that names none: neither is a lookup of it.
-
-        The hook sees the result as displayed: the tool-loop guardrail may have
-        appended to it, so a not-found rests on the M4 witness of this call. M4
-        sets that witness only for a read it admitted while the fire was open, so
-        it holds when the fire closes before the result is shown; a success shown
-        after the fire closed is unknown."""
-        requested = args.get("project_id") if isinstance(args, dict) else None
-        if type(requested) is str and requested != self.scope.project_id:
-            return None  # addressed to another Project by its own arguments, whatever it displays
-        try:
-            data = json.loads(result) if isinstance(result, str) else None
-        except ValueError:
-            data = None
-        refused = isinstance(data, dict) and "error" in data
-        if type(requested) is not str or requested != self.scope.project_id:
-            return None if refused else "unknown"
-        if refused:
-            return "witnessed" if data.get("code") == "project_not_found" else "unknown"
-        if (
-            isinstance(data, dict) and type(data.get("schema_version")) is int
-            and isinstance(data.get("project"), dict)
-        ):
-            return "ok" if self.scope.is_open() else "unknown"
-        return "witnessed"  # a decorated reply is no longer one JSON value
-
-    def _spend_witness(self, call_id: Any, spent: Dict[str, int]) -> str:
-        """``not_found`` only against an M4 witness, not yet in ``spent``, that it
-        admitted this exact call's read of the bound Project and that read itself
-        raised project_not_found. The guard's refusal, another call's miss, or any
-        other failure gives the same reply: unknown."""
-        if type(call_id) is not str or not call_id:
-            return "unknown"
-        try:
-            witnesses = list(getattr(self.scope, "_lookup_not_found", ())).count((call_id, self.scope.project_id))
-        except Exception:  # witnesses that cannot be read prove nothing
-            return "unknown"
-        if witnesses <= spent.get(call_id, 0):
-            return "unknown"
-        spent[call_id] = spent.get(call_id, 0) + 1
-        return "not_found"
-
     def outcome(self) -> tuple:
-        """(outcome, failure code, the settling call's id) from what was seen.
+        """(outcome, failure code, the settling call's id) from the notes of M4.
 
-        A call that started but was never shown counts after those shown: a
-        not-found only by an unspent M4 witness of its own read, else unknown.
-        A typed success not followed by a not-found settles ``succeeded``; only
+        Each valid note (an exact non-empty str call ID, the bound ID, ``ok`` or
+        ``not_found``) counts once, in the order the reads settled; a note for a
+        call that never reached the start hook is still that admitted read. Then
+        each started call left without a note of its own counts as unknown. A
+        typed success not followed by a not-found settles ``succeeded``; only
         not-found results settle ``failed``; anything else is ``unconfirmed``.
         """
         with self._lock:
-            seen, started, shown = list(self._seen), list(self._started), list(self._shown)
-            spent = dict(self._witnessed)
+            started = list(self._started)
+        try:
+            seen = [(note[2], note[0]) for note in list(getattr(self.scope, "_lookup_settled", ())) if (
+                type(note) is tuple and len(note) == 3 and type(note[0]) is str and note[0]
+                and type(note[1]) is str and note[1] == self.scope.project_id
+                and type(note[2]) is str and note[2] in ("ok", "not_found")
+            )]
+        except Exception:  # a marker that cannot be read proves nothing
+            seen = []
+        unmatched = [call_id for _kind, call_id in seen]
         for call_id in started:
-            if call_id in shown:
-                shown.remove(call_id)
+            if call_id in unmatched:
+                unmatched.remove(call_id)
             else:
-                seen.append((self._spend_witness(call_id, spent), call_id))
+                seen.append(("unknown", call_id))
         kinds = [kind for kind, _ in seen]
         if "ok" in kinds:
             last_ok = len(kinds) - 1 - kinds[::-1].index("ok")
@@ -586,42 +510,28 @@ class RequiredSnapshotCapture:
         )
 
 
+
 def watch_required_snapshot(
     scope: Any, agent: Any, job_id: str
 ) -> Optional[RequiredSnapshotCapture]:
     """Attach a capture to the agent of a run M4 bound to its saved Project.
 
     Any other run (no scope, or the deny-all scope) is left exactly as it was.
-    An earlier start or completion hook of the agent still runs after the capture.
-    This agent's own guardrail observation, which its tool executor calls with each
-    raw result before the session write, also feeds the capture, then runs unchanged.
+    Only the agent's start hook is wrapped, to count the calls dispatched for
+    the bound Project; an earlier start hook still runs after the capture.
+    Nothing the agent presents afterwards is read.
     """
     if scope is None or getattr(scope, "project_id", None) is None or agent is None:
         return None
     capture = RequiredSnapshotCapture(scope, job_id)
     began = getattr(agent, "tool_start_callback", None)
-    earlier = getattr(agent, "tool_complete_callback", None)
-    guardrail = getattr(agent, "_append_guardrail_observation", None)
-
-    def _settle(tool_name, function_args, function_result, *args, **kwargs):
-        capture._note_result(kwargs.get("tool_call_id"), tool_name, function_args, function_result)
-        return guardrail(tool_name, function_args, function_result, *args, **kwargs)
-
-    if callable(guardrail):
-        agent._append_guardrail_observation = _settle
 
     def _start(call_id, name, args):
         capture._note_start(call_id, name, args)
         if began is not None:
             began(call_id, name, args)
 
-    def _observe(call_id, name, args, result):
-        capture.observe(call_id, name, args, result)
-        if earlier is not None:
-            earlier(call_id, name, args, result)
-
     agent.tool_start_callback = _start
-    agent.tool_complete_callback = _observe
     agent._required_snapshot = capture
     return capture
 
