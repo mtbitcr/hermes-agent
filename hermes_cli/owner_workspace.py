@@ -5515,9 +5515,10 @@ class DatedProjectScope:
     cancel: Any = field(default=None, compare=False, repr=False)
     # Private, for this one run: each snapshot read of exactly the bound ID, by any agent sharing
     # the run's scope, appends ("attempt", token, tool call ID or "", bound ID) as it begins, before
-    # its admission, then ("settled", token, "not_found" or "ok") once it settles: "not_found" when
-    # the admitted read itself raised project_not_found, "ok" when it returned its snapshot and the
-    # fire was still open. The token is that read's own object(), never a model-supplied ID; the
+    # its admission, then ("settled", token, "not_found" or "ok") as it settles, before it releases
+    # the board's register lock, so settlements are in the order the reads held it: "not_found" when
+    # the admitted read itself raised project_not_found, "ok" when it returned its snapshot while the
+    # fire was open. The token is that read's own object(), never a model-supplied ID; the
     # scheduler counts an attempt left unsettled (refused, failed otherwise, unfinished) unknown.
     _lookup_settled: list = field(default_factory=list, init=False, compare=False, repr=False)
 
@@ -6008,25 +6009,24 @@ def project_steward_snapshot(
             )
     except Exception:  # noting never changes the read, its result or who is admitted
         pass
-    try:
-        with _dated_project_admission(dated_scope, project_id):
-            try:
-                snapshot = _project_steward_snapshot(
-                    project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
-                )
-            except OwnerWorkspaceError as exc:
-                if exc.code == "project_not_found":
-                    settled = "not_found"
-                raise
-        if dated_scope.is_open():  # a read that returns after its fire closed proves nothing
-            settled = "ok"
-        return snapshot
-    finally:
-        if attempt is not None and settled is not None:
-            try:
-                dated_scope._lookup_settled.append(("settled", attempt, settled))
-            except Exception:  # noting never changes the read's own result
-                pass
+    with _dated_project_admission(dated_scope, project_id):
+        try:
+            snapshot = _project_steward_snapshot(
+                project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
+            )
+            if dated_scope.is_open():  # a read that returns after its fire closed proves nothing
+                settled = "ok"
+        except OwnerWorkspaceError as exc:
+            if exc.code == "project_not_found":
+                settled = "not_found"
+            raise
+        finally:  # noted before the board's register lock is released: in the order reads held it
+            if attempt is not None and settled is not None:
+                try:
+                    dated_scope._lookup_settled.append(("settled", attempt, settled))
+                except Exception:  # noting never changes the read's own result
+                    pass
+    return snapshot
 
 
 def _project_steward_snapshot(
