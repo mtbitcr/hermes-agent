@@ -422,7 +422,9 @@ class RequiredSnapshotCapture:
 
     Fed only by the run agent's own tool hooks, with each dispatched
     ``project_steward_snapshot`` call as it starts and its result as it is shown,
-    never by reply text or session history. A call that started but was never
+    and by that agent's own guardrail observation, which holds the raw result
+    before the session write, never by reply text or session history. A
+    started call settles there on a typed success. A call that started but was never
     shown settles only on the M4 witness of its own read. The Project, owner and
     profile come from the M4 scope, never from tool input.
     """
@@ -434,6 +436,7 @@ class RequiredSnapshotCapture:
         self._witnessed: Dict[str, int] = {}  # per call ID, the M4 not-found witnesses already spent
         self._started: List[Any] = []  # IDs of the calls started for the bound Project, in start order
         self._shown: List[Any] = []  # IDs of those calls whose result the hook has shown
+        self._settled: List[Any] = []  # IDs settled on their typed success before the hook shows them
         self._lock = threading.Lock()
         try:  # pinned when the run starts; a profile that cannot be named stores no receipt
             self.namespace = _profile_namespace()
@@ -455,9 +458,31 @@ class RequiredSnapshotCapture:
             return True
         return type(requested) is str and requested == self.scope.project_id
 
+    def _note_result(self, call_id: Any, name: Any, args: Any, result: Any) -> None:
+        """Settle a started call for the bound Project on the typed success its read
+        returned, as the executor holds it before the session write and the display:
+        either may fail or decorate it before the hook shows it. Anything else waits
+        for the hook or the M4 witness."""
+        try:
+            if name != REQUIRED_SNAPSHOT_STEP or type(call_id) is not str or not call_id:
+                return
+            if self._classify(args, result) != "ok":
+                return
+            with self._lock:
+                if self._started.count(call_id) > self._shown.count(call_id):
+                    self._seen.append(("ok", call_id))
+                    self._shown.append(call_id)
+                    self._settled.append(call_id)
+        except Exception:  # evidence that cannot be read settles nothing here
+            return
+
     def observe(self, call_id: Any, name: Any, args: Any, result: Any) -> None:
         if name != REQUIRED_SNAPSHOT_STEP:
             return
+        with self._lock:  # only exact str IDs are ever settled
+            if type(call_id) is str and call_id in self._settled:  # settled before it was shown
+                self._settled.remove(call_id)
+                return
         try:
             kind = self._classify(args, result)
         except Exception:  # evidence that cannot be read is unknown
@@ -568,12 +593,22 @@ def watch_required_snapshot(
 
     Any other run (no scope, or the deny-all scope) is left exactly as it was.
     An earlier start or completion hook of the agent still runs after the capture.
+    This agent's own guardrail observation, which its tool executor calls with each
+    raw result before the session write, also feeds the capture, then runs unchanged.
     """
     if scope is None or getattr(scope, "project_id", None) is None or agent is None:
         return None
     capture = RequiredSnapshotCapture(scope, job_id)
     began = getattr(agent, "tool_start_callback", None)
     earlier = getattr(agent, "tool_complete_callback", None)
+    guardrail = getattr(agent, "_append_guardrail_observation", None)
+
+    def _settle(tool_name, function_args, function_result, *args, **kwargs):
+        capture._note_result(kwargs.get("tool_call_id"), tool_name, function_args, function_result)
+        return guardrail(tool_name, function_args, function_result, *args, **kwargs)
+
+    if callable(guardrail):
+        agent._append_guardrail_observation = _settle
 
     def _start(call_id, name, args):
         capture._note_start(call_id, name, args)

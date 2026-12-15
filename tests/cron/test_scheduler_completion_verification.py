@@ -2007,3 +2007,153 @@ def test_fire_closed_and_written_before_the_reads_observation_keeps_its_witness(
     assert shown == [True]  # shown only after the terminal write
     receipt = executions.get_required_snapshot_result(execution["id"])
     assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)
+
+
+@pytest.mark.parametrize(
+    ("answers", "write_fails", "outcome", "code"),
+    [
+        pytest.param(["ok"], True, "succeeded", None, id="typed-success-then-failed-session-write"),
+        pytest.param(["ok"], False, "succeeded", None, id="typed-success-working-session-write"),
+        pytest.param(["missing"], True, "failed", _NOT_FOUND, id="witnessed-miss-failed-session-write"),
+    ],
+)
+def test_failed_session_write_after_a_typed_success_still_records_succeeded(
+    monkeypatch, tmp_path, answers, write_fails, outcome, code
+):
+    """758e8762: a saved, claimed fire through the real agent loop and tool executor:
+    the admitted read returns a typed success and the session write of its result
+    then fails, so the completion hook never shows it. The success the executor held
+    before that write settles the receipt; the working write and the witnessed miss
+    are the controls."""
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *_a, **_k: None)
+    _jobs, fire = _real_fire(monkeypatch, tmp_path)
+    scopes, shown = [], []
+
+    def _scope(cancel=None):
+        scopes.append(_bound_scope(cancel))
+        return scopes[-1]
+
+    def _flush(messages):
+        return not (write_fails and _holds_a_tool_result(messages))
+
+    execution = _run_dated_job(
+        monkeypatch, tmp_path, [], answers, scope=_scope, job=fire,
+        agent_cls=_executor_agent(tmp_path, _flush, lambda *call: shown.append(call)),
+    )
+
+    assert fire["fire_claim"]["by"] and execution["job_id"] == fire["id"]
+    if write_fails:
+        assert execution["status"] == "failed"
+        assert "session storage could not be written" in execution["error"]
+        assert shown == []
+    else:
+        assert [call[:2] for call in shown] == [("call-real", "project_steward_snapshot")]
+    assert scopes[0]._lookup_not_found == ([("call-real", _BOUND)] if "missing" in answers else [])
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == (outcome, code)
+    assert receipt["witness_ref"] is not None
+
+
+class _GuardrailAgent:
+    """An agent whose own guardrail observation returns its result decorated."""
+
+    tool_start_callback = None
+    tool_complete_callback = None
+
+    def __init__(self):
+        self.observed = []
+
+    def _append_guardrail_observation(self, tool_name, function_args, function_result, *, failed, tool_call_id=""):
+        self.observed.append((tool_name, function_args, function_result, failed, tool_call_id))
+        return f"{function_result}\n\n[decorated]"
+
+
+_TYPED = json.dumps(_SNAPSHOT)
+
+
+@pytest.mark.parametrize(
+    ("started", "observed", "outcome"),
+    [
+        pytest.param(["c0"], [("c0", {"project_id": _BOUND}, _TYPED)], "succeeded", id="typed-success"),
+        pytest.param([], [("c0", {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="never-started"),
+        pytest.param(["c0"], [("c1", {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="another-call"),
+        pytest.param(["c0"], [(None, {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="missing-call-id"),
+        pytest.param([""], [("", {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="empty-call-id"),
+        pytest.param([0], [(0, {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="zero-call-id"),
+        pytest.param([-1], [(-1, {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="negative-call-id"),
+        pytest.param(["c0"], [("c0\x00", {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="nul-lookalike-call-id"),
+        pytest.param(["c0"], [("с0", {"project_id": _BOUND}, _TYPED)], "unconfirmed", id="multibyte-lookalike-call-id"),
+        pytest.param(["c\x00ü"], [("c\x00ü", {"project_id": _BOUND}, _TYPED)], "succeeded", id="nul-multibyte-call-id-exact"),
+        pytest.param(["c0"], [("c0", {"project_id": "proj-other"}, _TYPED)], "unconfirmed", id="another-project"),
+        pytest.param(["c0"], [("c0", {"project_id": _BOUND}, _REFUSED)], "unconfirmed", id="refusal-without-witness"),
+        pytest.param(["c0"], [("c0", {"project_id": _BOUND}, "")], "unconfirmed", id="empty-result"),
+        pytest.param(["c0"], [("c0", {"project_id": _BOUND}, "not json")], "unconfirmed", id="not-json"),
+        pytest.param(["c0"], [("c0", {"project_id": _BOUND}, json.dumps({"schema_version": 2}))], "unconfirmed",
+                     id="untyped-success"),
+        pytest.param(["c0"], [("c0", _UnreadableArgs(project_id=_BOUND), _TYPED)], "unconfirmed",
+                     id="arguments-unreadable"),
+        pytest.param(["c0"], [("c0", {"project_id": _BOUND}, _TYPED), ("c0", {"project_id": _BOUND}, _TYPED)],
+                     "succeeded", id="observed-twice-counts-once"),
+    ],
+)
+def test_guardrail_observation_settles_only_a_started_typed_success_of_the_bound_project(started, observed, outcome):
+    """758e8762: the guardrail observation of this run's own agent settles a call
+    started for the bound Project on its typed success, before the session write;
+    it always runs the agent's own observation and returns its reply unchanged."""
+    scope = _bound_scope()
+    agent = _GuardrailAgent()
+    capture = executions.watch_required_snapshot(scope, agent, "job-1")
+    for call_id in started:
+        agent.tool_start_callback(call_id, "project_steward_snapshot", {"project_id": _BOUND})
+    for call_id, args, result in observed:
+        reply = agent._append_guardrail_observation(
+            "project_steward_snapshot", args, result, failed=False, tool_call_id=call_id
+        )
+        assert reply == f"{result}\n\n[decorated]"
+
+    assert [entry[4] for entry in agent.observed] == [call_id for call_id, _a, _r in observed]
+    assert capture.outcome()[0] == outcome
+    assert capture.outcome() == capture.outcome()  # reading it spends nothing
+
+
+def test_success_settled_before_the_session_write_is_shown_once_and_keeps_later_evidence():
+    """758e8762: the completion hook that later shows a settled call adds nothing,
+    a later admitted miss still overrides it, and a closed fire settles no success."""
+    scope = _bound_scope()
+    scope._lookup_not_found.append(("c1", _BOUND))
+    agent = _GuardrailAgent()
+    capture = executions.watch_required_snapshot(scope, agent, "job-1")
+    agent.tool_start_callback("c0", "project_steward_snapshot", {"project_id": _BOUND})
+    shown = agent._append_guardrail_observation("project_steward_snapshot", {"project_id": _BOUND}, _TYPED, failed=False,
+                                                tool_call_id="c0")
+    agent.tool_complete_callback("c0", "project_steward_snapshot", {"project_id": _BOUND}, shown)
+    assert capture.outcome()[:2] == ("succeeded", None)
+    agent.tool_start_callback("c1", "project_steward_snapshot", {"project_id": _BOUND})
+    assert capture.outcome()[:2] == ("unconfirmed", None)  # a typed success followed by a miss
+
+    cancel = threading.Event()
+    closed = _bound_scope(cancel)
+    late = _GuardrailAgent()
+    capture = executions.watch_required_snapshot(closed, late, "job-1")
+    late.tool_start_callback("c0", "project_steward_snapshot", {"project_id": _BOUND})
+    cancel.set()
+    late._append_guardrail_observation("project_steward_snapshot", {"project_id": _BOUND}, _TYPED, failed=False,
+                                       tool_call_id="c0")
+    assert capture.outcome() == ("unconfirmed", None, None)
+
+
+def test_guardrail_observation_runs_even_when_the_capture_cannot_read_its_scope():
+    """758e8762: a capture that raises settles nothing and never stops the agent's
+    own guardrail observation."""
+    scope = _bound_scope()
+    agent = _GuardrailAgent()
+    capture = executions.watch_required_snapshot(scope, agent, "job-1")
+    agent.tool_start_callback("c0", "project_steward_snapshot", {"project_id": _BOUND})
+    capture.scope = SimpleNamespace(project_id=_BOUND, is_open=mock.Mock(side_effect=RuntimeError("unreadable")))
+
+    reply = agent._append_guardrail_observation("project_steward_snapshot", {"project_id": _BOUND}, _TYPED,
+                                                failed=False, tool_call_id="c0")
+
+    assert reply == f"{_TYPED}\n\n[decorated]"
+    assert len(agent.observed) == 1
+    assert capture._settled == []

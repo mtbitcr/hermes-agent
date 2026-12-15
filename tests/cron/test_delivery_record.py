@@ -716,14 +716,16 @@ class _AcksOnly(FakeTelegram):
     _acked("101", "102"),
     SendResult(success=True, message_id=101, raw_response={"message_ids": [101]}),
 ], ids=["one-chunk", "every-chunk-positive", "integer-id"])
-def test_live_reply_naming_its_message_marks_acceptance_verified(live_loop, reply):
+def test_live_reply_naming_its_message_is_delivered_but_never_verified(live_loop, reply):
+    """The live adapter's reply names its message ids and the topic it asked for, never the chat and
+    topic Telegram acknowledged for each part: it reads delivered and is never verified."""
     error, record, standalone = _deliver(
         _job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(reply)}, loop=live_loop,
     )
 
     assert (error, standalone) == (None, [])
     assert _outcome(record) == ("delivered", None)
-    assert _acceptance("exec-1") == [(0, "delivered", 1)]
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
 
 
 @pytest.mark.parametrize("reply", [
@@ -838,9 +840,9 @@ def telegram_constants(monkeypatch):
 
 
 @pytest.mark.parametrize("reply, verified", [
-    (_sent_ok(CHAT), 1),
-    (_standalone_ok(message_id=201), 1),
-    (_standalone_ok(message_id="201", message_ids=["201"]), 1),
+    (_sent_ok(CHAT), 0),
+    (_standalone_ok(message_id=201), 0),
+    (_standalone_ok(message_id="201", message_ids=["201"]), 0),
     (_standalone_ok(message_ids=["201", "202"]), 0),
     (_standalone_ok(message_id="202", message_ids=["201", "0"]), 0),
     (_standalone_ok(message_id="s1"), 0),
@@ -861,16 +863,18 @@ def telegram_constants(monkeypatch):
     "zero-text-id", "negative-text-id", "negative-id", "multibyte-id", "nul-id", "full-width-digits",
     "boolean-id", "no-message-id", "empty-message-id", "zero-id", "empty-message-ids", "unreadable-ids",
 ])
-def test_standalone_reply_is_verified_only_when_it_names_its_message(reply, verified, telegram_constants):
+def test_standalone_reply_is_never_verified_whatever_message_it_names(reply, verified, telegram_constants):
+    """The standalone sender's reply echoes the chat asked for and names no topic, whatever message
+    it names: it cannot prove where Telegram put the message, so no reply is verified."""
     error, record, standalone = _deliver(_job(CHAT), "Numbers are up.", standalone_reply=reply)
 
     assert error is None
     assert standalone == ["Numbers are up."]
     assert _outcome(record) == ("delivered", None)
     assert _acceptance("exec-1") == [(0, "delivered", verified)]
-    # Only the marker is kept: no message id the platform gave lands in the store.
+    # No marker row is stored, and no message id the platform gave lands in the store.
     with contextlib.closing(sqlite3.connect(_store()._path())) as conn:
-        assert [tuple(row) for row in conn.execute("SELECT * FROM acceptance_verified")] in ([], [("exec-1", 0)])
+        assert [tuple(row) for row in conn.execute("SELECT * FROM acceptance_verified")] == []
 
 
 @pytest.mark.parametrize("case", ["multipart-text", "attachment", "other-platform"])
@@ -912,15 +916,17 @@ def _topic_reply(fallback, *ids):
     (None, _topic_reply(True, "101"), 0),
     (TOPIC, _acked("101"), 0),
     (TOPIC, SendResult(success=True, message_id="101"), 0),
-    (TOPIC, _topic_reply(False, "101"), 1),
-    (TOPIC, _topic_reply(False, "101", "102"), 1),
+    (TOPIC, _topic_reply(False, "101"), 0),
+    (TOPIC, _topic_reply(False, "101", "102"), 0),
     (None, _topic_reply(False, "101"), 0),
 ], ids=[
     "fell-back", "fell-back-every-chunk", "fell-back-flag-not-a-bool", "fell-back-on-a-plain-chat",
     "reply-silent-on-the-topic", "rich-reply-names-no-topic", "exact-topic", "exact-topic-every-chunk",
     "plain-chat-reply-names-a-topic",
 ])
-def test_live_send_is_verified_only_when_its_reply_proves_the_destination(live_loop, thread, reply, verified):
+def test_live_send_is_never_verified_whatever_destination_its_reply_shows(live_loop, thread, reply, verified):
+    """The live reply's topic is the one the send asked for, and its fallback flag is the adapter's
+    own: neither is Telegram's acknowledgement, so even the exact topic without fallback proves nothing."""
     fake = FakeTelegram(reply)
     target = f"{CHAT}:{thread}" if thread else CHAT
 
@@ -961,11 +967,13 @@ def _live_telegram(bot, monkeypatch):
 
 @pytest.mark.parametrize("thread, sent_to, verified", [
     ("1", None, 0),
-    (TOPIC, int(TOPIC), 1),
+    (TOPIC, int(TOPIC), 0),
 ], ids=["general-topic-sent-to-the-bare-chat", "exact-topic"])
-def test_live_topic_send_is_verified_only_when_its_reply_names_that_topic(live_loop, monkeypatch, thread, sent_to, verified):
+def test_live_topic_send_is_never_verified_even_when_its_reply_names_that_topic(
+        live_loop, monkeypatch, thread, sent_to, verified):
     """The real live adapter sends the General topic (1) to the bare chat and reports no fallback:
-    that reply does not show the chat has or took the topic. Only the exact topic stays verified."""
+    that reply does not show the chat has or took the topic. Nor does the exact topic's reply, which
+    names the topic asked for, not the one Telegram acknowledged."""
     bot = _LiveBot(101)
 
     _error, record, standalone = _deliver(
@@ -1061,10 +1069,11 @@ def _deliver_natively(job, content, bot):
 @pytest.mark.parametrize("thread, topics, sent_to, verified", [
     (TOPIC, (), None, 0),
     (TOPIC, (TOPIC,), int(TOPIC), 0),
-    (None, (), None, 1),
+    (None, (), None, 0),
 ], ids=["topic-not-found-sent-to-the-chat", "topic-reached-but-not-named", "exact-plain-chat"])
 def test_standalone_topic_send_is_never_verified(thread, topics, sent_to, verified, telegram_constants):
-    """The standalone sender retries a topic it cannot find without it, and its reply names no topic."""
+    """The standalone sender retries a topic it cannot find without it, and its reply names no topic;
+    it echoes the chat asked for, so even the exact plain chat proves nothing."""
     bot = _FakeBot(201, topics=topics)
     target = f"{CHAT}:{thread}" if thread else CHAT
 
@@ -1089,15 +1098,17 @@ def _expanding_table():
     (_expanding_table(), (0, 201), 2, 0),
     (_expanding_table(), (202, 201), 2, 0),
     ("😀" * 2100, (202, 201), 2, 0),
-    ("数字" * 750, (201,), 1, 1),
-    ("Numbers are up. " * 160, (201,), 1, 1),
+    ("数字" * 750, (201,), 1, 0),
+    ("Numbers are up. " * 160, (201,), 1, 0),
 ], ids=[
     "table-queued-first-part", "table-two-accepted-parts", "astral-text-over-the-limit-in-utf16",
     "multibyte-single-part", "long-single-part",
 ])
-def test_standalone_text_is_verified_only_when_the_sender_sends_it_as_one_part(
+def test_standalone_text_is_never_verified_in_one_part_or_several(
     content, ids, sends, verified, telegram_constants,
 ):
+    """The standalone sender's result never proves the destination, so its text is never verified,
+    whether the sender sends it as one part or several."""
     bot = _FakeBot(*ids)
 
     error, record = _deliver_natively(_job(CHAT), content, bot)
@@ -1110,26 +1121,6 @@ def test_standalone_text_is_verified_only_when_the_sender_sends_it_as_one_part(
 def test_the_expanding_table_fixture_is_the_reported_one():
     table = _expanding_table().encode("utf-8")
     assert 795 <= len(table) <= 815 and 2 * len(table) <= 4096
-
-
-@pytest.mark.parametrize("text, one", [
-    ("Numbers\x00are up.", True), ("数字" * 750, True), ("", False), ("  \n", False), (None, False),
-    (_expanding_table(), False),
-], ids=["nul-text", "multibyte", "empty", "blank", "missing", "expanding-table"])
-def test_one_part_proof_of_odd_text(text, one, telegram_constants):
-    from cron.delivery_record import _one_telegram_part
-
-    assert _one_telegram_part(text) is one
-
-
-def test_one_part_proof_whose_formatter_raises_is_never_one_part(telegram_constants, monkeypatch):
-    def _raises(_text):
-        raise RuntimeError("formatter unavailable")
-
-    from cron.delivery_record import _one_telegram_part
-
-    monkeypatch.setattr("tools.send_message_senders._telegram_format", _raises)
-    assert _one_telegram_part("Numbers are up.") is False
 
 
 @pytest.mark.parametrize("case", [
@@ -1170,10 +1161,11 @@ def test_a_target_that_is_not_delivered_is_never_verified(case, tmp_path, live_l
 
 
 @pytest.mark.parametrize("chats, expected", [
-    ((CHAT, OTHER_CHAT), [(0, "delivered", 1), (1, "delivered", 0)]),
-    ((OTHER_CHAT, CHAT), [(0, "delivered", 0), (1, "delivered", 1)]),
+    ((CHAT, OTHER_CHAT), [(0, "delivered", 0), (1, "delivered", 0)]),
+    ((OTHER_CHAT, CHAT), [(0, "delivered", 0), (1, "delivered", 0)]),
 ], ids=["acked-first", "acked-last"])
-def test_each_target_keeps_its_own_marker(live_loop, chats, expected):
+def test_no_target_gains_a_marker_whichever_reply_it_gets(live_loop, chats, expected):
+    """One chat's reply names its message, the other's names none: neither proves the destination."""
     fake = _AcksOnly(CHAT)
 
     error, record, standalone = _deliver(
@@ -1185,12 +1177,21 @@ def test_each_target_keeps_its_own_marker(live_loop, chats, expected):
     assert _acceptance("exec-1") == expected
 
 
+def _store_marker(execution_id):
+    """A marker for target 0 of ``execution_id``, as the previous version stored it."""
+    with contextlib.closing(sqlite3.connect(_store()._path())) as conn, conn:
+        conn.execute("INSERT INTO acceptance_verified VALUES (?, 0)", (execution_id,))
+
+
 def test_same_second_runs_keep_separate_markers(live_loop, monkeypatch):
+    """A marker the previous version stored for one run stays with it when another run is recorded
+    in the same second, and that run gains none."""
     monkeypatch.setattr(_store(), "_clock", lambda: NOW)
 
     _deliver(_job(CHAT), "First.", adapters={Platform.TELEGRAM: FakeTelegram()}, loop=live_loop,
              execution_id="exec-a")
-    _deliver(_job(CHAT), "Second.", adapters={Platform.TELEGRAM: FakeTelegram(SendResult(success=True))},
+    _store_marker("exec-a")
+    _deliver(_job(CHAT), "Second.", adapters={Platform.TELEGRAM: FakeTelegram()},
              loop=live_loop, execution_id="exec-b")
 
     assert _acceptance("exec-a") == [(0, "delivered", 1)]
@@ -1198,11 +1199,13 @@ def test_same_second_runs_keep_separate_markers(live_loop, monkeypatch):
 
 
 def test_a_new_recording_of_the_same_run_drops_its_earlier_marker(live_loop):
+    """A marker the previous version stored for a run is dropped when the run is recorded again, and
+    the new recording adds none, though its live reply names its message."""
     _deliver(_job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram()}, loop=live_loop)
+    _store_marker("exec-1")
     assert _acceptance("exec-1") == [(0, "delivered", 1)]
 
-    _deliver(_job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram(SendResult(success=True))},
-             loop=live_loop)
+    _deliver(_job(CHAT), "Numbers are up.", adapters={Platform.TELEGRAM: FakeTelegram()}, loop=live_loop)
 
     assert _acceptance("exec-1") == [(0, "delivered", 0)]
 
@@ -1306,7 +1309,7 @@ def test_a_store_of_the_previous_version_gains_no_marker_and_keeps_what_it_holds
     assert _acceptance("exec-old") == [(0, "delivered", 0)]
 
 
-# --- the route that carried the send: only the native sender's list of every part proves acceptance --
+# --- the route that carried the send: no reply proves acceptance, not even the native list of parts --
 
 REPORT = ("📈 Numbers are up.\n" * 220).strip()  # one Relay frame, two Telegram parts on either route
 
@@ -1351,9 +1354,9 @@ def _note_live_reply(reply):
 
 
 @pytest.mark.parametrize("reply, verified", [
-    (_acked("101"), 1),
-    (_acked("101", "102"), 1),
-    (_acked(101, 102), 1),
+    (_acked("101"), 0),
+    (_acked("101", "102"), 0),
+    (_acked(101, 102), 0),
     (SendResult(success=True, message_id="101"), 0),
     (SendResult(success=True, message_id=101), 0),
     (SendResult(success=True, message_id="101", raw_response={"requested_thread_id": None,
@@ -1386,10 +1389,11 @@ def _note_live_reply(reply):
     "listed-multibyte-text", "listed-nul", "listed-nul-suffix", "listed-none", "listed-boolean",
     "list-unreadable", "reply-unreadable",
 ])
-def test_recorder_verifies_a_live_reply_only_when_it_lists_every_part_by_a_positive_id(reply, verified):
-    """A live reply proves acceptance only by listing every part it sent by a positive id: one that
-    names a single id and lists nothing (a Relay connector's, a single rich message's) proves
-    nothing, nor does a list that is empty, holds an id that is not positive, or cannot be read."""
+def test_recorder_never_verifies_a_live_reply_whatever_parts_it_lists(reply, verified):
+    """A live reply never proves acceptance: a list of every part by a distinct positive id names no
+    chat and topic Telegram acknowledged, and one that names a single id and lists nothing (a Relay
+    connector's, a single rich message's), is empty, holds an id that is not positive, or cannot be
+    read proves even less."""
     assert _note_live_reply(reply) == [(0, "delivered", verified)]
 
 
@@ -1505,12 +1509,12 @@ def test_claimed_fire_over_a_telegram_relay_is_delivered_but_never_verified(
 
 
 @pytest.mark.parametrize("ids, verified", [
-    ((101, 0), 0), ((101, 102), 1),
+    ((101, 0), 0), ((101, 102), 0),
 ], ids=["one-part-queued", "every-part-accepted"])
-def test_claimed_fire_over_direct_telegram_is_verified_only_when_every_part_is_accepted(
+def test_claimed_fire_over_direct_telegram_is_never_verified_even_when_every_part_is_accepted(
         tmp_path, monkeypatch, live_loop, ids, verified):
-    """The control: the native live sender lists every part it sent, so the same two-part report is
-    verified exactly when Telegram accepted each of its parts."""
+    """The native live sender lists every part it sent by its id, but not the chat and topic Telegram
+    acknowledged for it, so the same two-part report is delivered and never verified."""
     fire = _claimed_fire(monkeypatch, tmp_path, REPORT)
     bot = _LiveBot(*ids)
 
@@ -1581,14 +1585,15 @@ class _ForumBot(_LiveBot):
 
 
 @pytest.mark.parametrize("settings, topic, verified", [
-    (CONTINUED, OPENED, 0), (CONTINUED, None, 1), ({}, None, 1),
+    (CONTINUED, OPENED, 0), (CONTINUED, None, 0), ({}, None, 0),
 ], ids=["sent-into-the-topic-opened-for-it", "no-topic-opened", "continuation-off"])
 def test_claimed_fire_sent_live_into_a_topic_opened_for_it_is_never_verified(
         tmp_path, monkeypatch, live_loop, settings, topic, verified):
     """A report saved for the bare chat of its Telegram origin, continuation on: the scheduler opens a
     topic for it and sends every part there, and the live sender's reply, each part accepted, names
     that topic. The saved bare chat did not take the report, so it is delivered as before but never
-    verified; the same report sent to the bare chat (no topic opened, continuation off) stays verified."""
+    verified; the same report sent to the bare chat (no topic opened, continuation off) is not either,
+    its reply naming no chat and topic Telegram acknowledged."""
     fire = _claimed_fire(monkeypatch, tmp_path, REPORT, **settings)
     bot = _ForumBot(101, 102, topic=topic)
 
@@ -1636,14 +1641,14 @@ def _refuse_first_standalone_run(monkeypatch):
 
 @pytest.mark.parametrize("fresh_thread", [False, True], ids=["first-try", "fresh-thread-retry"])
 @pytest.mark.parametrize("settings, topic, verified", [
-    (CONTINUED, OPENED, 0), (CONTINUED, None, 1), ({}, None, 1),
+    (CONTINUED, OPENED, 0), (CONTINUED, None, 0), ({}, None, 0),
 ], ids=["sent-into-the-topic-opened-for-it", "no-topic-opened", "continuation-off"])
 def test_claimed_fire_sent_standalone_into_a_topic_opened_for_it_is_never_verified(
         tmp_path, monkeypatch, live_loop, telegram_constants, settings, topic, verified, fresh_thread):
     """The live send into the topic opened for the report fails, and the standalone sender, handed
     that topic, sends the report there, on its first try or its retry on a fresh thread. Its reply
-    names no topic: the report is delivered as before but never verified, while one sent to the saved
-    bare chat stays verified."""
+    names no topic and echoes the chat asked for: the report is delivered as before but never
+    verified, and neither is one sent to the saved bare chat."""
     fire = _claimed_fire(monkeypatch, tmp_path, "Numbers are up.", **settings)
     live, bot = _ForumBot(topic=topic), _FakeBot(201, topics=(str(OPENED),))
     refused = _refuse_first_standalone_run(monkeypatch) if fresh_thread else []
@@ -1691,9 +1696,9 @@ def _note_sent_to(thread, sent_to, reply):
 
 
 @pytest.mark.parametrize("thread, sent_to, reply, verified", [
-    (None, (CHAT, None), _acked("101"), 1),
-    (None, (CHAT, None), _routed(None, "101"), 1),
-    (TOPIC, (CHAT, TOPIC), _routed(int(TOPIC), "101"), 1),
+    (None, (CHAT, None), _acked("101"), 0),
+    (None, (CHAT, None), _routed(None, "101"), 0),
+    (TOPIC, (CHAT, TOPIC), _routed(int(TOPIC), "101"), 0),
     (None, (CHAT, str(OPENED)), _routed(OPENED, "101"), 0),
     (None, (CHAT, str(OPENED)), _routed(None, "101"), 0),
     (None, (CHAT, None), _routed(OPENED, "101"), 0),
@@ -1734,15 +1739,16 @@ def _note_sent_to(thread, sent_to, reply):
     "route-topic-empty", "route-topic-negative",
     "route-topic-multibyte-digits", "route-chat-with-nul", "route-topic-with-nul", "reply-fell-back",
 ])
-def test_recorder_verifies_a_live_send_only_at_its_saved_chat_and_topic(thread, sent_to, reply, verified):
-    """The chat and topic the live send used, and the topic its reply names, must be the target's
-    saved chat and topic, a bare chat's being none: a topic opened for a bare chat, the bare chat for
-    a topic, another topic or chat, or a route that is not shown or cannot be read proves nothing."""
+def test_recorder_never_verifies_a_live_send_whatever_route_it_used(thread, sent_to, reply, verified):
+    """The chat and topic the live send asked for, and the topic its reply names, are requests, not
+    Telegram's acknowledgement: even the target's saved chat and topic proves nothing, and neither
+    does a topic opened for a bare chat, the bare chat for a topic, another topic or chat, or a route
+    that is not shown or cannot be read."""
     assert _note_sent_to(thread, sent_to, reply) == [(0, "delivered", verified)]
 
 
 @pytest.mark.parametrize("thread, sent_to, verified", [
-    (None, (CHAT, None), 1),
+    (None, (CHAT, None), 0),
     (None, (CHAT, str(OPENED)), 0),
     (TOPIC, (CHAT, None), 0),
     (TOPIC, (CHAT, TOPIC), 0),
@@ -1755,7 +1761,119 @@ def test_recorder_verifies_a_live_send_only_at_its_saved_chat_and_topic(thread, 
     "bare-chat", "bare-chat-against-a-topic", "topic-against-bare-chat", "topic-reply-names-no-topic",
     "another-topic", "another-chat", "route-missing", "route-chat-unreadable", "route-chat-with-nul",
 ])
-def test_recorder_verifies_a_standalone_send_only_at_its_saved_bare_chat(thread, sent_to, verified, telegram_constants):
-    """The standalone sender's reply names no topic: only a send that used the saved bare chat, as its
-    route shows, can be verified, never one into a topic opened for it."""
+def test_recorder_never_verifies_a_standalone_send_whatever_route_it_used(
+        thread, sent_to, verified, telegram_constants):
+    """The standalone sender's reply echoes the chat asked for and names no topic: no send is
+    verified, not even one that used the saved bare chat, and never one into a topic opened for it."""
     assert _note_sent_to(thread, sent_to, _sent_ok(CHAT)) == [(0, "delivered", verified)]
+
+
+# --- Telegram's own acknowledgement: the chat, topic and message id of each part sent -----------
+
+ACKED_TOPIC = 43  # a topic of the saved chat other than the saved one
+
+
+class _AcknowledgingBot:
+    """python-telegram-bot's Bot as both Telegram senders drive it: it keeps the topic each send
+    asked for and answers each part with a Telegram-like Message naming the chat, topic and message
+    id of ``acks`` in turn, as (chat, topic, id), whatever was asked; out of them, it fails the send."""
+
+    def __init__(self, *acks):
+        self.acks, self.sent = list(acks), []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent.append(kwargs.get("message_thread_id"))
+        if not self.acks:
+            raise RuntimeError("Internal Server Error")
+        chat, topic, message_id = self.acks.pop(0)
+        return SimpleNamespace(
+            message_id=message_id, chat_id=int(chat), chat=SimpleNamespace(id=int(chat), type="supergroup"),
+            message_thread_id=topic, is_topic_message=topic is not None,
+        )
+
+
+ACKNOWLEDGED = pytest.mark.parametrize("saved, acks", [
+    (None, [(CHAT, None, 101), (CHAT, None, 102)]),
+    (None, [(OTHER_CHAT, None, 101), (OTHER_CHAT, None, 102)]),
+    (None, [(CHAT, OPENED, 101), (CHAT, OPENED, 102)]),
+    (None, [(CHAT, None, 101), (CHAT, None, 101)]),
+    (TOPIC, [(CHAT, int(TOPIC), 101), (CHAT, int(TOPIC), 102)]),
+    (TOPIC, [(CHAT, ACKED_TOPIC, 101), (CHAT, ACKED_TOPIC, 102)]),
+    (TOPIC, [(OTHER_CHAT, int(TOPIC), 101), (OTHER_CHAT, int(TOPIC), 102)]),
+    (TOPIC, [(CHAT, int(TOPIC), 101), (CHAT, int(TOPIC), 101)]),
+], ids=[
+    "control-bare-chat-each-part-acknowledged-there", "another-chat", "a-topic-instead-of-the-bare-chat",
+    "the-same-id-for-two-parts", "control-topic-each-part-acknowledged-there", "another-topic",
+    "another-chat-same-topic", "the-same-id-for-two-parts-in-the-topic",
+])
+
+
+def _saved_at(saved):
+    """A claimed fire's settings for the saved chat with topic ``saved`` (None: the bare chat)."""
+    return {} if saved is None else {"deliver": f"telegram:{CHAT}:{saved}"}
+
+
+@ACKNOWLEDGED
+def test_claimed_fire_sent_natively_is_never_verified_whatever_telegram_acknowledges(
+        tmp_path, monkeypatch, live_loop, saved, acks):
+    """The real live adapter sends the two-part report to the saved chat and topic, and Telegram
+    acknowledges each part with a Message naming a chat, topic and id. The adapter's reply keeps only
+    the ids and the topic asked for, and nothing scoped to this one send can read those Messages:
+    another chat, another topic, a topic instead of the bare chat, or one id for two parts goes
+    unmarked, and so does each control acknowledged at the saved destination with distinct ids. The
+    report is sent once as before and reads delivered."""
+    fire = _claimed_fire(monkeypatch, tmp_path, REPORT, **_saved_at(saved))
+    bot = _AcknowledgingBot(*acks)
+
+    execution, standalone = _fire_over(
+        fire, {Platform.TELEGRAM: _live_telegram(bot, monkeypatch)}, live_loop, Platform.TELEGRAM,
+    )
+
+    record = _store().load(execution["id"])
+    asked = None if saved is None else int(saved)
+    assert [(target["chat_id"], target["thread_id"]) for target in record["targets"]] == [(CHAT, saved)]
+    assert (bot.sent, bot.acks, standalone) == ([asked, asked], [], [])
+    assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance(execution["id"]) == [(0, "delivered", 0)]
+
+
+ONE_PART = "Numbers are up."
+
+
+@pytest.mark.parametrize("fresh_thread", [False, True], ids=["first-try", "fresh-thread-retry"])
+@pytest.mark.parametrize("saved, report, acks", [
+    (None, ONE_PART, [(CHAT, None, 201)]),
+    (None, ONE_PART, [(OTHER_CHAT, None, 201)]),
+    (None, ONE_PART, [(CHAT, OPENED, 201)]),
+    (None, REPORT, [(CHAT, None, 201), (CHAT, None, 202)]),
+    (None, REPORT, [(CHAT, None, 201), (CHAT, None, 201)]),
+    (TOPIC, ONE_PART, [(CHAT, int(TOPIC), 201)]),
+    (TOPIC, ONE_PART, [(CHAT, ACKED_TOPIC, 201)]),
+    (TOPIC, ONE_PART, [(OTHER_CHAT, int(TOPIC), 201)]),
+], ids=[
+    "control-bare-chat-acknowledged-there", "another-chat", "a-topic-instead-of-the-bare-chat",
+    "control-two-parts-distinct-ids", "the-same-id-for-two-parts", "control-topic-acknowledged-there",
+    "another-topic", "another-chat-same-topic",
+])
+def test_claimed_fire_sent_by_the_standalone_sender_is_never_verified_whatever_telegram_acknowledges(
+        tmp_path, monkeypatch, live_loop, telegram_constants, saved, report, acks, fresh_thread):
+    """The live send fails, and the real standalone sender sends the report to the saved chat and
+    topic, on its first try or its retry on a fresh thread; Telegram acknowledges each part with a
+    Message. The sender's result echoes the chat asked for and the last id, naming no topic, so it
+    cannot prove the destination: another chat, another topic, a topic instead of the bare chat, or
+    one id for two parts goes unmarked, and so does each control acknowledged at the saved destination
+    with distinct ids. The report is sent once by the sender and reads delivered as before."""
+    fire = _claimed_fire(monkeypatch, tmp_path, report, **_saved_at(saved))
+    live, bot = _AcknowledgingBot(), _AcknowledgingBot(*acks)
+    refused = _refuse_first_standalone_run(monkeypatch) if fresh_thread else []
+
+    execution = _fire_natively(fire, {Platform.TELEGRAM: _live_telegram(live, monkeypatch)}, live_loop, bot)
+
+    record = _store().load(execution["id"])
+    asked = None if saved is None else int(saved)
+    assert [(target["chat_id"], target["thread_id"]) for target in record["targets"]] == [(CHAT, saved)]
+    assert (live.sent, bot.sent, bot.acks, len(refused)) == ([asked], [asked] * len(acks), [], int(fresh_thread))
+    assert (execution["status"], execution["delivery_outcome"]) == ("completed", "delivered")
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance(execution["id"]) == [(0, "delivered", 0)]

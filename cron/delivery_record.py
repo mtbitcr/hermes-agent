@@ -138,8 +138,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_in_progress "
         "ON attempts(execution_id) WHERE state='in_progress'"
     )
-    # A run's delivered target whose platform reply named the message it made: the acceptance a bare
-    # success does not prove. Its own table, so a store written before it keeps what it holds.
+    # A run's delivered target that Telegram's own acknowledgement proved accepted at its saved chat
+    # and topic, a distinct id per part. No send this recorder sees carries that acknowledgement, so it
+    # never adds a row; a new recording of a run drops that run's rows. Its own table, so a store
+    # written before it keeps what it holds.
     conn.execute(
         """CREATE TABLE IF NOT EXISTS acceptance_verified (
              execution_id TEXT NOT NULL,
@@ -207,69 +209,6 @@ def _prune_unlocked(conn: sqlite3.Connection, now: float) -> None:
 
 # --- recording -----------------------------------------------------------------------------------
 
-def _positive_id(value: Any) -> bool:
-    """A Telegram message id naming an accepted message: a positive whole number or its plain
-    decimal text. Telegram's zero means queued or unusable; anything else is no native id."""
-    if isinstance(value, str):
-        return value.isascii() and value.isdigit() and value[0] != "0"
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
-
-
-def _names_message(reply: Any, topic: Optional[str] = None, *, every_part_listed: bool = False) -> bool:
-    """Whether a Telegram reply names every message it made by a positive id: its message id and
-    each id it lists (every chunk the native sender sent, any continuation). The proof that the
-    platform accepted all of it; a reply that cannot be read proves nothing. With
-    ``every_part_listed`` the reply must list every part it sent, as the native live sender does: one
-    that names a single id and lists nothing (a Relay connector's, a single rich message) cannot show
-    how many parts were accepted.
-
-    It must also prove the destination. The live sender reports sending to the bare chat when the
-    topic was not found; for a target saved with ``topic`` only its report that it did not, and
-    that it routed to exactly that topic, proves the topic (it sends the General topic, 1, to the
-    bare chat); for a bare chat a topic it names is not that chat. The standalone sender retries a
-    missing topic without it and its reply names no topic."""
-    try:
-        if isinstance(reply, dict):
-            if topic:
-                return False
-            first, listed = reply.get("message_id"), [reply.get("message_ids")]
-        else:
-            raw = getattr(reply, "raw_response", None)
-            fallback = raw.get("thread_fallback") if isinstance(raw, dict) else None
-            route = raw.get("requested_thread_id") if isinstance(raw, dict) else None
-            if topic:
-                shown = fallback is False and _positive_id(route) and str(route) == topic
-            else:
-                shown = not fallback and route is None
-            if not shown:
-                return False
-            first = getattr(reply, "message_id", None)
-            listed = [
-                raw.get("message_ids") if isinstance(raw, dict) else None,
-                getattr(reply, "continuation_message_ids", None) or None,
-            ]
-        if every_part_listed and listed[0] is None:
-            return False
-        return _positive_id(first) and all(
-            ids is None or (isinstance(ids, (list, tuple)) and len(ids) > 0 and all(map(_positive_id, ids)))
-            for ids in listed
-        )
-    except Exception:
-        return False
-
-
-def _same_destination(saved: Any, sent_to: Any) -> bool:
-    """Whether ``sent_to``, the chat and topic (None: no topic) a send used, is the target's saved
-    chat and topic, a bare chat's being none. A route not shown, or that cannot be read, proves nothing."""
-    try:
-        if not (isinstance(sent_to, tuple) and len(sent_to) == 2 and sent_to[0]):
-            return False
-        chat, topic = sent_to
-        return saved == (str(chat), None if topic is None else str(topic))
-    except Exception:
-        return False
-
-
 def _single_part(text: str, limit: Any) -> bool:
     """True when ``text`` certainly went out as one message, so a refusal of it means nothing was
     sent. UTF-8 bytes bound every length unit a platform counts in; doubling covers its escaping."""
@@ -277,22 +216,6 @@ def _single_part(text: str, limit: Any) -> bool:
         isinstance(limit, int) and not isinstance(limit, bool) and limit > 0
         and len((text or "").encode("utf-8")) * 2 <= limit
     )
-
-
-def _one_telegram_part(text: Any) -> bool:
-    """Whether the standalone Telegram sender sends ``text`` as exactly one message: its own
-    formatting, then its own split at 4096 UTF-16 units, worked out without sending. Formatting
-    can grow text many times over (a table repeats its labels on every row); unknown is not one."""
-    try:
-        from gateway.platforms.base import BasePlatformAdapter, utf16_len
-        from tools.send_message_senders import _telegram_format
-
-        formatted = _telegram_format(text)[0]
-        return bool(formatted.strip()) and len(
-            BasePlatformAdapter.truncate_message(formatted, 4096, len_fn=utf16_len)
-        ) == 1
-    except Exception:
-        return False
 
 
 def _live_limit(adapter: Any, chat_id: Any) -> Any:
@@ -352,18 +275,6 @@ class _Recorder:
         self._outcome: Optional[tuple] = None
         self._written: Optional[tuple] = None
         self._sent_text: Optional[str] = None
-        self._acknowledged = False  # the current target's platform reply named the message it made
-        self._telegram: list = []  # per target: whether it is a Telegram chat
-        self._saved: list = []  # per target: its chat and the topic of it it names, else None
-        self._attachments = False  # the run sends attachments beside its text
-
-    def _text_only_telegram(self) -> bool:
-        """A reply can prove acceptance only for a Telegram target of a run without attachments:
-        it names the text's messages, never an attachment sent beside them."""
-        return not self._attachments and 0 <= self._index < len(self._telegram) and self._telegram[self._index]
-
-    def _saved_target(self) -> Optional[tuple]:
-        return self._saved[self._index] if 0 <= self._index < len(self._saved) else None
 
     def _write(self, sql: str, params: tuple) -> None:
         if self._path is None:
@@ -381,11 +292,6 @@ class _Recorder:
                     "UPDATE targets SET state=?, reason=?, updated_at=? WHERE execution_id=? AND position=?",
                     (state, reason, _clock(), self.execution_id, self._index),
                 )
-                if state == "delivered" and self._acknowledged:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO acceptance_verified (execution_id, position) VALUES (?, ?)",
-                        (self.execution_id, self._index),
-                    )
         self._written = self._outcome
 
     def _note(self, state: str, reason: Optional[str]) -> None:
@@ -408,8 +314,6 @@ class _Recorder:
             )
             for position, target in enumerate(targets)
         ]
-        self._telegram, self._attachments = [row[2] == "telegram" for row in rows], bool(attachments)
-        self._saved = [(row[3], row[4]) for row in rows]
         with _transaction(self._path) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO records (execution_id, job_id, created_at, text, attachments) "
@@ -438,7 +342,6 @@ class _Recorder:
         self._settle()
         self._index += 1
         self._outcome = self._written = self._sent_text = None
-        self._acknowledged = False
 
     @_guarded
     def handing_over(self, text: str) -> None:
@@ -467,16 +370,11 @@ class _Recorder:
     @_guarded
     def note_sent(self, complete: bool, reply: Any = None, *, sent_to: Any = None) -> None:
         """The live adapter took the target's text, and every attachment when ``complete``.
-        ``reply`` is the native adapter's reply to the text when that adapter carried it; None when
-        no text was sent or another route carried it (a Relay connector's reply proves no part).
-        ``sent_to`` is the chat and topic the send used: only the target's saved ones can be proved."""
+        Neither ``reply``, the native adapter's reply, nor ``sent_to``, the chat and topic the send
+        asked for, marks acceptance: that reply names the message ids and the topic requested, never
+        the chat and topic Telegram acknowledged for each part, so it cannot prove the destination."""
         if complete:
             self._note("delivered", None)
-            saved = self._saved_target()
-            self._acknowledged = (
-                self._text_only_telegram() and _same_destination(saved, sent_to)
-                and _names_message(reply, saved[1], every_part_listed=True)
-            )
         else:
             self._note("unknown", "partly_sent")
         self._settle()
@@ -510,8 +408,9 @@ class _Recorder:
         self, result: Any, text: str, platform: Any, media_files: list, *, sent_to: Any = None
     ) -> None:
         """Classify the standalone sender's reply. Its refusal shows nothing was sent only with no
-        message id, no attachment and text that went out as a single part. ``sent_to`` is the chat
-        and topic the send used, its reply naming neither."""
+        message id, no attachment and text that went out as a single part. Its success never marks
+        acceptance: it echoes the chat asked for (``sent_to``) and names no topic, so it cannot prove
+        where Telegram put the message."""
         from gateway.dead_targets import classify_dead_error
 
         if not isinstance(result, dict) or not (result.get("error") or result.get("success")):
@@ -527,13 +426,6 @@ class _Recorder:
             outcome = ("unknown", "partly_sent")
         else:
             outcome = ("delivered", None)
-            # The standalone sender names only its last part: only text it sends as one can be proved,
-            # and only at the saved chat and topic its route shows.
-            saved = self._saved_target()
-            self._acknowledged = (
-                self._text_only_telegram() and not media_files and _same_destination(saved, sent_to)
-                and _names_message(result, saved[1]) and _one_telegram_part(text)
-            )
         self._note(*outcome)
         self._settle()
 
