@@ -15,18 +15,22 @@ without waiting before its first ssh call and holds it to its last; a held or un
 with no call to Server 2, and the lock file stays.
 
 Every Server 2 step is ``ssh <runner> <one command>``, two arguments, with a deadline. stack_up.sh
-versions proves the host and the stack's ownership label, and the five roles the layout; docker
-info and df -Pk prove rootless Docker and 20 GiB free before the load and the build. The running
-stack app's exact image ID, reference and revision are pinned, with its gateway's image, settings
-digest and namespace, and that baseline must read back before any write. APP_NEW, by its exact ID,
-is shipped with docker save into ssh docker load only when Server 2 lacks it, then checked, tagged
-as the stack's base and given the stack's CA layer by stack_up.sh build app; the candidate must
-carry APP_NEW's revision and the baseline's CA. The moves are card 6's (`APP_MOVES`), each a
-converge of the app revision alone, which applies the stack's own gateway namespace rule; each is
-read back with card 6's four checks (`APP_READBACKS`) plus the exact image and the gateway, with
-card 6's readback budget. After forward-repeat, or after any failure from the first move on, one
-converge returns the prior revision under a restore allowance of its own, and the same proof tells
-the prior state from an unconfirmed one. A failed rehearsal refuses production either way.
+versions proves the host and the stack's ownership label, and the five roles the layout; one read
+proves each of the five there, made by stack_up.sh, running and healthy, and the app and the gateway
+configured as stack_up.sh makes them; docker info and df -Pk prove rootless Docker and 20 GiB free
+before the load and the build. The running stack app's exact image ID, reference and revision are
+pinned, with its gateway's image, settings digest and namespace, and that baseline must read back
+before any write. APP_NEW, by its exact ID, is shipped with docker save into ssh docker load only
+when Server 2 lacks it, then checked, tagged as the stack's base and given the stack's CA layer by
+stack_up.sh build app; the candidate must carry APP_NEW's revision and the baseline's CA. The moves
+are card 6's (`APP_MOVES`); each makes the app and the gateway alone again, as stack_up.sh makes
+them, from the exact pinned images already on Server 2, the gateway in the new app's namespace, and
+touches no other role and no free space margin; each is read back with card 6's four checks
+(`APP_READBACKS`) plus the exact image and the gateway, with card 6's readback budget. After
+forward-repeat, or after any failure from the first move on, one such move returns the prior image
+under a restore allowance of its own, and the same proof tells the prior state from an unconfirmed
+one; a write whose end is unknown (its deadline, an interrupt, ssh's own failure) leaves it
+unconfirmed whatever the proof reads. A failed rehearsal refuses production either way.
 
 No value of journeys/settings but the two named is used, and none reaches a command; no output of
 ssh or docker, no probe answer and no exception text is printed: only fixed stage and result words.
@@ -46,6 +50,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from hermes_cli.config import _read_raw_config_impl
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 from hermes_cli.release_guards import Pins
 from hermes_cli.release_host_actions import READBACK_TIMEOUT_SECONDS, _WORKSPACE_READS
@@ -60,13 +65,13 @@ DEFAULT_SCRIPTS_DIR = "/home/raphael-runner/raphael-journeys"
 APP_CONTAINER, GATEWAY_CONTAINER = "raphael-journeys-app", "raphael-journeys-gateway"
 MIN_FREE_KIB = 20 * 1024 * 1024  # 20 GiB, the Server 2 Docker guard of stack_up.sh
 # Deadlines: the rehearsal's box up to its last forward readback, each command's own limit within
-# it, and the restore's allowance of its own, its converge and its proof.
+# it, and the restore's allowance of its own, its move and its proof.
 REHEARSAL_SECONDS = 2700
 RESTORE_SECONDS = 900
 READ_SECONDS = 60
 LOAD_SECONDS = 1800
 BUILD_SECONDS = 1200
-CONVERGE_SECONDS = 600
+MOVE_SECONDS = 600
 PROBE_SECONDS = READBACK_TIMEOUT_SECONDS + 30
 
 # The printed lines and the refusals, fixed words only. PASSED_LINE is the journal result of a
@@ -94,7 +99,7 @@ _APP_TAG_RE = re.compile(r"([0-9a-f]{40})-([0-9a-f]{12})")
 _IMAGE_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTAINER_ID_RE = re.compile(r"[0-9a-f]{64}")
 _DIGEST_RE = re.compile(r"([0-9a-f]{64})  -")
-_EMPTY_DIGEST = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"  # docker gave nothing
+_EMPTY_DIGEST = "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"  # docker gave nothing
 _ROLES = ("proxy", "app", "dashboard", "gateway", "browser")
 _IDENTITY = '{{.Id}} {{index .Config.Labels "%s"}}' % REVISION_LABEL
 _APP_RECORD = (
@@ -102,11 +107,37 @@ _APP_RECORD = (
     " {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
 ) % REVISION_LABEL
 _GATEWAY_RECORD = "{{.Image}} {{.HostConfig.NetworkMode}} {{.State.Running}}"
-# The gateway's settings, digested on Server 2: only the digest comes back, never a value.
-_GATEWAY_SETTINGS = (
-    "{{json .Config.Env}}{{json .Config.Cmd}}{{json .Config.Entrypoint}}{{json .Config.Labels}}"
-    "{{json .HostConfig.Binds}}{{json .HostConfig.Mounts}}"
+# Read only, before any write (review finding B): each of the five roles is there, made by stack_up.sh,
+# running and healthy, as the stack's own answer requires; and the app and the gateway are configured
+# as stack_up.sh makes them, which is how a move and the restore make them again. No value is read.
+_ROLE_STATE = (
+    '{{.Name}} {{if eq (index .Config.Labels "raphael-journeys.made-by") "stack_up"}}owned{{else}}foreign{{end}}'
+    " {{.State.Running}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"
 )
+_GATEWAY_CHECK = "curl --silent --fail --max-time 5 127.0.0.1:8642/health > /dev/null"
+_MADE = '{{.Names}} {{.ID}} {{if eq (.Label "raphael-journeys.made-by") "stack_up"}}owned{{else}}foreign{{end}}'
+_MOVED = "rehearsal: moved"
+_MOUNTS = "{{range .HostConfig.Mounts}}{{.Type}}:{{.Source}}:{{.Target}}:{{.ReadOnly}};{{end}}"
+_APP_FORM = (
+    '{{.HostConfig.NetworkMode}} {{len .NetworkSettings.Networks}} {{with index .NetworkSettings.Networks "raphael-journeys-net"}}'
+    '{{range .Aliases}}{{if eq . "workspace"}}workspace{{end}}{{end}}{{end}} ' + _MOUNTS
+    + " {{.HostConfig.RestartPolicy.Name}} {{.Config.AttachStdout}}"
+)
+_APP_FORMED = "raphael-journeys-net 1 workspace volume:raphael-journeys-tokens:/var/lib/raphael-tokens:false; unless-stopped false"
+_GATEWAY_FORM = (
+    '{{.Config.Image}}|{{join .Config.Cmd " "}}|{{with .Config.Healthcheck}}{{join .Test " "}} {{.Interval}}'
+    " {{.Timeout}} {{.StartPeriod}} {{.Retries}}{{end}}|" + _MOUNTS + "|{{.HostConfig.RestartPolicy.Name}}"
+    ' {{.Config.AttachStdout}} {{range .Config.Env}}{{if eq . "HERMES_HOME=/opt/data"}}home{{end}}{{end}}'
+)
+_GATEWAY_FORMED = (
+    "raphael-journeys-platform:{}|gateway run|CMD-SHELL " + _GATEWAY_CHECK
+    + " 5s 10s 20s 3|volume:raphael-journeys-home:/opt/data:false;|unless-stopped false home"
+)
+# The gateway's effective settings, digested on Server 2 once their inspect itself succeeded: only
+# the digest comes back, never a value. Left out: the network mode, the namespace proved apart, and
+# the host name the gateway takes from that namespace (review finding E).
+_GATEWAY_SETTINGS = "{{json .Config}} {{json .HostConfig}}"
+_GATEWAY_VOLATILE = """sed -e 's/"Hostname":"[^"]*"//' -e 's/"NetworkMode":"[^"]*"//'"""
 
 
 class _Refused(Exception):
@@ -160,6 +191,18 @@ def rehearse(
         return _Rehearsal(*target, new_id, pins.new).run()
     finally:
         os.close(lock)  # the lock goes with its descriptor, on every way out
+
+
+def release_settings() -> Mapping[str, Any]:
+    """The ``release`` settings of the root config.yaml as written, for the gate: the existing
+    reader of that file in its strict mode, which reads the file itself and logs nothing. A
+    missing file or key is absent, so its default applies; a file that cannot be read or parsed, a
+    root or a ``release`` that is not a mapping raises. The permissive release reader would turn
+    those into the defaults and print the parse error's text (review finding A)."""
+    release = _read_raw_config_impl(want_deepcopy=True, strict=True).get("release", {})
+    if not isinstance(release, Mapping):
+        raise TypeError("release is not a mapping")
+    return release
 
 
 def _enabled(release_settings: Callable[[], Mapping[str, Any]]) -> bool | None:
@@ -277,12 +320,14 @@ class _Rehearsal:
         self.runner, self.scripts, self.new_id, self.new = runner, scripts, new_id, new
         self.clock = _Clock(REHEARSAL_SECONDS)
         self.images: dict[str, str] = {}  # revision -> the exact image the stack app must run
-        self.base = self.proxy = self.platform = self.browser = self.ca = ""
+        self.base = self.platform = self.ca = ""
         self.gateway: dict[str, str] = {}
+        self.unsettled = False  # a write whose end on Server 2 is unknown (review finding F)
 
     def run(self) -> str | None:
         try:
             self._check(NOT_PROVED, self._layout)
+            self._check(NOT_PROVED, self._roles)
             self._check(NO_ROOM, self._room)
             self._check(NOT_PROVED, self._baseline)
             print(STARTED_LINE.format(self.new, self.base))
@@ -295,13 +340,14 @@ class _Rehearsal:
             for move in APP_MOVES:  # card 6: forward, back, forward, forward-repeat
                 steps.append(move)
                 revision = self.base if move == "back" else self.new
-                self._converge(revision)
+                self._move(revision)
                 _require(_read_back(self, revision, steps, [], _STACK_READBACKS, started=True))  # type: ignore[arg-type]
         except BaseException:
             print(MOVES_FAILED_LINE)
-            return RESTORED if self._restore()[1] else UNCONFIRMED
-        converged, proved = self._restore()
-        if not (converged and proved):  # F6: a failed final restore refuses even when the prior image reads back
+            return RESTORED if self._restore()[1] and not self.unsettled else UNCONFIRMED
+        moved, proved = self._restore()
+        proved = proved and not self.unsettled  # a write of unknown end can still change what was proved
+        if not (moved and proved):  # F6: a failed final restore refuses even when the prior image reads back
             return RESTORED if proved else UNCONFIRMED
         print(PASSED_LINE)
         return None
@@ -317,6 +363,20 @@ class _Rehearsal:
 
     def _remote(self, command: str, limit: float) -> tuple[int, bytes]:
         return _call(["ssh", self.runner, command], self.clock.left(limit))
+
+    def _write(self, command: str, limit: float) -> tuple[int, bytes]:
+        """A step that changes the stack. Only the command's own exit status tells that it ended: at
+        its deadline, on an interrupt or on ssh's own failure (255) it may still run or apply later,
+        so the stack stays unconfirmed whatever a later proof reads (review finding F)."""
+        timeout = self.clock.left(limit)  # late here: nothing was sent
+        try:
+            status, out = _call(["ssh", self.runner, command], timeout)
+        except BaseException:
+            self.unsettled = True
+            raise
+        if status == 255:
+            self.unsettled = True
+        return status, out
 
     def _stack_up(self, verb: str, *values: str) -> str:
         """``stack_up.sh <verb>`` in the scripts folder, each value quoted: all checked plain."""
@@ -334,7 +394,7 @@ class _Rehearsal:
         tags = []
         for role, line in zip(_ROLES, lines):
             name, _space, tag = line.partition(" ")
-            if name != role or not _TAG_RE.fullmatch(tag):
+            if name != role or not _TAG_RE.fullmatch(tag) or tag == "none":  # none: the script found no container
                 return False
             tags.append(tag)
         app, browser = _APP_TAG_RE.fullmatch(tags[1]), _APP_TAG_RE.fullmatch(tags[4])
@@ -342,8 +402,17 @@ class _Rehearsal:
             return False
         if tags[2] != tags[3] or not _COMMIT_RE.fullmatch(tags[3]):
             return False
-        self.proxy, self.base, self.ca, self.platform, self.browser = tags[0], app.group(1), app.group(2), tags[3], browser.group(1)
+        self.base, self.ca, self.platform = app.group(1), app.group(2), tags[3]
         return True
+
+    def _roles(self) -> bool:
+        """The five roles, which versions does not tell apart from a stopped or unhealthy one: each is
+        there, made by stack_up.sh, running and healthy, read in one command (review finding B)."""
+        names = [f"raphael-journeys-{role}" for role in _ROLES]
+        status, out = self._remote(
+            f"docker inspect --type container --format {shlex.quote(_ROLE_STATE)} {' '.join(names)}", READ_SECONDS
+        )
+        return status == 0 and out.decode("ascii") == "".join(f"/{name} owned true healthy\n" for name in names)
 
     def _room(self) -> bool:
         """Rootless Docker and at least 20 GiB free in Docker's data folder."""
@@ -369,6 +438,18 @@ class _Rehearsal:
         self.images[self.base] = app["image"]
         image, mode, running = self._gateway_record()
         if mode != f"container:{app['id']}" or running != "true":
+            return False
+        # Review finding B: the two are configured as they are made again, and their references name
+        # the exact images they run, so the restore can bring both back as they were.
+        status, out = self._remote(
+            f"docker inspect --type container --format {shlex.quote(_APP_FORM)} {APP_CONTAINER}"
+            f" && docker inspect --type container --format {shlex.quote(_GATEWAY_FORM)} {GATEWAY_CONTAINER}"
+            f" && docker image inspect --format '{{{{.Id}}}}' 'raphael-journeys-platform:{self.platform}'",
+            READ_SECONDS,
+        )
+        if status != 0 or out.decode("ascii") != f"{_APP_FORMED}\n{_GATEWAY_FORMED.format(self.platform)}\n{image}\n":
+            return False
+        if self._image(app["ref"]) != (app["image"], self.base):
             return False
         self.gateway = {"image": image, "settings": self._gateway_settings()}
         return _read_back(self, self.base, [], [], _STACK_READBACKS).ok  # type: ignore[arg-type]
@@ -412,23 +493,57 @@ class _Rehearsal:
             return None
         raise RuntimeError("unreadable image answer")
 
-    # Moves and the restore.
+    # Moves and the restore: the app and the gateway alone, never a converge of the stack (review
+    # findings C and D).
 
-    def _converge(self, revision: str) -> None:
-        """The stack's converge with only the app revision changed; it applies the gateway's
-        namespace rule. Anything but its success line raises."""
-        status, out = self._remote(
-            self._stack_up("converge", self.proxy, revision, self.platform, self.browser), CONVERGE_SECONDS
+    def _made(self) -> dict[str, str]:
+        """The app's and the gateway's containers: the ID of each one stack_up.sh made, or "" for
+        none. A foreign, doubled or unreadable one raises: no write follows."""
+        status, out = self._remote(f"docker ps --all --no-trunc --format {shlex.quote(_MADE)}", READ_SECONDS)
+        if status != 0:
+            raise RuntimeError("unreadable containers")
+        found = {APP_CONTAINER: "", GATEWAY_CONTAINER: ""}
+        for line in out.decode("ascii").splitlines():
+            name, _space, rest = line.partition(" ")
+            if name in found:
+                owned = re.fullmatch(r"([0-9a-f]{64}) owned", rest)
+                if owned is None or found[name]:
+                    raise RuntimeError("a container not made by stack_up.sh")
+                found[name] = owned.group(1)
+        return found
+
+    def _move(self, revision: str) -> None:
+        """The app at ``revision`` and the gateway made again as stack_up.sh makes them, the gateway
+        in the new app's namespace; no other role is read or written, nothing is built or pulled
+        and the free space is not looked at. One command: it writes nothing unless both references
+        still name the pinned images, and removes only the two containers just read, by their IDs.
+        Anything but its success line raises."""
+        found = self._made()
+        app_ref, platform_ref = f"{APP_CONTAINER}:{revision}-{self.ca}", f"raphael-journeys-platform:{self.platform}"
+        made = "docker run --detach --pull never --label raphael-journeys.made-by=stack_up --restart unless-stopped"
+        status, out = self._write(
+            f"""test "$(docker image inspect --format '{{{{.Id}}}}' '{app_ref}')" = '{self.images[revision]}'"""
+            f""" && test "$(docker image inspect --format '{{{{.Id}}}}' '{platform_ref}')" = '{self.gateway["image"]}'"""
+            + "".join(f" && docker rm --force {found[name]} > /dev/null" for name in (GATEWAY_CONTAINER, APP_CONTAINER) if found[name])
+            + f" && n=$({made} --name {APP_CONTAINER} --network raphael-journeys-net --network-alias workspace"
+            " --mount type=volume,source=raphael-journeys-tokens,target=/var/lib/raphael-tokens"
+            f" --env-file '{self.scripts}/stack-app.settings' '{app_ref}')"
+            f""" && {made} --name {GATEWAY_CONTAINER} --network "container:$n" """
+            "--mount type=volume,source=raphael-journeys-home,target=/opt/data --env HERMES_HOME=/opt/data"
+            f" --health-cmd {shlex.quote(_GATEWAY_CHECK)} --health-interval 5s --health-timeout 10s --health-retries 3"
+            f" --health-start-period 20s '{platform_ref}' gateway run > /dev/null && echo '{_MOVED}'",
+            MOVE_SECONDS,
         )
-        if status != 0 or _last_line(out) != "stack_up: the stack answers":
-            raise RuntimeError("converge")
+        if status != 0 or _last_line(out) != _MOVED:
+            raise RuntimeError("move")
 
     def _restore(self) -> tuple[bool, bool]:
-        """One converge back to the prior revision, under the restore allowance, then the proof:
-        read back as card 6's restore is, once when the converge failed. Answers (converged, proved)."""
+        """One move back to the prior revision, from the prior image and the gateway's, both pinned
+        and present, under the restore allowance; then the proof: read back as card 6's restore is,
+        once when the move failed. Answers (moved, proved)."""
         self.clock = _Clock(RESTORE_SECONDS)
         try:
-            self._converge(self.base)
+            self._move(self.base)
         except BaseException:
             started = False
         else:
@@ -457,7 +572,8 @@ class _Rehearsal:
 
     def _gateway_settings(self) -> str:
         status, out = self._remote(
-            f"docker inspect --type container --format '{_GATEWAY_SETTINGS}' {GATEWAY_CONTAINER} | sha256sum",
+            f"s=$(docker inspect --type container --format '{_GATEWAY_SETTINGS}' {GATEWAY_CONTAINER})"
+            f""" && printf '%s\\n' "$s" | {_GATEWAY_VOLATILE} | sha256sum""",
             READ_SECONDS,
         )
         found = _DIGEST_RE.fullmatch(out.decode("ascii").removesuffix("\n"))

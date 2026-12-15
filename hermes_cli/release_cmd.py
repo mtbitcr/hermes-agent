@@ -698,8 +698,10 @@ def _app_part(batch_id: int, app: _OwnerApp, host: _Host) -> str:
     finally:
         if archive is not None:
             shutil.rmtree(archive.parent, ignore_errors=True)
-    if refusal is None:  # card 11: the journeys stack rehearses the built image before production
-        refusal = release_owner_app_rehearsal.rehearse(built.image, pins, _settings, _journey_settings)
+    if refusal is None and not host.stopped:  # card 11: the journeys stack rehearses the built image before production
+        refusal = release_owner_app_rehearsal.rehearse(
+            built.image, pins, release_owner_app_rehearsal.release_settings, _journey_settings
+        )
     if refusal is None and host.stopped:  # a stop signal in those steps takes effect here
         refusal = "stopped before cutover"
     if refusal is not None:
