@@ -932,6 +932,103 @@ def test_live_send_is_verified_only_when_its_reply_proves_the_destination(live_l
     assert _acceptance("exec-1") == [(0, "delivered", verified)]
 
 
+class _LiveBot:
+    """python-telegram-bot's Bot as the live adapter drives it: it keeps the topic each message was
+    sent to and hands out the given message ids in turn."""
+
+    def __init__(self, *ids):
+        self.ids, self.sent = list(ids), []
+
+    async def send_message(self, chat_id, text, **kwargs):
+        self.sent.append(kwargs.get("message_thread_id"))
+        return SimpleNamespace(message_id=self.ids.pop(0))
+
+
+def _live_telegram(bot, monkeypatch):
+    """The real live Telegram adapter, its bot a double; where python-telegram-bot is absent, a stub
+    of its parse modes."""
+    module = importlib.import_module("plugins.platforms.telegram.adapter")
+    if module.ParseMode is None:
+        monkeypatch.setattr(module, "ParseMode", SimpleNamespace(MARKDOWN_V2="MarkdownV2", HTML="HTML"))
+    adapter = object.__new__(module.TelegramAdapter)
+    adapter.config = adapter._config = PlatformConfig(enabled=True, token="fake-token")
+    adapter.platform = adapter._platform = Platform.TELEGRAM
+    adapter._connected, adapter._bot, adapter._reply_to_mode = True, bot, "first"
+    adapter._dm_topics, adapter._dm_topics_config = {}, []
+    return adapter
+
+
+@pytest.mark.parametrize("thread, sent_to, verified", [
+    ("1", None, 0),
+    (TOPIC, int(TOPIC), 1),
+], ids=["general-topic-sent-to-the-bare-chat", "exact-topic"])
+def test_live_topic_send_is_verified_only_when_its_reply_names_that_topic(live_loop, monkeypatch, thread, sent_to, verified):
+    """The real live adapter sends the General topic (1) to the bare chat and reports no fallback:
+    that reply does not show the chat has or took the topic. Only the exact topic stays verified."""
+    bot = _LiveBot(101)
+
+    _error, record, standalone = _deliver(
+        _job(f"{CHAT}:{thread}"), "Numbers are up.",
+        adapters={Platform.TELEGRAM: _live_telegram(bot, monkeypatch)}, loop=live_loop,
+    )
+
+    assert (record["targets"][0]["thread_id"], bot.sent, standalone) == (thread, [sent_to], [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", verified)]
+
+
+@pytest.mark.parametrize("thread, sent_to", [
+    ("042", 42), ("４２", 42), ("0", 0),
+], ids=["leading-zero-normalized", "multibyte-digits-normalized", "zero"])
+def test_live_topic_route_that_is_not_the_saved_topic_is_never_verified(live_loop, monkeypatch, thread, sent_to):
+    """The real live adapter normalizes the saved topic before it sends: a route that is not exactly
+    the saved positive topic proves nothing about it."""
+    bot = _LiveBot(101)
+
+    _error, record, standalone = _deliver(
+        _job(f"{CHAT}:{thread}"), "Numbers are up.",
+        adapters={Platform.TELEGRAM: _live_telegram(bot, monkeypatch)}, loop=live_loop,
+    )
+
+    assert (record["targets"][0]["thread_id"], bot.sent, standalone) == (thread, [sent_to], [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
+class _UnreadableRoute(dict):
+    """A raw response whose route cannot be read."""
+
+    def get(self, key, default=None):
+        if key == "requested_thread_id":
+            raise RuntimeError("route unreadable")
+        return super().get(key, default)
+
+
+@pytest.mark.parametrize("raw", [
+    {"message_ids": ["101"], "thread_fallback": False},
+    {"message_ids": ["101"], "requested_thread_id": None, "thread_fallback": False},
+    {"message_ids": ["101"], "requested_thread_id": "", "thread_fallback": False},
+    {"message_ids": ["101"], "requested_thread_id": True, "thread_fallback": False},
+    {"message_ids": ["101"], "requested_thread_id": 7, "thread_fallback": False},
+    {"message_ids": ["101"], "requested_thread_id": -int(TOPIC), "thread_fallback": False},
+    {"message_ids": ["101"], "requested_thread_id": TOPIC + "\x00", "thread_fallback": False},
+    _UnreadableRoute({"message_ids": ["101"], "requested_thread_id": int(TOPIC), "thread_fallback": False}),
+], ids=[
+    "route-missing", "route-omitted", "route-empty", "route-a-bool", "another-topic", "route-negative",
+    "route-with-nul", "route-read-raises",
+])
+def test_live_reply_that_does_not_name_the_saved_topic_is_never_verified(live_loop, raw):
+    fake = FakeTelegram(SendResult(success=True, message_id="101", raw_response=raw))
+
+    _error, record, standalone = _deliver(
+        _job(f"{CHAT}:{TOPIC}"), "Numbers are up.", adapters={Platform.TELEGRAM: fake}, loop=live_loop,
+    )
+
+    assert (record["targets"][0]["thread_id"], fake.sent, standalone) == (TOPIC, ["Numbers are up."], [])
+    assert _outcome(record) == ("delivered", None)
+    assert _acceptance("exec-1") == [(0, "delivered", 0)]
+
+
 class _FakeBot:
     """python-telegram-bot's Bot as the standalone sender drives it: it hands out the given message
     ids in turn and, as Telegram does, refuses a topic it does not know."""

@@ -172,6 +172,8 @@ def test_classification_probe_failure_keeps_historical_reason(monkeypatch, tmp_p
 import contextlib
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
 
 import cron.executions as executions
@@ -375,6 +377,23 @@ def test_wrong_project_refusal_beside_a_real_not_found_is_failed(monkeypatch, tm
 
     receipt = executions.get_required_snapshot_result(execution["id"])
     assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)
+
+
+def test_admitted_miss_beside_a_repeated_refusal_of_another_project_is_failed(monkeypatch, tmp_path):
+    """The default cron guardrail appends its loop warning to the second refusal
+    of another Project; a call addressed to another Project by its own arguments
+    is still no lookup of the bound one, whatever its displayed result."""
+    execution = _run_dated_job(
+        monkeypatch, tmp_path,
+        [{"project_id": _BOUND}, {"project_id": "proj-other"}, {"project_id": "proj-other"}], ["missing"],
+    )
+
+    _miss, first, second = _SnapshotAgent.shown
+    assert json.loads(first)["code"] == "project_not_found"
+    assert second.startswith(first + "\n\n[Tool loop warning")  # no longer one JSON value
+    receipt = executions.get_required_snapshot_result(execution["id"])
+    assert (receipt["outcome"], receipt["failure_code"]) == ("failed", _NOT_FOUND)
+    assert receipt["witness_ref"] is not None
 
 
 @pytest.mark.parametrize(
@@ -778,6 +797,92 @@ def test_removal_or_shutdown_after_the_last_heartbeat_leaves_no_receipt(monkeypa
     assert executions.get_required_snapshot_result(execution["id"]) is None
     assert _receipt_rows(tmp_path) == []
     assert committed == ([True] if racer == "shutdown" else [])
+
+
+# Another OS process: it holds the real job store's lock, removes the job when
+# told to (still holding it), and lets go when told again.
+_STORE_HOLDER = """
+import sys
+from pathlib import Path
+from cron import jobs
+jobs.CRON_DIR = Path(sys.argv[1])
+jobs.JOBS_FILE, jobs.OUTPUT_DIR = jobs.CRON_DIR / "jobs.json", jobs.CRON_DIR / "output"
+with jobs._jobs_lock(require_file=True):
+    print("held", flush=True)
+    sys.stdin.readline()
+    print(jobs.remove_job(sys.argv[2]), flush=True)
+    sys.stdin.readline()
+"""
+
+
+@pytest.mark.parametrize("held_elsewhere", [True, False], ids=["store-lock-held-by-another-process", "store-lock-free"])
+def test_finish_without_the_cross_process_store_lock_stores_no_receipt(monkeypatch, tmp_path, held_elsewhere):
+    """F1/F6: after the run's last heartbeat another OS process takes the real job
+    store's lock and removes the job before the terminal write. The in-process
+    lock does not hold that removal off: the run closes failed with no receipt and
+    books nothing. With the store's lock free the receipt is stored and booked once."""
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+    committed = _bookings(monkeypatch)
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.5)  # the native wait, shortened
+    real_consume, real_finish = cron_scheduler._consume_interrupted_flag, cron_scheduler.finish_execution
+    holder, writes = [], []
+
+    def _consume(job_id, token=None):
+        if held_elsewhere:
+            holder.append(subprocess.Popen(
+                [sys.executable, "-c", _STORE_HOLDER, str(tmp_path / "cron"), job_id],
+                cwd=os.path.dirname(os.path.dirname(cron_scheduler.__file__)),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+            ))
+            assert holder[0].stdout.readline() == "held\n"
+        return real_consume(job_id, token)
+
+    def _finish(execution_id, **kwargs):
+        if holder:  # the removal lands before the write
+            holder[0].stdin.write("remove\n")
+            holder[0].stdin.flush()
+            assert holder[0].stdout.readline() == "True\n"
+        writes.append("required_snapshot" in kwargs)
+        return real_finish(execution_id, **kwargs)
+
+    monkeypatch.setattr(cron_scheduler, "_consume_interrupted_flag", _consume)
+    monkeypatch.setattr(cron_scheduler, "finish_execution", _finish)
+    try:
+        execution = _run_dated_job(
+            monkeypatch, tmp_path, [{"project_id": _BOUND}], ["ok"], job=fire, book=True
+        )
+    finally:
+        for process in holder:
+            process.communicate("release\n", timeout=30)
+    receipt = executions.get_required_snapshot_result(execution["id"])
+
+    if held_elsewhere:
+        assert writes == [False]
+        assert (execution["status"], execution["error"]) == (
+            "failed", "Fire claim ownership lost before terminal completion."
+        )
+        assert receipt is None and _receipt_rows(tmp_path) == []
+        assert committed == [] and jobs.get_job(fire["id"]) is None
+    else:
+        assert writes == [True]
+        assert (execution["status"], receipt["outcome"]) == ("completed", "succeeded")
+        assert committed == [True]
+
+
+@pytest.mark.parametrize("store_lock", ["free", "unopenable", "no-cross-process-locking"])
+def test_terminal_fence_answers_owned_only_under_the_cross_process_store_lock(monkeypatch, tmp_path, store_lock):
+    """The fire's owner still holds its claim: a store lock file that cannot be opened,
+    or a platform without cross-process locking, leaves only in-process protection
+    and the fence fails closed."""
+    jobs, fire = _real_fire(monkeypatch, tmp_path)
+    if store_lock == "unopenable":
+        monkeypatch.setattr(jobs, "_jobs_lock_file", lambda: tmp_path / "missing" / ".jobs.lock")
+    elif store_lock == "no-cross-process-locking":
+        monkeypatch.setattr(jobs, "fcntl", None)
+        monkeypatch.setattr(jobs, "msvcrt", None)
+
+    with executions._terminal_fence(fire["id"], fire["fire_claim"]["by"]) as owned:
+        assert owned is (store_lock == "free")
 
 
 def test_unbound_run_is_unchanged_and_records_no_receipt(monkeypatch, tmp_path):
@@ -1341,6 +1446,18 @@ def test_capture_types_a_not_found_only_by_the_witness_of_its_own_dispatch(witne
         capture.observe(call_id, "project_steward_snapshot", {"project_id": _BOUND}, result)
 
     assert capture.outcome()[:2] == outcome
+
+
+@pytest.mark.parametrize("shown", [_WARNED, json.dumps(_SNAPSHOT), "", None], ids=["decorated-refusal", "success", "empty", "missing"])
+@pytest.mark.parametrize("other", ["proj-other", "", _BOUND + "\x00", "проект-漢字"], ids=["other", "empty-id", "nul-id", "multibyte-id"])
+def test_call_addressed_to_another_project_is_no_evidence_whatever_it_displays(other, shown):
+    scope = _bound_scope()
+    scope._lookup_not_found.append(("c0", _BOUND))
+    capture = _capture(scope=scope)
+    capture.observe("c0", "project_steward_snapshot", {"project_id": _BOUND}, _REFUSED)
+    capture.observe("c1", "project_steward_snapshot", {"project_id": other}, shown)
+
+    assert capture.outcome()[:2] == ("failed", _NOT_FOUND)
 
 
 def test_marker_names_the_exact_dispatch_and_no_dispatch_leaves_none(monkeypatch):

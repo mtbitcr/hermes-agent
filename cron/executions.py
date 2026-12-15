@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -448,17 +448,20 @@ class RequiredSnapshotCapture:
                 self._seen.append((kind, call_id))
 
     def _classify(self, call_id: Any, args: Any, result: Any) -> Optional[str]:
-        """``ok``, ``not_found`` or ``unknown`` for the bound Project; ``None``
-        for the guard's refusal of any other Project, which is no lookup of it.
+        """``ok``, ``not_found`` or ``unknown`` for the bound Project; ``None`` for
+        a call whose arguments name another Project, whatever it displays, and for
+        the guard's refusal of a call that names none: neither is a lookup of it.
 
         The hook sees the result as displayed: the tool-loop guardrail may have
         appended to it, so a not-found rests on the M4 witness of this call."""
+        requested = args.get("project_id") if isinstance(args, dict) else None
+        if type(requested) is str and requested != self.scope.project_id:
+            return None  # addressed to another Project by its own arguments, whatever it displays
         try:
             data = json.loads(result) if isinstance(result, str) else None
         except ValueError:
             data = None
         refused = isinstance(data, dict) and "error" in data
-        requested = args.get("project_id") if isinstance(args, dict) else None
         if type(requested) is not str or requested != self.scope.project_id:
             return None if refused else "unknown"
         if not self.scope.is_open():  # a closed fire is refused the same way
@@ -566,22 +569,27 @@ def _book_after_receipt(record: Optional[Dict[str, Any]], mark_job_run: Any, job
 
 @contextmanager
 def _terminal_fence(job_id: str, owner: Optional[str]) -> Iterator[bool]:
-    """Hold a claimed fire's native per-job fence and the job store's lock through
-    the ownership decision and the terminal write; yields whether ``owner`` still
-    holds the fire. A removal or another booking of the job waits for the write."""
+    """Hold a claimed fire's native per-job fence and the job store's cross-process
+    lock through the ownership decision and the terminal write; yields whether
+    ``owner`` still holds the fire. A removal or another booking of the job, in any
+    process, waits for the write; a store lock held only in-process yields False."""
     if owner is None:  # an unclaimed run has no fire to lose
         yield True
         return
     from cron.jobs import _fire_job_lock, _jobs_lock, load_jobs
 
-    with _fire_job_lock(job_id) as acquired:
+    with _fire_job_lock(job_id) as acquired, ExitStack() as held:
+        if acquired:
+            try:  # a removal in another process takes only the store's lock
+                held.enter_context(_jobs_lock(require_file=True))
+            except OSError:  # held in-process only
+                acquired = False
         if not acquired:  # the fence fails closed
             yield False
             return
-        with _jobs_lock():
-            job = next((item for item in load_jobs() if item.get("id") == job_id), None)
-            claim = job.get("fire_claim") if isinstance(job, dict) else None
-            yield isinstance(claim, dict) and claim.get("by") == owner
+        job = next((item for item in load_jobs() if item.get("id") == job_id), None)
+        claim = job.get("fire_claim") if isinstance(job, dict) else None
+        yield isinstance(claim, dict) and claim.get("by") == owner
 
 
 def _finish_fenced(

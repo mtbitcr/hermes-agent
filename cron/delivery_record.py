@@ -215,14 +215,15 @@ def _positive_id(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def _names_message(reply: Any, topic: bool = False) -> bool:
+def _names_message(reply: Any, topic: Optional[str] = None) -> bool:
     """Whether a Telegram reply names every message it made by a positive id: its message id and
     each id it lists (every chunk the native sender sent, any continuation). The proof that the
     platform accepted all of it; a reply that cannot be read proves nothing.
 
     It must also prove the destination. The live sender reports sending to the bare chat when the
-    topic was not found; for a ``topic`` target only its report that it did not proves the topic.
-    The standalone sender retries a missing topic without it and its reply names no topic."""
+    topic was not found; for a target saved with ``topic`` only its report that it did not, and
+    that it routed to exactly that topic, proves the topic (it sends the General topic, 1, to the
+    bare chat). The standalone sender retries a missing topic without it and its reply names no topic."""
     try:
         if isinstance(reply, dict):
             if topic:
@@ -231,7 +232,8 @@ def _names_message(reply: Any, topic: bool = False) -> bool:
         else:
             raw = getattr(reply, "raw_response", None)
             fallback = raw.get("thread_fallback") if isinstance(raw, dict) else None
-            if fallback or (topic and fallback is not False):
+            route = raw.get("requested_thread_id") if isinstance(raw, dict) else None
+            if fallback or (topic and (fallback is not False or not _positive_id(route) or str(route) != topic)):
                 return False
             first = getattr(reply, "message_id", None)
             listed = [
@@ -330,7 +332,7 @@ class _Recorder:
         self._sent_text: Optional[str] = None
         self._acknowledged = False  # the current target's platform reply named the message it made
         self._telegram: list = []  # per target: whether it is a Telegram chat
-        self._topic: list = []  # per target: whether it names a topic of its chat
+        self._topic: list = []  # per target: the topic of its chat it names, else None
         self._attachments = False  # the run sends attachments beside its text
 
     def _text_only_telegram(self) -> bool:
@@ -338,8 +340,8 @@ class _Recorder:
         it names the text's messages, never an attachment sent beside them."""
         return not self._attachments and 0 <= self._index < len(self._telegram) and self._telegram[self._index]
 
-    def _topic_target(self) -> bool:
-        return 0 <= self._index < len(self._topic) and self._topic[self._index]
+    def _topic_target(self) -> Optional[str]:
+        return self._topic[self._index] if 0 <= self._index < len(self._topic) else None
 
     def _write(self, sql: str, params: tuple) -> None:
         if self._path is None:
@@ -385,7 +387,7 @@ class _Recorder:
             for position, target in enumerate(targets)
         ]
         self._telegram, self._attachments = [row[2] == "telegram" for row in rows], bool(attachments)
-        self._topic = [row[4] is not None for row in rows]
+        self._topic = [row[4] for row in rows]
         with _transaction(self._path) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO records (execution_id, job_id, created_at, text, attachments) "
