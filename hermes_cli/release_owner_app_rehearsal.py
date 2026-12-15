@@ -52,7 +52,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from hermes_cli.config import _read_raw_config_impl
+import yaml
+
+from hermes_cli.config import _read_raw_config_impl, get_config_path
 from hermes_cli.config_defaults import DEFAULT_CONFIG
 from hermes_cli.release_guards import Pins
 from hermes_cli.release_host_actions import READBACK_TIMEOUT_SECONDS, _WORKSPACE_READS
@@ -61,6 +63,7 @@ from hermes_cli.release_owner_app_host import HEALTH_READ
 from hermes_cli.release_owner_app_runner import APP_MOVES, APP_READBACKS
 from hermes_cli.release_runner import _read_back, _require
 from hermes_constants import get_default_hermes_root
+from utils import _fast_yaml_loader
 
 SETTING = "rehearse_on_journeys"
 DEFAULT_SCRIPTS_DIR = "/home/raphael-runner/raphael-journeys"
@@ -125,17 +128,36 @@ _MOVED = "rehearsal: moved"
 # proved on Server 2 before any load, tag or build, read only and with stack_up.sh's own rules
 # (guard_settings): there and readable, NAME=value lines (blank and # lines skipped) of the owner app's
 # names on the template, each once, the proxy's own issuer present, token files under the token folder;
-# then stack_up.sh's own token helper (tokens_ready) on the pinned gateway image, network none, the
-# token volume read only, the file through --env-file: every token file is there and not empty. Each
-# producer's status decides; no value is printed or put on a command line.
+# then stack_up.sh's own token test (tokens_ready), run in the running app, which has the token volume
+# mounted, the file through --env-file: every token file is there and not empty. It makes no container,
+# not even a throw-away helper (review 3, finding 2). Last, the file's settings must be the running
+# app's own (review 3, finding 1): compared on Server 2 as digests, and the digest alone is printed,
+# then pinned. Each producer's status decides; no value is printed or put on a command line.
+_APP_NAMES = r"""k=$(sed -n '/^\[env raphael-journeys-app\]$/,/^\[/p' stack.env.template) || exit 6
+test -n "$k" || exit 6
+"""
+# Review 3, finding 1: the settings as docker hands them to the app, a digest of their sorted lines,
+# blank and # lines skipped: of the staged file (``<file>``; a NUL refuses, as a shell's read drops
+# it), and of the running app's config for the template's app names (``k``), the image's own others
+# left out. A name on one side only differs.
+_SETTINGS_DIGEST = (
+    r"""f=$(LC_ALL=C sed -e '/^#/d' -e '/^[[:space:]]*$/d' <file>) && test "$(tr -d '\000' < <file> | wc -c)" -eq"""
+    r""" "$(wc -c < <file>)" && f=$(printf '%s\n' "$f" | LC_ALL=C sort) && h=$(printf '%s\n' "$f" | sha256sum)"""
+)
+_APP_SETTINGS = r"""e=$(docker inspect --type container --format '{{range .Config.Env}}{{println .}}{{end}}' raphael-journeys-app) || exit 15
+r=$(printf '%s\n' "$e" | while IFS= read -r l; do
+  n=${l%%=*}
+  case $k in "$n" | "$n"[[:space:]]* | *[[:space:]]"$n" | *[[:space:]]"$n"[[:space:]]*) printf '%s\n' "$l" ;; esac
+done | LC_ALL=C sort) || exit 15
+g=$(printf '%s\n' "$r" | sha256sum) || exit 15
+"""
+_APP_SETTINGS_READ = "cd '<scripts>' || exit 3\n" + _APP_NAMES + _APP_SETTINGS + 'echo "$g"'
 _STAGED_LINE = "rehearsal: staged"
 _STAGED = r"""cd '<scripts>' || exit 3
 test -f stack-app.settings && test -r stack-app.settings || exit 4
 i=$(sed -n 's/^ISSUER = "\(.*\)"$/\1/p' synthetic_proxy.py) || exit 5
 test -n "$i" || exit 5
-k=$(sed -n '/^\[env raphael-journeys-app\]$/,/^\[/p' stack.env.template) || exit 6
-test -n "$k" || exit 6
-s=' ' t=''
+""" + _APP_NAMES + r"""s=' ' t=''
 while IFS= read -r l || test -n "$l"; do
   case $l in *[![:space:]]*) ;; *) continue ;; esac
   case $l in '#'*) continue ;; esac
@@ -151,9 +173,9 @@ while IFS= read -r l || test -n "$l"; do
   esac
 done < stack-app.settings
 case $s in *' RAPHAEL_ACCESS_ISSUER '*) ;; *) exit 12 ;; esac
-docker run --rm --pull never --label raphael-journeys.made-by=stack_up --network none --user 0 --entrypoint sh \
-  --mount type=volume,source=raphael-journeys-tokens,target=/var/lib/raphael-tokens,readonly --env-file stack-app.settings \
-  '<image>' -c "$t true" > /dev/null 2>&1 || exit 13
+docker exec --env-file stack-app.settings raphael-journeys-app sh -c "$t true" > /dev/null 2>&1 || exit 13
+""" + _SETTINGS_DIGEST.replace("<file>", "stack-app.settings") + " || exit 14\n" + _APP_SETTINGS + r"""test "$g" = "$h" || exit 16
+echo "$h"
 echo 'rehearsal: staged'"""
 _MOUNTS = "{{range .HostConfig.Mounts}}{{.Type}}:{{.Source}}:{{.Target}}:{{.ReadOnly}};{{end}}"
 _APP_FORM = (
@@ -240,11 +262,52 @@ def release_settings() -> Mapping[str, Any]:
     reader of that file in its strict mode, which reads the file itself and logs nothing. A
     missing file or key is absent, so its default applies; a file that cannot be read or parsed, a
     root or a ``release`` that is not a mapping raises. The permissive release reader would turn
-    those into the defaults and print the parse error's text (review finding A)."""
+    those into the defaults and print the parse error's text (review finding A). The parse keeps
+    only the last definition of a key, so the text the strict read parsed, the same before and
+    after it, must define each key of the gate's path once (review 3, finding 4)."""
+    text = _config_text()
     release = _read_raw_config_impl(want_deepcopy=True, strict=True).get("release", {})
     if not isinstance(release, Mapping):
         raise TypeError("release is not a mapping")
+    if _config_text() != text or _defined_twice(text):
+        raise ValueError("config.yaml changed while read or defines a key of the gate's path twice")
     return release
+
+
+def _config_text() -> str:
+    """config.yaml's text, decoded as the strict read decodes it; a missing file is empty there too."""
+    try:
+        with open(get_config_path(), encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def _defined_twice(text: str) -> bool:
+    """Whether a mapping on the gate's path, as the strict read's parser composes ``text``, holds
+    more than one definition of its key (release, then owner_app, then the setting)."""
+    node = yaml.compose(text, Loader=_fast_yaml_loader)
+    for key in ("release", "owner_app", SETTING):
+        found = _definitions(node, key, set()) if isinstance(node, yaml.MappingNode) else []
+        if len(found) != 1:
+            return len(found) > 1
+        node = found[0]
+    return False
+
+
+def _definitions(mapping: yaml.MappingNode, key: str, seen: set[int]) -> list[yaml.Node]:
+    """The value node of each definition of ``key`` in ``mapping``, a key that ``<<`` merges in
+    counting; each merged mapping is visited once, so an alias cannot loop."""
+    seen.add(id(mapping))
+    found = []
+    for name, value in mapping.value:
+        if name.tag == "tag:yaml.org,2002:merge":
+            for source in value.value if isinstance(value, yaml.SequenceNode) else [value]:
+                if isinstance(source, yaml.MappingNode) and id(source) not in seen:
+                    found += _definitions(source, key, seen)
+        elif name.tag == "tag:yaml.org,2002:str" and name.value == key:
+            found.append(value)
+    return found
 
 
 def _enabled(release_settings: Callable[[], Mapping[str, Any]]) -> bool | None:
@@ -366,6 +429,7 @@ class _Rehearsal:
         self.gateway: dict[str, str] = {}
         self.created: dict[str, bool] = {}  # container -> made by docker create (round 3 finding F-2)
         self.unsettled = False  # a write whose end on Server 2 is unknown (review finding F)
+        self.settings = ""  # the digest of the settings the staged check proved, pinned (review 3, finding 1)
 
     def run(self) -> str | None:
         try:
@@ -508,10 +572,15 @@ class _Rehearsal:
         return _read_back(self, self.base, [], [], _STACK_READBACKS).ok  # type: ignore[arg-type]
 
     def _staged(self) -> bool:
-        """The staged stack-app.settings is usable to make the app again (``_STAGED``)."""
-        command = _STAGED.replace("<scripts>", self.scripts).replace("<image>", self.gateway["image"])
-        status, out = self._remote(command, READ_SECONDS)
-        return status == 0 and out == f"{_STAGED_LINE}\n".encode()
+        """The staged stack-app.settings is usable to make the app again and gives the running app's
+        own settings (``_STAGED``); their digest is pinned for the moves and the restore (review 3,
+        finding 1)."""
+        status, out = self._remote(_STAGED.replace("<scripts>", self.scripts), READ_SECONDS)
+        found = re.fullmatch(rf"([0-9a-f]{{64}})  -\n{_STAGED_LINE}\n", out.decode("ascii"))
+        if status != 0 or found is None:
+            return False
+        self.settings = found.group(1)
+        return True
 
     def _ship(self) -> bool:
         """APP_NEW by its exact ID: shipped when Server 2 lacks it, after a fresh capacity check
@@ -579,8 +648,9 @@ class _Rehearsal:
         """The app at ``revision`` and the gateway made again as stack_up.sh makes them, the gateway
         in the new app's namespace; no other role is read or written, nothing is built or pulled
         and the free space is not looked at. One command: it writes nothing unless both inspects
-        succeed and both references still name the pinned images, and removes only the two
-        containers just read, by their IDs.
+        succeed and both references still name the pinned images and the staged file still gives
+        the pinned settings (review 3, finding 1), and removes only the two containers just read,
+        by their IDs.
         Anything but its success line raises."""
         found = self._made()
         app_ref, platform_ref = f"{APP_CONTAINER}:{revision}-{self.ca}", f"raphael-journeys-platform:{self.platform}"
@@ -595,6 +665,8 @@ class _Rehearsal:
         status, out = self._write(
             f"""a=$(docker image inspect --format '{{{{.Id}}}}' '{app_ref}') && test "$a" = '{self.images[revision]}'"""
             f""" && p=$(docker image inspect --format '{{{{.Id}}}}' '{platform_ref}') && test "$p" = '{self.gateway["image"]}'"""
+            + " && " + _SETTINGS_DIGEST.replace("<file>", f"'{self.scripts}/stack-app.settings'")
+            + f""" && test "$h" = '{self.settings}  -'"""
             + "".join(f" && docker rm --force {found[name]} > /dev/null" for name in (GATEWAY_CONTAINER, APP_CONTAINER) if found[name])
             + f" && n=$({made[APP_CONTAINER]} --name {APP_CONTAINER} --network raphael-journeys-net --network-alias workspace"
             " --mount type=volume,source=raphael-journeys-tokens,target=/var/lib/raphael-tokens"
@@ -611,7 +683,8 @@ class _Rehearsal:
     def _restore(self) -> tuple[bool, bool]:
         """One move back to the prior revision, from the prior image and the gateway's, both pinned
         and present, under the restore allowance; then the proof: read back as card 6's restore is,
-        once when the move failed. Answers (moved, proved)."""
+        once when the move failed, with the app's settings the pinned ones (review 3, finding 1).
+        Answers (moved, proved)."""
         self.clock = _Clock(RESTORE_SECONDS)
         try:
             self._move(self.base)
@@ -619,7 +692,7 @@ class _Rehearsal:
             started = False
         else:
             started = True
-        return started, _read_back(self, self.base, [], [], _STACK_READBACKS, started=started).ok  # type: ignore[arg-type]
+        return started, _read_back(self, self.base, [], [], _RESTORE_READBACKS, started=started).ok  # type: ignore[arg-type]
 
     # Reads. Each answers False on any failure, as card 6's readbacks do.
 
@@ -656,6 +729,15 @@ class _Rehearsal:
             raise RuntimeError("unreadable gateway settings")
         return found.group(1)
 
+    def _app_settings(self) -> str:
+        """The digest of the running app's settings of the template's app names (``_APP_SETTINGS``);
+        no value leaves Server 2 (review 3, finding 1)."""
+        status, out = self._remote(_APP_SETTINGS_READ.replace("<scripts>", self.scripts), READ_SECONDS)
+        found = _DIGEST_RE.fullmatch(out.decode("ascii").removesuffix("\n"))
+        if status != 0 or found is None:
+            raise RuntimeError("unreadable app settings")
+        return found.group(1)
+
     def _probe(self, script: str) -> bool:
         status, _out = self._remote(f"docker exec {APP_CONTAINER} node -e {shlex.quote(script)}", PROBE_SECONDS)
         return status == 0
@@ -678,27 +760,45 @@ class _Rehearsal:
     def workspace_reads_ok(self) -> bool:
         return self._reads(lambda: self._probe(_WORKSPACE_READS))
 
+    def _app_as_proved(self, commit: str) -> dict[str, str]:
+        """The app record read now, which must still show what R1-app, R3-app and R4-app proved:
+        ``commit``'s revision, running, no restart and healthy. A restart after the active probes
+        fails the checks that use it (review 3, finding 3)."""
+        app = self._app()
+        if (app["label"], app["status"], app["restarts"], app["health"]) != (commit, "running", "0", "healthy"):
+            raise RuntimeError("the app record contradicts the probes")
+        return app
+
     def image_is(self, commit: str) -> bool:
         """The stack app runs the exact image pinned for ``commit``: the candidate for APP_NEW,
         the prior image for the stack's own revision."""
-        return self._reads(lambda: commit in self.images and self._app()["image"] == self.images[commit])
+        return self._reads(lambda: commit in self.images and self._app_as_proved(commit)["image"] == self.images[commit])
 
-    def gateway_ok(self) -> bool:
-        """The gateway runs, healthy, its original image and settings in the current app's namespace."""
+    def gateway_ok(self, commit: str) -> bool:
+        """The gateway runs, healthy, its original image and settings in the namespace of the
+        current app, whose record proves ``commit`` as the image check's does."""
 
         def holds() -> bool:
             image, mode, running, health = self._gateway_record()
             return (
                 image == self.gateway["image"] and running == "true" and health == "healthy"
-                and mode == f"container:{self._app()['id']}"
+                and mode == f"container:{self._app_as_proved(commit)['id']}"
                 and self._gateway_settings() == self.gateway["settings"]
             )
 
         return self._reads(holds)
 
+    def settings_pinned(self) -> bool:
+        """The app runs with the settings the staged check proved and pinned (review 3, finding 1)."""
+        return self._reads(lambda: self._app_settings() == self.settings)
+
 
 # Card 6's four checks, then the stack's own two.
 _STACK_READBACKS: tuple[tuple[str, Callable[[Any, str], bool]], ...] = APP_READBACKS + (
     ("image", lambda stack, expected: stack.image_is(expected)),
-    ("gateway", lambda stack, expected: stack.gateway_ok()),
+    ("gateway", lambda stack, expected: stack.gateway_ok(expected)),
+)
+# The restore's proof also needs the restored app's settings to be the pinned ones (review 3, finding 1).
+_RESTORE_READBACKS: tuple[tuple[str, Callable[[Any, str], bool]], ...] = _STACK_READBACKS + (
+    ("settings", lambda stack, _expected: stack.settings_pinned()),
 )

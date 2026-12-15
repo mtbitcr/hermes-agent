@@ -11,9 +11,11 @@ registered command with test_release_owner_app_run's App, given the real rehears
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -42,6 +44,7 @@ PROXY = "proxy-0a1b2c3d4e5f"
 PLATFORM = _commit("journeys platform")
 NEW_ID, BASE_ID, CAND_ID, GW_IMAGE, WRONG_ID = (f"sha256:{c * 64}" for c in "abcde")
 SETTINGS_SHA = "7" * 64
+STAGED_SHA = "5" * 64  # the staged stack-app.settings' digest, the running app's too (review 3 finding 1)
 RUNNER = "raphael-runner@server-2.example"
 SCRIPTS = "/home/raphael-runner/raphael-journeys"
 ROOT_DIR = "/home/raphael-runner/.local/share/docker"
@@ -70,7 +73,10 @@ class Stack:
     present (an unreadable answer), producer, consumer, loaded_label, tag, build, ca, cand_label,
     move_fail ({number: kind}), gateway_stale (move numbers), wrong_image (move numbers),
     unhealthy (revisions), created (containers stack_up.sh made with docker create), gateway_unhealthy (move numbers: running, its own health check failing), baseline_mode, settings_drift (move numbers), read_fault (a role), listing,
-    space_drop, raise_at (command part), status_at ((command part, status)), staged (the staged settings check's answer). A held ``lock`` path is probed at every command."""
+    space_drop, raise_at (command part), status_at ((command part, status)), staged (the staged settings check's answer),
+    restarted (move numbers, 0 the baseline: the app restarts once after R6 has read), staged_changed (move numbers: the
+    staged file no longer gives the proved digest from that move on), app_settings (move numbers: the app that move made
+    runs with other settings than the pinned ones). A held ``lock`` path is probed at every command."""
 
     def __init__(self, **faults):
         self.faults = faults
@@ -84,7 +90,8 @@ class Stack:
         if "base_tag_moved" in faults:  # the prior revision's tag names another build than the running one
             self.s2[WRONG_ID] = BASE_REV
             self.tags[f"raphael-journeys-app:{BASE_REV}-{CA}"] = WRONG_ID
-        self.app = {"id": _app_id(1), "image": BASE_ID, "ref": f"raphael-journeys-app:{BASE_REV}-{CA}"}
+        self.staged_sha = STAGED_SHA  # the staged file's digest now (review 3 finding 1)
+        self.app = {"id": _app_id(1), "image": BASE_ID, "ref": f"raphael-journeys-app:{BASE_REV}-{CA}", "settings": STAGED_SHA}
         self.gateway = {"id": _app_id(201), "image": GW_IMAGE, "mode": f"container:{_app_id(1)}", "running": "true",
                         "health": "healthy", "sha": SETTINGS_SHA}
         if "baseline_mode" in faults:
@@ -194,21 +201,34 @@ class Stack:
             ours = [f"{name} {made['id']} owned" for name, made in ((APP_C, self.app), (GW_C, self.gateway)) if made["id"]]
             return 0, "".join(f"{line}\n" for line in others + ours).encode()
         if command.endswith("echo 'rehearsal: staged'"):  # the staged settings, read only (round 3 finding F-1)
-            assert command.startswith(f"cd '{SCRIPTS}' || exit 3\n") and f" '{GW_IMAGE}' -c " in command
-            return faults.get("staged", (0, b"rehearsal: staged\n"))
+            assert command.startswith(f"cd '{SCRIPTS}' || exit 3\n") and f"\ndocker exec --env-file stack-app.settings {APP_C} sh -c " in command
+            assert not re.search(r"\bdocker (run|create|container|start)\b", command)  # review 3 finding 2: no container made
+            if "staged" in faults:
+                return faults["staged"]
+            if 'test "$g" = "$h" || exit 16\necho "$h"\n' not in command:  # a check without the comparison prints the line
+                return 0, b"rehearsal: staged\n"
+            if self.app["settings"] != self.staged_sha:  # review 3 finding 1: not the running app's settings
+                return 16, b""
+            return 0, f"{self.staged_sha}  -\nrehearsal: staged\n".encode()
+        if command.endswith('\necho "$g"'):  # the app's settings of the template's names, read only (review 3 finding 1)
+            assert command.startswith(f"cd '{SCRIPTS}' || exit 3\n") and "'{{range .Config.Env}}{{println .}}{{end}}' " in command
+            return (0, f"{self.app['settings']}  -\n".encode()) if self.app["id"] else (15, b"")
         if "--name raphael-journeys-app " in command:
             return self.move(command)
         if command.startswith("docker exec"):
             assert command.startswith(f"docker exec {APP_C} node -e ")
             if not self.app["id"]:
                 return 1, b""
+            r6 = command == f"docker exec {APP_C} node -e {shlex.quote(rehearsal._WORKSPACE_READS)}"
+            if r6 and len(self.moves) in faults.get("restarted", ()):  # R6 has read; then the app restarts once
+                self.app["state"] = "restarting 1 starting"
             return (1, b"") if self.s2[self.app["image"]] in faults.get("unhealthy", ()) else (0, b"")
         if not (self.app["id"] and self.gateway["id"]) and command.startswith("docker inspect"):
             return 1, b"Error: No such container\n"  # a half-made move left them out
         if command.startswith("docker inspect --type container") and command.endswith(f" {APP_C}"):
             app = self.app
             label = self.s2.get(app["image"], "")
-            return 0, f"{app['id']} {app['image']} {app['ref']} {label} running 0 healthy\n".encode()
+            return 0, f"{app['id']} {app['image']} {app['ref']} {label} {app.get('state', 'running 0 healthy')}\n".encode()
         if command.endswith(" " + " ".join(CONTAINERS)):  # the five roles, read only
             assert command.startswith("docker inspect --type container --format ")
             roles = {name: "owned true healthy" for name in CONTAINERS} | faults.get("role", {})
@@ -249,8 +269,14 @@ class Stack:
         assert f" --env-file '{SCRIPTS}/stack-app.settings' 'raphael-journeys-app:{revision}-{CA}')" in command
         assert f""" --network "container:$n" """ in command and command.endswith(" && echo 'rehearsal: moved'")
         removed = re.findall(r"docker rm --force ([0-9a-f]{64}) > /dev/null && ", command)
+        pin = re.search(r""" && test "\$h" = '([0-9a-f]*)  -' && """, command)  # review 3 finding 1: the proved settings
+        if pin is not None:  # the staged file's digest, taken before the first removal
+            assert "docker rm" not in command[:pin.start()]
+            assert f"sed -e '/^#/d' -e '/^[[:space:]]*$/d' '{SCRIPTS}/stack-app.settings')" in command[:pin.start()]
         self.moves.append(revision)
         number = len(self.moves)
+        if number in self.faults.get("staged_changed", ()):
+            self.staged_sha = "4" * 64
         kind = self.faults.get("move_fail", {}).get(number)
         ref = f"raphael-journeys-app:{revision}-{CA}"
         present = [made["id"] for made in (self.gateway, self.app) if made["id"]]
@@ -258,13 +284,16 @@ class Stack:
             return -9, b""
         if kind == "before" or self.tags.get(ref) != pinned or platform_image != GW_IMAGE or removed != present:
             return 1, self.raw  # the shell stops before its first write
+        if pin is not None and pin.group(1) != self.staged_sha:
+            return 1, b""  # so does a staged file that no longer gives the pinned digest
         if kind == "half":  # both removed, then the app could not be made
             self.app, self.gateway["id"] = {"id": "", "image": "", "ref": ""}, ""
             return 1, self.raw
         image = WRONG_ID if number in self.faults.get("wrong_image", ()) else pinned
         if image == WRONG_ID:
             self.s2[WRONG_ID] = revision
-        self.app = {"id": _app_id(number + 1), "image": image, "ref": ref}
+        self.app = {"id": _app_id(number + 1), "image": image, "ref": ref,
+                    "settings": "3" * 64 if number in self.faults.get("app_settings", ()) else self.staged_sha}
         self.gateway["id"] = _app_id(number + 201)
         self.gateway["health"] = "unhealthy" if number in self.faults.get("gateway_unhealthy", ()) else "healthy"
         if number not in self.faults.get("gateway_stale", ()):
@@ -426,6 +455,88 @@ def test_finding_a_the_gate_reads_the_root_config_strictly_and_silently(home, mo
     captured = capsys.readouterr()
     assert "config" not in captured.err and SENTINEL not in captured.out + captured.err
     assert SENTINEL not in caplog.text and not any("parse" in record.getMessage() for record in caplog.records)
+
+
+# Review 3 finding 4: the loader keeps only the last definition of a key, so the gate reads each key
+# of its path on config.yaml's text: two definitions on the path refuse, a key merged in by << counting.
+_GATE = "release:\n  owner_app:\n"
+_DEFINED = {
+    "quoted-again": (_GATE + '    rehearse_on_journeys: true\n    "rehearse_on_journeys": false\n', None),
+    "flow": ("release:\n  owner_app: {rehearse_on_journeys: true, rehearse_on_journeys: false}\n", None),
+    "explicit-key": (_GATE + "    rehearse_on_journeys: true\n    ? rehearse_on_journeys\n    : false\n", None),
+    "tagged-key": (_GATE + "    !!str rehearse_on_journeys: true\n    rehearse_on_journeys: false\n", None),
+    "zero-then-false": (_GATE + "    rehearse_on_journeys: 0\n    rehearse_on_journeys: false\n", None),
+    "negative-then-false": (_GATE + "    rehearse_on_journeys: -1\n    rehearse_on_journeys: false\n", None),
+    "empty-then-false": (_GATE + "    rehearse_on_journeys:\n    rehearse_on_journeys: false\n", None),
+    "merged-and-written": (_GATE + "    <<: {rehearse_on_journeys: true}\n    rehearse_on_journeys: false\n", None),
+    "merged-twice": (_GATE + "    <<: [{rehearse_on_journeys: false}, {rehearse_on_journeys: true}]\n", None),
+    "release-merged-at-the-root": (
+        "<<: {release: {owner_app: {rehearse_on_journeys: true}}}\nrelease:\n  owner_app:\n    rehearse_on_journeys: false\n", None
+    ),
+    "owner-app-by-anchor-and-written": (
+        "x: &o {rehearse_on_journeys: true}\nrelease:\n  <<: {owner_app: *o}\n  owner_app: {rehearse_on_journeys: false}\n", None
+    ),
+    # One definition of each key on the path: the opt-out stands.
+    "merged-once": (_GATE + "    <<: {rehearse_on_journeys: false}\n", False),
+    "by-alias": ("x: &o {rehearse_on_journeys: false}\nrelease:\n  owner_app: *o\n", False),
+    "multibyte-look-alike": (_GATE + "    rehearse_on_journeyś: true\n    rehearse_on_journeys: false\n", False),
+    "nul-in-another-key": (_GATE + '    "rehearse_on_journeys\\0": true\n    rehearse_on_journeys: false\n', False),
+    "twice-off-the-path": ("release:\n  checkout: /a\n  checkout: /b\n  owner_app:\n    rehearse_on_journeys: false\n", False),
+}
+
+
+@pytest.mark.parametrize("name", list(_DEFINED))
+def test_review_3_finding_4_each_key_of_the_gate_s_path_is_defined_once_in_the_text(home, capsys, caplog, name):
+    data, expected = _DEFINED[name]
+    (home / "config.yaml").write_text(f"# {SENTINEL}\n{data}", encoding="utf-8")
+    caplog.set_level("DEBUG")
+    assert rehearsal._enabled(rehearsal.release_settings) is expected
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == "" and caplog.text == ""
+
+
+def test_review_3_finding_4_a_text_read_that_raises_refuses_silently(home, monkeypatch, capsys, caplog):
+    (home / "config.yaml").write_text("release:\n  owner_app:\n    rehearse_on_journeys: false\n")
+
+    def raising() -> str:
+        raise OSError(f"cannot read {SENTINEL}")
+
+    monkeypatch.setattr(rehearsal, "_config_text", raising)
+    caplog.set_level("DEBUG")
+    assert rehearsal._enabled(rehearsal.release_settings) is None
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == "" and caplog.text == ""
+
+
+_TWICE = _GATE + "    rehearse_on_journeys: true\n    rehearse_on_journeys: false\n"
+_FALSE = _GATE + "    rehearse_on_journeys: false\n"
+
+
+@pytest.mark.parametrize("window", ["before-the-strict-read", "after-the-strict-read"])
+@pytest.mark.parametrize(
+    "first, then, expected",
+    [(_TWICE, _FALSE, None), (_FALSE, _TWICE, None), (_FALSE, _GATE + "    rehearse_on_journeys: true\n", None),
+     (_FALSE, None, None), (_FALSE, "release: {owner_app: [\n", None), (_FALSE, _FALSE, False)],
+    ids=["twice-then-once", "once-then-twice", "false-then-true", "then-missing", "then-unparseable", "same-bytes-again"],
+)
+def test_review_3_finding_4_the_check_reads_the_bytes_the_strict_read_parsed(home, monkeypatch, window, first, then, expected):
+    """The text is read before and after the strict read and must be the same: a config.yaml
+    changed on either side of the strict read refuses; one written again with its bytes does not."""
+    config = home / "config.yaml"
+    config.write_text(first)
+    name = "_config_text" if window == "before-the-strict-read" else "_read_raw_config_impl"
+    real, changed = getattr(rehearsal, name), []
+
+    def read_then_change(**kwargs):
+        answer = real(**kwargs)
+        if not changed:
+            changed.append(config.unlink())
+            if then is not None:
+                config.write_text(then)
+        return answer
+
+    monkeypatch.setattr(rehearsal, name, read_then_change)
+    assert rehearsal._enabled(rehearsal.release_settings) is expected and changed
 
 
 # --- point 15 and F1: the runner settings ----------------------------------------------------------
@@ -731,24 +842,28 @@ def test_f3_docker_not_rootless_or_too_little_space_refuses_before_load_or_build
 
 _SCRIPTS_SOURCE = Path(__file__).resolve().parents[2] / "scripts" / "journeys"
 _STAGED_FILES = ("stack-app.settings", "synthetic_proxy.py", "stack.env.template")
+_ENV_FORMAT = "{{range .Config.Env}}{{println .}}{{end}}"  # a container's settings, one a line (review 3 finding 1)
 
 
-def _staged_on_server_2(tmp_path, monkeypatch, change=None, *, helper="exit 0", sed=None):
+def _staged_on_server_2(tmp_path, monkeypatch, change=None, *, helper="exit 0", sed=None, running=None, inspect=0):
     """The staged settings check run by a real shell in a copy of the scripts folder; ``change``
     edits the copied stack-app.settings (None: kept; "absent": removed); the stand-in docker notes
-    the helper's arguments and runs ``helper``. Answers (proved, the helper calls)."""
+    the helper's arguments and runs ``helper``; asked to inspect, it prints ``running`` as the
+    running app's settings (by default those the unchanged file made) and exits ``inspect``.
+    Answers (proved, the docker calls)."""
     scripts = tmp_path / "raphael-journeys"
     scripts.mkdir(parents=True)
     for name in _STAGED_FILES:
         (scripts / name).write_bytes((_SCRIPTS_SOURCE / name).read_bytes())
     settings = scripts / "stack-app.settings"
+    (tmp_path / "running").write_text(_running_env(settings.read_bytes()) if running is None else running)
     if change == "absent":
         settings.unlink()
     elif change is not None:
         settings.write_text(change(settings.read_text()))
     log = tmp_path / "docker.log"
     log.touch()
-    stand_ins = {"docker": f'printf "%s\\n" "$*" >> {log}\n{helper}'}
+    stand_ins = {"docker": f'printf "%s\\n" "$*" >> {log}\ncase $1 in inspect) cat {tmp_path / "running"}; exit {inspect} ;; esac\n{helper}'}
     if sed is not None:
         stand_ins["sed"] = sed.format(real=shutil.which("sed"))
     _shell_with(tmp_path, monkeypatch, **stand_ins)
@@ -792,9 +907,10 @@ def test_finding_f1_the_stack_s_own_settings_are_proved_and_values_stay_on_serve
     plain = _staged_on_server_2(tmp_path / "a", monkeypatch)
     spaced = _staged_on_server_2(tmp_path / "b", monkeypatch, lambda text: "# a note\n\n   \n" + text + "\n")
     for proved, helper in (plain, spaced):
-        assert proved and len(helper) == 1
-        assert helper[0].startswith("run --rm --pull never --label raphael-journeys.made-by=stack_up --network none --user 0 ")
-        assert "target=/var/lib/raphael-tokens,readonly --env-file stack-app.settings " + GW_IMAGE + " -c " in helper[0]
+        # Review 3 finding 1 (this was len(helper) == 1): then the running app's settings are read, nothing else.
+        assert proved and len(helper) == 2 and helper[1] == f"inspect --type container --format {_ENV_FORMAT} {APP_C}"
+        # Review 3 finding 2 (this assertion was the docker run helper's): the token test runs in the running app.
+        assert helper[0].startswith(f"exec --env-file stack-app.settings {APP_C} sh -c ")
         assert "https://" not in helper[0] and "/var/lib/raphael-tokens/" not in helper[0]  # names only, no value
         assert helper[0].count("test -s ") == 7
 
@@ -826,6 +942,308 @@ def test_finding_f1_unproved_staged_settings_refuse_the_registered_release(root,
     assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
     assert "app runner" not in host.journal and stack.moves == [] and stack.streams == []
     assert f"Refused: {rehearsal.NOT_PROVED}." in capsys.readouterr().out.splitlines()
+
+
+_TOKENS = ("workspace", "recommendations", "connections", "automations", "models", "executor", "planner")
+_EXEC_DOCKER = """#!{python}
+import json, os, subprocess, sys
+args, state = sys.argv[1:], json.load(open({state!r}))
+with open({log!r}, "a") as noted:
+    noted.write(json.dumps(args) + "\\n")
+if args[:2] == ["exec", "--env-file"] and args[3:6] == ["raphael-journeys-app", "sh", "-c"]:
+    env = dict(os.environ)  # the running app's process, the file's settings over its own as docker reads them
+    for line in open(args[2], encoding="utf-8").read().splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            name, _is, value = line.lstrip().partition("=")
+            env[name] = value.replace("/var/lib/raphael-tokens/", state["tokens"] + "/")
+    sys.exit(subprocess.run(args[4:], env=env).returncode)
+if args == ["inspect", "--type", "container", "--format", "{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}", "raphael-journeys-app"]:
+    sys.stdout.buffer.write(state["env"].encode())
+    sys.exit(state["inspect"])
+sys.exit(125)
+"""
+
+
+def _running_env(made_with: bytes) -> str:
+    """The running app's settings as docker inspect prints them: the image's own, not on the
+    template, around the ones it was made with, in another order than the file's."""
+    lines = [line for line in made_with.decode().splitlines() if line.strip() and not line.startswith("#")]
+    return "".join(f"{line}\n" for line in ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                                             *reversed(lines), "NODE_VERSION=22.12.0"])
+
+
+def _digest(lines) -> str:
+    """The digest Server 2's shell gives settings lines: sorted bytewise, each ended by a newline."""
+    return hashlib.sha256(b"".join(line + b"\n" for line in sorted(lines))).hexdigest()
+
+
+def _staged_digest(data: bytes) -> str:
+    """A staged file's settings as docker reads them: # and blank lines skipped (review 3 finding 1)."""
+    return _digest(line for line in data.split(b"\n") if line.strip() and not line.startswith(b"#"))
+
+
+def _app_digest(env: bytes) -> str:
+    """A container's settings of the names on the template's owner app section, as inspect prints them."""
+    lines = (_SCRIPTS_SOURCE / "stack.env.template").read_bytes().split(b"\n")
+    section = lines[lines.index(b"[env raphael-journeys-app]") + 1:]
+    names = set(section[:next(n for n, line in enumerate(section) if line.startswith(b"["))]) - {b""}
+    return _digest(line for line in env.split(b"\n") if line.partition(b"=")[0] in names)
+
+
+def _release_with_staged_shell(tmp_path, monkeypatch, root, *, change=None, absent=(), empty=(), running=None, inspect=0,
+                               stack=None, **app):
+    """The registered release with the actual staged settings check run by a real local sh in a copy
+    of the staged files, its docker a stand-in that notes every call: exec runs in the running app as
+    docker would, the token folder a local one; inspect gives the running app's settings (by default
+    those the unchanged file made); any other docker call fails. ``change`` edits the staged file's
+    bytes. The Stack answers every other command. Answers _entry's five and the docker calls."""
+    scripts, folder, tokens = (tmp_path / name for name in ("raphael-journeys", "server-2", "tokens"))
+    for path in (scripts, folder, tokens):
+        path.mkdir(parents=True)
+    for name in _STAGED_FILES:
+        (scripts / name).write_bytes((_SCRIPTS_SOURCE / name).read_bytes())
+    made_with = (scripts / "stack-app.settings").read_bytes()
+    if change is not None:
+        (scripts / "stack-app.settings").write_bytes(change(made_with))
+    for name in _TOKENS:
+        if name not in absent:
+            (tokens / f"{name}.token").write_text("" if name in empty else SENTINEL)
+    state = {"tokens": str(tokens), "env": _running_env(made_with) if running is None else running, "inspect": inspect}
+    (folder / "state").write_text(json.dumps(state))
+    (folder / "log").touch()
+    (folder / "docker").write_text(_EXEC_DOCKER.format(python=sys.executable, state=str(folder / "state"), log=str(folder / "log")))
+    (folder / "docker").chmod(0o755)
+    stack = stack or Stack()
+    stack.staged_sha = _staged_digest((scripts / "stack-app.settings").read_bytes())  # what the moves' shells read
+    stack.app["settings"] = _app_digest(state["env"].encode())
+    answer = stack.answer
+
+    def staged_in_sh(command):
+        if not command.endswith("echo 'rehearsal: staged'"):
+            return answer(command)
+        assert command.startswith(f"cd '{SCRIPTS}' ")
+        done = subprocess.run(["sh", "-c", command.replace(f"cd '{SCRIPTS}' ", f"cd '{scripts}' ", 1)], stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60, env={**os.environ, "PATH": f"{folder}:{os.environ['PATH']}"})
+        return done.returncode, done.stdout
+
+    stack.answer = staged_in_sh
+    entry = _entry(monkeypatch, root, "app", stack=stack, **app)
+    return *entry, [json.loads(line) for line in (folder / "log").read_text().splitlines()]
+
+
+@pytest.mark.parametrize("absent, empty", [(("planner",), ()), ((), ("models",))], ids=["missing", "empty"])
+def test_review_3_finding_2_an_unusable_staged_token_file_refuses_the_registered_release_and_makes_no_container(
+    tmp_path, root, monkeypatch, capsys, sent, journeys, absent, empty
+):
+    """Review 3, finding 2: a token file that the staged settings name and the baseline's R6 does not
+    read is missing or empty. The registered release refuses before any load, tag, build or move,
+    and its read-only check made no container, not even a throw-away helper: it ran test -s inside
+    the running app, which has the token volume mounted."""
+    batch_id, code, host, _app, stack, docker = _release_with_staged_shell(tmp_path, monkeypatch, root, absent=absent, empty=empty)
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == [] and "app runner" not in host.journal
+    assert [args[:4] for args in docker] == [["exec", "--env-file", "stack-app.settings", APP_C]]  # no run, create or start
+    assert not re.search(r"\bdocker (run|create|container|start)\b", stack.remote("rehearsal: staged")[0])
+    _no_write(stack)
+    assert stack.app["id"] == _app_id(1) and stack.gateway["id"] == _app_id(201)
+    out = capsys.readouterr().out
+    assert f"Refused: {rehearsal.NOT_PROVED}." in out.splitlines() and SENTINEL not in out
+
+
+def test_review_3_finding_2_control_usable_token_files_pass_and_the_check_makes_no_container(
+    tmp_path, root, monkeypatch, capsys, sent, journeys
+):
+    batch_id, code, _host, _app, stack, docker = _release_with_staged_shell(tmp_path, monkeypatch, root, result=None)
+    assert code == 0 and sent == [RELEASED.format(batch_id)] and journeys == [1] and stack.moves == _ALL_MOVES
+    assert docker[0][:4] == ["exec", "--env-file", "stack-app.settings", APP_C]
+    assert not any(args[0] in _WRITES for args in docker)
+    out = capsys.readouterr().out
+    assert PASSED in out.splitlines() and SENTINEL not in out
+
+
+def _blanked(name: str):
+    """An edit of the staged file's bytes: ``name``'s value alone made empty."""
+    return lambda made_with: re.sub(rb"(?m)^" + name.encode() + rb"=.*$", name.encode() + b"=", made_with)
+
+
+@pytest.mark.parametrize("name", ["HERMES_API_BASE_URL", "HERMES_CONVERSATION_API_BASE_URL"],
+                         ids=["dashboard-api-url", "conversation-api-url"])
+def test_review_3_finding_1_a_staged_url_unlike_the_running_app_s_refuses_the_registered_release_before_any_write(
+    tmp_path, root, monkeypatch, capsys, sent, journeys, name
+):
+    """Review 3, finding 1: the staged stack-app.settings blanks one URL that the running app has
+    and passes every other check of the staged file. The registered release refuses before any
+    shipment, tag, build or move, with the pair unchanged and no production runner call; the
+    comparison ran on Server 2, read only, and printed no value."""
+    batch_id, code, host, app, stack, docker = _release_with_staged_shell(tmp_path, monkeypatch, root, change=_blanked(name))
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and "runner" not in app.calls
+    _no_write(stack)
+    assert (stack.app["id"], stack.app["image"], stack.gateway["id"]) == (_app_id(1), BASE_ID, _app_id(201))
+    assert [args[0] for args in docker] == ["exec", "inspect"]  # the token test, then the running app's settings
+    out = capsys.readouterr().out
+    assert f"Refused: {rehearsal.NOT_PROVED}." in out.splitlines()
+    assert not any(value in out for value in ("raphael-journeys-dashboard:9119", "127.0.0.1:8642", SENTINEL))
+
+
+def test_review_3_finding_1_control_the_unchanged_staged_settings_pass_and_admit_the_production_runner(
+    tmp_path, root, monkeypatch, capsys, sent, journeys
+):
+    """The unchanged staged file gives the running app's settings (the image's own names aside, in
+    another order): the release passes and calls the production runner. Each move checked the
+    pinned digest before its first removal, and the restore's proof read the restored app's."""
+    batch_id, code, host, _app, stack, docker = _release_with_staged_shell(tmp_path, monkeypatch, root, result=None)
+    assert code == 0 and sent == [RELEASED.format(batch_id)] and journeys == [1] and "app runner" in host.journal
+    assert stack.moves == _ALL_MOVES and [args[0] for args in docker] == ["exec", "inspect"]
+    pinned = f"""test "$h" = '{_staged_digest((_SCRIPTS_SOURCE / "stack-app.settings").read_bytes())}  -'"""
+    moves = stack.remote("--name raphael-journeys-app ")
+    assert len(moves) == 5 and all(pinned in move and move.index(pinned) < move.index("docker rm ") for move in moves)
+    assert stack.remote('echo "$g"') != []
+    out = capsys.readouterr().out
+    assert PASSED in out.splitlines() and SENTINEL not in out
+
+
+def test_review_3_finding_1_a_restored_app_unlike_the_pin_refuses_the_registered_release_as_unconfirmed(
+    root, monkeypatch, capsys, sent, journeys, waits
+):
+    """The final restore's app runs with other settings than the pinned ones: its proof fails on
+    each of the 12 reads, the restoration is unconfirmed, no pass and no production runner."""
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", stack=Stack(app_settings=(5,)))
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and "runner" not in app.calls
+    assert stack.moves == _ALL_MOVES and waits == [5] * 11
+    out = capsys.readouterr().out.splitlines()
+    assert f"Refused: {rehearsal.UNCONFIRMED}." in out and PASSED not in out
+
+
+def test_review_3_finding_1_a_staged_file_changed_after_the_proof_refuses_the_registered_release_with_the_pair_kept(
+    root, monkeypatch, capsys, sent, journeys
+):
+    """The staged file no longer gives the proved digest at the first move: that move and the
+    restore's stop before any removal, the original pair is proved and kept, no production runner."""
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", stack=Stack(staged_changed=(1,)))
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and "runner" not in app.calls
+    assert stack.moves == [APP_NEW, BASE_REV] and (stack.app["id"], stack.gateway["id"]) == (_app_id(1), _app_id(201))
+    out = capsys.readouterr().out.splitlines()
+    assert f"Refused: {rehearsal.RESTORED}." in out and PASSED not in out
+
+
+@pytest.mark.parametrize(
+    "faults, result, moves",
+    [({"staged_changed": (2,)}, rehearsal.UNCONFIRMED, [APP_NEW, BASE_REV, BASE_REV]),
+     ({"staged_changed": (5,)}, rehearsal.UNCONFIRMED, [APP_NEW, BASE_REV, APP_NEW, APP_NEW, BASE_REV]),
+     ({"move_fail": {2: "before"}, "app_settings": (3,)}, rehearsal.UNCONFIRMED, [APP_NEW, BASE_REV, BASE_REV])],
+    ids=["file-changed-before-the-back-move", "file-changed-before-the-final-restore", "restore-after-a-failed-move-unlike-the-pin"],
+)
+def test_review_3_finding_1_the_pin_holds_every_later_move_and_the_restore_s_proof(home, monkeypatch, capsys, faults, result, moves):
+    """A move whose staged file no longer gives the pinned digest writes nothing; a restored app
+    unlike the pin is no proved restoration. Never a pass."""
+    stack = Stack(**faults).install(monkeypatch)
+    assert _rehearse() == result and stack.moves == moves and PASSED not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [(0, b"rehearsal: staged\n"), (0, f"{STAGED_SHA}  -\n".encode()), (1, f"{STAGED_SHA}  -\nrehearsal: staged\n".encode()),
+     (0, f"{STAGED_SHA}  -\nrehearsal: staged\nrehearsal: staged\n".encode()), (0, f"{STAGED_SHA[:63]}  -\nrehearsal: staged\n".encode()),
+     (0, f"{'AB' * 32}  -\nrehearsal: staged\n".encode()), (0, f"{STAGED_SHA}  -\nrehearsal: staged\n".encode()[1:])],
+    ids=["the-previous-version-s-line-alone", "a-digest-alone", "both-then-a-failure", "a-line-more", "a-short-digest",
+         "upper-case", "cut"],
+)
+def test_review_3_finding_1_a_staged_answer_without_one_digest_and_the_line_refuses_before_any_write(home, monkeypatch, answer):
+    stack = Stack(staged=answer).install(monkeypatch)
+    assert _rehearse() == rehearsal.NOT_PROVED
+    _no_write(stack)
+
+
+def _set(name: str, value: str):
+    """An edit of a settings text: ``name``'s line given ``value``."""
+    return lambda text: re.sub(rf"(?m)^{name}=.*$", lambda _line: f"{name}={value}", text)
+
+
+def _without(name: str):
+    return lambda text: "".join(line for line in text.splitlines(keepends=True) if not line.startswith(f"{name}="))
+
+
+_COMPARED = {  # (edit of the staged file's text, edit of the running app's settings, inspect's status): proved
+    "unchanged-in-another-order-with-the-image-s-own-names": (None, None, 0, True),
+    "comments-blank-lines-and-no-last-newline": (lambda text: "# a note\n\n \t\n" + text.rstrip("\n"), None, 0, True),
+    "an-empty-value-on-both-sides": (_set("NODE_ENV", ""), _set("NODE_ENV", ""), 0, True),
+    "the-same-multibyte-value": (_set("RAPHAEL_ACCESS_AUDIENCE", "rapha\u00ebl-\u00fc"), _set("RAPHAEL_ACCESS_AUDIENCE", "rapha\u00ebl-\u00fc"), 0, True),
+    "a-previous-stack-s-name-off-the-template": (None, lambda env: env + "RAPHAEL_RETIRED_SETTING=1\n", 0, True),
+    "dashboard-url-blanked": (_set("HERMES_API_BASE_URL", ""), None, 0, False),
+    "conversation-url-blanked": (_set("HERMES_CONVERSATION_API_BASE_URL", ""), None, 0, False),
+    "a-name-the-running-app-lacks": (None, _without("RAPHAEL_PLANNER_MODEL"), 0, False),
+    "a-name-the-staged-file-lacks": (_without("RAPHAEL_EXECUTOR_MODEL"), None, 0, False),
+    "a-trailing-space": (_set("PORT", "3000 "), None, 0, False),
+    "zero": (_set("PORT", "0"), None, 0, False),
+    "negative": (_set("PORT", "-3000"), None, 0, False),
+    "multibyte-alike-in-other-bytes": (_set("RAPHAEL_ACCESS_AUDIENCE", "rapha\u00ebl"), _set("RAPHAEL_ACCESS_AUDIENCE", "raphae\u0308l"), 0, False),
+    "a-nul-in-a-staged-value": (_set("PORT", "3000\0"), None, 0, False),
+    "a-carriage-return-ending-a-line": (_set("PORT", "3000\r"), None, 0, False),
+    "no-running-settings": (None, lambda env: "", 0, False),
+    "only-the-image-s-own-names": (None, lambda env: "PATH=/usr/bin\nNODE_VERSION=22.12.0\n", 0, False),
+    "inspect-prints-them-then-fails": (None, None, 1, False),
+    "inspect-fails-with-nothing": (None, lambda env: "", 1, False),
+}
+
+
+@pytest.mark.parametrize("name", list(_COMPARED))
+def test_review_3_finding_1_the_staged_settings_must_be_the_running_app_s_on_server_2(tmp_path, monkeypatch, name):
+    """The staged file's NAME=value lines as docker reads them (# and blank lines skipped, every byte
+    of a value kept, no NUL) against the running app's settings of the template's names, compared by
+    one digest on Server 2: a changed value or a name on one side only is not proved."""
+    staged, running, status, proved = _COMPARED[name]
+    env = _running_env((_SCRIPTS_SOURCE / "stack-app.settings").read_bytes())
+    found, docker = _staged_on_server_2(tmp_path, monkeypatch, staged, running=env if running is None else running(env), inspect=status)
+    # A NUL refuses at the staged file's own digest, before the running app is read (a shell's read would drop it).
+    read = [] if name == "a-nul-in-a-staged-value" else [f"inspect --type container --format {_ENV_FORMAT} {APP_C}"]
+    assert found is proved and docker[0].startswith("exec ") and docker[1:] == read
+
+
+def _restored_on_server_2(tmp_path, monkeypatch, running: str, status: int = 0) -> bool:
+    """The restore's read of the app's settings run by a real shell in a copy of the scripts folder,
+    its docker a stand-in that prints ``running`` and exits ``status``; the pin is the unchanged staged
+    file's digest. Answers whether the app's settings are the pinned ones."""
+    scripts = tmp_path / "raphael-journeys"
+    scripts.mkdir(parents=True)
+    (scripts / "stack.env.template").write_bytes((_SCRIPTS_SOURCE / "stack.env.template").read_bytes())
+    (tmp_path / "running").write_text(running)
+    log = tmp_path / "docker.log"
+    _shell_with(tmp_path, monkeypatch, docker=f'printf "%s\\n" "$*" >> {log}\ncat {tmp_path / "running"}\nexit {status}')
+    stack = rehearsal._Rehearsal(RUNNER, str(scripts), NEW_ID, APP_NEW)
+    stack.settings = _staged_digest((_SCRIPTS_SOURCE / "stack-app.settings").read_bytes())
+    pinned = stack.settings_pinned()
+    assert log.read_text() == f"inspect --type container --format {_ENV_FORMAT} {APP_C}\n"  # read only
+    return pinned
+
+
+@pytest.mark.parametrize(
+    "running, status, pinned",
+    [(None, 0, True), (_set("HERMES_CONVERSATION_API_BASE_URL", ""), 0, False), (_without("PORT"), 0, False),
+     (None, 1, False), (lambda env: "", 0, False), (lambda env: "", 1, False)],
+    ids=["the-pinned-settings", "a-url-blanked", "a-name-missing", "printed-then-failed", "nothing", "no-container"],
+)
+def test_review_3_finding_1_the_restore_s_proof_reads_the_restored_app_s_settings_on_server_2(
+    tmp_path, monkeypatch, running, status, pinned
+):
+    env = _running_env((_SCRIPTS_SOURCE / "stack-app.settings").read_bytes())
+    assert _restored_on_server_2(tmp_path, monkeypatch, env if running is None else running(env), status) is pinned
+
+
+@pytest.mark.parametrize(
+    "edit, moved",
+    [(lambda data: b"# a note written after the proof\n" + data, True), (_blanked("HERMES_API_BASE_URL"), False),
+     (lambda data: data.replace(b"PORT=3000", b"PORT=3000\0"), False), (lambda data: None, False)],
+    ids=["a-comment-added", "a-url-blanked", "a-nul-added", "the-file-removed"],
+)
+def test_review_3_finding_1_a_move_whose_staged_file_no_longer_gives_the_pin_writes_nothing(tmp_path, monkeypatch, edit, moved):
+    """A move's own shell takes the staged file's digest again before its first removal: unlike
+    the pinned one, or unreadable, it writes nothing. A comment does not change the settings."""
+    done, writes, after = _move_on_server_2(tmp_path, monkeypatch, APP_NEW, edit=edit)
+    assert done is moved and (writes != []) is moved
+    if not moved:
+        assert {name: after[name]["id"] for name in (APP_C, GW_C)} == {APP_C: _app_id(61), GW_C: _app_id(63)}
 
 
 def test_f3_exactly_20_gib_passes(home, monkeypatch):
@@ -1121,6 +1539,78 @@ def test_finding_f3_an_unhealthy_restored_gateway_refuses_the_registered_release
     assert f"Refused: {rehearsal.UNCONFIRMED}." in capsys.readouterr().out.splitlines()
 
 
+_ALL_MOVES = [APP_NEW, BASE_REV, APP_NEW, APP_NEW, BASE_REV]
+
+
+@pytest.mark.parametrize(
+    "number, result, moves",
+    [(1, rehearsal.RESTORED, [APP_NEW, BASE_REV]), (5, rehearsal.UNCONFIRMED, _ALL_MOVES)],
+    ids=["first-forward-proof", "final-restore-proof"],
+)
+def test_review_3_finding_3_an_app_restart_after_r6_fails_the_proof_at_the_registered_release(
+    root, monkeypatch, capsys, sent, journeys, waits, number, result, moves
+):
+    """Review 3 finding 3: the app restarts once after R6 has read, before the exact-image and the
+    gateway's namespace checks; its record then shows restarting, one restart and starting. Each
+    read attempt fails, within the 12 reads 5 s apart: the forward sequence stops and the prior
+    image is restored and proved, or the final restore is unconfirmed; never a pass."""
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", stack=Stack(restarted=(number,)))
+    assert code == 1 and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "app runner" not in host.journal and "runner" not in app.calls
+    assert stack.moves == moves and stack.app["image"] == BASE_ID and waits == [5] * 11
+    out = capsys.readouterr().out.splitlines()
+    assert f"Refused: {result}." in out and PASSED not in out
+    assert (rehearsal.MOVES_FAILED_LINE in out) is (number == 1)
+
+
+@pytest.mark.parametrize(
+    "number, result, moves",
+    [(0, rehearsal.NOT_PROVED, []), (1, rehearsal.RESTORED, [APP_NEW, BASE_REV]),
+     (2, rehearsal.RESTORED, [APP_NEW, BASE_REV, BASE_REV]), (3, rehearsal.RESTORED, [APP_NEW, BASE_REV, APP_NEW, BASE_REV]),
+     (4, rehearsal.RESTORED, _ALL_MOVES), (5, rehearsal.UNCONFIRMED, _ALL_MOVES)],
+    ids=["baseline", "forward", "back", "forward-again", "forward-repeat", "final-restore"],
+)
+def test_review_3_finding_3_a_late_restart_fails_every_proof_that_reads_the_stack(home, monkeypatch, capsys, number, result, moves):
+    """The same restart after R6 of the baseline's proof (before any write), of each move's or of
+    the final restore's."""
+    stack = Stack(restarted=(number,)).install(monkeypatch)
+    assert _rehearse() == result and stack.moves == moves and PASSED not in capsys.readouterr().out
+    assert (stack.streams == [] and stack.remote("docker tag") == []) is (number == 0)
+
+
+_RECORDS = {  # the end of the app's record and its label: whether the image and namespace checks hold
+    "proved": ("running 0 healthy", BASE_REV, True),
+    "restarting": ("restarting 1 starting", BASE_REV, False),
+    "one-restart": ("running 1 healthy", BASE_REV, False),
+    "negative-restarts": ("running -1 healthy", BASE_REV, False),
+    "zero-written-twice": ("running 00 healthy", BASE_REV, False),
+    "exited": ("exited 0 healthy", BASE_REV, False),
+    "starting": ("running 0 starting", BASE_REV, False),
+    "no-health-check": ("running 0 none", BASE_REV, False),
+    "previous-version": ("running 0 healthy", APP_PREV, False),
+    "multibyte": ("running 0 healthý", BASE_REV, False),
+    "nul": ("running 0\0 healthy", BASE_REV, False),
+    "empty": ("", BASE_REV, False),
+}
+
+
+@pytest.mark.parametrize("name", list(_RECORDS))
+def test_review_3_finding_3_the_image_and_namespace_checks_each_read_one_proving_record(home, monkeypatch, name):
+    state, label, holds = _RECORDS[name]
+    stack = Stack().install(monkeypatch)
+    stack.app["state"], stack.s2[BASE_ID] = state, label
+    part = rehearsal._Rehearsal(RUNNER, SCRIPTS, NEW_ID, APP_NEW)
+    part.images, part.gateway = {BASE_REV: BASE_ID}, {"image": GW_IMAGE, "settings": SETTINGS_SHA}
+    assert part.image_is(BASE_REV) is holds and part.gateway_ok(BASE_REV) is holds
+
+
+def test_review_3_finding_3_an_app_record_read_that_raises_fails_both_checks(home, monkeypatch):
+    Stack(raise_at="RestartCount").install(monkeypatch)
+    part = rehearsal._Rehearsal(RUNNER, SCRIPTS, NEW_ID, APP_NEW)
+    part.images, part.gateway = {BASE_REV: BASE_ID}, {"image": GW_IMAGE, "settings": SETTINGS_SHA}
+    assert part.image_is(BASE_REV) is False and part.gateway_ok(BASE_REV) is False
+
+
 def test_f6_a_failed_final_restore_refuses_even_when_the_prior_image_reads_back(home, monkeypatch, capsys):
     stack = Stack(move_fail={5: "after"}).install(monkeypatch)  # applied, then its answer failed
     assert _rehearse() == rehearsal.RESTORED
@@ -1250,12 +1740,17 @@ _WRITES = {"rm", "run", "create", "start", "restart", "stop", "kill", "rename", 
 
 
 def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), foreign=(), images=None, lying=(), created=(),
-                      bad_made=None):
+                      bad_made=None, edit=None):
     """The rehearsal's move of ``revision``, its commands run by a real shell against a stand-in
-    docker that notes every call: (moved, the calls that write, by the container they name, the
-    containers after it)."""
-    folder = tmp_path / "server-2"
+    docker that notes every call, the staged settings in a copy of the scripts folder and their
+    digest pinned; ``edit`` changes the file's bytes after the proof (None from it: removed) (review
+    3, finding 1): (moved, the calls that write, by the container they name, the containers after it)."""
+    folder, scripts = tmp_path / "server-2", tmp_path / "raphael-journeys"
     folder.mkdir()
+    scripts.mkdir()
+    staged = (_SCRIPTS_SOURCE / "stack-app.settings").read_bytes()
+    if (now := staged if edit is None else edit(staged)) is not None:
+        (scripts / "stack-app.settings").write_bytes(now)
     made = {name: {"id": _app_id(60 + n), "owned": name not in foreign} for n, name in enumerate(CONTAINERS) if name not in absent}
     named = {one["id"]: name for name, one in made.items()}
     state = {"containers": made, "faulty": list(faulty), "lying": list(lying), "bad_made": bad_made or {}, "images": {
@@ -1273,8 +1768,8 @@ def _move_on_server_2(tmp_path, monkeypatch, revision, *, faulty=(), absent=(), 
         return done.returncode, done.stdout
 
     monkeypatch.setattr(rehearsal, "_call", call)
-    stack = rehearsal._Rehearsal(RUNNER, SCRIPTS, NEW_ID, APP_NEW)
-    stack.base, stack.ca, stack.platform = BASE_REV, CA, PLATFORM
+    stack = rehearsal._Rehearsal(RUNNER, str(scripts), NEW_ID, APP_NEW)
+    stack.base, stack.ca, stack.platform, stack.settings = BASE_REV, CA, PLATFORM, _staged_digest(staged)
     stack.images, stack.gateway = {BASE_REV: BASE_ID, APP_NEW: CAND_ID}, {"image": GW_IMAGE, "settings": SETTINGS_SHA}
     stack.created = {APP_C: APP_C in created, GW_C: GW_C in created}
     try:
@@ -1340,6 +1835,7 @@ _READS = {
     "roles": "raphael-journeys-browser", "app-record": "{{.RestartCount}}", "gateway-record": "{{.HostConfig.NetworkMode}} {{.State.Running}}",
     "form": "AttachStdout", "settings": "sha256sum", "staged": "rehearsal: staged", "image": "docker image inspect --format '{{.Id}} {{index",
     "local-image": "raphael-workspace:", "containers": "docker ps --all", "probe": "node -e",
+    "app-settings": 'echo "$g"',  # review 3 finding 1: the restored app's settings
 }
 
 
@@ -1359,7 +1855,8 @@ def test_finding_c_a_move_run_by_a_shell_writes_the_app_and_the_gateway_only(tmp
     assert moved and writes == [("rm", GW_C), ("rm", APP_C), ("run", APP_C), ("run", GW_C)]
     assert {name: after[name]["id"] for name in _OTHERS} == {name: _app_id(60 + CONTAINERS.index(name)) for name in _OTHERS}
     app, gateway = after[APP_C]["args"], after[GW_C]["args"]
-    assert app[-3:] == ["--env-file", f"{SCRIPTS}/stack-app.settings", f"raphael-journeys-app:{APP_NEW}-{CA}"]
+    # Review 3 finding 1 (was the SCRIPTS path): the move's shell reads the staged file, so the scripts folder is a real copy.
+    assert app[-3:] == ["--env-file", f"{tmp_path}/raphael-journeys/stack-app.settings", f"raphael-journeys-app:{APP_NEW}-{CA}"]
     assert gateway[gateway.index("--network") + 1] == f"container:{after[APP_C]['id']}"
     assert gateway[-3:] == [f"raphael-journeys-platform:{PLATFORM}", "gateway", "run"] and "HERMES_HOME=/opt/data" in gateway
     assert gateway[gateway.index("--health-cmd") + 1] == "curl --silent --fail --max-time 5 127.0.0.1:8642/health > /dev/null"
@@ -1473,8 +1970,11 @@ def _config(root: Path, value: object = "unset") -> None:
     (root / "config.yaml").write_text(yaml.safe_dump(config))
 
 
-def _entry(monkeypatch, root, *kinds, stack=None, value="unset", settings=None, host=None, **app):
-    _config(root, value)
+def _entry(monkeypatch, root, *kinds, stack=None, value="unset", settings=None, host=None, config=None, **app):
+    if config is None:
+        _config(root, value)
+    else:  # config.yaml's text as an edit left it
+        (root / "config.yaml").write_text(config, encoding="utf-8")
     _home(root.parent, monkeypatch, settings)
     stack = (stack or Stack()).install(monkeypatch)
     batch_id = _accepted_parts(*kinds)
@@ -1551,6 +2051,47 @@ def test_finding_a_a_config_broken_after_the_build_refuses_at_the_entry_with_no_
     captured = capsys.readouterr()
     assert f"Refused: {rehearsal.NOT_VALID_SETTING}." in captured.out.splitlines()
     assert SENTINEL not in captured.out + captured.err and SENTINEL not in caplog.text
+
+
+def _gate_text(root: Path, level: str, *values: bool) -> str:
+    """config.yaml's text as an edit leaves it: the root's release settings with one definition of
+    ``level`` (a key of the gate's path) per value; no value is an older config without owner_app."""
+    release = yaml.safe_load((root / "config.yaml").read_text())["release"]
+    text = f"# {SENTINEL}\n"
+    if level == "release":
+        return text + "".join(yaml.safe_dump({"release": {**release, "owner_app": {"rehearse_on_journeys": v}}}) for v in values)
+    text += yaml.safe_dump({"release": release})
+    lines = [f"rehearse_on_journeys: {str(v).lower()}\n" for v in values]
+    if level == "owner_app":
+        return text + "".join(f"  owner_app:\n    {line}" for line in lines)
+    return text + "  owner_app:\n" + "".join(f"    {line}" for line in lines)
+
+
+@pytest.mark.parametrize("values", [(True, False), (False, True)], ids=["true-then-false", "false-then-true"])
+@pytest.mark.parametrize("level", ["release", "owner_app", "rehearse_on_journeys"])
+def test_review_3_finding_4_two_definitions_on_the_gate_s_path_refuse_at_the_registered_release(
+    root, monkeypatch, capsys, caplog, sent, journeys, level, values
+):
+    caplog.set_level("DEBUG")
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", config=_gate_text(root, level, *values), result=None)
+    assert code == 1 and stack.calls == [] and sent == [REFUSED.format(batch_id)] and journeys == []
+    assert "runner" not in app.calls and "app runner" not in host.journal
+    captured = capsys.readouterr()
+    assert f"Refused: {rehearsal.NOT_VALID_SETTING}." in captured.out.splitlines()
+    assert SENTINEL not in captured.out + captured.err and SENTINEL not in caplog.text
+
+
+def test_review_3_finding_4_control_an_older_config_s_text_still_rehearses_by_default(
+    root, monkeypatch, capsys, sent, journeys
+):
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", config=_gate_text(root, "owner_app"), result=None)
+    assert code == 0 and sent == [RELEASED.format(batch_id)] and journeys == [1] and "app runner" in host.journal
+    assert stack.moves == [APP_NEW, BASE_REV, APP_NEW, APP_NEW, BASE_REV] and PASSED in capsys.readouterr().out.splitlines()
+
+
+def test_review_3_finding_4_control_one_explicit_false_in_the_text_still_skips(root, monkeypatch, sent, journeys):
+    batch_id, code, host, app, stack = _entry(monkeypatch, root, "app", config=_gate_text(root, "owner_app", False), result=None)
+    assert code == 0 and stack.calls == [] and sent == [RELEASED.format(batch_id)] and "app runner" in host.journal
 
 
 def test_rule_8_an_app_only_failed_rehearsal_is_refused_with_no_runner_cleanup_or_journeys(
