@@ -6118,3 +6118,562 @@ def test_4877_admission_off_by_default_never_reaches_the_grant(exact, host, monk
     assert [e["head"] for e in host.of("ci_start")] == [head] and _pushes(host, f"delivery/{tid}") == [head]
     assert called == [] and admission.admission_repositories() == frozenset()
     assert not admission.ledger_path().exists() and not (root / "kanban" / "admission-locks").exists()
+
+
+# --- card 4877 (rework): one serialization boundary for the grant and the pause writers --------------------------------
+# Each supported pause writer, through its real function, either takes effect before the grant reads the pause inside
+# the boundary (the pause wins: refused, nothing written) or cannot take effect until the grant's ledger COMMIT (the
+# grant wins: a zero-wait attempt of its real lock fails inside, the same writer succeeds after). Seams and zero waits.
+_WRITERS = {"board": ("board_paused", "board alpha"), "inactive": ("board_inactive", "board alpha"),
+            "delivery": ("delivery_paused", "delivery {}"), "exact_base": ("delivery_disabled", "exact base"),
+            "delivery_off": ("delivery_disabled", "delivery {}")}
+
+
+def _writer(facts: dict, monkeypatch, scope: str):
+    """The real writer of ``scope``'s pause: the owner's pause or (under strict activation, both boards activated)
+    deactivation of alpha, the kernel's archive of A's source card, or the guarded setting writer the CLI uses."""
+    from hermes_cli import config as cfg
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb = facts["kb"]
+    if scope == "inactive":
+        monkeypatch.setattr(admission, "_activation_required", lambda: True)
+        for name in ("alpha", "beta"):
+            kb.write_board_dispatch_state(name, dispatch_enabled=True)
+    if scope in ("board", "inactive"):
+        state = {"dispatch_paused_by_owner": True} if scope == "board" else {"dispatch_enabled": False}
+        return lambda **wait: kb.write_board_dispatch_state("alpha", **state, **wait)
+    if scope == "delivery":
+        def archive():
+            conn = kb.connect(db_path=facts["dbs"]["alpha"])
+            try:
+                assert kb.archive_task(conn, facts["a"][0])
+            finally:
+                conn.close()
+        return archive
+    key = "kanban.delivery.exact_base" if scope == "exact_base" else "kanban.delivery.enabled"
+    return lambda: cfg.save_shared_config_key(cfg.get_config_path(), key, False)
+
+
+def _route_lock_path(root: Path, profile: str = "default") -> Path:
+    return root / "kanban" / "locks" / f"profile-route-{profile}.lock"
+
+
+def _parts(facts: dict, store: Path = None) -> dict:
+    """Each part of alpha's boundary as a zero-wait attempt of its real lock finds it now: True when taken at once."""
+    import fcntl
+
+    from hermes_cli import config as cfg
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli.sqlite_util import InitLockUnavailable, cross_process_init_lock
+
+    kb, root = facts["kb"], facts["root"]
+    store = store or facts["dbs"]["alpha"]
+    found = {}
+
+    def config():  # another thread of this process, as a setting writer here would take it
+        if cfg._CONFIG_LOCK.acquire(blocking=False):
+            cfg._CONFIG_LOCK.release()
+            found["config"] = True
+        else:
+            found["config"] = False
+    other = threading.Thread(target=config)
+    other.start()
+    other.join(WAIT)
+    path = _route_lock_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            found["route"] = True
+        except BlockingIOError:
+            found["route"] = False
+    with kb._dispatch_tick_lock(store, wait_seconds=0, fail_open=False) as held:
+        found["dispatch"] = held
+    for name, path in (("board", store), ("ledger", admission.ledger_path())):
+        conn = sqlite3.connect(path, timeout=0, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ROLLBACK")
+            found[name] = True
+        except sqlite3.OperationalError:
+            found[name] = False
+        finally:
+            conn.close()
+    try:  # the repository operation guard, attempted once with no wait
+        with cross_process_init_lock(admission._guard_path(REPO.lower()), timeout_seconds=0, required=True):
+            found["guard"] = True
+    except InitLockUnavailable:
+        found["guard"] = False
+    return found
+
+
+_ALL_FREE = {"config": True, "route": True, "dispatch": True, "board": True, "ledger": True, "guard": True}
+
+
+@pytest.mark.parametrize("scope", list(_WRITERS))
+def test_4877_boundary_the_pause_wins(exact, host, monkeypatch, tmp_path, caplog, scope):
+    """Test 1 (a): the real writer commits its pause after the run reads and before the grant enters its boundary.
+    The grant reads it there and refuses: on an independent connection no entry is active, A and B are queued and
+    nothing is granted; nothing of A reaches the host. The next pass parks A with its typed pause and grants B (for the
+    settings, the ledger does not decide while it is off; once it is on again, A is granted)."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root = facts["kb"], facts["dbs"], facts["root"]
+    (a_tid, _), (b_tid, _) = facts["a"], facts["b"]
+    seen = _pause_in_the_gap(monkeypatch, root, _writer(facts, monkeypatch, scope))
+    with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
+        _tick(kb, host, dbs["alpha"], "alpha")
+    a_id, (typed, named) = seen[0]["delivery_id"], _WRITERS[scope]
+    detail = f"delivery {a_id} is paused at its grant: {typed} ({named.format(a_id)})"
+    assert f"{REPO.lower()} grants no slot: admission_wait: {detail}" in caplog.text
+    assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+        ("alpha", "queued", None), ("beta", "queued", None)]
+    assert _ledger(root) == seen and _parts(facts) == _ALL_FREE
+    assert host.pulls == {} and host.of("ci_start") == [] and _pushes(host, f"delivery/{a_tid}") == []
+    if scope in ("exact_base", "delivery_off"):
+        _admission(root, REPO)
+        _tick(kb, host, dbs["alpha"], "alpha")
+        assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+            ("alpha", "active", "granted"), ("beta", "queued", None)]
+        assert _pull_of(host, a_tid) is not None and _pull_of(host, b_tid) is None
+        return
+    _tick(kb, host, dbs["beta"], "beta")
+    assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+        ("alpha", "parked", typed), ("beta", "active", "granted")]
+    assert _pull_of(host, b_tid) is not None and _pull_of(host, a_tid) is None
+
+
+@pytest.mark.parametrize("scope", list(_WRITERS))
+def test_4877_boundary_the_grant_wins(exact, host, monkeypatch, tmp_path, scope):
+    """Test 1 (b): inside the boundary, after the grant's pause read and before its ledger COMMIT, every part is held:
+    the writer's own lock refuses a zero-wait attempt (the owner's state writer raises TimeoutError, the board store's
+    BEGIN IMMEDIATE fails, the configuration lock and the route lock are taken), and its pause is not written. After
+    the COMMIT the same writer succeeds; the durable ledger shows A active, granted, generation 1; A's effect refuses
+    on the pause under its guard and runs nothing; the next settlement parks A with its typed pause, and B is granted."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root = facts["kb"], facts["dbs"], facts["root"]
+    (a_tid, a_head), (b_tid, _) = facts["a"], facts["b"]
+    write = _writer(facts, monkeypatch, scope)
+    flying = _both_queued(facts)
+    real, inside = admission._swap, []
+
+    def swap(conn, entry, **changes):  # the grant's write: after its pause read, before its COMMIT
+        if changes.get("state") == "active" and not inside:
+            refused = None
+            if scope in ("board", "inactive"):  # the owner's own state writer, with no wait
+                with pytest.raises(TimeoutError) as busy:
+                    write(wait_seconds=0)
+                refused = type(busy.value).__name__
+            row = admission._row("alpha", entry["delivery_id"])  # an independent read: the pause is not written
+            inside.append((_parts(facts), refused, admission.paused("alpha", row)))
+        return real(conn, entry, **changes)
+    monkeypatch.setattr(admission, "_swap", swap)
+    granted = admission._grant(REPO.lower(), flying)
+    assert granted["board"] == "alpha"
+    [(parts, refused, pause)] = inside
+    assert parts == {"config": False, "route": False, "dispatch": False, "board": False, "ledger": False,
+                     "guard": False}
+    assert pause is None and refused == ("TimeoutError" if scope in ("board", "inactive") else None)
+    assert _parts(facts) == _ALL_FREE
+    write()  # after the COMMIT the same writer takes effect
+    typed = _WRITERS[scope][0]
+    a_id = granted["delivery_id"]
+    assert admission.paused("alpha", admission._row("alpha", a_id)) == typed
+    entries = _ledger(root)
+    assert [(e["board"], e["state"], e["reason"], e["generation"]) for e in entries] == [
+        ("alpha", "active", "granted", 1), ("beta", "queued", None, 0)]
+    ran = []
+    with pytest.raises(admission.Waiting) as refused:
+        with admission.guard(dbs["alpha"], granted, "push", a_head, None):
+            ran.append("push")
+    assert ran == [] and (refused.value.code, refused.value.detail) == (
+        "admission_wait", f"delivery {a_id} is paused: {typed}")
+    if scope in ("exact_base", "delivery_off"):  # off for the repository: settlement parks A, and B with it
+        admission.settle(REPO.lower())
+        assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+            ("alpha", "parked", typed), ("beta", "parked", typed)]
+        assert host.pulls == {} and host.of("ci_start") == []
+        _admission(root, REPO)  # on again: the next pass grants as before
+        _tick(kb, host, dbs["beta"], "beta")
+        assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+            ("alpha", "active", "granted"), ("beta", "queued", "resumed")]  # A, the older, takes the slot again
+        return
+    _tick(kb, host, dbs["beta"], "beta")
+    assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+        ("alpha", "parked", typed), ("beta", "active", "granted")]
+    assert _pull_of(host, b_tid) is not None and _pull_of(host, a_tid) is None
+    assert _pushes(host, f"delivery/{a_tid}") == [] and a_head not in [e["head"] for e in host.of("ci_start")]
+
+
+class _TimedLock:
+    """``_CONFIG_LOCK`` with the boundary's own use recorded: its timed acquire and its release. ``with`` passes through."""
+
+    def __init__(self, lock, events: list):
+        self._lock, self._events = lock, events
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self._lock.acquire(blocking, timeout)
+        if got and timeout != -1:
+            self._events.append("config")
+        return got
+
+    def release(self):
+        self._lock.release()
+        self._events.append("-config")
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc):
+        return self._lock.__exit__(*exc)
+
+
+def _record(monkeypatch, facts: dict) -> list:
+    """Every part of the grant recorded as it is taken (``x``) and freed (``-x``), in order: the operation guard, the
+    configuration lock, the route lock, alpha's dispatch lock (with what it yields), the BEGIN IMMEDIATE and ROLLBACK on
+    alpha's store, and the ledger transaction."""
+    from hermes_cli import config as cfg
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import owner_workspace as ow
+
+    kb, store, events = facts["kb"], facts["dbs"]["alpha"], []
+
+    def recorded(name, real, show=False):
+        @contextlib.contextmanager
+        def part(*args, **kwargs):
+            with real(*args, **kwargs) as value:
+                events.append(f"{name}:{value}" if show else name)
+                try:
+                    yield value
+                finally:
+                    events.append(f"-{name}")
+        return part
+    monkeypatch.setattr(admission, "operation_guard", recorded("guard", admission.operation_guard))
+    monkeypatch.setattr(cfg, "_CONFIG_LOCK", _TimedLock(cfg._CONFIG_LOCK, events))
+    monkeypatch.setattr(ow, "profile_route_lock", recorded("route", ow.profile_route_lock))
+    tick = recorded("dispatch", kb._dispatch_tick_lock, show=True)
+    real_tick = kb._dispatch_tick_lock
+    monkeypatch.setattr(kb, "_dispatch_tick_lock",
+                        lambda path, **kw: tick(path, **kw) if Path(path) == Path(store) else real_tick(path, **kw))
+    monkeypatch.setattr(admission, "_txn", recorded("ledger", admission._txn))
+    real_connect = kb.connect
+
+    def connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        if kwargs.get("db_path") is not None and Path(kwargs["db_path"]) == Path(store):
+            conn.set_trace_callback(lambda sql: events.append({"BEGIN IMMEDIATE": "board", "ROLLBACK": "-board"}[sql])
+                                    if sql in ("BEGIN IMMEDIATE", "ROLLBACK") else None)
+        return conn
+    monkeypatch.setattr(kb, "connect", connect)
+    return events
+
+
+_ORDER = ["guard", "config", "route", "dispatch:True", "board", "ledger", "-ledger", "-board", "-dispatch", "-route",
+          "-config", "-guard"]
+
+
+@pytest.mark.parametrize("case", ["grant", "refusal", "row_raises", "write_fails"])
+def test_4877_boundary_lock_order_and_release(exact, host, monkeypatch, tmp_path, case):
+    """Test 2: the grant takes the guard once and first, then the configuration lock, the route lock, alpha's dispatch
+    lock, alpha's store write lock and the ledger, and frees them in reverse, the guard last, on every exit: a grant, a
+    refusal on a pause, a row read that raises at the grant and a ledger write that fails after its open. Every part is
+    free afterwards; only the grant leaves a written entry."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, root = facts["kb"], facts["root"]
+    flying = _both_queued(facts)
+    before = _ledger(root)
+    if case == "refusal":
+        kb.write_board_dispatch_state("alpha", dispatch_paused_by_owner=True)
+    real_row, real_swap = admission._row, admission._swap
+    if case == "row_raises":
+        monkeypatch.setattr(admission, "_row", lambda board, delivery_id, conn=None: (
+            real_row(board, delivery_id) if conn is None else (_ for _ in ()).throw(RuntimeError("row read"))))
+    if case == "write_fails":
+        def swap(conn, entry, **changes):
+            real_swap(conn, entry, **changes)
+            raise sqlite3.OperationalError("disk I/O error")
+        monkeypatch.setattr(admission, "_swap", swap)
+    if case == "refusal":  # the run reads see the board as it was; the pause is read at the grant
+        monkeypatch.setattr(admission, "_runs", lambda repository, entry_id: True)
+    events = _record(monkeypatch, facts)
+    raised = {"grant": None, "refusal": admission.Waiting, "row_raises": RuntimeError,
+              "write_fails": sqlite3.OperationalError}[case]
+    if raised is None:
+        granted = admission._grant(REPO.lower(), flying)
+        assert (granted["board"], granted["state"], granted["generation"]) == ("alpha", "active", 1)
+    else:
+        with pytest.raises(raised):
+            admission._grant(REPO.lower(), flying)
+    assert events == _ORDER
+    assert _parts(facts) == _ALL_FREE
+    if raised is None:
+        assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+            ("alpha", "active", "granted"), ("beta", "queued", None)]
+    else:
+        assert _ledger(root) == before
+
+
+@contextlib.contextmanager
+def _held_elsewhere(part: str, facts: dict, tick):
+    """``part`` held by someone else for the duration: the configuration lock by another thread (taken only once the
+    grant is past its run reads, which read the configuration), alpha's dispatch lock or its store's write lock on a
+    handle of their own."""
+    from hermes_cli import config as cfg
+
+    store = facts["dbs"]["alpha"]
+    if part == "dispatch":  # ``tick``: the kernel's own dispatch lock, unrecorded
+        with tick(store, wait_seconds=0, fail_open=False) as held:
+            assert held
+            yield
+        return
+    if part == "board":
+        conn = sqlite3.connect(store, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            conn.execute("ROLLBACK")
+            conn.close()
+        return
+    taken, done = threading.Event(), threading.Event()
+
+    def hold():
+        with cfg._CONFIG_LOCK:
+            taken.set()
+            done.wait(WAIT)
+    other = threading.Thread(target=hold)
+    other.start()
+    assert taken.wait(WAIT)
+    try:
+        yield
+    finally:
+        done.set()
+        other.join(WAIT)
+
+
+@pytest.mark.parametrize("part", ["config", "route", "dispatch", "board", "store"])
+def test_4877_boundary_a_busy_part_refuses_and_writes_nothing(exact, host, monkeypatch, tmp_path, part):
+    """Test 2: each part of the boundary busy when the grant comes to it (the configuration lock, alpha's dispatch lock
+    and its store's write lock held elsewhere for longer than the grant waits; the route lock refused by its guard;
+    the store not openable): the grant refuses with admission_wait naming the part and the board, writes nothing,
+    and frees what it took, in reverse order, the guard last."""
+    import types
+
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import owner_workspace as ow
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, root = facts["kb"], facts["root"]
+    flying = _both_queued(facts)
+    before = _ledger(root)
+    monkeypatch.setattr(admission, "OPERATION_LOCK_SECONDS", 2)  # each wait is two seconds, not five
+    tick, armed = kb._dispatch_tick_lock, []
+    events = _record(monkeypatch, facts)
+    if part == "route":
+        def refused(profile):
+            raise ow.OwnerWorkspaceError("ownership_guard_unavailable", "the route guard is unavailable")
+        monkeypatch.setattr(ow, "profile_route_lock", refused)
+    if part == "store":
+        def unopenable(*args, **kwargs):
+            raise kb.BoardFenceClosedError(types.SimpleNamespace(message="the board's removal fence is closed"))
+        real_connect = kb.connect
+        monkeypatch.setattr(kb, "connect", lambda *args, **kwargs: (
+            unopenable() if armed and Path(kwargs.get("db_path") or "") == Path(facts["dbs"]["alpha"])
+            else real_connect(*args, **kwargs)))
+    real_first, busy = admission._first, contextlib.ExitStack()
+
+    def first(*args):  # right before the boundary: the run reads are done, the guard is held
+        if not armed:
+            armed.append(True)
+            if part in ("config", "dispatch", "board"):
+                busy.enter_context(_held_elsewhere(part, facts, tick))
+        return real_first(*args)
+    monkeypatch.setattr(admission, "_first", first)
+    with busy, pytest.raises(admission.Waiting) as waiting:
+        admission._grant(REPO.lower(), flying)
+    detail = {"config": "the configuration lock is busy at the grant on board alpha",
+              "route": "the route lock of profile default is refused at the grant on board alpha",
+              "dispatch": "the dispatch lock of board alpha is busy",
+              "board": "the store of board alpha cannot be locked: OperationalError",
+              "store": "the store of board alpha cannot be locked: BoardFenceClosedError"}[part]
+    assert (waiting.value.code, waiting.value.detail) == ("admission_wait", detail)
+    assert events == {"config": ["guard", "-guard"], "route": ["guard", "config", "-config", "-guard"],
+                      "dispatch": ["guard", "config", "route", "dispatch:False", "-dispatch", "-route", "-config",
+                                   "-guard"],
+                      "board": ["guard", "config", "route", "dispatch:True", "board", "-dispatch", "-route", "-config",
+                                "-guard"],
+                      "store": ["guard", "config", "route", "dispatch:True", "-dispatch", "-route", "-config",
+                                "-guard"]}[part]
+    assert _parts(facts) == _ALL_FREE and _ledger(root) == before
+
+
+def _zero_wait(kb, store: Path) -> dict:
+    """``store``'s dispatch lock and write lock as a zero-wait attempt of each finds them: True when taken at once."""
+    found = {}
+    with kb._dispatch_tick_lock(store, wait_seconds=0, fail_open=False) as held:
+        found["dispatch"] = held
+    conn = sqlite3.connect(store, timeout=0, isolation_level=None)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ROLLBACK")
+        found["store"] = True
+    except sqlite3.OperationalError:
+        found["store"] = False
+    finally:
+        conn.close()
+    return found
+
+
+def test_4877_boundary_a_worker_pass_locks_the_other_boards_own_locks(exact, host, monkeypatch, tmp_path):
+    """Test 3: under the worker's exact environment (its own board and file pinned, its card set, a profile home under
+    the root), beta's pass grants A of the other board, alpha: inside the boundary alpha's own dispatch lock and store
+    are held, and the worker's pinned board is not. Once alpha's owner pauses it after the grant, the next pass parks A
+    and grants B. The proof is counted apart from the ledger: the host's own log and the board rows show B's effects
+    only, and nothing of A."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path, worker=True)
+    kb, dbs, root, own = facts["kb"], facts["dbs"], facts["root"], facts["worker"]["own_db"]
+    (a_tid, a_head), (b_tid, b_head) = facts["a"], facts["b"]
+    assert os.environ["HERMES_KANBAN_DB"] == str(own) and os.environ.get("HERMES_KANBAN_TASK")
+    assert Path(os.environ["HERMES_HOME"]).is_relative_to(root / "profiles")
+    real, inside = admission._swap, []
+
+    def swap(conn, entry, **changes):
+        if changes.get("state") == "active" and not inside:
+            inside.append((entry["board"], _zero_wait(kb, dbs["alpha"]), _zero_wait(kb, Path(own))))
+        return real(conn, entry, **changes)
+    monkeypatch.setattr(admission, "_swap", swap)
+    _tick(kb, host, dbs["beta"], "beta")
+    assert inside == [("alpha", {"dispatch": False, "store": False}, {"dispatch": True, "store": True})]
+    assert _zero_wait(kb, dbs["alpha"]) == {"dispatch": True, "store": True}
+    kb.write_board_dispatch_state("alpha", dispatch_paused_by_owner=True)  # after the grant: the owner pauses alpha
+    _tick(kb, host, dbs["alpha"], "alpha")  # alpha paused: A's effects do not run
+    _tick(kb, host, dbs["beta"], "beta")
+    # the independent count: the host's own log and the board rows, never the ledger
+    assert [pull["ref"] for pull in host.pulls.values()] == [f"delivery/{b_tid}"]
+    assert [e["head"] for e in host.of("ci_start")] == [b_head] and a_head != b_head
+    assert (_pushes(host, f"delivery/{a_tid}"), _pushes(host, f"delivery/{b_tid}")) == ([], [b_head])
+    assert [row["pull_request_number"] for row in _rows_of(dbs["alpha"], a_tid)] == [None]
+    assert [row["pull_request_number"] for row in _rows_of(dbs["beta"], b_tid)] == [_pull_of(host, b_tid)]
+
+
+def test_4877_boundary_waits_for_a_held_route_lock(exact, host, monkeypatch, tmp_path):
+    """Test 2, the route lock: it is waited for as its writers wait for it (its guard has no bound). While a route
+    writer holds it, the grant holds the configuration lock and writes nothing; once it is freed the grant is made."""
+    import fcntl
+
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import owner_workspace as ow
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    root = facts["root"]
+    flying = _both_queued(facts)
+    before = _ledger(root)
+    path = _route_lock_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    real, waiting, result = ow.profile_route_lock, threading.Event(), []
+
+    def route(profile):
+        waiting.set()
+        return real(profile)
+    monkeypatch.setattr(ow, "profile_route_lock", route)
+    with open(path, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        grant = threading.Thread(target=lambda: result.append(admission._grant(REPO.lower(), flying)))
+        grant.start()
+        try:
+            assert waiting.wait(WAIT)
+            grant.join(2)
+            assert grant.is_alive() and _ledger(root) == before
+            assert _parts(facts) == dict(_ALL_FREE, config=False, route=False, guard=False)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+        grant.join(WAIT)
+    assert not grant.is_alive() and result[0]["board"] == "alpha"
+    assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
+        ("alpha", "active", "granted"), ("beta", "queued", None)]
+    assert _parts(facts) == _ALL_FREE
+
+
+def test_4877_boundary_admission_off_by_default_is_never_entered(exact, host, monkeypatch):
+    """Test 4: admission at its default: the boundary is never entered (no configuration, route, dispatch or store lock
+    taken for it) and no lock or ledger file of admission is made; the delivery publishes as today."""
+    from hermes_cli import config as cfg
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import owner_workspace as ow
+
+    kb, root, repo, gh = exact
+    _admission(root)
+    entered = []
+    real_boundary, real_route = admission._boundary, ow.profile_route_lock
+    monkeypatch.setattr(admission, "_boundary", lambda board: entered.append(("boundary", board)) or real_boundary(board))
+    monkeypatch.setattr(ow, "profile_route_lock", lambda profile: entered.append(("route", profile)) or real_route(profile))
+    monkeypatch.setattr(cfg, "_CONFIG_LOCK", _TimedLock(cfg._CONFIG_LOCK, entered))
+    locks = sorted((root / "kanban" / "locks").glob("*")) if (root / "kanban" / "locks").exists() else []
+    db = root / "kanban.db"
+    tid, head = _approved(kb, repo, "solo")
+    _registered(db, tid, repo)
+    _tick(kb, host, db, "default")
+    assert [pull["ref"] for pull in host.pulls.values()] == [f"delivery/{tid}"] and _pushes(host, f"delivery/{tid}") == [head]
+    assert entered == [] and admission.admission_repositories() == frozenset()
+    assert not admission.ledger_path().exists() and not (root / "kanban" / "admission-locks").exists()
+    after = sorted((root / "kanban" / "locks").glob("*")) if (root / "kanban" / "locks").exists() else []
+    assert after == locks
+
+
+@pytest.mark.parametrize("edge", ["no_store", "zero_wait", "holder_of_the_previous_version", "empty"])
+def test_4877_boundary_edges(exact, host, monkeypatch, tmp_path, edge):
+    """Test 5, the boundary's own inputs and reads: a board whose store is gone at the grant fails closed (the row is
+    unread, so the delivery is paused: refused, nothing written, no dispatch or store lock); a wait of zero takes each
+    free part at once and grants; an entry already holding the slot, stored by the previous version, is returned as
+    it is and the boundary is not entered; an empty ledger grants nothing and enters nothing."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    root = facts["root"]
+    flying = _both_queued(facts)
+    if edge == "empty":  # a ledger with no entries for the repository
+        _raw(admission.ledger_path(), "DELETE FROM admission")
+    if edge == "holder_of_the_previous_version":  # as the previous version stored a grant
+        now = int(time.time())
+        _raw(admission.ledger_path(), "UPDATE admission SET state = 'active', reason = 'granted', generation = 1, "
+             "granted_at = ?, progress_until = ? WHERE board = 'alpha'", now, now + 3600)
+    if edge == "zero_wait":
+        monkeypatch.setattr(admission, "OPERATION_LOCK_SECONDS", 0)
+    before = _ledger(root)
+    if edge == "no_store":
+        real_store, armed = admission.board_store, []
+        real_first = admission._first
+
+        def first(*args):  # the run reads are done: the store goes now
+            armed.append(True)
+            return real_first(*args)
+        monkeypatch.setattr(admission, "_first", first)
+        monkeypatch.setattr(admission, "board_store", lambda board: None if armed else real_store(board))
+    events = _record(monkeypatch, facts)
+    if edge == "no_store":
+        with pytest.raises(admission.Waiting) as waiting:
+            admission._grant(REPO.lower(), flying)
+        a_id = before[0]["delivery_id"]
+        assert waiting.value.detail == f"delivery {a_id} is paused at its grant: delivery_paused (delivery {a_id})"
+        assert events == ["guard", "config", "route", "ledger", "-ledger", "-route", "-config", "-guard"]
+        assert _ledger(root) == before
+    elif edge == "zero_wait":
+        assert admission._grant(REPO.lower(), flying)["board"] == "alpha" and events == _ORDER
+    else:
+        held = admission._grant(REPO.lower(), flying)
+        assert events == ["guard", "-guard"] and _ledger(root) == before
+        if edge == "empty":
+            assert held is None and before == []
+        else:
+            assert (held["id"], held["board"], held["state"], held["generation"]) == (
+                before[0]["id"], "alpha", "active", 1)
+    assert _parts(facts) == _ALL_FREE

@@ -365,15 +365,16 @@ def _rows(path: Path) -> list:
             "ORDER BY d.id")]
 
 
-def _row(board: str, delivery_id: int) -> Optional[dict]:
-    """One delivery row of a board, as the kernel holds it now; None when the board or the row cannot be read."""
+def _row(board: str, delivery_id: int, conn: Optional[sqlite3.Connection] = None) -> Optional[dict]:
+    """One delivery row of a board, as the kernel holds it now; None when the board or the row cannot be read. 4877:
+    read on ``conn`` when given, the grant's own connection holding the board's write lock (:func:`_boundary`)."""
     from hermes_cli import kanban_delivery as kd
 
-    path = board_store(board)
-    if path is None:
+    path = board_store(board) if conn is None else None
+    if conn is None and path is None:
         return None
     try:
-        with kb.connect_closing(db_path=path) as conn:
+        with (kb.connect_closing(db_path=path) if conn is None else contextlib.nullcontext(conn)) as conn:
             found = conn.execute(
                 "SELECT d.*, t.status AS source_status FROM kanban_deliveries AS d "
                 "LEFT JOIN tasks AS t ON t.id = d.source_task_id WHERE d.id = ?", (delivery_id,)).fetchone()
@@ -955,8 +956,9 @@ def _grant(repository: str, flying: list) -> Optional[dict]:
     """The oldest queued entry gets the slot, when the repository has no holder, no unresolved entry and no delivery
     in flight that the ledger does not know (published before admission was on). Only an entry whose board the existing
     activation and pause rules let run now is granted: one that cannot run never occupies the slot. 4877: its pause is
-    read again at the grant, under the repository's operation guard and inside the transaction that grants it; a pause
-    of its board, its delivery or the exact base since the reads before refuses with :class:`Waiting` naming that
+    read again at the grant, under the repository's operation guard and inside the transaction that grants it, and
+    inside the serialization boundary it shares with every supported pause writer of its board (:func:`_boundary`),
+    held until that transaction commits; a pause since the reads before refuses with :class:`Waiting` naming that
     scope, and nothing is written. Returns the holder, if any."""
     from hermes_cli import kanban_delivery as kd
 
@@ -965,30 +967,82 @@ def _grant(repository: str, flying: list) -> Optional[dict]:
     ready = {entry_id for entry_id in ready if _runs(repository, entry_id)}  # board reads, no ledger transaction
     now = int(time.time())
     granted = None
-    with operation_guard(repository), _ledger() as conn, _txn(conn):
-        entries = _entries(conn, repository)
-        holders = [entry for entry in entries if entry["state"] in _HOLDING]
-        if holders:
-            return holders[0]
-        known = {(entry["board"], entry["delivery_id"]) for entry in entries}
-        if any((board, row["id"]) not in known for board, row in flying):
-            return None  # an in-flight delivery from before admission settles first (facts point 24)
-        queued = [entry for entry in entries if entry["state"] == "queued" and entry["id"] in ready]
-        if not queued:
-            return None
-        first = queued[0]
-        pause = paused(first["board"], _row(first["board"], first["delivery_id"]))  # as it is at the grant
-        if pause is not None:  # paused since the reads before: the transaction rolls back and no slot is held
-            scope = (f"board {first['board']}" if pause in ("board_paused", "board_inactive")
-                     else "exact base" if pause == "delivery_disabled" and not kd.exact_base_settings()
-                     else f"delivery {first['delivery_id']}")
-            detail = f"delivery {first['delivery_id']} is paused at its grant: {pause} ({scope})"
-            raise Waiting("admission_wait", detail)
-        if _swap(conn, first, state="active", generation=first["generation"] + 1, granted_at=now,
-                 progress_until=now + PROGRESS_SECONDS, reason="granted"):
-            granted = dict(first, state="active", generation=first["generation"] + 1, granted_at=now,
-                           progress_until=now + PROGRESS_SECONDS)
+    with operation_guard(repository):
+        with _ledger() as conn:  # the entry the grant takes, read with no transaction: its board's boundary is taken
+            first = _first(_entries(conn, repository), flying, ready)
+        if first is None or first["state"] != "queued":
+            return first
+        with _boundary(first["board"]) as board, _ledger() as conn, _txn(conn):
+            again = _first(_entries(conn, repository), flying, ready)
+            if again is None or again["state"] != "queued":
+                return again
+            if again != first:
+                return None  # not the entry the boundary was taken for: nothing is granted this pass
+            pause = paused(first["board"], _row(first["board"], first["delivery_id"], board))  # as it is at the grant
+            if pause is not None:  # paused before the boundary: the transaction rolls back and no slot is held
+                scope = (f"board {first['board']}" if pause in ("board_paused", "board_inactive")
+                         else "exact base" if pause == "delivery_disabled" and not kd.exact_base_settings()
+                         else f"delivery {first['delivery_id']}")
+                detail = f"delivery {first['delivery_id']} is paused at its grant: {pause} ({scope})"
+                raise Waiting("admission_wait", detail)
+            if _swap(conn, first, state="active", generation=first["generation"] + 1, granted_at=now,
+                     progress_until=now + PROGRESS_SECONDS, reason="granted"):
+                granted = dict(first, state="active", generation=first["generation"] + 1, granted_at=now,
+                               progress_until=now + PROGRESS_SECONDS)
     return granted
+
+
+def _first(entries: list, flying: list, ready: set) -> Optional[dict]:
+    """The grant's choice on ``entries``: the holder, if any; None while a delivery in flight that the ledger does not
+    know settles first (facts point 24) or no queued entry can run; else the oldest queued entry that can run."""
+    holders = [entry for entry in entries if entry["state"] in _HOLDING]
+    if holders:
+        return holders[0]
+    known = {(entry["board"], entry["delivery_id"]) for entry in entries}
+    if any((board, row["id"]) not in known for board, row in flying):
+        return None
+    return next((entry for entry in entries if entry["state"] == "queued" and entry["id"] in ready), None)
+
+
+@contextlib.contextmanager
+def _boundary(board: str) -> Iterator[Optional[sqlite3.Connection]]:
+    """4877: the serialization boundary a grant shares with the supported pause writers of ``board``, taken in the
+    route fence's order: the process's configuration lock and the active profile's route lock (the writers of the
+    delivery, exact base and activation settings), the board's dispatch lock (its owner's pause, resume, deactivation
+    and archive) and a write lock of its store that writes nothing (each transition of a source card), at the root
+    registry's path, never a worker's pin. Each part is waited for at most ``OPERATION_LOCK_SECONDS``, except the route
+    lock, which waits as its writers do. Yields the connection holding the board's write lock; None for a board with
+    no store, whose row then reads None (paused). Raises :class:`Waiting` naming a part that is busy or refused;
+    everything taken is released on every exit."""
+    from hermes_cli.config import _CONFIG_LOCK, get_config_path
+    from hermes_cli.owner_workspace import OwnerWorkspaceError, profile_route_lock
+    from hermes_cli.profiles import profile_name_for_home
+
+    with contextlib.ExitStack() as held:
+        if not _CONFIG_LOCK.acquire(timeout=OPERATION_LOCK_SECONDS):
+            raise Waiting("admission_wait", f"the configuration lock is busy at the grant on board {board}")
+        held.callback(_CONFIG_LOCK.release)
+        profile = profile_name_for_home(get_config_path().parent)
+        try:
+            held.enter_context(profile_route_lock(profile))
+        except OwnerWorkspaceError:
+            raise Waiting("admission_wait", f"the route lock of profile {profile} is refused at the grant on board "
+                          f"{board}") from None
+        path = board_store(board)
+        if path is None:
+            yield None
+            return
+        if not held.enter_context(kb._dispatch_tick_lock(path, wait_seconds=OPERATION_LOCK_SECONDS, fail_open=False)):
+            raise Waiting("admission_wait", f"the dispatch lock of board {board} is busy")
+        try:
+            conn = held.enter_context(contextlib.closing(kb.connect(db_path=path)))
+            conn.execute(f"PRAGMA busy_timeout = {int(OPERATION_LOCK_SECONDS * 1000)}")
+            conn.execute("BEGIN IMMEDIATE")  # raw: it writes nothing, so no removal fence or delegated-child check
+        except (sqlite3.Error, OSError, ValueError, kb.BoardFenceClosedError) as error:
+            raise Waiting("admission_wait", f"the store of board {board} cannot be locked: {type(error).__name__}"
+                          ) from None
+        held.callback(lambda: conn.in_transaction and conn.execute("ROLLBACK"))
+        yield conn
 
 
 def _release(repository: str, holder: dict) -> None:
