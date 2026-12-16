@@ -54,7 +54,7 @@ from tests.hermes_cli.test_kanban_committed_review_requirement import _finding
 _PROVIDER = {"raphael-verifier": "openai-codex"}
 BUILD_BOX = 7200
 DEEP_BOX = 2700
-REVIEW_BOX = 5400
+REVIEW_BOX = 7200
 ROUTINE_BOX = 1800
 
 
@@ -558,7 +558,7 @@ def test_a_new_independent_review_card_gets_the_review_box(
         )
         row = _row(conn, task_id)
 
-    assert row["max_runtime_seconds"] == REVIEW_BOX == 5400
+    assert row["max_runtime_seconds"] == REVIEW_BOX == 7200
     assert kb.task_policy_lock_error(row) is None
 
 
@@ -571,7 +571,7 @@ def test_a_new_review_run_of_a_build_card_gets_the_review_box(build_repo):
         review_run_id = _claimed_review_run(conn, task_id)
         run_box = _run_box(conn, review_run_id)
 
-    assert run_box == REVIEW_BOX == 5400
+    assert run_box == REVIEW_BOX == 7200
 
 
 def test_a_claimed_review_run_keeps_the_box_it_recorded(build_repo):
@@ -607,7 +607,7 @@ def test_the_other_time_boxes_keep_their_values():
     }
 
     assert boxes == {
-        "build": 7200, "analysis": 2700, "proposal": 1800, "review": 5400,
+        "build": 7200, "analysis": 2700, "proposal": 1800, "review": 7200,
         "release": 2700, "coordinator_deep": 2700, "coordinator_routine": 1800,
     }
     assert (BUILD_BOX, DEEP_BOX, ROUTINE_BOX) == (7200, 2700, 1800)
