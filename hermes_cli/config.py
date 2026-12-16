@@ -4,6 +4,7 @@ validation, migration, and the ``hermes config`` command."""
 import contextvars
 import copy
 import difflib
+import errno
 import json
 import logging
 import os
@@ -2595,22 +2596,29 @@ def _config_lock_alignment(
     return chown, mode
 
 
-def _align_config_lock(fd: int, canonical: str) -> None:
-    """Align the configuration lock open as ``fd`` with ``canonical`` (with its
-    directory while the file does not exist), as :func:`_config_lock_alignment`
-    decides, through the descriptor alone: the inode every holder locks is never
-    replaced. Best effort: a read or change refused is logged and skipped. After
-    a change of owner it decides the mode with the group the lock then has (a
-    lock that cannot be read again counts as not in the reference's group).
+def _align_config_lock(fd: int, dir_fd: int, name: str) -> None:
+    """Align the configuration lock this process has just created, open as
+    ``fd``, with the real configuration file ``name`` in the directory open as
+    ``dir_fd`` (with that directory while ``name`` is missing or not a regular
+    file there), as :func:`_config_lock_alignment` decides, through the
+    descriptor alone: the inode every holder locks is never replaced. Only the
+    process that creates the lock aligns it; an existing lock is never changed,
+    and a link at its name, or a lock that is not a regular file with exactly
+    one link, is refused before this (see :func:`_open_config_lock`). Best
+    effort: a read or change refused is logged and skipped. After a change of
+    owner it decides the mode with the group the lock then has (a lock that
+    cannot be read again counts as not in the reference's group).
     """
     try:
         lock = os.fstat(fd)
         try:
-            ref = os.stat(canonical)
+            ref = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except FileNotFoundError:
-            ref = os.stat(os.path.dirname(canonical))
+            ref = None
+        if ref is None or not stat.S_ISREG(ref.st_mode):
+            ref = os.fstat(dir_fd)
     except OSError as exc:
-        logger.debug("the configuration lock of %s keeps its owner and mode: %s", canonical, exc)
+        logger.debug("the configuration lock of %s keeps its owner and mode: %s", name, exc)
         return
     euid = os.geteuid()
     chown, mode = _config_lock_alignment(
@@ -2620,11 +2628,11 @@ def _align_config_lock(fd: int, canonical: str) -> None:
         try:
             os.fchown(fd, *chown)
         except OSError as exc:
-            logger.debug("the configuration lock of %s keeps its owner: %s", canonical, exc)
+            logger.debug("the configuration lock of %s keeps its owner: %s", name, exc)
         try:
             gid = os.fstat(fd).st_gid
         except OSError as exc:
-            logger.debug("the configuration lock of %s is not read again: %s", canonical, exc)
+            logger.debug("the configuration lock of %s is not read again: %s", name, exc)
             gid = -1  # unknown: not the reference's group
         mode = _config_lock_alignment(
             lock.st_uid, gid, lock.st_mode, ref.st_uid, ref.st_gid, ref.st_mode, euid
@@ -2633,7 +2641,50 @@ def _align_config_lock(fd: int, canonical: str) -> None:
         try:
             os.fchmod(fd, mode)
         except OSError as exc:
-            logger.debug("the configuration lock of %s keeps its mode: %s", canonical, exc)
+            logger.debug("the configuration lock of %s keeps its mode: %s", name, exc)
+
+
+def _open_config_lock(canonical: str) -> int:
+    """Open the lock of the real configuration file ``canonical`` (POSIX) and
+    return its descriptor.
+
+    The lock and the reference it follows are reached through one handle of
+    the file's directory, so both are read in the same directory. A link at
+    the lock's name is refused (``O_EXCL`` never follows one, ``O_NOFOLLOW``
+    refuses one), and so is an existing lock that is not a regular file with
+    exactly one link: each raises :class:`OSError`. Only a lock this open
+    creates is aligned (:func:`_align_config_lock`); an existing lock is never
+    changed, whoever owns it. A lock that vanishes between the attempt to
+    create it and the open of the existing one is tried again, three times in
+    all.
+    """
+    head, name = os.path.split(canonical)
+    dir_fd = os.open(head, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_PATH", 0))
+    try:
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+        for _ in range(3):
+            try:
+                fd, created = os.open(name + ".lock", flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd), True
+            except FileExistsError:
+                try:  # O_NONBLOCK: a FIFO or device at the name never blocks the open; it is refused below
+                    fd, created = os.open(name + ".lock", flags | os.O_NONBLOCK, dir_fd=dir_fd), False
+                except FileNotFoundError:  # it vanished in between
+                    continue
+            break
+        else:
+            raise FileNotFoundError(errno.ENOENT, "the lock vanished at each of three opens", canonical + ".lock")
+        try:
+            found = os.fstat(fd)
+            if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
+                raise OSError(errno.EPERM, "the lock is not a regular file with exactly one link")
+            if created:
+                _align_config_lock(fd, dir_fd, name)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    finally:
+        os.close(dir_fd)
 
 
 @contextmanager
@@ -2647,11 +2698,13 @@ def _config_file_lock(config_path: Path, *, wait_seconds: Optional[float] = None
     pin or symlink it came through. It needs nothing of the board storage.
     Taken under ``_CONFIG_LOCK``.
 
-    The lock follows the configuration's writers, not the first process to
-    open it: on POSIX each opener gives it, through its descriptor and as far
-    as it may, the owner and group of the real file (of its directory while
-    there is none) and that file's read and write bits plus the owner's, never
-    more. That is best effort; only the open and the lock decide the write.
+    On POSIX only the process that creates the lock aligns it, through its
+    descriptor and as far as it may, with the owner and group of the real file
+    (of its directory while there is none) and that file's read and write bits
+    plus the owner's, never more. That is best effort; only the open and the
+    lock decide the write. An existing lock is never changed. A link at its
+    name, or a lock that is not a regular file with exactly one link, is
+    refused and the write fails closed naming it (:func:`_open_config_lock`).
 
     ``wait_seconds`` None waits for the holder; a number polls until it has
     passed (one attempt at zero or below) and then raises
@@ -2671,9 +2724,15 @@ def _config_file_lock(config_path: Path, *, wait_seconds: Optional[float] = None
         if fcntl is None and msvcrt is None:  # pragma: no cover - exotic platform
             raise OSError("no OS file-locking primitive is available")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(lock_path, "a+b")
-        if os.name == "posix" and hasattr(os, "fchown"):
-            _align_config_lock(handle.fileno(), canonical)
+        if os.name == "posix":
+            fd = _open_config_lock(canonical)
+            try:
+                handle = os.fdopen(fd, "a+b")
+            except BaseException:
+                os.close(fd)
+                raise
+        else:
+            handle = open(lock_path, "a+b")
         while not taken:
             try:
                 if fcntl is not None:
