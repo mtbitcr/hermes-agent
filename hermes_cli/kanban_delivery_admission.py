@@ -957,9 +957,9 @@ def _grant(repository: str, flying: list) -> Optional[dict]:
     in flight that the ledger does not know (published before admission was on). Only an entry whose board the existing
     activation and pause rules let run now is granted: one that cannot run never occupies the slot. 4877: its pause is
     read again at the grant, under the repository's operation guard and inside the transaction that grants it, and
-    inside the serialization boundary it shares with every supported pause writer of its board (:func:`_boundary`),
-    held until that transaction commits; a pause since the reads before refuses with :class:`Waiting` naming that
-    scope, and nothing is written. Returns the holder, if any."""
+    inside the serialization boundary it shares with every supported pause writer of its board, whatever Kanban root or
+    legacy DB pin each process has (:func:`_boundary`), held until that transaction commits; a pause since the reads
+    before refuses with :class:`Waiting` naming that scope, and nothing is written. Returns the holder, if any."""
     from hermes_cli import kanban_delivery as kd
 
     with _ledger() as conn:
@@ -1007,21 +1007,20 @@ def _first(entries: list, flying: list, ready: set) -> Optional[dict]:
 
 @contextlib.contextmanager
 def _boundary(board: str) -> Iterator[Optional[sqlite3.Connection]]:
-    """4877: the serialization boundary a grant shares with the supported pause writers of ``board``, taken in the
-    route fence's order: the process's configuration lock and the active profile's route lock (the writers of the
-    delivery, exact base and activation settings, of any profile), the board's dispatch lock (its owner's pause,
-    resume, deactivation and archive) and a write lock of its store that writes nothing (each transition of a source
-    card), at the root registry's path, never a worker's pin. Each part is waited for at most
-    ``OPERATION_LOCK_SECONDS``, except the route lock, which waits as its writers do. fa45b373: the store is opened
-    and prepared first, under the operation guard and before the configuration lock, in the order of every other open
-    (the store-init mutex, then the configuration read of its journal mode); under the configuration lock no store is
-    opened and no store-init mutex is taken, and once the locks are held a store that is no longer the board's
-    canonical one refuses. Yields the connection holding the board's write lock; None for a board with no store, whose
-    row then reads None (paused). Raises :class:`Waiting` naming a part that is busy, refused or changed; everything
-    taken is released on every exit."""
-    from hermes_cli.config import _CONFIG_LOCK, _ROUTE_LOCKS_HELD, get_config_path
-    from hermes_cli.owner_workspace import OwnerWorkspaceError, profile_route_lock
-    from hermes_cli.profiles import profile_name_for_home
+    """4877: the serialization boundary a grant shares with the supported pause writers of ``board``, taken in their
+    order: the board's global ownership guard at the root (its owner's pause, resume, deactivation and archive hold it
+    through their write of the board, whatever legacy DB pin each process has), the process's configuration lock and
+    the lock of the effective configuration file (every writer of the delivery, exact base and activation settings, of
+    any profile, ordinary or governed, from any Kanban root), the board's dispatch lock and a write lock of its store
+    that writes nothing (each transition of a source card), at the root registry's path, never a worker's pin. Each
+    part is waited for at most ``OPERATION_LOCK_SECONDS``. fa45b373: the store is opened and prepared first, under the
+    operation guard and before the configuration lock, in the order of every other open (the store-init mutex, then
+    the configuration read of its journal mode); under the configuration lock no store is opened and no store-init
+    mutex is taken, and once the locks are held a store that is no longer the board's canonical one refuses. Yields
+    the connection holding the board's write lock; None for a board with no store, whose row then reads None (paused),
+    and which takes no ownership guard. Raises :class:`Waiting` naming a part that is busy, refused or changed;
+    everything taken is released on every exit."""
+    from hermes_cli.config import _CONFIG_LOCK, _config_file_lock, get_config_path
 
     def unlocked(error):
         return Waiting("admission_wait", f"the store of board {board} cannot be locked: {type(error).__name__}")
@@ -1035,18 +1034,16 @@ def _boundary(board: str) -> Iterator[Optional[sqlite3.Connection]]:
                 conn.execute(f"PRAGMA busy_timeout = {int(OPERATION_LOCK_SECONDS * 1000)}")
             except (sqlite3.Error, OSError, ValueError, kb.BoardFenceClosedError) as error:
                 raise unlocked(error) from None
+            held.enter_context(_ownership_guard(board))
         if not _CONFIG_LOCK.acquire(timeout=OPERATION_LOCK_SECONDS):
             raise Waiting("admission_wait", f"the configuration lock is busy at the grant on board {board}")
         held.callback(_CONFIG_LOCK.release)
-        config_path = get_config_path()
-        profile = profile_name_for_home(config_path.parent)
         try:
-            held.enter_context(profile_route_lock(profile))
-        except OwnerWorkspaceError:
-            raise Waiting("admission_wait", f"the route lock of profile {profile} is refused at the grant on board "
-                          f"{board}") from None
-        # Nothing in here writes the configuration; a route write of it would re-enter this lock, never wait on it.
-        held.callback(_ROUTE_LOCKS_HELD.reset, _ROUTE_LOCKS_HELD.set(_ROUTE_LOCKS_HELD.get() | {str(config_path)}))
+            held.enter_context(_config_file_lock(get_config_path(), wait_seconds=OPERATION_LOCK_SECONDS))
+        except (TimeoutError, RuntimeError) as error:
+            state = "busy" if isinstance(error, TimeoutError) else "refused"
+            raise Waiting("admission_wait",
+                          f"the configuration file lock is {state} at the grant on board {board}") from None
         if conn is None:
             yield None
             return
@@ -1064,6 +1061,47 @@ def _boundary(board: str) -> Iterator[Optional[sqlite3.Connection]]:
         if not same:
             raise Waiting("admission_wait", f"the store of board {board} changed at the grant")
         yield conn
+
+
+@contextlib.contextmanager
+def _ownership_guard(board: str) -> Iterator[None]:
+    """4877 (F-B): the board's global ownership guard, the file its owner's lifecycle actions lock at the root
+    (``owner_workspace._global_board_guard``), taken as they take it but tried for at most ``OPERATION_LOCK_SECONDS``.
+    Raises :class:`Waiting` naming it when it is busy or cannot be locked."""
+    from hermes_cli.kanban_db_connect import _try_lock_nb, _unlock
+
+    deadline, handle = time.monotonic() + OPERATION_LOCK_SECONDS, None
+    try:
+        slug = kb._normalize_board_slug(board) or kb.DEFAULT_BOARD
+        lock = kb.kanban_home() / "kanban" / "locks" / f"board-{slug}.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        if kb._IS_WINDOWS and (not lock.exists() or lock.stat().st_size == 0):
+            lock.write_text(" ", encoding="utf-8")
+        handle = open(lock, "r+" if kb._IS_WINDOWS else "a+", encoding="utf-8")
+        while True:
+            try:
+                if _try_lock_nb(handle):
+                    break
+            except OSError:
+                if not kb._IS_WINDOWS:  # Windows refuses a held range with an OSError
+                    raise
+            if time.monotonic() >= deadline:
+                raise Waiting("admission_wait", f"the ownership guard of board {board} is busy at the grant")
+            time.sleep(0.05)
+    except (OSError, ValueError) as error:
+        if handle is not None:
+            handle.close()
+        raise Waiting("admission_wait", f"the ownership guard of board {board} cannot be locked: "
+                      f"{type(error).__name__}") from None
+    except Waiting:
+        handle.close()
+        raise
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            _unlock(handle)
+        handle.close()
 
 
 def _identity(path: Path) -> tuple:

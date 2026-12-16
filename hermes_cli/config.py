@@ -2560,6 +2560,80 @@ class RouteRevisionConflict(RuntimeError):
 _ROUTE_LOCKS_HELD: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
     "hermes_route_locks_held", default=frozenset()
 )
+# The configuration files whose lock (see :func:`_config_file_lock`) this
+# context already holds, by canonical path: a nested write of the same file
+# re-enters the hold, as a second descriptor would block against the first.
+_CONFIG_FILE_LOCKS_HELD: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "hermes_config_file_locks_held", default=frozenset()
+)
+
+
+@contextmanager
+def _config_file_lock(config_path: Path, *, wait_seconds: Optional[float] = None):
+    """Hold the cross-process lock of one configuration file.
+
+    The lock file is ``<real config file>.lock``: keyed to the canonical file,
+    so every process that writes this configuration — and the delivery
+    admission grant, which reads its settings and holds this lock through its
+    ledger commit — takes the same lock, whatever Kanban root, legacy board
+    pin or symlink it came through. It needs nothing of the board storage.
+    Taken under ``_CONFIG_LOCK``.
+
+    ``wait_seconds`` None waits for the holder; a number polls until it has
+    passed (one attempt at zero or below) and then raises
+    :class:`TimeoutError`. A lock that cannot be opened or taken raises
+    :class:`RuntimeError` naming it: no write lands outside the lock.
+    """
+    canonical = os.path.realpath(config_path)
+    key = os.path.normcase(canonical)
+    held = _CONFIG_FILE_LOCKS_HELD.get()
+    if key in held:
+        yield
+        return
+    lock_path = Path(canonical + ".lock")
+    deadline = None if wait_seconds is None else time.monotonic() + max(wait_seconds, 0)
+    handle, taken = None, False
+    try:
+        if fcntl is None and msvcrt is None:  # pragma: no cover - exotic platform
+            raise OSError("no OS file-locking primitive is available")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(lock_path, "a+b")
+        while not taken:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
+                else:  # pragma: no cover - Windows-only path
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if deadline is None else msvcrt.LK_NBLCK, 1)
+                taken = True
+            except OSError as exc:
+                # Busy: flock's EWOULDBLOCK, or msvcrt refusing a non-blocking attempt.
+                if deadline is None or not (isinstance(exc, BlockingIOError) or fcntl is None):
+                    raise
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+    except OSError as exc:
+        if handle is not None:
+            handle.close()
+        raise RuntimeError(f"the configuration lock {lock_path} cannot be taken: {exc}") from None
+    if not taken:
+        handle.close()
+        raise TimeoutError(f"the configuration lock {lock_path} is busy")
+    token = _CONFIG_FILE_LOCKS_HELD.set(held | {key})
+    try:
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:  # pragma: no cover - Windows-only path
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        handle.close()
+        _CONFIG_FILE_LOCKS_HELD.reset(token)
 
 
 @contextmanager
@@ -2575,9 +2649,11 @@ def profile_route_write(
     body the caller does its read, its own mutation and its atomic write, so
     everything — the pre-read, the compare-and-swap, the policy validation, the
     owner-work fence, the write, and the revision the caller reports back —
-    happens while one cross-process, kernel-held lock for THIS profile is held.
-    Two writers that read the same revision therefore produce exactly one
-    success and one :class:`RouteRevisionConflict`.
+    happens while ``_CONFIG_LOCK``, this configuration file's lock (see
+    :func:`_config_file_lock`) and then the cross-process, kernel-held route
+    lock for THIS profile are held. Two writers that read the same revision
+    therefore produce exactly one success and one
+    :class:`RouteRevisionConflict`.
 
     A profile is governed only when it is EXPLICITLY enrolled into Raphael
     policy by the trusted Models-machine surface (see
@@ -2588,10 +2664,11 @@ def profile_route_write(
 
     A profile that is not an admitted Raphael role id, with no stated revision,
     keeps the historical behaviour otherwise: no fence, no validation, no
-    compare-and-swap. It still takes ``_CONFIG_LOCK`` and then this profile's
-    lock, so its writes serialize with a delivery admission grant that holds
-    both through its ledger commit. Such a profile can never become governed,
-    because enrollment only ever records an admitted id.
+    compare-and-swap, and no route lock, so it needs nothing of the board
+    storage. It still takes ``_CONFIG_LOCK`` and then this configuration
+    file's lock, so its writes serialize with a delivery admission grant that
+    holds both through its ledger commit. Such a profile can never become
+    governed, because enrollment only ever records an admitted id.
 
     An admitted id is different: whether it is enrolled can change under an
     unlocked reader. Answering that question outside the lock and then writing
@@ -2616,32 +2693,28 @@ def profile_route_write(
     held = _ROUTE_LOCKS_HELD.get()
     key = str(config_path)
     if ordinary:
-        # The locks only: the admission grant reads this profile's settings
-        # under both, so a write of them lands before its read or after its
-        # commit. Re-entered like any other boundary when already held.
-        if key in held:
+        # The two configuration locks only: the admission grant reads this
+        # file's settings under both, so a write of them lands before its read
+        # or after its commit. A nested write of the same file re-enters both.
+        with _CONFIG_LOCK, _config_file_lock(config_path):
             yield False
-            return
-        token = _ROUTE_LOCKS_HELD.set(held | {key})
-        try:
-            with _CONFIG_LOCK:
-                with profile_route_lock(profile):
-                    yield False
-        finally:
-            _ROUTE_LOCKS_HELD.reset(token)
         return
     if key in held:
         # An enclosing frame (the multi-role batch) already holds this
-        # profile's lock. Taking the same kernel lock on a second descriptor
+        # profile's locks. Taking the same kernel lock on a second descriptor
         # would block against ourselves, so only the acquisition is skipped —
-        # the compare-and-swap and the policy decision still happen here.
-        with _route_write_decision(config_path, profile, expected_revision) as answer:
-            yield answer
+        # the two configuration locks are re-entered, and the compare-and-swap
+        # and the policy decision still happen here.
+        with _CONFIG_LOCK, _config_file_lock(config_path):
+            with _route_write_decision(config_path, profile, expected_revision) as answer:
+                yield answer
         return
     token = _ROUTE_LOCKS_HELD.set(held | {key})
     try:
         # THE lock order for every route-affecting write in this process:
-        # ``_CONFIG_LOCK`` first, then the per-profile kernel lock. Taking them
+        # the journal lock (a multi-role batch only), ``_CONFIG_LOCK``, the
+        # configuration-file locks (sorted), the per-profile kernel route
+        # locks (sorted), then the policy enrollment registry lock. Taking them
         # here — rather than leaving each caller to choose — is what makes the
         # order global. An ordinary single-profile writer already held
         # ``_CONFIG_LOCK`` on the way in (it is an ``RLock``, so re-entering is
@@ -2649,11 +2722,12 @@ def profile_route_write(
         # first and then enter ``save_config``: two writers in opposite orders,
         # which deadlocked permanently.
         with _CONFIG_LOCK:
-            with profile_route_lock(profile):
-                with _route_write_decision(
-                    config_path, profile, expected_revision
-                ) as answer:
-                    yield answer
+            with _config_file_lock(config_path):
+                with profile_route_lock(profile):
+                    with _route_write_decision(
+                        config_path, profile, expected_revision
+                    ) as answer:
+                        yield answer
     finally:
         _ROUTE_LOCKS_HELD.reset(token)
 
@@ -2797,7 +2871,8 @@ def _route_batch_journal_lock():
     either one performed unlocked can destroy the other's rollback evidence.
 
     THE global lock order for route work: this lock, then ``_CONFIG_LOCK``,
-    then each profile's route lock, then the policy enrollment registry lock.
+    then each configuration file's lock (sorted), then each profile's route
+    lock (sorted), then the policy enrollment registry lock.
     """
     if _route_journal_lock_held():
         _route_journal_lock_depth.value += 1
@@ -3207,6 +3282,10 @@ def apply_profile_route_batch(
         # an ordinary single-profile writer uses, so a concurrent batch and
         # single write deadlocked with no timeout and no recovery.
         stack.enter_context(_CONFIG_LOCK)
+        # Then every file's own configuration lock, sorted by its canonical
+        # key, before the route locks: the order a single write takes them in.
+        for path in sorted(paths.values(), key=lambda path: os.path.normcase(os.path.realpath(path))):
+            stack.enter_context(_config_file_lock(path))
         for profile, _ in ordered:
             stack.enter_context(profile_route_lock(profile))
         # Register every path as already locked, so the per-profile write each
