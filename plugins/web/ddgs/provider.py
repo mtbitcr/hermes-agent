@@ -1,6 +1,7 @@
 """DuckDuckGo search via the optional ``ddgs`` package (search only, no key). ``is_available()``
-reflects package importability; the plugin registers either way so ``hermes tools`` can offer to
-install it. Isolation: ``ddgs``/``primp`` can block inside native code while holding the GIL, so a
+reflects package importability, gated like the keyless tier (an installed package is not a pick);
+the plugin registers either way so ``hermes tools`` can offer to install it. Isolation:
+``ddgs``/``primp`` can block inside native code while holding the GIL, so a
 thread-pool ``future.result(timeout=…)`` cap can never fire and Ctrl+C/SIGTERM freeze the process —
 each search runs in a disposable child process the parent can terminate/kill.
 """
@@ -177,13 +178,15 @@ class DDGSWebSearchProvider(BaseWebSearchProvider):
     DISPLAY_NAME = "DuckDuckGo (ddgs)"
 
     def is_available(self) -> bool:
-        """True when ``ddgs`` is importable. Must NOT do network I/O — runs at
+        """True when ``ddgs`` is importable and may be used here — an installed package means
+        available, not chosen (``tools.web_tools._ddgs_selectable``). Must NOT do network I/O — runs at
         tool-registration time and on every ``hermes tools`` paint."""
         try:
             import ddgs  # noqa: F401
-            return True
         except ImportError:
             return False
+        from tools.web_tools import _ddgs_selectable
+        return _ddgs_selectable()
 
     def search(self, query: str, limit: int = 5) -> Dict[str, Any]:
         """Run the search in a disposable child with a hard wall-clock timeout so a
