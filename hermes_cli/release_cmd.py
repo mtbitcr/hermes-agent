@@ -50,6 +50,7 @@ from hermes_cli import (
     release_guards, release_host_actions, release_job_script, release_ledger, release_owner_app_build,
     release_owner_app_cleanup, release_owner_app_guards, release_owner_app_page_check,
     release_owner_app_runner, release_owner_app_source, release_runner, release_unit,
+    release_owner_app_rehearsal,
 )
 from hermes_cli.config import (
     DEFAULT_CONFIG,
@@ -697,6 +698,10 @@ def _app_part(batch_id: int, app: _OwnerApp, host: _Host) -> str:
     finally:
         if archive is not None:
             shutil.rmtree(archive.parent, ignore_errors=True)
+    if refusal is None and not host.stopped:  # card 11: the journeys stack rehearses the built image before production
+        refusal = release_owner_app_rehearsal.rehearse(
+            built.image, pins, release_owner_app_rehearsal.release_settings, _journey_settings
+        )
     if refusal is None and host.stopped:  # a stop signal in those steps takes effect here
         refusal = "stopped before cutover"
     if refusal is not None:

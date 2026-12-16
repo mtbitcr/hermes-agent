@@ -2412,6 +2412,8 @@ DEFAULT_CONFIG = {
         # Platform environment folder, relative to the checkout, for the release environment sync.
         "venv_dir": "venv",
         "drain_poll_seconds": 30,
+        # Card 11: rehearse the owner app part on the journeys stack first; only false skips it.
+        "owner_app": {"rehearse_on_journeys": True},
     },
     "_config_version": 43,  # Config schema version - bump this when adding new required fields
 }
