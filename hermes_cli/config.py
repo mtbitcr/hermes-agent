@@ -2568,6 +2568,74 @@ _CONFIG_FILE_LOCKS_HELD: contextvars.ContextVar[frozenset] = contextvars.Context
 )
 
 
+def _config_lock_alignment(
+    lock_uid: int, lock_gid: int, lock_mode: int, ref_uid: int, ref_gid: int, ref_mode: int, euid: int
+) -> Tuple[Optional[Tuple[int, int]], Optional[int]]:
+    """What aligning a configuration lock with its reference takes: ``(fchown
+    arguments or None, fchmod mode or None)``.
+
+    Root gives the lock the reference's owner and group, the lock's owner can
+    change only its group, anyone else changes nothing. The mode is the
+    reference's read and write bits plus the owner's, never more; while the
+    lock's group is not the reference's, its group and its others both get
+    only the bits the reference gives both its group and its others.
+    """
+    chown = None
+    if euid == 0 and (lock_uid, lock_gid) != (ref_uid, ref_gid):
+        chown = (ref_uid, ref_gid)
+    elif euid == lock_uid and lock_gid != ref_gid:
+        chown = (-1, ref_gid)
+    if lock_gid == ref_gid:
+        mode = (stat.S_IMODE(ref_mode) & 0o666) | 0o600
+    else:
+        common = ((ref_mode >> 3) & ref_mode) & 0o6
+        mode = 0o600 | (common << 3) | common
+    if euid not in (0, lock_uid) or stat.S_IMODE(lock_mode) == mode:
+        mode = None
+    return chown, mode
+
+
+def _align_config_lock(fd: int, canonical: str) -> None:
+    """Align the configuration lock open as ``fd`` with ``canonical`` (with its
+    directory while the file does not exist), as :func:`_config_lock_alignment`
+    decides, through the descriptor alone: the inode every holder locks is never
+    replaced. Best effort: a read or change refused is logged and skipped. After
+    a change of owner it decides the mode with the group the lock then has (a
+    lock that cannot be read again counts as not in the reference's group).
+    """
+    try:
+        lock = os.fstat(fd)
+        try:
+            ref = os.stat(canonical)
+        except FileNotFoundError:
+            ref = os.stat(os.path.dirname(canonical))
+    except OSError as exc:
+        logger.debug("the configuration lock of %s keeps its owner and mode: %s", canonical, exc)
+        return
+    euid = os.geteuid()
+    chown, mode = _config_lock_alignment(
+        lock.st_uid, lock.st_gid, lock.st_mode, ref.st_uid, ref.st_gid, ref.st_mode, euid
+    )
+    if chown is not None:
+        try:
+            os.fchown(fd, *chown)
+        except OSError as exc:
+            logger.debug("the configuration lock of %s keeps its owner: %s", canonical, exc)
+        try:
+            gid = os.fstat(fd).st_gid
+        except OSError as exc:
+            logger.debug("the configuration lock of %s is not read again: %s", canonical, exc)
+            gid = -1  # unknown: not the reference's group
+        mode = _config_lock_alignment(
+            lock.st_uid, gid, lock.st_mode, ref.st_uid, ref.st_gid, ref.st_mode, euid
+        )[1]
+    if mode is not None:
+        try:
+            os.fchmod(fd, mode)
+        except OSError as exc:
+            logger.debug("the configuration lock of %s keeps its mode: %s", canonical, exc)
+
+
 @contextmanager
 def _config_file_lock(config_path: Path, *, wait_seconds: Optional[float] = None):
     """Hold the cross-process lock of one configuration file.
@@ -2578,6 +2646,12 @@ def _config_file_lock(config_path: Path, *, wait_seconds: Optional[float] = None
     ledger commit — takes the same lock, whatever Kanban root, legacy board
     pin or symlink it came through. It needs nothing of the board storage.
     Taken under ``_CONFIG_LOCK``.
+
+    The lock follows the configuration's writers, not the first process to
+    open it: on POSIX each opener gives it, through its descriptor and as far
+    as it may, the owner and group of the real file (of its directory while
+    there is none) and that file's read and write bits plus the owner's, never
+    more. That is best effort; only the open and the lock decide the write.
 
     ``wait_seconds`` None waits for the holder; a number polls until it has
     passed (one attempt at zero or below) and then raises
@@ -2598,6 +2672,8 @@ def _config_file_lock(config_path: Path, *, wait_seconds: Optional[float] = None
             raise OSError("no OS file-locking primitive is available")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = open(lock_path, "a+b")
+        if os.name == "posix" and hasattr(os, "fchown"):
+            _align_config_lock(handle.fileno(), canonical)
         while not taken:
             try:
                 if fcntl is not None:

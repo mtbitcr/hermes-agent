@@ -6764,18 +6764,21 @@ def _ordinary(facts: dict, monkeypatch) -> Path:
     return home
 
 
-def _settings_cli(root: Path, home: Path, key: str, value: str, kanban_home: Path = None):
+def _settings_cli(root: Path, home: Path, key: str, value: str, kanban_home: Path = None, user: int = None,
+                  group: int = None):
     """``hermes config set <key> <value>`` in a process of its own, as the owner runs it for ``home``'s profile: an
-    explicit environment naming its home, its Hermes home and its kanban home (the root's unless ``kanban_home``)."""
+    explicit environment naming its home, its Hermes home and its kanban home (the root's unless ``kanban_home``); as
+    the account ``user`` and ``group``, with no other group, when given (POSIX only)."""
     import subprocess
     import sys
 
     env = dict(os.environ, HOME=str(root.parent), USERPROFILE=str(root.parent), HERMES_HOME=str(home),
                HERMES_KANBAN_HOME=str(kanban_home or root))
     env.pop("HERMES_PROFILE", None)
+    account = {} if user is None else {"user": user, "group": group, "extra_groups": []}
     return subprocess.Popen([sys.executable, "-m", "hermes_cli.main", "config", "set", key, value],
                             cwd=Path(__file__).resolve().parents[2], env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **account)
 
 
 def _setting_of(home: Path, key: str):
@@ -7417,3 +7420,318 @@ def test_4877_batch_takes_every_configuration_file_lock_before_its_route_locks(t
     assert seen == {"first": held, "second": held}
     assert all(free().values()) and cfg._CONFIG_FILE_LOCKS_HELD.get() == frozenset()
     assert [_setting_of(homes[name], "display.compact") for name in ("first", "second")] == [True, True]
+
+
+# --- card 4877 (rework 4): the configuration lock follows the configuration's authorized writers (finding ad01fdbc) --
+# Whichever process writes first creates ``<config>.lock``, yet every later writer must open it for writing: so each
+# process that opens it gives it, through its open descriptor and as far as it may, the owner, group and read and
+# write bits of the real configuration file (of its directory while there is no file yet).
+import stat  # noqa: E402
+
+
+@contextlib.contextmanager
+def _service_profile(roots: str = "shared"):
+    """An existing installation an unprivileged account owns, ``nobody`` (65534 where it has no entry), under a fresh
+    0755 directory (pytest's base temp is root's and 0700: the owner could not pass it): its root, its named profile
+    ``service`` (config.yaml 0600, admission off) and its kanban home, the root's (shared) or one of its own
+    (separate). Existing: what the owner's earlier runs left is there, the profile's directories and the route
+    journal's lock, and no configuration lock yet. Yields ``(root, home, kanban home, (uid, gid))``. Nothing depends
+    on the account's own home; the tree is removed after."""
+    import pwd
+    import shutil
+    import tempfile
+
+    from hermes_cli import config as cfg
+    from hermes_cli.config_home import initialize_home
+
+    try:
+        entry = pwd.getpwnam("nobody")
+        owner = (entry.pw_uid, entry.pw_gid)
+    except KeyError:
+        owner = (65534, 65534)
+    base = Path(tempfile.mkdtemp())
+    try:
+        root, kanban_home = base / ".hermes", base / ("kanban-separate" if roots == "separate" else ".hermes")
+        home = root / "profiles" / "service"
+        home.mkdir(parents=True)
+        kanban_home.mkdir(exist_ok=True)
+        initialize_home(home, cfg._HERMES_HOME_SUBDIRS, set())  # as the owner's earlier runs made it
+        (root / f"{cfg._ROUTE_BATCH_JOURNAL_NAME}.lock").write_bytes(b"")  # left by those runs too
+        _admission(home)  # admission off
+        os.chmod(home / "config.yaml", 0o600)
+        os.chmod(base, 0o755)
+        for top in {root, kanban_home}:
+            for directory, _, names in os.walk(top):
+                for path in (directory, *(os.path.join(directory, name) for name in names)):
+                    os.chown(path, *owner)
+        yield root, home, kanban_home, owner
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def _saved(root: Path, home: Path, value: str, kanban_home: Path, account: tuple = ()) -> tuple:
+    """The real ``config set display.compact <value>`` run to its end in a process of its own, as ``account`` (uid,
+    gid) when given: ``(exit code, output)``. Bounded by ``WAIT``."""
+    cli = _settings_cli(root, home, "display.compact", value, kanban_home, *account)
+    try:
+        out = cli.communicate(timeout=WAIT)[0]
+    finally:
+        if cli.poll() is None:
+            cli.kill()
+            cli.wait(WAIT)
+    return cli.returncode, out
+
+
+def _identity(path: Path) -> tuple:
+    """``path``'s inode, owner, group and permission bits."""
+    found = path.stat()
+    return found.st_ino, found.st_uid, found.st_gid, stat.S_IMODE(found.st_mode)
+
+
+def _other_group():
+    """A group other than its own that this process may give a file it owns (any group for root); None when it has
+    none."""
+    if os.geteuid() == 0:
+        return 65534 if os.getegid() != 65534 else 0
+    return next((gid for gid in os.getgroups() if gid != os.getegid()), None)
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("roots", ["shared", "separate"])
+def test_4877_an_elevated_save_then_the_profile_owners_save(roots):
+    """Finding ad01fdbc, the reviewer's case: in a named profile an unprivileged account owns, admission off, the real
+    ``config set`` run first as root and then as the profile's owner, each in a process of its own, with the root's
+    kanban home or one of its own. Both exit 0 and the owner's value persists: the root save leaves the lock as the
+    configuration file is (the owner's, 0600), not as root and its umask would make it; the configuration file keeps
+    its owner and mode; and the lock keeps one inode through both saves."""
+    if os.geteuid() != 0:
+        pytest.skip("an elevated save needs root, and this run is unprivileged")
+    with _service_profile(roots) as (root, home, kanban_home, owner):
+        lock = _config_lock_path(home)
+        code, out = _saved(root, home, "true", kanban_home)
+        assert code == 0, out
+        inode = _identity(lock)[0]
+        assert _setting_of(home, "display.compact") is True and _identity(lock) == (inode, *owner, 0o600)
+        code, out = _saved(root, home, "false", kanban_home, owner)
+        assert code == 0, out
+        assert _setting_of(home, "display.compact") is False and _identity(lock) == (inode, *owner, 0o600)
+        assert _identity(home / "config.yaml")[1:] == (*owner, 0o600)
+
+
+@pytest.mark.linux_only
+def test_4877_a_lock_left_by_the_previous_version_follows_the_next_elevated_save():
+    """Finding ad01fdbc, a lock as the previous version's elevated save left it (root's, 0644): the owner's save fails
+    closed (exit 1 naming the lock, nothing written, the lock as it was: it is not skipped). The next elevated save
+    gives that same lock (one inode) to the owner, 0600, and the owner's save then succeeds."""
+    if os.geteuid() != 0:
+        pytest.skip("a lock left by an elevated save needs root, and this run is unprivileged")
+    with _service_profile() as (root, home, kanban_home, owner):
+        lock = _config_lock_path(home)
+        lock.write_bytes(b"")
+        os.chown(lock, 0, 0)
+        os.chmod(lock, 0o644)
+        left = _identity(lock)
+        code, out = _saved(root, home, "true", kanban_home, owner)
+        assert code == 1 and str(lock) in out, out
+        assert _setting_of(home, "display.compact") is None and _identity(lock) == left
+        code, out = _saved(root, home, "true", kanban_home)
+        assert code == 0, out
+        assert _setting_of(home, "display.compact") is True and _identity(lock) == (left[0], *owner, 0o600)
+        code, out = _saved(root, home, "false", kanban_home, owner)
+        assert code == 0, out
+        assert _setting_of(home, "display.compact") is False and _identity(lock) == (left[0], *owner, 0o600)
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("umask", [0o022, 0o077, 0o000], ids=["umask_022", "umask_077", "umask_000"])
+@pytest.mark.parametrize("case, bits", [("config_0600", 0o600), ("config_0660", 0o660), ("no_config_dir_0700", 0o600),
+                                        ("left_0666_with_bytes", 0o600), ("multibyte_symlink_0640", 0o640)])
+def test_4877_the_configuration_lock_follows_its_reference(tmp_path, monkeypatch, umask, case, bits):
+    """Finding ad01fdbc, real files (unprivileged too): the lock this process opens takes the read and write bits and
+    the group of the real configuration file, of its directory while there is no file yet, whatever the umask, plus the
+    owner's read and write; never more than that. A lock left 0666, with bytes, is narrowed and keeps its bytes;
+    behind a symlink the real file, with a multibyte name, is the reference. It is taken each time and stays one
+    inode."""
+    from hermes_cli import config as cfg
+
+    root, home = _ordinary_home(tmp_path, monkeypatch)
+    path = reference = home / "config.yaml"
+    if case == "no_config_dir_0700":
+        path.unlink()
+        reference = home
+    elif case == "multibyte_symlink_0640":
+        reference = home / "réglages-設定" / "réel.yaml"
+        reference.parent.mkdir()
+        path.rename(reference)
+        path.symlink_to(reference)
+    os.chmod(reference, {"config_0660": 0o660, "no_config_dir_0700": 0o700, "multibyte_symlink_0640": 0o640}.get(
+        case, 0o600))
+    if _other_group() is not None:
+        os.chown(reference, -1, _other_group())
+    lock = _config_lock_path(home)
+    if case == "left_0666_with_bytes":
+        lock.write_bytes(b"previous version\n")
+        os.chmod(lock, 0o666)
+    left = _identity(lock)[0] if lock.exists() else None
+    previous = os.umask(umask)
+    try:
+        with cfg._config_file_lock(path):
+            first = (_identity(lock), _lock_free(lock))
+        with cfg._config_file_lock(path):
+            second = (_identity(lock), _lock_free(lock))
+    finally:
+        os.umask(previous)
+    assert first == second == ((left or first[0][0], os.geteuid(), os.stat(reference).st_gid, bits), False)
+    assert lock.read_bytes() == (b"previous version\n" if case == "left_0666_with_bytes" else b"")
+
+
+@pytest.mark.linux_only
+def test_4877_a_failed_lock_alignment_still_takes_the_lock(tmp_path, monkeypatch, caplog):
+    """Finding ad01fdbc, a write that fails after a successful open: the kernel refuses each change of the lock's owner
+    and mode on its descriptor (EPERM). Nothing is raised; the change of mode is still tried after a refused change of
+    group; each refusal is logged at debug level; the setting is written while the lock is held; the lock keeps its
+    inode and bits."""
+    import errno
+    import logging
+
+    from hermes_cli import config as cfg
+
+    root, home = _ordinary_home(tmp_path, monkeypatch)
+    path, lock, group = home / "config.yaml", _config_lock_path(home), _other_group()
+    os.chmod(path, 0o600)
+    if group is not None:
+        os.chown(path, -1, group)  # the lock's group differs: a change of group is due
+    lock.write_bytes(b"")
+    os.chmod(lock, 0o666)  # the lock's bits differ: a change of mode is due
+    left, refused, written = _identity(lock), [], []
+
+    def refusing(name, real):
+        def call(fd, *args):
+            if os.readlink(f"/proc/self/fd/{fd}") == str(lock):
+                refused.append(name)
+                raise OSError(errno.EPERM, "refused by the test", str(lock))
+            return real(fd, *args)
+        return call
+    monkeypatch.setattr(os, "fchown", refusing("fchown", os.fchown))
+    monkeypatch.setattr(os, "fchmod", refusing("fchmod", os.fchmod))
+    update = cfg.atomic_config_write
+
+    def writing(*args, **kwargs):
+        written.append(_lock_free(lock))
+        return update(*args, **kwargs)
+    monkeypatch.setattr(cfg, "atomic_config_write", writing)
+    caplog.set_level(logging.DEBUG, logger="hermes_cli.config")
+    cfg.save_shared_config_key(path, "display.compact", True)
+    assert refused == (["fchown", "fchmod"] if group is not None else ["fchmod"])
+    assert written == [False] and _setting_of(home, "display.compact") is True  # written under the lock
+    assert _identity(lock) == left and _lock_free(lock)
+    assert len([record for record in caplog.records if record.levelno == logging.DEBUG
+                and "configuration lock" in record.getMessage()]) == len(refused)
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("unread", [False, True], ids=["read_again", "read_again_raises"])
+def test_4877_a_refused_lock_alignment_of_the_group_gives_its_group_no_access(tmp_path, monkeypatch, unread):
+    """Finding ad01fdbc, the change of the lock's group refused (PermissionError) under a 0660 configuration of another
+    group: the lock's own group is not the reference's, so it gets none of the reference's group bits and the lock
+    ends 0600, its group and inode unchanged; a lock that cannot be read again after the refusal counts as not
+    aligned. The setting is still written under the lock."""
+    import errno
+
+    from hermes_cli import config as cfg
+
+    root, home = _ordinary_home(tmp_path, monkeypatch)
+    path, lock, group = home / "config.yaml", _config_lock_path(home), _other_group()
+    if group is None:
+        pytest.skip("this account is in no group but its own: the configuration cannot have another group")
+    os.chmod(path, 0o660)
+    os.chown(path, -1, group)
+    lock.write_bytes(b"")
+    os.chmod(lock, 0o644)
+    left, refused, raised, written = _identity(lock), [], [], []
+    fchown, fstat, update = os.fchown, os.fstat, cfg.atomic_config_write
+
+    def refusing(fd, *args):
+        if os.readlink(f"/proc/self/fd/{fd}") == str(lock):
+            refused.append(fd)
+            raise PermissionError(errno.EPERM, "refused by the test", str(lock))
+        return fchown(fd, *args)
+
+    def reading(fd):
+        if unread and refused and not raised and os.readlink(f"/proc/self/fd/{fd}") == str(lock):
+            raised.append(fd)
+            raise OSError(errno.EIO, "not read again by the test", str(lock))
+        return fstat(fd)
+
+    def writing(*args, **kwargs):
+        written.append(_lock_free(lock))
+        return update(*args, **kwargs)
+    monkeypatch.setattr(os, "fchown", refusing)
+    monkeypatch.setattr(os, "fstat", reading)
+    monkeypatch.setattr(cfg, "atomic_config_write", writing)
+    cfg.save_shared_config_key(path, "display.compact", True)
+    assert len(refused) == 1 and len(raised) == int(unread)
+    assert written == [False] and _setting_of(home, "display.compact") is True  # written under the lock
+    assert _identity(lock) == (*left[:3], 0o600) and lock.stat().st_gid != group and _lock_free(lock)
+
+
+@pytest.mark.linux_only
+def test_4877_lock_alignment_reads_that_raise_change_nothing(tmp_path, caplog):
+    """Finding ad01fdbc, the alignment's reads: a descriptor that cannot be read (negative) and a reference missing
+    with its directory. Nothing is raised or changed, and each is logged at debug level."""
+    import logging
+
+    from hermes_cli import config as cfg
+
+    lock = tmp_path / "config.yaml.lock"
+    lock.write_bytes(b"")
+    os.chmod(lock, 0o666)
+    caplog.set_level(logging.DEBUG, logger="hermes_cli.config")
+    cfg._align_config_lock(-1, str(tmp_path / "config.yaml"))
+    with open(lock, "a+b") as handle:
+        cfg._align_config_lock(handle.fileno(), str(tmp_path / "missing" / "config.yaml"))
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o666 and lock.read_bytes() == b""
+    assert len([record for record in caplog.records if record.levelno == logging.DEBUG
+                and "configuration lock" in record.getMessage()]) == 2
+
+
+_REG, _DIR = stat.S_IFREG, stat.S_IFDIR
+
+
+@pytest.mark.parametrize("lock, reference, euid, expected", [
+    # (uid, gid, st_mode) of the lock and of its reference, the effective uid: (fchown arguments, fchmod mode)
+    ((0, 0, _REG | 0o644), (1000, 1000, _REG | 0o600), 0, ((1000, 1000), 0o600)),  # root: all differ
+    ((1000, 0, _REG | 0o600), (1000, 1000, _REG | 0o600), 0, ((1000, 1000), None)),  # root: the group differs
+    ((1000, 1000, _REG | 0o666), (1000, 1000, _REG | 0o600), 0, (None, 0o600)),  # root: the mode differs
+    ((1000, 1000, _REG | 0o600), (1000, 1000, _REG | 0o600), 0, (None, None)),  # root: all equal
+    # its owner: the group, and while the lock's group is not the reference's (the change refused) its group and others
+    # get only what the reference gives both its group and its others
+    ((1000, 1000, _REG | 0o644), (1000, 2000, _REG | 0o660), 1000, ((-1, 2000), 0o600)),
+    ((1000, 1000, _REG | 0o600), (1000, 2000, _REG | 0o666), 1000, ((-1, 2000), 0o666)),
+    ((1000, 1000, _REG | 0o644), (1000, 2000, _REG | 0o606), 1000, ((-1, 2000), 0o600)),
+    ((1000, 1000, _REG | 0o600), (1000, 2000, _REG | 0o644), 1000, ((-1, 2000), 0o644)),
+    ((1000, 2000, _REG | 0o644), (1000, 2000, _REG | 0o660), 1000, (None, 0o660)),  # after the change: all its bits
+    ((1000, 1000, _REG | 0o600), (2000, 1000, _REG | 0o600), 1000, (None, None)),  # its owner gives no file away
+    ((1000, 1000, _REG | 0o666), (1000, 1000, _REG | 0o600), 1000, (None, 0o600)),  # its owner: the mode
+    ((1000, 1000, _REG | 0o600), (1000, 1000, _REG | 0o600), 1000, (None, None)),  # its owner: all equal
+    ((0, 0, _REG | 0o644), (1000, 1000, _REG | 0o600), 1000, (None, None)),  # another user changes nothing
+    ((2000, 2000, _REG | 0o666), (1000, 2000, _REG | 0o600), 1000, (None, None)),  # … not even the mode
+    ((0, 0, _REG | 0o644), (0, 0, _REG | 0o644), 1000, (None, None)),  # another user: all equal
+    ((1000, 1000, _REG | 0o644), (1000, 1000, _REG | 0o000), 1000, (None, 0o600)),  # zero bits: the owner's own
+    ((1000, 1000, _REG | 0o644), (1000, 1000, _DIR | 0o2775), 1000, (None, 0o664)),  # a directory: no x, no setgid
+    ((1000, 1000, _REG | 0o600), (1000, 1000, _DIR | 0o1777), 1000, (None, 0o666)),  # sticky, open to all: as it is
+    ((1000, 1000, _REG | 0o4644), (1000, 1000, _REG | 0o644), 1000, (None, 0o644)),  # a stray setuid bit goes
+])
+def test_4877_lock_alignment_decision(lock, reference, euid, expected):
+    """Finding ad01fdbc, the decision alone: root gives the lock its reference's owner and group, the lock's owner only
+    the group, anyone else nothing; root or the owner sets the reference's read and write bits plus the owner's, and
+    never more than those. While the lock's group is not the reference's, its group and its others may each hold
+    users of either class of the reference: both get only the bits the reference gives both."""
+    from hermes_cli import config as cfg
+
+    chown, mode = cfg._config_lock_alignment(*lock, *reference, euid)
+    assert (chown, mode) == expected
+    assert mode is None or mode & ~(stat.S_IMODE(reference[2]) & 0o666 | 0o600) == 0
+    if mode is not None and lock[1] != reference[1]:
+        common = (reference[2] >> 3) & reference[2] & 0o7
+        assert (mode >> 3) & 0o7 & ~common == 0 and mode & 0o7 & ~common == 0
