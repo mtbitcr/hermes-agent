@@ -3972,7 +3972,7 @@ def test_review_fence_unreadable_ledger_fails_closed(exact, host, monkeypatch):
     F6 (359e72e9): Linux only, and the root check runs inside the test, so importing this file calls no POSIX API."""
     from hermes_cli import kanban_delivery_admission as admission
 
-    if os.geteuid() == 0:
+    if os.geteuid() == 0:  # windows-footgun: ok — linux_only test, never run on Windows
         pytest.skip("root reads any file: an unreadable ledger cannot be made here")
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
@@ -7519,9 +7519,9 @@ def _identity(path: Path) -> tuple:
 def _other_group():
     """A group other than its own that this process may give a file it owns (any group for root); None when it has
     none."""
-    if os.geteuid() == 0:
-        return 65534 if os.getegid() != 65534 else 0
-    return next((gid for gid in os.getgroups() if gid != os.getegid()), None)
+    if os.geteuid() == 0:  # windows-footgun: ok — used only by linux_only tests, never run on Windows
+        return 65534 if os.getegid() != 65534 else 0  # windows-footgun: ok — used only by linux_only tests, never run on Windows
+    return next((gid for gid in os.getgroups() if gid != os.getegid()), None)  # windows-footgun: ok — used only by linux_only tests, never run on Windows
 
 
 @pytest.mark.linux_only
@@ -7532,7 +7532,7 @@ def test_4877_an_elevated_save_then_the_profile_owners_save(roots):
     kanban home or one of its own. Both exit 0 and the owner's value persists: the root save leaves the lock as the
     configuration file is (the owner's, 0600), not as root and its umask would make it; the configuration file keeps
     its owner and mode; and the lock keeps one inode through both saves."""
-    if os.geteuid() != 0:
+    if os.geteuid() != 0:  # windows-footgun: ok — linux_only test, never run on Windows
         pytest.skip("an elevated save needs root, and this run is unprivileged")
     with _service_profile(roots) as (root, home, kanban_home, owner):
         lock = _config_lock_path(home)
@@ -7553,7 +7553,7 @@ def test_4877_a_lock_left_by_the_previous_version_is_never_changed_until_it_is_r
     it was: it is not skipped); the next elevated save succeeds and leaves the lock exactly as it was (one inode,
     root's, 0644), so the owner's save still fails closed. Once the lock file is removed, the owner's save succeeds and
     creates a fresh lock, the owner's, 0600."""
-    if os.geteuid() != 0:
+    if os.geteuid() != 0:  # windows-footgun: ok — linux_only test, never run on Windows
         pytest.skip("a lock left by an elevated save needs root, and this run is unprivileged")
     with _service_profile() as (root, home, kanban_home, owner):
         lock = _config_lock_path(home)
@@ -7615,7 +7615,7 @@ def test_4877_the_configuration_lock_follows_its_reference(tmp_path, monkeypatch
             second = (_identity(lock), _lock_free(lock))
     finally:
         os.umask(previous)
-    assert first == second == (left or (first[0][0], os.geteuid(), os.stat(reference).st_gid, bits), False)
+    assert first == second == (left or (first[0][0], os.geteuid(), os.stat(reference).st_gid, bits), False)  # windows-footgun: ok — linux_only test, never run on Windows
     assert first[0][3] == bits
     assert lock.read_bytes() == (b"previous version\n" if case == "left_0666_with_bytes" else b"")
 
@@ -7792,7 +7792,7 @@ def test_4877_an_elevated_save_refuses_a_link_at_the_configuration_lock(tmp_path
     placeholder (root makes it, a stand-in: this machine protects hard links). Root's ``config set display.compact
     true`` exits 1 naming the lock and writes nothing; the placeholder keeps its inode, owner, group, mode, links and
     bytes, the link stays as it was, and nothing is created in that directory."""
-    if os.geteuid() != 0:
+    if os.geteuid() != 0:  # windows-footgun: ok — linux_only test, never run on Windows
         pytest.skip("an elevated save needs root, and this run is unprivileged")
     secret = tmp_path / "root-only"
     secret.mkdir(mode=0o700)
@@ -7915,7 +7915,7 @@ def test_4877_the_lock_and_its_reference_are_read_in_one_directory(tmp_path, mon
         (each / "config.yaml").write_text("display:\n  compact: false\n", encoding="utf-8")
     os.chmod(directory / "config.yaml", 0o640)
     os.chmod(other / "config.yaml", 0o666)
-    if os.geteuid() == 0:
+    if os.geteuid() == 0:  # windows-footgun: ok — linux_only test, never run on Windows
         os.chown(other / "config.yaml", 65534, 65534)
     path, head, real_open, swapped = directory / "config.yaml", os.path.realpath(directory), os.open, []
 
@@ -8008,7 +8008,7 @@ def test_4877_a_configuration_lock_that_vanishes_at_its_open(tmp_path, monkeypat
         cfg.save_shared_config_key(path, "display.compact", True)
         fresh = _identity(lock)
         assert len(removed) == 1 and written == [False] and _setting_of(home, "display.compact") is True
-        assert fresh[0] != left[0] and fresh[1:] == (os.geteuid(), gid, 0o640)
+        assert fresh[0] != left[0] and fresh[1:] == (os.geteuid(), gid, 0o640)  # windows-footgun: ok — linux_only test, never run on Windows
         assert _identity(tmp_path / "removed-0") == left
     else:
         with pytest.raises(RuntimeError) as refused:

@@ -2620,7 +2620,7 @@ def _align_config_lock(fd: int, dir_fd: int, name: str) -> None:
     except OSError as exc:
         logger.debug("the configuration lock of %s keeps its owner and mode: %s", name, exc)
         return
-    euid = os.geteuid()
+    euid = os.geteuid()  # windows-footgun: ok — POSIX-only: reached only through _config_file_lock's os.name == "posix" branch
     chown, mode = _config_lock_alignment(
         lock.st_uid, lock.st_gid, lock.st_mode, ref.st_uid, ref.st_gid, ref.st_mode, euid
     )
