@@ -8,12 +8,13 @@ Every other error from the open keeps failing the undo as ``Unavailable``.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sqlite3
 
 import pytest
 
-from hermes_cli import kanban_db, owner_workspace as ow
+from hermes_cli import kanban_db, owner_workspace as ow, projects_db
 from hermes_cli import owner_model_updates as omu
 from hermes_constants import get_default_hermes_root
 from tests.gateway.test_api_server_owner_model_updates import (  # noqa: F401  (fixtures)
@@ -93,9 +94,19 @@ class _Team:
 
 def _make_team(owner, removed_first: bool) -> _Team:
     """Two committed Projects: one whose board is removed later, one that holds the update's suggestion."""
-    # The Projects list in slug order, so the name puts the removed board first or last.
-    removed = _project(owner, "Aa removed board" if removed_first else "Zz removed board")
+    removed = _project(owner, "Removed board")
     live = _project(owner, "Team settings")
+    # The Projects list in the order of their committed receipts' ``updated_at``, whatever the clock said.
+    first, second = (removed, live) if removed_first else (live, removed)
+    with contextlib.closing(sqlite3.connect(projects_db.projects_db_path())) as conn, conn:
+        for stamp, project in ((1_000, first), (2_000, second)):
+            moved = conn.execute(
+                "UPDATE owner_workspace_receipts SET updated_at = ? "
+                "WHERE operation = 'owner_workspace_bootstrap' AND status = 'committed' "
+                "AND CASE WHEN json_valid(result_json) THEN json_extract(result_json, '$.project_id') END = ?",
+                (stamp, project["project_id"]),
+            )
+            assert moved.rowcount == 1
     boards = [p["board"] for p in ow.list_committed_projects(owner)]
     assert boards == ([removed["board"], live["board"]] if removed_first else [live["board"], removed["board"]])
     suggestion_id = _suggestion(live, _SUBJECT)
