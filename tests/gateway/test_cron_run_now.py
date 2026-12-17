@@ -8,6 +8,8 @@ job ID is synthetic. Script entries (the ``effects`` file) and ledger rows are c
 
 import asyncio
 import contextlib
+import errno
+import fcntl
 import json
 import os
 import sqlite3
@@ -297,6 +299,47 @@ async def test_forwarded_profile_must_equal_the_serving_profile(world):
     _nothing_started(world, before)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefix", [PROFILE, "planner"], ids=["native-profile-prefix", "other-profile-prefix"])
+async def test_an_unresolved_mirror_is_a_generic_404_before_any_receipt_read(world, monkeypatch, prefix):
+    """Multiplexing is off, so the resolver selects no profile and the mirror proves no serving context."""
+    (world.home / "profiles" / "planner").mkdir()
+    calls = []
+    monkeypatch.setattr(run_now, "_call_core", lambda *args: calls.append(args))
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        for mode in ("start", "status"):
+            response = await _post(cli, _body(str(uuid4()), mode), path=f"/p/{prefix}{PATH}")
+            assert response.status == 404
+            assert await response.json() == {"detail": {"code": "not_found"}}
+    assert calls == []
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_a_resolved_mirror_works_like_the_native_route(world, monkeypatch):
+    from hermes_cli import profiles
+
+    world.runner.config.multiplex_profiles = True
+    monkeypatch.setattr(profiles, "profiles_to_serve", lambda **_kwargs: [(PROFILE, world.home)])
+    mirror = f"/p/{PROFILE}{PATH}"
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(request_id, "status"), path=mirror)
+        assert response.status == 404
+        assert await response.json() == {"detail": {"code": "no_run_recorded"}}
+        response = await _post(cli, _body(request_id), path=mirror)
+        assert response.status == 202
+        receipt = await response.json()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+        for path in (mirror, PATH):
+            replay = await _post(cli, _body(request_id, "status"), path=path)
+            assert replay.status == 200
+            assert (await replay.json())["id"] == receipt["id"]
+    assert _effects(world.home) == ["started", "finished"]
+    assert len(_manual_rows(world.home)) == 1
+
+
 def _raw(request_id, **changes):
     body = _body(request_id)
     body.update(changes)
@@ -426,6 +469,118 @@ async def test_a_binding_read_that_raises_grants_nothing(world, monkeypatch):
     _nothing_started(world, before)
 
 
+BINDING_LINES = ("enabled: true", f"owner_key: {OWNER}", f"profile: {PROFILE}", f"job_id: '{JOB_ID}'")
+ROUTES_YAML = f"gateway:\n  api_server:\n    allowed_routes:\n    - '{RULE}'\n"
+
+
+def _binding_yaml(*lines):
+    return "  owner_run_now:\n" + "".join(f"    {line}\n" for line in lines)
+
+
+# Each one is the valid binding to the general YAML loader, which keeps the last of two equal keys.
+AMBIGUOUS_CRON = [
+    pytest.param("cron:\n" + _binding_yaml("enabled: false", *BINDING_LINES), id="conflicting-enabled"),
+    pytest.param("cron:\n" + _binding_yaml(f"job_id: '{OTHER_JOB_ID}'", *BINDING_LINES), id="conflicting-job-id"),
+    pytest.param("cron:\n" + _binding_yaml(*BINDING_LINES, f"profile: {PROFILE}"), id="repeated-equal-field"),
+    pytest.param(
+        "cron:\n" + _binding_yaml("enabled: false", *BINDING_LINES[1:]) + _binding_yaml(*BINDING_LINES),
+        id="two-bindings",
+    ),
+    pytest.param(
+        "cron:\n" + _binding_yaml("enabled: false", *BINDING_LINES[1:]) + "cron:\n" + _binding_yaml(*BINDING_LINES),
+        id="two-cron-sections",
+    ),
+    pytest.param("model: first\ncron:\n" + _binding_yaml(*BINDING_LINES) + "model: second\n", id="ambiguous-root"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cron_yaml", AMBIGUOUS_CRON)
+async def test_an_ambiguous_binding_on_disk_grants_nothing_and_never_reaches_the_core(world, monkeypatch, cron_yaml):
+    text = cron_yaml + ROUTES_YAML
+    assert run_now.binding_from_config(yaml.safe_load(text)) == BINDING
+    (world.home / "config.yaml").write_text(text, encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(run_now, "_call_core", lambda *args: calls.append(args))
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        for mode in ("start", "status"):
+            response = await _post(cli, _body(str(uuid4()), mode))
+            assert response.status == 404
+            assert await response.json() == {"detail": {"code": "not_found"}}
+    assert calls == []
+    _nothing_started(world, before)
+
+
+RAISES = object()
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        pytest.param(None, None, id="missing-file"),
+        pytest.param(b"", None, id="empty-file"),
+        pytest.param(b"  \n# only a comment\n", None, id="whitespace-and-comment"),
+        pytest.param(yaml.safe_dump({"cron": {"owner_run_now": BINDING}}).encode(), BINDING,
+                     id="written-by-the-previous-version"),
+        pytest.param(("model:\n  name: first\n  name: second\ncron:\n" + _binding_yaml(*BINDING_LINES)).encode(),
+                     BINDING, id="duplicate-off-the-path"),
+        pytest.param(("model: modèle\ncron:\n" + _binding_yaml(*BINDING_LINES)).encode("utf-8"), BINDING,
+                     id="multibyte-text-off-the-path"),
+        pytest.param(("cron:\n" + _binding_yaml("owner_key: synthetic-ownér-key", *BINDING_LINES[2:],
+                                                 BINDING_LINES[0])).encode("utf-8"), None,
+                     id="multibyte-owner-key"),
+        pytest.param(("cron:\n" + _binding_yaml(*BINDING_LINES)).encode() + b"\x00\n", RAISES, id="nul-byte"),
+        pytest.param(b"\xff\xfecron: {}\n", RAISES, id="invalid-utf8"),
+        pytest.param(b"cron: [unclosed\n", RAISES, id="unparseable"),
+        pytest.param(b"cron: {}\n---\ncron: {}\n", RAISES, id="two-documents"),
+    ],
+)
+def test_the_strict_binding_reader(tmp_path, content, expected):
+    path = tmp_path / "config.yaml"
+    if content is not None:
+        path.write_bytes(content)
+    if expected is RAISES:
+        with pytest.raises((yaml.YAMLError, ValueError)):
+            run_now.read_binding(path)
+    else:
+        assert run_now.read_binding(path) == expected
+
+
+@pytest.mark.parametrize("cron_yaml", AMBIGUOUS_CRON)
+def test_the_strict_binding_reader_refuses_every_ambiguous_mapping(tmp_path, cron_yaml):
+    path = tmp_path / "config.yaml"
+    path.write_text(cron_yaml + ROUTES_YAML, encoding="utf-8")
+    assert run_now.read_binding(path) is None
+
+
+@pytest.mark.asyncio
+async def test_a_binding_read_error_below_the_reader_grants_nothing(world, monkeypatch):
+    """The error is injected into the file read for the config path only; the reader itself runs."""
+    import builtins
+
+    config = os.fspath(world.home / "config.yaml")
+    real_open = builtins.open
+
+    def failing_open(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == config:
+            raise OSError(errno.EIO, "synthetic read error", config)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+    with pytest.raises(OSError):
+        run_now.read_binding(config)
+    calls = []
+    monkeypatch.setattr(run_now, "_call_core", lambda *args: calls.append(args))
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 404
+        assert await response.json() == {"detail": {"code": "not_found"}}
+    assert calls == []
+    _nothing_started(world, before)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["wrong-key-0123456789abcdef0123", "", "x"])
 async def test_wrong_or_missing_key_is_refused(world, key):
@@ -448,6 +603,34 @@ async def test_keyless_listener_is_refused(world, monkeypatch):
         assert response.status == 401
         assert (await response.json())["error"]["code"] == "gateway_auth_failed"
     assert _manual_rows(world.home) == [] and world.store.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_the_gateways_own_refusals_are_the_envelopes_the_dashboard_reads_as_no_submission(
+    world, monkeypatch
+):
+    replies = []
+
+    async def collect(adapter, **kwargs):
+        async with _client(adapter) as cli:
+            response = await _post(cli, _body(str(uuid4())), **kwargs)
+            replies.append((response.status, await response.read(), response.headers.get("Content-Type")))
+
+    await collect(world.adapter, key="wrong-key-0123456789abcdef0123")  # the key gate
+    _write_config(world.home, routes=("POST /api/cron/jobs/{job_id}/run",))
+    await collect(world.adapter)  # the route allowlist middleware
+    _write_config(world.home, routes=None)
+    await collect(world.adapter)  # the handler's own exact-rule gate
+    _write_config(world.home)
+    monkeypatch.delenv("API_SERVER_KEY", raising=False)
+    keyless = APIServerAdapter(PlatformConfig(enabled=True))
+    keyless.gateway_runner = world.runner
+    await collect(keyless, key=None)  # the handler's keyless refusal
+    assert [status for status, _content, _type in replies] == [401, 403, 403, 401]
+    for status, content, content_type in replies:
+        assert run_now.reply_answer("start", status, content, content_type) == run_now.UNAVAILABLE
+        assert run_now.reply_answer("status", status, content, content_type) == run_now.UNAVAILABLE
+    assert _manual_rows(world.home) == []
 
 
 class _Transport:
@@ -665,6 +848,58 @@ async def test_unreadable_fence_is_never_proof_of_teardown(world, monkeypatch):
         await asyncio.sleep(1.0)
         assert world.adapter._pending_agent_requests == 1
         live["value"] = False
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call,error",
+    [
+        pytest.param("lstat", OSError, id="fence-metadata-read"),
+        pytest.param("open", OSError, id="native-liveness-check"),
+        pytest.param("open", ValueError, id="native-liveness-check-raises"),
+    ],
+)
+async def test_a_fence_read_error_keeps_the_reservation_until_the_child_exits_and_the_error_clears(
+    world, monkeypatch, call, error
+):
+    """The error is injected at the os level for the fence path only; the fence helper itself runs."""
+    (world.home / "survive").touch()
+    fence = os.fspath(executions._owner_manual_lock_path(JOB_ID))
+    real_open, real_call = os.open, getattr(os, call)
+    failing = {"on": False}
+
+    def injected(path, *args, **kwargs):
+        if failing["on"] and isinstance(path, (str, os.PathLike)) and os.fspath(path) == fence:
+            raise OSError(errno.EIO, "synthetic fence read error", fence) if error is OSError else error("synthetic")
+        return real_call(path, *args, **kwargs)
+
+    def child_gone():
+        fd = real_open(fence, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)
+        return True
+
+    monkeypatch.setattr(os, call, injected)
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 202
+        assert (await response.json())["status"] == "running"
+        failing["on"] = True
+        await asyncio.sleep(1.0)
+        assert not child_gone()
+        assert world.adapter._pending_agent_requests == 1
+
+        (world.home / "release-child").touch()
+        await _until(child_gone, "child exited")
+        await asyncio.sleep(0.5)
+        # The child is gone, but a fence that cannot be read proves no teardown.
+        assert world.adapter._pending_agent_requests == 1
+        failing["on"] = False
         await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
 
 

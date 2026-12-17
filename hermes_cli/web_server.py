@@ -13594,19 +13594,14 @@ async def _forward_cron_resend_to_gateway(
 
 
 def _read_cron_run_now_binding(home: Path) -> Optional[Dict[str, Any]]:
-    """The profile's own ``cron.owner_run_now`` binding, or None when absent or not exactly valid.
+    """The profile's own ``cron.owner_run_now`` binding, or None when absent, ambiguous or not exactly valid.
 
     Raises when the profile's config.yaml exists but cannot be read or parsed; the caller
     grants nothing then.
     """
-    from gateway.platforms.api_server_cron_run_now import binding_from_config
-    from utils import fast_safe_load
+    from gateway.platforms.api_server_cron_run_now import read_binding
 
-    try:
-        text = (Path(home) / "config.yaml").read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    return binding_from_config(fast_safe_load(text))
+    return read_binding(Path(home) / "config.yaml")
 
 
 async def _forward_cron_run_now_to_gateway(

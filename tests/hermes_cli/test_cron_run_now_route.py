@@ -46,6 +46,16 @@ OUTCOME_UNCONFIRMED = {"detail": {"code": "outcome_unconfirmed"}}
 NOT_FOUND = {"detail": {"code": "not_found"}}
 INVALID = {"detail": {"code": "invalid_request"}}
 ABSENT = object()
+# The gateway's own refusals as it emits them: its key gate (401) and its route gate (403).
+KEY_REFUSAL = {
+    "error": {"message": "Invalid gateway API key (API_SERVER_KEY)", "type": "gateway_auth_error",
+              "code": "gateway_auth_failed"}
+}
+ROUTE_REFUSAL = {
+    "error": {"message": "Route not permitted for this profile", "type": "invalid_request_error", "param": None,
+              "code": "route_not_allowed"}
+}
+JSON_UTF8 = "application/json; charset=utf-8"
 
 SCRIPT = (
     "from pathlib import Path\n"
@@ -524,6 +534,55 @@ def test_unreadable_binding_grants_nothing(dashboard, stubs, monkeypatch):
     assert stub.requests == []
 
 
+BINDING_LINES = ("enabled: true", f"owner_key: {OWNER}", "profile: default", f"job_id: '{JOB_ID}'")
+
+
+def _binding_yaml(*lines):
+    return "  owner_run_now:\n" + "".join(f"    {line}\n" for line in lines)
+
+
+# Each one is the valid binding to the general YAML loader, which keeps the last of two equal keys.
+AMBIGUOUS_CRON = [
+    pytest.param("cron:\n" + _binding_yaml("enabled: false", *BINDING_LINES), id="conflicting-enabled"),
+    pytest.param("cron:\n" + _binding_yaml(f"job_id: '{OTHER_JOB_ID}'", *BINDING_LINES), id="conflicting-job-id"),
+    pytest.param("cron:\n" + _binding_yaml(*BINDING_LINES, "profile: default"), id="repeated-equal-field"),
+    pytest.param(
+        "cron:\n" + _binding_yaml("enabled: false", *BINDING_LINES[1:]) + _binding_yaml(*BINDING_LINES),
+        id="two-bindings",
+    ),
+    pytest.param(
+        "cron:\n" + _binding_yaml("enabled: false", *BINDING_LINES[1:]) + "cron:\n" + _binding_yaml(*BINDING_LINES),
+        id="two-cron-sections",
+    ),
+    pytest.param("model: first\ncron:\n" + _binding_yaml(*BINDING_LINES) + "model: second\n", id="ambiguous-root"),
+]
+
+
+@pytest.mark.parametrize("cron_yaml", AMBIGUOUS_CRON)
+def test_an_ambiguous_binding_on_disk_forwards_nothing_and_gives_no_hint(dashboard, stubs, monkeypatch, cron_yaml):
+    from gateway.platforms.api_server_cron_run_now import binding_from_config
+
+    stub = stubs()
+    _configure(dashboard.homes, monkeypatch, stub.port)
+    assert [job.get("run_now") for job in _jobs(dashboard, OPT_IN)] == [HINT]  # the valid binding's hint
+    text = (
+        f"platforms:\n  api_server:\n    extra:\n      port: {stub.port}\n"
+        + cron_yaml
+        + f"gateway:\n  api_server:\n    allowed_routes:\n    - '{RULE}'\n"
+    )
+    assert binding_from_config(yaml.safe_load(text)) == BINDING
+    (dashboard.homes.default / "config.yaml").write_text(text, encoding="utf-8")
+    for mode in ("start", "status"):
+        response = _post(dashboard, body=_body(mode=mode))
+        assert response.status_code == 404
+        assert response.json() == NOT_FOUND
+    assert stub.requests == []
+    assert _run_now_audits() == []
+    legacy = _jobs(dashboard)
+    assert not any("run_now" in job for job in legacy)
+    assert _jobs(dashboard, OPT_IN) == legacy
+
+
 def test_unknown_profile_is_404_before_anything_is_audited_or_sent(dashboard, stubs, monkeypatch):
     stub = stubs()
     _configure(dashboard.homes, monkeypatch, stub.port)
@@ -646,10 +705,8 @@ REPLIES = [
     pytest.param("start", 409, {"detail": {"code": "not_eligible", "reason": "raw text"}}, None, 502,
                  OUTCOME_UNCONFIRMED, id="unknown-reason"),
     pytest.param("start", 503, GATEWAY_UNAVAILABLE, None, 503, GATEWAY_UNAVAILABLE, id="gate-closed"),
-    pytest.param("start", 401, {"error": {"code": "gateway_auth_failed"}}, None, 503, GATEWAY_UNAVAILABLE,
-                 id="gateway-key-refused"),
-    pytest.param("start", 403, {"error": {"code": "route_not_allowed"}}, None, 503, GATEWAY_UNAVAILABLE,
-                 id="route-rule-refused"),
+    pytest.param("start", 401, KEY_REFUSAL, None, 503, GATEWAY_UNAVAILABLE, id="gateway-key-refused"),
+    pytest.param("start", 403, ROUTE_REFUSAL, None, 503, GATEWAY_UNAVAILABLE, id="route-rule-refused"),
     pytest.param("start", 502, OUTCOME_UNCONFIRMED, None, 502, OUTCOME_UNCONFIRMED, id="gateway-unconfirmed"),
     pytest.param("start", 500, {"error": "Traceback raw"}, None, 502, OUTCOME_UNCONFIRMED, id="server-error"),
     pytest.param("start", 302, {}, None, 502, OUTCOME_UNCONFIRMED, id="redirect-not-followed"),
@@ -666,6 +723,50 @@ def test_gateway_reply_is_projected_never_passed_through(
     assert (response.status_code, response.json()) == (expected_status, expected)
     assert "x-gateway-stub" not in response.headers
     assert len(stub.requests) == 1
+
+
+def _refusal_replies():
+    """Each refused status with the gateway's own envelope, and with envelopes that prove nothing."""
+    cases = []
+    for status, genuine, other in ((401, KEY_REFUSAL, ROUTE_REFUSAL), (403, ROUTE_REFUSAL, KEY_REFUSAL)):
+        raw = json.dumps(genuine).encode("utf-8")
+        error = genuine["error"]
+        unusable = {
+            "empty": (b"", JSON_UTF8),
+            "malformed": (raw[:-1], JSON_UTF8),
+            "trailing-content": (raw + b"{}", JSON_UTF8),
+            "duplicate-field": (raw.replace(b'{"message"', b'{"code": "x", "message"', 1), JSON_UTF8),
+            "wrong-media-type": (raw, "text/plain; charset=utf-8"),
+            "no-media-type": (raw, None),
+            "other-charset": (raw, "application/json; charset=latin-1"),
+            "code-only": (json.dumps({"error": {"code": error["code"]}}).encode("utf-8"), JSON_UTF8),
+            "other-gate-envelope": (json.dumps(other).encode("utf-8"), JSON_UTF8),
+            "extra-field": (json.dumps({**genuine, "detail": "x"}).encode("utf-8"), JSON_UTF8),
+            "multibyte-message": (
+                json.dumps({"error": {**error, "message": error["message"] + " é"}}, ensure_ascii=False).encode(),
+                JSON_UTF8,
+            ),
+            "nul-message": (json.dumps({"error": {**error, "message": error["message"] + "\x00"}}).encode(), JSON_UTF8),
+            "fixed-unavailable-body": (json.dumps(GATEWAY_UNAVAILABLE).encode("utf-8"), JSON_UTF8),
+        }
+        cases.append(pytest.param(status, raw, JSON_UTF8, 503, GATEWAY_UNAVAILABLE, id=f"{status}-genuine"))
+        cases.append(pytest.param(status, raw, "application/json", 503, GATEWAY_UNAVAILABLE,
+                                  id=f"{status}-genuine-without-charset"))
+        for name, (body, content_type) in unusable.items():
+            cases.append(pytest.param(status, body, content_type, 502, OUTCOME_UNCONFIRMED, id=f"{status}-{name}"))
+    return cases
+
+
+@pytest.mark.parametrize("status,body,content_type,expected_status,expected", _refusal_replies())
+def test_a_401_or_403_is_503_only_as_the_gateways_own_refusal(
+    dashboard, stubs, monkeypatch, status, body, content_type, expected_status, expected
+):
+    stub = stubs(status, body=body, content_type=content_type)
+    _configure(dashboard.homes, monkeypatch, stub.port)
+    for mode in ("start", "status"):
+        response = _post(dashboard, body=_body(mode=mode))
+        assert (response.status_code, response.json()) == (expected_status, expected)
+    assert len(stub.requests) == 2
 
 
 @pytest.fixture()

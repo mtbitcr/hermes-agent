@@ -51,6 +51,11 @@ NOT_FOUND = (404, {"detail": {"code": "not_found"}})
 NO_RUN_RECORDED = (404, {"detail": {"code": "no_run_recorded"}})
 UNAVAILABLE = (503, {"detail": {"code": "gateway_unavailable"}})
 UNCONFIRMED = (502, {"detail": {"code": "outcome_unconfirmed"}})
+# The gateway's own refusals before its handler reads anything, exactly as it emits them.
+GATEWAY_REFUSALS = {
+    401: {"error": {"message": "Invalid gateway API key (API_SERVER_KEY)", "type": "gateway_auth_error", "code": "gateway_auth_failed"}},
+    403: {"error": {"message": "Route not permitted for this profile", "type": "invalid_request_error", "param": None, "code": "route_not_allowed"}},
+}
 
 
 def not_eligible(reason: str) -> tuple:
@@ -128,6 +133,32 @@ def binding_from_config(root: Any) -> Optional[dict]:
     return {field: binding[field] for field in ("enabled", "owner_key", "profile", "job_id")}
 
 
+def read_binding(path: Any) -> Optional[dict]:
+    """The binding in one config file, read so that no mapping on the way can be ambiguous.
+
+    The general loader keeps the last of two equal keys. Here a mapping that names one key twice
+    loads as None, so an ambiguous mapping on the path to the binding or inside it gives no
+    binding. A missing file has none; a file that cannot be read or parsed raises, and the caller
+    grants nothing. Nothing else reads configuration this way.
+    """
+    import yaml
+
+    class StrictLoader(getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+        pass
+
+    def mapping(loader: Any, node: Any) -> Optional[dict]:
+        value = loader.construct_mapping(node, deep=True)
+        return value if len(value) == len(node.value) else None
+
+    StrictLoader.add_constructor("tag:yaml.org,2002:map", mapping)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return None
+    return binding_from_config(yaml.load(text, Loader=StrictLoader))
+
+
 def binding_admits(binding: Optional[dict], *, owner_key: str, profile: str, job_id: str) -> bool:
     if binding is None or binding["profile"] != profile or binding["job_id"] != job_id:
         return False
@@ -161,15 +192,15 @@ def receipt_projection(value: Any) -> Optional[dict]:
 
 def reply_answer(mode: str, status: int, content: bytes, content_type: Optional[str]) -> tuple:
     """The dashboard's fixed answer for one gateway reply; never the reply itself."""
-    if status in (401, 403):
-        # Refused by the gateway's key or route gate before the handler: nothing was submitted.
-        return UNAVAILABLE
     try:
         payload = json.loads(content.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except Exception:
         return UNCONFIRMED
     if not media_type_ok(content_type):
         return UNCONFIRMED
+    if status in GATEWAY_REFUSALS:
+        # Only the gateway's own key or route refusal proves that nothing was submitted.
+        return UNAVAILABLE if payload == GATEWAY_REFUSALS[status] else UNCONFIRMED
     if status == 200 or (status == 202 and mode == "start"):
         receipt = receipt_projection(payload)
         return (status, receipt) if receipt is not None else UNCONFIRMED
@@ -203,11 +234,15 @@ def _fence_may_be_held(job_id: str) -> bool:
     from cron import executions
 
     try:
-        if not os.path.lexists(executions._owner_manual_lock_path(job_id)):
-            return False  # never created, so no worker or child can hold it
+        os.lstat(executions._owner_manual_lock_path(job_id))
+    except FileNotFoundError:
+        return False  # never created, so no worker or child can hold it
+    except Exception:
+        return True  # a metadata error proves nothing: check again
+    try:
+        return executions._owner_manual_worker_is_live(job_id)
     except Exception:
         return True
-    return executions._owner_manual_worker_is_live(job_id)
 
 
 def _call_core(grant: Any, call: dict, mode: str) -> Optional[dict]:
@@ -245,12 +280,11 @@ def _start_worker(adapter: Any, reservation: dict, loop: Any, settled: Any, gran
         outcome = ("error", type(exc).__name__)
     finally:
         _call_soon(loop, _settle, settled, outcome)
-        try:
-            if outcome[0] != "refused" or outcome[1] not in _PROVEN_REFUSALS:
-                while _fence_may_be_held(call["job_id"]):
-                    time.sleep(FENCE_POLL_SECONDS)
-        finally:
-            _call_soon(loop, _release_pending_api_work, adapter, reservation)
+        if outcome[0] != "refused" or outcome[1] not in _PROVEN_REFUSALS:
+            while _fence_may_be_held(call["job_id"]):
+                time.sleep(FENCE_POLL_SECONDS)
+        # Released only once teardown is proved: a failed inspection never reaches this line.
+        _call_soon(loop, _release_pending_api_work, adapter, reservation)
 
 
 def route(adapter: Any) -> Any:
@@ -283,10 +317,7 @@ def route(adapter: Any) -> Any:
             return auth_err
         if not has_usable_secret(adapter._expected_api_key(), min_length=16):
             # _check_auth admits a keyless default listener for local wiring; this route never does.
-            return web.json_response(
-                {"error": {"message": "Invalid gateway API key (API_SERVER_KEY)", "type": "gateway_auth_error", "code": "gateway_auth_failed"}},
-                status=401,
-            )
+            return web.json_response(GATEWAY_REFUSALS[401], status=401)
         mode, patterns = gw._resolve_api_server_allowed_routes()
         if mode != gw._ROUTES_ALLOWLIST or RULE not in patterns:
             return route_not_allowed()
@@ -310,10 +341,15 @@ def route(adapter: Any) -> Any:
         profile = query[0][1]
 
         try:
+            from hermes_cli.config import get_config_path
             from hermes_cli.profiles import profile_name_for_home
 
-            served = gw._api_request_profile.get() or profile_name_for_home(get_hermes_home())
-            binding = binding_from_config(await asyncio.to_thread(gw._read_raw_config_root))
+            served = gw._api_request_profile.get()
+            if "profile" not in request.match_info:
+                served = served or profile_name_for_home(get_hermes_home())
+            elif request.match_info["profile"] != served:
+                served = None  # a mirror counts only for the canonical prefix the resolver selected
+            binding = await asyncio.to_thread(read_binding, get_config_path())
         except Exception:
             served = binding = None
         if served != profile or not binding_admits(
