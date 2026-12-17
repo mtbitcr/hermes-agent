@@ -123,6 +123,7 @@ from hermes_cli.kanban_run_metadata_merge import merge_edited_run_metadata, stri
 from hermes_cli.kanban_schedule_stop import capture_worker, stop_after_commit
 from hermes_cli.owner_named_inputs import OWNER_UPLOADER, InputHold, missing_inputs
 from hermes_cli.owner_named_inputs import hold_on_activation
+from hermes_cli.owner_questions import stop_at_review_limit
 from hermes_cli.sqlite_util import (
     InitLockDirectoryAbsent,
     InitLockUnavailable,
@@ -28507,6 +28508,7 @@ def _request_changes_within_txn(
         },
         run_id=run_id,
     )
+    stop_at_review_limit(conn, task_id, reason)
     return True, implementer
 
 
