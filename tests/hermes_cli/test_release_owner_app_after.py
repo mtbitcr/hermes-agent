@@ -1,0 +1,827 @@
+"""Card 12: the hourly page check once after a released owner app part, and its one owner line.
+
+``release_owner_app_after.check_pages`` runs the hourly page check script of the root home once,
+through the hourly watch's runner and line filter (``owner_write_watch._run_page_check``), under
+one absolute deadline of 600 seconds, and returns the owner's one line. ``hermes release run``
+sends that line with ``_tell_owner`` (``release_cmd._check_pages``) once its own pause is lifted
+and the outcome printed, and before the journeys start. The real page check never runs here: each
+script is a small shell file in a temporary root home, or the launch is a fake. F1 to F8 are the
+closed failure list of the card's facts.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent import estop
+from hermes_cli import owner_write_watch, release_cmd, release_owner_app_after, release_owner_app_page_check
+from hermes_cli import release_ledger as ledger
+from tests.hermes_cli.test_release_owner_app_run import (  # noqa: F401  (fixtures of the run)
+    APP_MOVES, APP_STEPS, EXIT, OWNER_LINES, PLATFORM_STEPS, RELEASED, STAYS_PAUSED, App, PlatformHost,
+    _accepted_parts, _app_run, _batch, _default_sigint, _result, delivered, journeys, root, sent, waits,
+)
+from tests.hermes_cli.test_release_run import BEFORE_PAUSE, NEW, OWNER, PREV, _run, _sentinel
+
+_REPO = Path(__file__).resolve().parents[2]
+REAL_CHECK_PAGES = release_cmd._check_pages  # taken at import, before any test stands in for it
+REAL_TELL_OWNER = release_cmd._tell_owner
+
+PASSED = "Page check after release {}: every owner page passed at 1280 and 375 pixels."
+NOT_PASSED = "Page check after release {} did not pass: {}"
+NO_PAGE = "Page check after release {} did not pass, and it named no page."
+NOT_FINISHED = "Page check after release {} could not finish: {}."
+MISSING = "the hourly page check script is missing"
+NOT_STARTED = "the script could not start"
+TOO_LONG = "it did not finish in 10 minutes"
+ERROR = "an error of type {}"
+LINE = "The page check of release {} gave this line."  # the line of a stand-in check
+
+SECRET = "/root/.hermes/secrets/page-check/owner-token"
+FAILS = [f"FAIL page {number} at 375: overflow" for number in range(1, 26)]
+SUMMARY = "page check failed: 25 failure(s)"
+LONGEST = "FAIL " + "x" * 195  # 200 characters: the longest line the filter keeps
+OTHER = [  # lines the filter never keeps
+    "Checking 12 owner pages at 1280 and 375 pixels",
+    "Error: page.goto: net::ERR_CONNECTION_REFUSED at https://owner:hunter2@app.example/login",
+    f"    at {SECRET}:1:1",
+    "token=ghp_0123456789abcdefghijklmnopqrstuvwx",
+    "Traceback (most recent call last):",
+    "FAIL Startseite bei 375: Überlauf ✓",
+    "FAIL page 2 at 375: a NUL \x00 inside",
+    b"FAIL page 3 at 375: not UTF-8 \xff\xfe",
+    "FAIL /login at 375: a path",
+    "FAIL " + "x" * 196,
+    "FAIL page 4 at 375: a carriage return\r",
+    " FAIL page 5 at 375: an indented line",
+]
+NEVER_SHOWN = [
+    "Checking 12", "hunter2", "owner-token", "ghp_0123456789", "Traceback", "Startseite", "a NUL", "not UTF-8",
+    "FAIL /login", "x" * 196, "carriage return", "indented line", "after the cut",
+]
+KINDS = pytest.mark.parametrize("kinds", [("app",), ("platform", "app")], ids=["app-only", "mixed"])
+
+
+def _output(*lines: str | bytes) -> bytes:
+    """The lines as the script writes them, each ended by a newline."""
+    return b"".join((line.encode() if isinstance(line, str) else line) + b"\n" for line in lines)
+
+
+BIG = _output(*FAILS[:3], *OTHER, "y" * 20000, "FAIL page 99 at 1280: after the cut")
+
+
+def _hourly(root: Path) -> Path:
+    """The hourly page check script of the root home, where card 7 moves it."""
+    return root / "scripts" / release_owner_app_page_check.HOURLY
+
+
+def _script(root: Path, output: bytes = b"", status: int = 0, *, text: str | None = None, mode: int = 0o755) -> Path:
+    """A stand-in for the hourly script, never the real page check: it writes ``output`` to its
+    standard output and exits ``status``, or it is ``text``."""
+    data = root / "page-check-output"
+    data.write_bytes(output)
+    script = _hourly(root)
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(f"#!/bin/sh\ncat '{data}'\nexit {status}\n" if text is None else text)
+    script.chmod(mode)
+    return script
+
+
+class Clock:
+    """time.monotonic of the check and of its runner: 1000.0 for the first ``still`` reads, then
+    ``step`` seconds on at each read."""
+
+    def __init__(self, still: int, step: float = 0.0) -> None:
+        self.reads, self.still, self.step = 0, still, step
+
+    def monotonic(self) -> float:
+        self.reads += 1
+        return 1000.0 + self.step * max(0, self.reads - self.still)
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> Clock:
+        for module in (release_owner_app_after, owner_write_watch):
+            monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=self.monotonic))
+        return self
+
+
+class Process:
+    """A launched script with no pipe that runs ``runs_for`` seconds, then exits ``status``."""
+
+    stdout = None
+
+    def __init__(self, runs_for: float, status: int) -> None:
+        self.runs_for, self.status, self.waits, self.killed = runs_for, status, [], False
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if self.killed:
+            return -signal.SIGKILL
+        if timeout is not None and self.runs_for > timeout:
+            raise subprocess.TimeoutExpired("page-check-hourly.sh", timeout)
+        return self.status
+
+    def kill(self):
+        self.killed = True
+
+
+def _launches(monkeypatch: pytest.MonkeyPatch, launch) -> list[dict]:
+    """Each launch of the runner, made by ``launch(argv, **options)``: its argv, options and process."""
+    made: list[dict] = []
+
+    def popen(argv, **options):
+        made.append({"argv": argv, "options": options})
+        made[-1]["process"] = launch(argv, **options)
+        return made[-1]["process"]
+
+    monkeypatch.setattr(owner_write_watch, "subprocess", SimpleNamespace(
+        Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired,
+    ))
+    return made
+
+
+def _raising(error: BaseException):
+    def run(*args, **kwargs):
+        raise error
+
+    return run
+
+
+def _record() -> list[str]:
+    """Every row of the release record, as SQL text."""
+    with contextlib.closing(sqlite3.connect(ledger.ledger_path())) as conn:
+        return list(conn.iterdump())
+
+
+def _released(monkeypatch, root, *kinds, host=None, **app) -> tuple[int, int, PlatformHost, App]:
+    """test_release_owner_app_run's _app_run, with release_cmd's own _check_pages in place of App's
+    fake: the check of this card runs in the release."""
+    batch_id = _accepted_parts(*kinds)
+    host = host or PlatformHost()
+    stub = App(root.parent, host.note, **app).install(monkeypatch)
+    monkeypatch.setattr(release_cmd, "_check_pages", REAL_CHECK_PAGES)
+    return batch_id, _run(monkeypatch, host), host, stub
+
+
+def _journal(batch_id: int, kinds: tuple[str, ...], root: Path) -> list[str]:
+    """The journal of a released batch whose owner app part the merged runner drove, as
+    test_release_owner_app_run has it (52 a): the check adds nothing to it."""
+    part = [*APP_STEPS[:4], *APP_MOVES, "app cleanup", "outcome released"]
+    if "platform" not in kinds:
+        return ["app label", "begin", *part]
+    paused = f"pause 'release {batch_id}' at {root / 'ESTOP'}"
+    return ["app label", *BEFORE_PAUSE, paused, *PLATFORM_STEPS, *part, "resume"]
+
+
+def _stand_in(monkeypatch, calls: list) -> None:
+    """The check of this card stood in for: each call is noted, and it gives LINE."""
+    monkeypatch.setattr(
+        release_owner_app_after, "check_pages", lambda batch_id: calls.append(batch_id) or LINE.format(batch_id)
+    )
+
+
+# --- point 12: each owner line, word for word, after one run ----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("answer", "line"),
+    [
+        ((owner_write_watch.PASS, None), PASSED.format(7)),
+        ((owner_write_watch.PASS, {"lines": [FAILS[0]], "not_kept": 4}), PASSED.format(7)),
+        ((owner_write_watch.FAIL, {"lines": [FAILS[0], SUMMARY], "not_kept": 9}),
+         NOT_PASSED.format(7, f"{FAILS[0]}; {SUMMARY}")),
+        ((owner_write_watch.FAIL, {"lines": [LONGEST], "not_kept": 0}), NOT_PASSED.format(7, LONGEST)),
+        ((owner_write_watch.FAIL, {"lines": [], "not_kept": 9}), NO_PAGE.format(7)),
+        ((owner_write_watch.FAIL, {"lines": [], "not_kept": 0}), NO_PAGE.format(7)),
+        ((owner_write_watch.FAIL, None), NOT_FINISHED.format(7, NOT_STARTED)),
+        ((owner_write_watch.UNKNOWN, None), NOT_FINISHED.format(7, TOO_LONG)),
+        ((owner_write_watch.UNKNOWN, {"lines": [FAILS[0]], "not_kept": 1}), NOT_FINISHED.format(7, TOO_LONG)),
+    ],
+    ids=[
+        "a-pass", "a-pass-with-lines", "b-kept-lines", "b-longest-kept-line", "c-other-lines-only", "c-empty",
+        "d-no-start", "d-past-the-deadline", "d-past-the-deadline-with-lines",
+    ],
+)
+def test_each_answer_of_the_one_run_gives_its_one_owner_line(root, monkeypatch, capsys, answer, line):
+    """Point 12 a to d: the runner's answer gives the line; the count of the other lines never shows."""
+    _script(root)
+    runs = []
+    monkeypatch.setattr(owner_write_watch, "_run_page_check", lambda path, deadline: runs.append(path) or answer)
+
+    assert release_owner_app_after.check_pages(7) == line
+    assert runs == [str(_hourly(root))]
+    assert capsys.readouterr() == ("", "")
+
+
+def test_the_one_run_has_one_absolute_deadline_600_seconds_after_the_check_began(root, monkeypatch):
+    """Points 7 and 10: one run, its deadline taken once before the launch, a plain number, so the
+    hourly watch's retry floor never applies (one try only)."""
+    _script(root)
+    Clock(still=10**6).install(monkeypatch)
+    runs = []
+
+    def run(path, deadline):
+        runs.append((path, deadline))
+        return owner_write_watch.FAIL, {"lines": [], "not_kept": 0}
+
+    monkeypatch.setattr(owner_write_watch, "_run_page_check", run)
+
+    assert release_owner_app_after.check_pages(7) == NO_PAGE.format(7)
+    assert runs == [(str(_hourly(root)), 1600.0)] and type(runs[0][1]) is float
+
+
+@pytest.mark.parametrize("home", ["root", "profile", "profile-elsewhere"])
+def test_the_check_runs_the_hourly_script_of_the_root_home_where_card_7_moves_it(root, tmp_path, monkeypatch, home):
+    """Point 5: the script of the root home, the one release_owner_app_page_check.move puts in
+    place, also when the release runs with a profile's home; never a profile's own scripts."""
+    top = tmp_path / "elsewhere" if home == "profile-elsewhere" else root
+    if home != "root":
+        profile = top / "profiles" / "coder"
+        (profile / "scripts").mkdir(parents=True)
+        (profile / "scripts" / release_owner_app_page_check.HOURLY).write_text("#!/bin/sh\nexit 1\n")
+        monkeypatch.setenv("HERMES_HOME", str(profile))
+    script = _script(top)
+    runs = []
+    monkeypatch.setattr(
+        owner_write_watch, "_run_page_check", lambda path, deadline: runs.append(path) or (owner_write_watch.PASS, None)
+    )
+
+    assert release_owner_app_after.check_pages(7) == PASSED.format(7)
+    moved = release_owner_app_page_check._scripts(None) / release_owner_app_page_check.HOURLY
+    assert runs == [str(script)] == [str(moved)]
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    "output", [b"", _output("Checked 12 pages"), _output(*FAILS[:2])], ids=["no-output", "other-lines", "fail-lines"]
+)
+def test_a_script_that_exits_0_gives_the_pass_line(root, capfd, output):
+    """Point 12 a: exit 0 is a pass, whatever the script wrote, as in the hourly watch."""
+    _script(root, output, 0)
+
+    assert release_owner_app_after.check_pages(7) == PASSED.format(7)
+    assert capfd.readouterr() == ("", "")
+
+
+def test_the_module_has_one_public_function_and_loads_with_the_release_command():
+    """Point 10: one public function; release_cmd imports the module, so it is never dormant."""
+    module = release_owner_app_after
+    public = [
+        name for name, value in vars(module).items()
+        if inspect.isfunction(value) and value.__module__ == module.__name__ and not name.startswith("_")
+    ]
+    assert public == ["check_pages"] and module.__all__ == ("check_pages",)
+    assert release_cmd.release_owner_app_after is module
+
+
+# --- the closed failure list, F1 to F8 (F7 is the send, below) -----------------------------------
+
+
+@pytest.mark.parametrize("place", ["no-scripts-folder", "no-script", "a-folder", "a-broken-link", "a-nul-in-the-root"])
+def test_f1_a_missing_script_gives_its_line_and_launches_nothing(root, monkeypatch, capsys, place):
+    """F1: point 12 (d) with the missing reason; a folder or a broken link in its place is missing too."""
+    script = _hourly(root)
+    if place != "no-scripts-folder":
+        script.parent.mkdir()
+    if place == "a-folder":
+        script.mkdir()
+    elif place == "a-broken-link":
+        script.symlink_to(root / "nothing-here")
+    elif place == "a-nul-in-the-root":
+        _script(root)
+        monkeypatch.setattr(release_owner_app_after, "get_default_hermes_root", lambda: Path(f"{root}\0"))
+    made = _launches(monkeypatch, subprocess.Popen)
+
+    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, MISSING)
+    assert made == [] and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    ("text", "mode"),
+    [
+        (None, 0o644),  # no execute bit: refused to root too
+        ("cat /dev/null\nexit 0\n", 0o755),  # no interpreter line
+        ("", 0o755),
+        ("#!/nonexistent/interpreter\nexit 0\n", 0o755),
+    ],
+    ids=["no-execute-bit", "no-interpreter-line", "empty-file", "missing-interpreter"],
+)
+def test_f2_a_script_that_cannot_start_gives_its_line(root, capfd, text, mode):
+    """F2: the launch raises OSError; point 12 (d) with the reason that it could not start."""
+    _script(root, _output(FAILS[0]), 1, text=text, mode=mode)
+
+    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, NOT_STARTED)
+    assert capfd.readouterr() == ("", "")
+
+
+def test_f2_a_launch_error_never_shows_its_text(root, monkeypatch, capsys):
+    _script(root)
+    made = _launches(monkeypatch, _raising(PermissionError(13, "Permission denied", SECRET)))
+
+    line = release_owner_app_after.check_pages(7)
+
+    assert line == NOT_FINISHED.format(7, NOT_STARTED)
+    # One run: the runner's own launch with a pipe, then without one, as in the hourly watch.
+    assert [launch["options"]["stdout"] for launch in made] == [subprocess.PIPE, subprocess.DEVNULL]
+    assert {tuple(launch["argv"]) for launch in made} == {(str(_hourly(root)),)}
+    assert SECRET not in line and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize(
+    ("runs_for", "line"),
+    [(601.0, NOT_FINISHED.format(7, TOO_LONG)), (600.0, PASSED.format(7))],
+    ids=["past-600-seconds", "at-600-seconds"],
+)
+def test_f3_the_one_run_is_stopped_at_its_600_second_deadline(root, monkeypatch, capsys, runs_for, line):
+    """F3: a run past 600 seconds is killed, with point 12 (d); one launch, no retry."""
+    _script(root)
+    Clock(still=10**6).install(monkeypatch)
+    made = _launches(monkeypatch, lambda argv, **options: Process(runs_for, 0))
+
+    assert release_owner_app_after.check_pages(7) == line
+    [launch] = made
+    assert launch["argv"] == [str(_hourly(root))] and launch["options"]["stdin"] == subprocess.DEVNULL
+    assert launch["process"].waits == ([600.0, None] if runs_for > 600 else [600.0])
+    assert launch["process"].killed is (runs_for > 600)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+def test_f3_a_real_script_still_running_at_the_deadline_is_killed(root, monkeypatch, capfd):
+    """F3 with a real script: the clock passes the deadline while it runs, so the runner kills it;
+    the FAIL line it wrote first is not shown."""
+    _script(root, text=f"#!/bin/sh\necho '{FAILS[0]}'\nexec sleep 1000\n")
+    Clock(still=2, step=300.0).install(monkeypatch)
+    made = _launches(monkeypatch, subprocess.Popen)
+
+    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, TOO_LONG)
+    [launch] = made
+    assert launch["process"].returncode == -signal.SIGKILL
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("late", [600.0, 601.0], ids=["zero-seconds-left", "past-the-deadline"])
+def test_f3_no_time_left_before_the_launch_launches_nothing(root, monkeypatch, late):
+    _script(root)
+    Clock(still=1, step=late).install(monkeypatch)
+    made = _launches(monkeypatch, subprocess.Popen)
+
+    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, TOO_LONG)
+    assert made == []
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    ("lines", "kept"),
+    [
+        ([*FAILS, SUMMARY], FAILS[:20]),
+        (FAILS[:20], FAILS[:20]),
+        ([FAILS[0]], [FAILS[0]]),
+        ([*FAILS[:3], "page check failed: 3 failure(s)"], [*FAILS[:3], "page check failed: 3 failure(s)"]),
+        ([OTHER[0], FAILS[0], *OTHER[1:], FAILS[1]], FAILS[:2]),
+        ([LONGEST], [LONGEST]),
+    ],
+    ids=["25-lines", "20-lines", "one-line", "with-the-summary", "among-other-lines", "200-characters"],
+)
+def test_f4_a_failed_run_names_its_kept_lines_only_at_most_20(root, capfd, lines, kept):
+    """F4: exit not 0 with FAIL lines; point 12 (b) with the kept lines joined by '; '."""
+    _script(root, _output(*lines), 1)
+
+    assert release_owner_app_after.check_pages(7) == NOT_PASSED.format(7, "; ".join(kept))
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+def test_the_longest_line_fits_one_telegram_message(root, capfd):
+    """Point 6: one message. Twenty kept lines of 200 characters, the most the filter keeps, give a
+    line within Telegram's 4096 characters."""
+    longest = [f"FAIL {number:03d} " + "x" * 191 for number in range(25)]
+    assert {len(text) for text in longest} == {200}
+    _script(root, _output(*longest), 1)
+
+    line = release_owner_app_after.check_pages(999_999_999)
+
+    assert line == NOT_PASSED.format(999_999_999, "; ".join(longest[:20])) and len(line) <= 4096
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    ("output", "status", "text"),
+    [
+        (b"", 1, None),
+        (_output(*OTHER), 1, None),
+        (_output(*OTHER), 255, None),
+        (b"", 1, f"#!/bin/sh\necho '{FAILS[0]}' >&2\nexit 1\n"),
+        (b"", 1, "#!/bin/sh\nkill -9 $$\n"),
+    ],
+    ids=["empty-output", "other-lines-only", "status-255", "stderr-only", "killed-by-a-signal"],
+)
+def test_f5_a_failed_run_with_no_kept_line_names_no_page(root, capfd, output, status, text):
+    """F5: exit not 0 (a negative status too, from a signal) with no kept line; point 12 (c)."""
+    _script(root, output, status, text=text)
+
+    assert release_owner_app_after.check_pages(7) == NO_PAGE.format(7)
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+def test_f6_only_kept_lines_reach_the_owner_and_no_text_of_the_script_reaches_the_log(root, capfd):
+    """F6: output past 16000 bytes and other lines, on both streams; the line shows the kept lines only."""
+    assert len(BIG) > owner_write_watch.PAGE_CHECK_OUTPUT_BYTES
+    data = root / "page-check-output"
+    _script(root, BIG, text=f"#!/bin/sh\ncat '{data}'\ncat '{data}' >&2\nexit 1\n")
+
+    line = release_owner_app_after.check_pages(7)
+
+    assert line == NOT_PASSED.format(7, "; ".join(FAILS[:3]))
+    assert not [text for text in NEVER_SHOWN if text in line]
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+def test_f6_kept_lines_past_16000_bytes_are_never_read(root, capfd):
+    _script(root, _output("y" * 16000, *FAILS[:2]), 1)
+
+    assert release_owner_app_after.check_pages(7) == NO_PAGE.format(7)
+    assert capfd.readouterr() == ("", "")
+
+
+class Überlauf(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("where", "error"),
+    [
+        ("run", RuntimeError(SECRET)),
+        ("run", OSError(5, SECRET)),
+        ("run", ValueError(f"\x00{SECRET}")),
+        ("run", Überlauf(SECRET)),
+        ("root", KeyError(SECRET)),
+        ("is_file", PermissionError(13, "Permission denied", SECRET)),
+    ],
+    ids=["runtime-error", "os-error", "nul-in-the-text", "multibyte-type", "root-unknown", "script-unreadable"],
+)
+def test_f8_an_exception_inside_the_check_gives_its_type_only(root, monkeypatch, capsys, where, error):
+    """F8 and point 11: point 12 (d) with the exception's type, never its text."""
+    _script(root)
+    if where == "run":
+        monkeypatch.setattr(owner_write_watch, "_run_page_check", _raising(error))
+    elif where == "root":
+        monkeypatch.setattr(release_owner_app_after, "get_default_hermes_root", _raising(error))
+    else:
+        monkeypatch.setattr(Path, "is_file", _raising(error))
+
+    line = release_owner_app_after.check_pages(7)
+
+    assert line == NOT_FINISHED.format(7, ERROR.format(type(error).__name__))
+    assert SECRET not in line and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+def test_a_read_of_the_output_that_raises_leaves_the_exit_status_to_decide(root, monkeypatch, capfd):
+    """A read that raises: the runner keeps no line, and exit 0 is still a pass."""
+    _script(root, _output(*OTHER), 0)
+    monkeypatch.setattr(owner_write_watch, "os", SimpleNamespace(read=_raising(OSError(5, SECRET))))
+
+    assert release_owner_app_after.check_pages(7) == PASSED.format(7)
+    assert capfd.readouterr() == ("", "")
+
+
+_AUDIT: dict = {"hooked": False, "on": False, "events": []}
+
+
+def _audit(event: str, args: tuple) -> None:
+    if _AUDIT["on"]:
+        _AUDIT["events"].append((event, args))
+
+
+@pytest.mark.linux_only
+def test_the_check_never_opens_the_scripts_access_files_and_loads_no_module(root, capfd):
+    """Point 8: the script reads its own access files; the check opens, lists and names none of
+    them, gives the script nothing but its own path, and loads no module (Python's audit events of
+    this process during the check)."""
+    access = root / "secrets" / "page-check"
+    access.mkdir(parents=True)
+    (access / "owner-login").write_text("not a real secret\n")
+    script = _script(root, _output(*FAILS[:2]), 1)
+    if not _AUDIT["hooked"]:
+        sys.addaudithook(_audit)  # a hook stays for the process: it notes only while on
+        _AUDIT["hooked"] = True
+    _AUDIT["events"].clear()
+    _AUDIT["on"] = True
+    try:
+        line = release_owner_app_after.check_pages(7)
+    finally:
+        _AUDIT["on"] = False
+    events = list(_AUDIT["events"])
+
+    assert line == NOT_PASSED.format(7, "; ".join(FAILS[:2]))
+    assert [args for event, args in events if event == "subprocess.Popen"] == [(str(script), [str(script)], None, None)]
+    opened = [args[0] for event, args in events if event == "open"]
+    # Paths: the runner's no standard input; numbers: the pipe of the script's output.
+    assert [path for path in opened if not isinstance(path, int)] == [os.devnull]
+    assert not [event for event, args in events if "secrets" in repr(args)]
+    assert not [args[0] for event, args in events if event == "import"]
+    assert capfd.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+def test_a_root_home_with_multibyte_characters_runs_its_script(root, tmp_path, monkeypatch, capfd):
+    home = tmp_path / "hérmès ✓"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    _script(home, _output(*FAILS[:2]), 1)
+
+    assert release_owner_app_after.check_pages(7) == NOT_PASSED.format(7, "; ".join(FAILS[:2]))
+    assert capfd.readouterr() == ("", "")
+
+
+# --- the check in hermes release run (points 11, 13 and 15) --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "kinds",
+    [("app",), ("app", "app"), ("platform", "app"), ("app", "platform", "app")],
+    ids=["app-only", "two-app-changes", "mixed", "app-around-platform"],
+)
+def test_a_released_owner_app_part_runs_the_check_once_after_the_lifted_pause_and_before_the_journeys(
+    root, monkeypatch, capsys, sent, journeys, kinds
+):
+    """Points 11 and 15: once, after the outcome is recorded, told, journaled and printed and the
+    release's own pause lifted; its line goes to the owner; then the journeys start."""
+    host, calls = PlatformHost(), []
+
+    def check_pages(batch_id):
+        calls.append({
+            "batch": batch_id, "pause": _sentinel(), "state": _batch(batch_id)["state"], "sent": list(sent),
+            "journeys": list(journeys), "journal": list(host.journal),
+            "printed": capsys.readouterr().out.splitlines()[-1],
+        })
+        return LINE.format(batch_id)
+
+    monkeypatch.setattr(release_owner_app_after, "check_pages", check_pages)
+    batch_id, code, host, app = _released(monkeypatch, root, *kinds, host=host, result=None)
+
+    assert code == 0
+    assert calls == [{
+        "batch": batch_id, "pause": None, "state": "released", "sent": [RELEASED.format(batch_id)],
+        "journeys": [], "journal": host.journal, "printed": f"Batch {batch_id} was released.",
+    }]
+    assert ("resume" in host.journal) is ("platform" in kinds)
+    assert sent == [RELEASED.format(batch_id), LINE.format(batch_id)]
+    assert journeys == [1]
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    ("kinds", "app", "unhealthy", "owner_pause", "outcome"),
+    [
+        pytest.param(("platform",), {}, set(), False, "released", id="platform-only"),
+        pytest.param(("app",), {"result": _result("refused")}, set(), False, "refused", id="app-refused"),
+        pytest.param(("app",), {"result": _result("released")}, set(), True, "refused", id="app-under-a-pause"),
+        pytest.param(("app",), {"result": _result("restored")}, set(), False, "restored", id="app-restored"),
+        pytest.param(("app",), {"result": _result("failed")}, set(), False, "failed", id="app-failed"),
+        pytest.param(("app",), {"result": RuntimeError("lost")}, set(), False, "failed", id="app-runner-raises"),
+        pytest.param(("platform", "app"), {"result": _result("refused")}, set(), False, "restored",
+                     id="mixed-app-refused"),
+        pytest.param(("platform", "app"), {"result": _result("restored")}, set(), False, "restored",
+                     id="mixed-app-restored"),
+        pytest.param(("platform", "app"), {"result": _result("failed")}, set(), False, "failed", id="mixed-app-failed"),
+        pytest.param(("platform", "app"), {"result": _result("released")}, {NEW}, False, "restored",
+                     id="mixed-platform-restored"),
+        pytest.param(("platform", "app"), {"result": _result("released")}, {NEW, PREV}, False, "failed",
+                     id="mixed-platform-failed"),
+        pytest.param(("platform", "app"), {"result": _result("released")}, set(), True, "refused",
+                     id="mixed-under-a-pause"),
+    ],
+)
+def test_no_check_and_no_line_without_a_released_owner_app_part(
+    root, monkeypatch, sent, journeys, kinds, app, unhealthy, owner_pause, outcome
+):
+    """Point 13: a platform-only batch, and an owner app part refused, restored or failed, run no
+    check and send no line; the outcome and the exit status are those of today."""
+    calls = []
+    _stand_in(monkeypatch, calls)
+    if owner_pause:
+        estop.engage(OWNER)
+    batch_id, code, host, stub = _released(monkeypatch, root, *kinds, host=PlatformHost(unhealthy=unhealthy), **app)
+
+    assert (code, _batch(batch_id)["outcome"]) == (EXIT[outcome], outcome)
+    assert calls == [] and stub.page_checks == []
+    paused = STAYS_PAUSED if outcome == "failed" and "platform" in kinds else ""
+    assert sent == [OWNER_LINES[outcome].format(batch_id) + paused]
+    assert journeys == ([1] if outcome == "released" else [])
+
+
+def test_a_release_that_could_not_lift_its_own_pause_runs_no_check(root, monkeypatch, sent, journeys):
+    """Point 11: the check comes only after the release lifted its own pause; a removal that fails
+    returns 1 before it, as before."""
+    calls = []
+    _stand_in(monkeypatch, calls)
+    monkeypatch.setattr(estop, "disengage", lambda: None)  # the release's own pause stays in place
+    batch_id, code, host, app = _released(monkeypatch, root, "platform", "app", result=None)
+
+    assert (code, _batch(batch_id)["outcome"], calls, journeys) == (1, "released", [], [])
+    assert sent == [RELEASED.format(batch_id)]
+
+
+@KINDS
+@pytest.mark.parametrize(
+    "check",
+    [
+        "without",
+        pytest.param("passes", marks=pytest.mark.linux_only),
+        pytest.param("fails", marks=pytest.mark.linux_only),
+        "missing",
+        "raises",
+    ],
+)
+def test_the_outcome_the_exit_the_record_and_the_pause_are_the_same_with_and_without_the_check(
+    root, monkeypatch, sent, journeys, kinds, check
+):
+    """Points 11 and 15: whatever the check gives, the release ends as it does without it, and the
+    check changes neither the record nor the pause."""
+    seen = []
+    if check == "without":
+        batch_id, code, host, app = _app_run(monkeypatch, root, *kinds, result=None)
+    else:
+        if check == "passes":
+            _script(root, _output(*OTHER), 0)
+        elif check == "fails":
+            _script(root, _output(*FAILS[:2], *OTHER), 1)
+        elif check == "raises":
+            _script(root)
+            monkeypatch.setattr(owner_write_watch, "_run_page_check", _raising(RuntimeError(SECRET)))
+        real = release_owner_app_after.check_pages
+
+        def check_pages(batch_id):
+            before = (_record(), _sentinel(), estop.get_state())
+            line = real(batch_id)
+            seen.append((before, (_record(), _sentinel(), estop.get_state())))
+            return line
+
+        monkeypatch.setattr(release_owner_app_after, "check_pages", check_pages)
+        batch_id, code, host, app = _released(monkeypatch, root, *kinds, result=None)
+
+    assert code == 0
+    batch = _batch(batch_id)
+    assert (batch["state"], batch["outcome"], _sentinel()) == ("released", "released", None)
+    assert host.journal == _journal(batch_id, kinds, root)
+    assert journeys == [1]
+    if check == "without":
+        assert sent == [RELEASED.format(batch_id)] and app.page_checks == [batch_id]
+    else:
+        line = {
+            "passes": PASSED.format(batch_id), "fails": NOT_PASSED.format(batch_id, "; ".join(FAILS[:2])),
+            "missing": NOT_FINISHED.format(batch_id, MISSING),
+            "raises": NOT_FINISHED.format(batch_id, ERROR.format("RuntimeError")),
+        }[check]
+        [(before, after)] = seen
+        assert before == after and before[1:] == (None, None)
+        assert sent == [RELEASED.format(batch_id), line] and app.page_checks == []
+
+
+def _no_start(root, monkeypatch):
+    _script(root, _output(FAILS[0]), 1, mode=0o644)
+
+
+def _past_the_deadline(root, monkeypatch):
+    _script(root, text=f"#!/bin/sh\necho '{FAILS[0]}'\nexec sleep 1000\n")
+    Clock(still=2, step=300.0).install(monkeypatch)
+
+
+def _raises_inside(root, monkeypatch):
+    _script(root)
+    monkeypatch.setattr(owner_write_watch, "_run_page_check", _raising(RuntimeError(SECRET)))
+
+
+ROWS = {
+    "F1": (lambda root, monkeypatch: None, lambda batch_id: NOT_FINISHED.format(batch_id, MISSING)),
+    "F2": (_no_start, lambda batch_id: NOT_FINISHED.format(batch_id, NOT_STARTED)),
+    "F3": (_past_the_deadline, lambda batch_id: NOT_FINISHED.format(batch_id, TOO_LONG)),
+    "F4": (lambda root, monkeypatch: _script(root, _output(*FAILS, SUMMARY, *OTHER), 1),
+           lambda batch_id: NOT_PASSED.format(batch_id, "; ".join(FAILS[:20]))),
+    "F5": (lambda root, monkeypatch: _script(root, _output(*OTHER), 1), lambda batch_id: NO_PAGE.format(batch_id)),
+    "F6": (lambda root, monkeypatch: _script(root, BIG, 1),
+           lambda batch_id: NOT_PASSED.format(batch_id, "; ".join(FAILS[:3]))),
+    "F8": (_raises_inside, lambda batch_id: NOT_FINISHED.format(batch_id, ERROR.format("RuntimeError"))),
+}
+
+
+@pytest.mark.linux_only
+@KINDS
+@pytest.mark.parametrize("row", list(ROWS))
+def test_each_failure_of_the_check_leaves_the_release_released_with_its_one_line(
+    root, monkeypatch, capfd, sent, journeys, kinds, row
+):
+    """F1 to F6 and F8 in the release: the outcome stays released with exit 0, the pause stays
+    lifted, the journeys still start, and only the check's line goes out; nothing of the script
+    reaches the log."""
+    setup, line = ROWS[row]
+    setup(root, monkeypatch)
+    batch_id, code, host, app = _released(monkeypatch, root, *kinds, result=None)
+
+    assert (code, _batch(batch_id)["outcome"], _sentinel(), journeys) == (0, "released", None, [1])
+    assert host.journal == _journal(batch_id, kinds, root)
+    assert sent == [RELEASED.format(batch_id), line(batch_id)]
+    out, err = capfd.readouterr()
+    assert out.endswith(f"Batch {batch_id} was released.\n")
+    assert not [text for text in NEVER_SHOWN if text in out + err + "\n".join(sent)]
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    ("failure", "cause"),
+    [
+        (SimpleNamespace(returncode=1), "The owner was not told: the send exited with status 1."),
+        (subprocess.TimeoutExpired(["hermes", "send"], 60), "The owner was not told: the send timed out after 60 seconds."),
+        (OSError(5, SECRET), "The owner was not told: the send could not start (OSError)."),
+        (KeyboardInterrupt(), "The owner was not told: the send was interrupted."),
+    ],
+    ids=["exit-status", "timeout", "no-start", "interrupted"],
+)
+def test_f7_a_failed_send_of_the_line_prints_its_existing_cause_only(
+    root, monkeypatch, capfd, journeys, failure, cause
+):
+    """F7: the real _tell_owner, its send stood in for: the release's own line goes out, the check's
+    line fails; only the existing cause is printed, and the outcome and the exit stay."""
+    _script(root, _output(*FAILS[:2], *OTHER), 1)
+    monkeypatch.setattr(release_cmd, "_tell_owner", REAL_TELL_OWNER)
+    sends, real_run = [], subprocess.run
+
+    def run(argv, *args, **options):
+        if argv[1:4] != ["-m", "hermes_cli.main", "send"]:
+            return real_run(argv, *args, **options)
+        sends.append(options["input"])
+        if not options["input"].startswith("Page check after release"):
+            return SimpleNamespace(returncode=0)
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(subprocess, "run", run)
+    batch_id, code, host, app = _released(monkeypatch, root, "app", result=None)
+
+    assert (code, _batch(batch_id)["outcome"], _sentinel(), journeys) == (0, "released", None, [1])
+    assert sends == [RELEASED.format(batch_id), NOT_PASSED.format(batch_id, "; ".join(FAILS[:2]))]
+    out, err = capfd.readouterr()
+    printed = out.splitlines()
+    released = f"Batch {batch_id} was released."
+    assert printed[printed.index(released):] == [released, cause]
+    assert "Page check" not in out + err and SECRET not in out + err
+
+
+# --- K6 (card 9, point 43): no import after the first unit stop or container move --------------
+
+
+@pytest.mark.linux_only
+@KINDS
+def test_the_real_check_imports_nothing_after_the_first_container_move(root, monkeypatch, sent, kinds):
+    _script(root, _output(*FAILS[:2]), 1)
+    batch_id, code, host, app = _released(monkeypatch, root, *kinds, result=None)
+
+    assert (code, sent) == (0, [RELEASED.format(batch_id), NOT_PASSED.format(batch_id, "; ".join(FAILS[:2]))])
+    assert app.modules_at_move is not None and set(sys.modules) - app.modules_at_move == set()
+    if "platform" in kinds:
+        assert host.modules_at_stop is not None and set(sys.modules) - host.modules_at_stop == set()
+
+
+_FRESH = r"""
+import sys
+import hermes_cli.release_cmd as release_cmd
+loaded = set(sys.modules)
+print(sorted(name for name in ("hermes_cli.release_owner_app_after", "hermes_cli.owner_write_watch")
+             if name not in loaded))
+print(release_cmd.release_owner_app_after.check_pages(7))
+print(sorted(set(sys.modules) - loaded))
+"""
+
+
+@pytest.mark.linux_only
+def test_a_fresh_release_process_loads_the_check_with_the_release_command_and_nothing_when_it_runs(tmp_path):
+    """K6 in a fresh interpreter: loading release_cmd loads the check and its runner; running the
+    check (a stand-in script that fails) loads no module."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    _script(home, _output(*FAILS[:2]), 1)
+    env = {
+        **os.environ, "HERMES_HOME": str(home), "HOME": str(tmp_path), "PYTHONPATH": str(_REPO),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", _FRESH], cwd=_REPO, env=env, capture_output=True, text=True, timeout=120
+    )
+
+    expected = ["[]", NOT_PASSED.format(7, "; ".join(FAILS[:2])), "[]"]
+    assert (done.returncode, done.stdout.splitlines()) == (0, expected), done.stderr[-2000:]
