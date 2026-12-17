@@ -12,9 +12,18 @@ Sync fallbacks preserved:
   - async delivery unsupported (one-shot runners, cron child sessions)
   - dispatch pool at capacity (claim already taken — must not strand it)
 """
+import contextlib
+import errno
 import json
+import os
+import subprocess
+import sys
 import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
+
+import pytest
 
 from tools.cronjob_tools import (
     _try_dispatch_background_run,
@@ -306,3 +315,193 @@ class TestCronjobRunToolIntegration:
         assert out["job"]["execution_success"] is True
         m_claim.assert_called_once_with("job-bg-13", return_job=True)
         m_run.assert_called_once()
+
+
+# ── #60703: a background run whose claim the jobs lock held elsewhere defers ──
+
+_LOCK_HOLDER = """
+import sys
+from cron import jobs
+with jobs._jobs_lock(require_file=True):
+    print("held", flush=True)
+    sys.stdin.readline()
+"""
+
+_NOT_RUN = {
+    "fresh-claim": "Job is already being fired by the scheduler; not run again.",
+    "paused": "Job is paused/disabled; resume it before running.",
+    "removed": "Job no longer exists; nothing to run.",
+}
+
+
+@contextlib.contextmanager
+def _jobs_lock_held_elsewhere(home):
+    """Another OS process holds the real ``.jobs.lock`` of ``home``'s store throughout."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_HOLDER], cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "HERMES_HOME": str(home)},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "held"
+        yield
+    finally:
+        if child.poll() is None:
+            child.stdin.write("go\n")
+            child.stdin.flush()
+        assert child.wait(timeout=30) == 0
+
+
+def _rewrite_row(jobs, job_id, change):
+    data = json.loads(jobs.JOBS_FILE.read_text(encoding="utf-8"))
+    rows = data["jobs"] if isinstance(data, dict) else data
+    change(next(row for row in rows if row["id"] == job_id))
+    jobs.JOBS_FILE.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.fixture
+def owed_store(monkeypatch):
+    """This test's job store and ledger in the temp HERMES_HOME, with another job still
+    owing a booking (#60703): a save made without the cross-process lock is deferred."""
+    from cron import executions, jobs
+
+    home = Path(os.environ["HERMES_HOME"]).resolve()
+    for name in ("_advanced", "_fire_writes", "_pending_undos"):
+        monkeypatch.setattr(jobs, name, {})
+    monkeypatch.setattr(executions, "_owed_bookings", {})
+    monkeypatch.setattr(executions, "_owed_unstarted", set())
+    monkeypatch.setattr(jobs, "CRON_DIR", home / "cron")
+    monkeypatch.setattr(jobs, "JOBS_FILE", home / "cron" / "jobs.json")
+    monkeypatch.setattr(jobs, "OUTPUT_DIR", home / "cron" / "output")
+    owed = jobs.create_job("Report on the Project", "30m", name="Dated report", deliver="local")
+    claimed_at = datetime.now(timezone.utc).isoformat()
+    _rewrite_row(jobs, owed["id"], lambda row: row.update(fire_claim={"at": claimed_at, "by": "fire-owner"}))
+    executions._owed_bookings[(owed["id"], "fire-owner")] = (
+        (True, None), {"expected_fire_owner": "fire-owner"}, jobs._current_cron_store(),
+    )
+    monkeypatch.setattr(jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.3)
+    return home
+
+
+def _due_report(jobs, schedule):
+    """A due job of this store: ``every 30m`` is recurring, ``30m`` one-time."""
+    job = jobs.create_job("Another report", schedule, name="Other report", deliver="local")
+    due = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+
+    def make_due(row):
+        row["next_run_at"] = due
+        if row["schedule"]["kind"] == "once":
+            row["schedule"]["run_at"] = due
+
+    _rewrite_row(jobs, job["id"], make_due)
+    return jobs.get_job(job["id"])
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("schedule", ["every 30m", "30m"], ids=["recurring", "one-time"])
+def test_background_run_deferred_claim_is_retryable_not_started(owed_store, schedule):
+    """#60703: another process holding the jobs lock defers the background run's claim.
+    The run reports an explicit retryable not-started result: nothing was dispatched or
+    recorded and the occurrence is not consumed, so running it again dispatches it."""
+    from cron import executions, jobs
+
+    job = _due_report(jobs, schedule)
+    store_before = jobs.JOBS_FILE.read_bytes()
+    with _bound_session_key(), \
+         patch("tools.async_delegation.dispatch_async_delegation",
+               return_value={"status": "dispatched", "delegation_id": "deleg-1"}) as m_disp, \
+         patch("cron.scheduler.run_one_job") as m_run, \
+         patch("tools.cronjob_tools.mark_job_run") as m_mark, \
+         patch("tools.cronjob_tools._notify_provider_jobs_changed_safe") as m_notify:
+        with _jobs_lock_held_elsewhere(owed_store):
+            out = json.loads(cronjob(action="run", job_id=job["id"]))
+
+        assert out["success"] is True
+        assert (out["job"]["executed"], out["job"]["execution_success"]) == (False, False)
+        assert out["job"]["execution_skipped"].startswith("Job was not started")
+        assert "run it again" in out["job"]["execution_skipped"]
+        m_disp.assert_not_called()
+        m_run.assert_not_called()
+        m_mark.assert_not_called()
+        m_notify.assert_not_called()
+        assert jobs.JOBS_FILE.read_bytes() == store_before
+        assert executions.list_executions(job_id=job["id"], include_owner_manual=True) == []
+
+        out = json.loads(cronjob(action="run", job_id=job["id"]))
+
+    assert (out["job"]["executed"], out["job"]["execution_mode"]) == (True, "background")
+    assert out["job"]["delegation_id"] == "deleg-1"
+    m_disp.assert_called_once()
+    assert jobs.get_job(job["id"])["fire_claim"]  # the retry's claim of the same occurrence
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("lost", ["fresh-claim", "paused", "removed"])
+def test_background_lost_claim_under_held_lock_unchanged(owed_store, lost):
+    """A real duplicate (a fresh claim elsewhere), a paused and a removed job keep main's
+    lost-claim results, even while the jobs lock is held elsewhere. Their real outcome,
+    False, is zero and equal to _CLAIM_DEFERRED, yet not it."""
+    from cron import jobs
+
+    job = _due_report(jobs, "every 30m")
+    {"fresh-claim": jobs.claim_job_for_fire, "paused": jobs.pause_job, "removed": jobs.remove_job}[lost](job["id"])
+    store_before = jobs.JOBS_FILE.read_bytes()
+    with _bound_session_key(), \
+         patch("tools.async_delegation.dispatch_async_delegation") as m_disp, \
+         patch("tools.cronjob_tools.mark_job_run") as m_mark:
+        with _jobs_lock_held_elsewhere(owed_store):
+            outcome = jobs.claim_job_for_fire(job["id"], return_job=True)
+            assert outcome is False and outcome == jobs._CLAIM_DEFERRED == 0
+            res = _try_dispatch_background_run(job)
+
+    assert res == {"claimed": False, "success": False, "error": _NOT_RUN[lost]}
+    m_disp.assert_not_called()
+    m_mark.assert_not_called()
+    assert jobs.JOBS_FILE.read_bytes() == store_before
+
+
+@pytest.mark.linux_only
+def test_background_claim_read_that_raises_unchanged(owed_store):
+    """A store read that raises (EIO) is an error, not a deferral, even under the held
+    lock: main's claimed, not dispatched failure, marked on the job."""
+    from cron import jobs
+
+    job = _due_report(jobs, "every 30m")
+    with _bound_session_key(), \
+         patch("cron.jobs.load_jobs", side_effect=OSError(errno.EIO, "Input/output error")), \
+         patch("tools.cronjob_tools.mark_job_run") as m_mark, \
+         patch("tools.async_delegation.dispatch_async_delegation") as m_disp:
+        with _jobs_lock_held_elsewhere(owed_store):
+            res = _try_dispatch_background_run(job)
+
+    assert res == {"claimed": True, "dispatched": False, "success": False,
+                   "error": "[Errno 5] Input/output error"}
+    m_mark.assert_called_once_with(job["id"], False, "[Errno 5] Input/output error")
+    m_disp.assert_not_called()
+
+
+@pytest.mark.linux_only
+def test_background_deferred_claim_keeps_the_ticks_recorded_advance(owed_store):
+    """A deferred background run undoes nothing it did not write: the tick's recorded
+    advance of the job (_advanced, which _undo_unstarted_fire would pop and undo) stays
+    for the tick's own dispatch, and the store keeps the tick's next_run_at."""
+    from cron import executions, jobs
+    from tools.cronjob_tools import _CLAIM_DEFERRED_RUN_ERROR
+
+    job = _due_report(jobs, "every 30m")
+    assert jobs.advance_next_runs([job["id"]]) == 1  # the in-process tick's advance
+    recorded = dict(jobs._advanced)
+    store_before = jobs.JOBS_FILE.read_bytes()
+    with _bound_session_key(), \
+         patch("tools.async_delegation.dispatch_async_delegation") as m_disp, \
+         patch("tools.cronjob_tools.mark_job_run") as m_mark:
+        with _jobs_lock_held_elsewhere(owed_store):
+            res = _try_dispatch_background_run(job)
+
+    assert res == {"claimed": False, "success": False, "error": _CLAIM_DEFERRED_RUN_ERROR}
+    assert list(recorded) == [(jobs._current_cron_store(), job["id"])]
+    assert jobs._advanced == recorded
+    assert jobs.JOBS_FILE.read_bytes() == store_before
+    assert executions.list_executions(job_id=job["id"], include_owner_manual=True) == []
+    m_disp.assert_not_called()
+    m_mark.assert_not_called()
