@@ -153,6 +153,11 @@ dependencies = [
   # no script and fetches nothing. No dependencies of its own; abi3 wheels for
   # CPython 3.10+ on Linux, macOS, Windows and Android, plus an sdist.
   "resvg-py==0.5.0",
+  # DuckDuckGo search backend of the web search tool (plugins/web/ddgs/provider.py,
+  # the "ddgs" probe in tools/web_tools.py): no API key, search only; the planner
+  # profile's web search uses it. Pure-Python wheel; pulls click (already locked),
+  # lxml and primp.
+  "ddgs==9.16.1",
   # Windows log rotation. Stdlib ``RotatingFileHandler.doRollover()`` uses
   # ``os.rename()`` which fails with ``PermissionError [WinError 32]`` on
   # Windows whenever any other process holds an append-mode handle on
@@ -484,6 +489,7 @@ concurrent-log-handler = false
 croniter = false
 cryptography = false
 daytona = false
+ddgs = false
 debugpy = false
 defusedxml = false
 dingtalk-stream = false
