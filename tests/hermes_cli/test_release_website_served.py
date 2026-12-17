@@ -1,8 +1,9 @@
 """Focused tests of the read-only publication and served-version reader (website release card 2).
 
 The public host and GitHub are local stand-ins: the host at the reader's marker-connection seam (the
-real http.client parses the scripted bytes), GitHub at the transport's one exchange function (real
-GitHubTransport, real App JWT signing). The real receipt checker judges the records the reader emits.
+real http.client parses the scripted bytes, or a real local socket-pair exchange for the total time bound),
+GitHub at the transport's one exchange function (real GitHubTransport, real App JWT signing). The real
+receipt checker judges the records the reader emits.
 """
 import calendar
 import functools
@@ -15,6 +16,7 @@ import socket
 import sqlite3
 import ssl
 import subprocess
+import threading
 import time
 from types import SimpleNamespace
 
@@ -272,6 +274,13 @@ def _steps(*steps):
     return lambda env: env.wire.steps.__setitem__(slice(None), steps)
 
 
+def _watch_threads(monkeypatch):
+    """Whatever escapes a thread lands here, not on stderr (the default hook prints the exception text)."""
+    escaped = []
+    monkeypatch.setattr(threading, "excepthook", escaped.append)
+    return escaped
+
+
 LEAKY = {
     "main-ref-oserror": lambda env: env.hub.refs.update(main=OSError(LEAK)),
     "live-ref-transport-error": lambda env: env.hub.refs.update(live=gh.GitHubTransportError(LEAK)),
@@ -296,13 +305,15 @@ LEAKY = {
 
 
 @pytest.mark.parametrize("fail", LEAKY.values(), ids=list(LEAKY))
-def test_no_exception_text_reply_text_or_header_reaches_a_result_a_log_or_a_capture(env, caplog, capfd, fail):
+def test_no_exception_text_reply_text_or_header_reaches_a_result_a_log_or_a_capture(env, caplog, capfd, monkeypatch, fail):
     caplog.set_level(0)
+    escaped = _watch_threads(monkeypatch)
     fail(env)
     result = env.observe()
     out, err = capfd.readouterr()
     assert set(result["reasons"]) - {"operation"}
     assert LEAK not in caplog.text + out + err
+    assert escaped == [] and "Exception in thread" not in caplog.text + out + err
 
 
 def test_the_reader_writes_nothing_and_uses_no_subprocess_or_store(env):
@@ -365,10 +376,244 @@ def test_marker_timeout_gives_no_served_record(env, step):
     assert env.wire.opened == 1
 
 
-def test_a_body_that_outlasts_its_deadline_is_a_marker_timeout(env, monkeypatch):
-    ticks = iter(range(0, 1000, 6))
-    monkeypatch.setattr(env.reader, "_monotonic", lambda: next(ticks))
-    _served_failure(env, [reply(), reply()], "served_timeout", requests=1)
+class Exchange:
+    """The marker host as a real local exchange: one socket pair per connection, real http.client parsing on the client end.
+    A feeder thread reads the request, then sends the reply part by part; the slow part goes one byte at a time, paced to
+    need `span` seconds, far more than the cut budget."""
+
+    def __init__(self, parts, slow=None, span=6.0):
+        self.parts, self.slow, self.span = parts, slow, span
+        self.stop, self.clients, self.feeders, self.requests = threading.Event(), [], [], []
+
+    def __call__(self):
+        client, server = socket.socketpair()
+        client.settimeout(30)  # only the total deadline can cut a reply that keeps arriving
+        connection = http.client.HTTPConnection("raphael.agentsbridge.net")
+        connection.sock = client
+        feeder = threading.Thread(target=self._feed, args=(server,), daemon=True)
+        self.clients.append(client)
+        self.feeders.append(feeder)
+        feeder.start()
+        return connection
+
+    def _feed(self, server):
+        try:
+            with server:
+                server.settimeout(10)
+                request = b""
+                while b"\r\n\r\n" not in request:
+                    chunk = server.recv(4096)
+                    if not chunk:
+                        return
+                    request += chunk
+                self.requests.append(request)
+                for name, part in self.parts.items():
+                    if name != self.slow:
+                        server.sendall(part)
+                        continue
+                    for index in range(len(part)):
+                        if self.stop.wait(self.span / len(part)):
+                            return
+                        server.sendall(part[index:index + 1])
+        except OSError:
+            pass
+
+    def finish(self):
+        """Stop the feeders, close the client ends; the feeders that are still alive."""
+        self.stop.set()
+        for feeder in self.feeders:
+            feeder.join(10)
+        for client in self.clients:
+            client.close()
+        return [feeder for feeder in self.feeders if feeder.is_alive()]
+
+
+def _parts(close=False):
+    raw = reply(extra=(f"X-Leak: {LEAK}", *(["Connection: close"] if close else [])))
+    status, headers = raw.index(b"\r\n") + 2, raw.index(b"\r\n\r\n") + 4
+    return {"status line": raw[:status], "header block": raw[status:headers], "body": raw[headers:]}
+
+
+@pytest.fixture
+def budget(env, monkeypatch):
+    """The total budget of one sample cut to half a second and the grace to a tenth, so that a finite exchange can outlast it."""
+    monkeypatch.setattr(env.reader, "_TIMEOUT", 0.5)
+    monkeypatch.setattr(env.reader, "_GRACE", 0.1)
+
+
+@pytest.fixture
+def local(env, budget, monkeypatch):
+    """Start the local exchange in place of the reader's connection opener; at teardown every feeder ends and every socket closes."""
+    started = []
+
+    def start(slow=None, close=False):
+        started.append(Exchange(_parts(close), slow))
+        monkeypatch.setattr(env.reader, "_open_marker", started[-1])
+        return started[-1]
+
+    yield start
+    assert not [feeder for exchange in started for feeder in exchange.finish()]
+
+
+@pytest.mark.parametrize("slow, close", [("status line", False), ("header block", False), ("body", False), ("body", True)],
+                         ids=["status-line", "header-block", "body", "body-of-a-closing-reply"])
+def test_a_reply_that_keeps_arriving_past_the_total_budget_is_a_marker_timeout(env, local, monkeypatch, capfd, caplog, slow, close):
+    caplog.set_level(0)
+    escaped = _watch_threads(monkeypatch)
+    exchange = local(slow, close)
+    started = time.monotonic()
+    result = env.observe()
+    elapsed = time.monotonic() - started
+    assert (result["served"], result["reasons"]["served"]) == (None, "served_timeout")
+    assert (result["main"], result["live"]) == (main_rec(), live_rec()) and set(result["reasons"]) == {"operation", "served"}
+    assert elapsed < 4  # the slow part alone needs 6 s
+    assert [client.fileno() for client in exchange.clients] == [-1]  # the sample's own close is done when observe() returns
+    assert exchange.finish() == [] and len(exchange.requests) == 1  # the feeder ended; no second sample after the failed first
+    out, err = capfd.readouterr()
+    assert (out, err, escaped) == ("", "", []) and LEAK not in caplog.text
+
+
+@pytest.mark.parametrize("close", [False, True], ids=["keep-alive", "closing"])
+def test_the_same_exchange_without_a_pause_gives_the_usual_served_record_from_two_samples(env, local, monkeypatch, capfd, close):
+    escaped = _watch_threads(monkeypatch)
+    exchange = local(None, close)
+    assert env.observe() == {"main": main_rec(), "live": live_rec(), "served": served_rec(), "operation": None,
+                             "reasons": {"operation": NO_OP}, "incomplete": True}
+    assert [client.fileno() for client in exchange.clients] == [-1, -1]
+    assert exchange.finish() == [] and len(exchange.requests) == 2
+    for request in exchange.requests:
+        assert request.startswith(b"GET /version.json HTTP/1.1\r\n") and b"authorization" not in request.lower()
+        assert b"cookie" not in request.lower()
+    assert (capfd.readouterr(), escaped) == (("", ""), [])
+
+
+class _Stalled:
+    """A connection that never returns from request() until released. It has no socket, so nothing can abort it."""
+
+    def __init__(self):
+        self.release, self.closed, self.asked = threading.Event(), threading.Event(), []
+        self.requested, self.closers = [], []  # the threads that called request() and close()
+
+    def request(self, method, path, body=None, headers=None):
+        self.requested.append(threading.current_thread())
+        self.release.wait(30)
+
+    def getresponse(self):
+        self.asked.append("getresponse")
+        raise AssertionError(LEAK)
+
+    def close(self):
+        self.closers.append(threading.current_thread())
+        self.closed.set()
+
+
+def test_a_stalled_connection_phase_is_a_marker_timeout_and_the_cut_loose_worker_never_reads(env, budget, monkeypatch, capfd, caplog):
+    caplog.set_level(0)
+    escaped, stalled, opened = _watch_threads(monkeypatch), _Stalled(), []
+    monkeypatch.setattr(env.reader, "_open_marker", lambda: opened.append(stalled) or stalled)
+    try:
+        started = time.monotonic()
+        result = env.observe()
+        elapsed = time.monotonic() - started
+        assert (result["served"], result["reasons"]["served"]) == (None, "served_timeout")
+        assert (result["main"], result["live"]) == (main_rec(), live_rec()) and elapsed < 4 and len(opened) == 1
+    finally:
+        stalled.release.set()
+    assert stalled.closed.wait(10) and stalled.asked == []  # released: the worker saw the cancel, did not read, and closed
+    assert stalled.closers == stalled.requested and stalled.requested[0].daemon  # a daemon worker, and only it closes
+    out, err = capfd.readouterr()
+    assert (out, err, escaped) == ("", "", []) and LEAK not in caplog.text
+
+
+def test_a_thread_that_cannot_start_is_served_unavailable_without_a_second_sample(env, monkeypatch, capfd, caplog):
+    caplog.set_level(0)
+    monkeypatch.setattr(threading.Thread, "start", _raiser(RuntimeError(LEAK)))
+    result = env.observe()
+    assert (result["served"], result["reasons"]["served"]) == (None, "served_unavailable")
+    assert (result["main"], result["live"]) == (main_rec(), live_rec()) and env.wire.opened == 0 and env.wire.requests == []
+    out, err = capfd.readouterr()
+    assert LEAK not in caplog.text + out + err
+
+
+def test_a_worker_that_ends_without_a_value_or_a_reason_is_served_unavailable(env, monkeypatch):
+    monkeypatch.setattr(env.reader, "_get", lambda state, cancelled: None)
+    result = env.observe()
+    assert (result["served"], result["reasons"]["served"]) == (None, "served_unavailable")
+    assert (result["main"], result["live"]) == (main_rec(), live_rec()) and env.wire.opened == 0
+
+
+class _Reading:
+    """A connection that sits inside request() reading its socket, as a stalled handshake would. The abort can reach the socket."""
+
+    def __init__(self):
+        self.sock, self.peer = socket.socketpair()
+        self.sock.settimeout(30)
+        self.closed, self.asked = threading.Event(), []
+        self.requested, self.closers = [], []
+
+    def request(self, method, path, body=None, headers=None):
+        self.requested.append(threading.current_thread())
+        self.sock.recv(1)
+
+    def getresponse(self):
+        self.asked.append("getresponse")
+        raise AssertionError(LEAK)
+
+    def close(self):
+        self.closers.append(threading.current_thread())
+        self.sock.close()
+        self.closed.set()
+
+
+def test_the_abort_wakes_a_worker_inside_request_so_that_it_has_closed_when_the_sample_returns(env, budget, monkeypatch, capfd):
+    escaped, reading = _watch_threads(monkeypatch), _Reading()
+    monkeypatch.setattr(env.reader, "_open_marker", lambda: reading)
+    try:
+        started = time.monotonic()
+        result = env.observe()
+        elapsed = time.monotonic() - started
+        assert (result["served"], result["reasons"]["served"]) == (None, "served_timeout") and elapsed < 4
+        assert reading.closed.is_set() and reading.asked == []  # woken by the shutdown, not by its 30 s socket timeout
+        assert reading.closers == reading.requested != []  # only the worker closed it
+    finally:
+        reading.peer.close()
+        reading.sock.close()
+    assert (capfd.readouterr(), escaped) == (("", ""), [])
+
+
+@pytest.mark.parametrize("where", ["state", "connection"])
+def test_the_abort_finds_the_socket_in_the_state_or_on_the_connection_and_shuts_it_down(env, where):
+    client, server = socket.socketpair()
+    try:
+        env.reader._abort({"sock": client} if where == "state" else {"connection": SimpleNamespace(sock=client)})
+        server.settimeout(5)
+        assert server.recv(1) == b""
+    finally:
+        client.close()
+        server.close()
+
+
+def test_the_abort_leaves_the_tls_object_of_an_ssl_socket_alone(env):
+    client, server = socket.socketpair()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    wrapped = context.wrap_socket(client, server_hostname="raphael.agentsbridge.net", do_handshake_on_connect=False)
+    try:
+        env.reader._abort({"sock": wrapped})
+        assert wrapped._sslobj is not None  # SSLSocket.shutdown would drop it
+        server.settimeout(5)
+        assert server.recv(1) == b""
+    finally:
+        wrapped.close()
+        server.close()
+
+
+def test_the_abort_ignores_a_missing_socket_and_a_dead_one(env):
+    dead, peer = socket.socketpair()
+    dead.close()
+    for state in ({}, {"sock": None}, {"connection": None}, {"connection": object()}, {"connection": SimpleNamespace(sock=None)},
+                  {"sock": dead}, {"connection": SimpleNamespace(sock=dead)}, {"sock": object()}, {"sock": _Socket(b"")}):
+        assert env.reader._abort(state) is None
+    peer.close()
 
 
 @pytest.mark.parametrize("step", [

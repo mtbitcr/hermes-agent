@@ -1,8 +1,11 @@
 """Read-only reader of the website's main and live refs, the quality check on main and the served version marker (release card 2)."""
+import contextlib
 import http.client
 import json
 import re
+import socket
 import ssl
+import threading
 import time
 
 from hermes_cli.kanban_delivery_github import GitHubTransport
@@ -13,11 +16,12 @@ ORIGIN = "https://raphael.agentsbridge.net"
 MAIN_REF, LIVE_REF, CHECK_NAME = "refs/heads/main", "refs/heads/live", "quality"
 _CONCLUSIONS = frozenset({"success", "failure", "cancelled", "skipped", "neutral", "timed_out", "action_required", "stale",
                           "startup_failure"})
-_HOST, _PATH, _TIMEOUT, _MAX_BODY = "raphael.agentsbridge.net", "/version.json", 10, 1024
+_HOST, _PATH, _MAX_BODY = "raphael.agentsbridge.net", "/version.json", 1024
+# _TIMEOUT: total seconds of one sample (and each socket operation's, a backstop); _GRACE: wait for a cancelled worker's close.
+_TIMEOUT, _GRACE = 10, 0.5
 _HEADERS = {"Accept": "application/json", "Cache-Control": "no-cache", "User-Agent": "hermes-release-website-reader"}
 _SHA, _DEPLOYMENT = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{8}")
 _MEDIA_TYPE = re.compile(r"application/json(?:\s*;\s*charset=utf-8)?", re.IGNORECASE)
-_monotonic = time.monotonic
 
 
 class _Stop(Exception):
@@ -50,11 +54,9 @@ def _no_duplicates(pairs):
 
 
 def _body(response):
-    """At most _MAX_BODY bytes, read in chunks, each started before the deadline."""
-    deadline, body = _monotonic() + _TIMEOUT, b""
+    """At most _MAX_BODY bytes, read in chunks."""
+    body = b""
     while True:
-        if _monotonic() >= deadline:
-            raise TimeoutError
         chunk = response.read1(_MAX_BODY + 1 - len(body))
         if not chunk:
             break
@@ -79,27 +81,61 @@ def _identity(body):
     return commit, deployment
 
 
-def _sample():
-    """One bounded GET of the marker on a connection of its own: (commit, deployment), or _Stop with the reason."""
+def _get(state, cancelled):
+    """The whole GET on the worker thread; its marker or fixed reason goes into state. Nothing escapes or prints: the default
+    thread hook would print the exception text."""
     connection = None
     try:
-        connection = _open_marker()
+        connection = state["connection"] = _open_marker()
         connection.request("GET", _PATH, headers=_HEADERS)
+        state["sock"] = getattr(connection, "sock", None)  # a closing reply hands the socket over to the response
+        if cancelled.is_set():
+            return
         response = connection.getresponse()
         if response.status != 200:
             raise _Stop("served_http_status")
         if not _MEDIA_TYPE.fullmatch((response.getheader("Content-Type") or "").strip()):
             raise _Stop("served_invalid_marker")
-        return _identity(_body(response))
-    except _Stop:
-        raise
+        state["marker"] = _identity(_body(response))
+    except _Stop as stop:
+        state["reason"] = stop.args[0]
     except TimeoutError:
-        raise _Stop("served_timeout") from None
+        state["reason"] = "served_timeout"
     except Exception:
-        raise _Stop("served_unavailable") from None
+        state["reason"] = "served_unavailable"
     finally:
         if connection is not None:
-            connection.close()
+            with contextlib.suppress(Exception):
+                connection.close()
+
+
+def _abort(state):
+    """Make a call blocked on the sample's socket fail at once, best effort. The base-class shutdown leaves an SSL socket's TLS
+    object alone; close() is the worker's own job, because closing a response that is blocked in a read waits for that read."""
+    sock = state.get("sock") or getattr(state.get("connection"), "sock", None)
+    if sock is not None:
+        with contextlib.suppress(Exception):
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+
+
+def _sample():
+    """One GET of the marker on a connection and a worker thread of its own: (commit, deployment), or _Stop with the reason."""
+    state, cancelled = {}, threading.Event()
+    # The deadline lives on a thread: a socket timeout bounds inactivity, not the whole read.
+    worker = threading.Thread(target=_get, args=(state, cancelled), daemon=True)
+    try:
+        worker.start()
+    except RuntimeError:
+        raise _Stop("served_unavailable") from None
+    worker.join(_TIMEOUT)
+    if worker.is_alive():
+        cancelled.set()
+        _abort(state)
+        worker.join(_GRACE)
+        raise _Stop("served_timeout")
+    if "marker" in state:
+        return state["marker"]
+    raise _Stop(state.get("reason", "served_unavailable"))
 
 
 def _served(key):
