@@ -1,0 +1,791 @@
+"""Gateway Run now: POST /api/cron/jobs/{job_id}/run-now on the gateway that owns the job.
+
+Each test serves the adapter's real routes, the profile-prefix and route-allowlist middlewares on a
+loopback test server, and runs the merged core (``cron.owner_manual``) against the native store and
+ledger of a disposable default profile home. The job is a bounded local script; every key, owner and
+job ID is synthetic. Script entries (the ``effects`` file) and ledger rows are counted separately.
+"""
+
+import asyncio
+import contextlib
+import json
+import os
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid1, uuid4
+
+import pytest
+import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+
+from cron import executions, jobs, scheduler
+from cron import owner_manual
+from cron.owner_manual import OwnerRunNowRefused
+from gateway.config import PlatformConfig
+from gateway.platforms import api_server
+from gateway.platforms import api_server_cron_run_now as run_now
+from gateway.platforms.api_server import APIServerAdapter
+
+pytestmark = pytest.mark.linux_only  # The core needs the POSIX flock script runner.
+
+KEY = "7c1e9a3b5d2f4e6a8c0b1d3f5e7a9c2b"
+OWNER = "synthetic-owner-key"
+JOB_ID = "c1329dce3901"
+OTHER_JOB_ID = "0a1b2c3d4e5f"
+PROFILE = "default"
+BEFORE = datetime(2035, 1, 3, 10, tzinfo=timezone.utc)
+SLOT = BEFORE + timedelta(hours=4)
+RULE = "POST /api/cron/jobs/{job_id}/run-now"
+PATH = f"/api/cron/jobs/{JOB_ID}/run-now"
+BINDING = {"enabled": True, "owner_key": OWNER, "profile": PROFILE, "job_id": JOB_ID}
+RECEIPT_FIELDS = {"id", "status", "claimed_at", "started_at", "finished_at"}
+ROUTE_NOT_ALLOWED = "route_not_allowed"
+ABSENT = object()
+
+SCRIPT = (
+    "import os\n"
+    "import time\n"
+    "from pathlib import Path\n"
+    "home = Path(__file__).parent.parent\n"
+    "with (home / 'effects').open('a') as f:\n"
+    "    f.write('started\\n')\n"
+    "if (home / 'survive').exists() and os.fork() == 0:\n"
+    "    # A surviving child: it keeps every inherited descriptor except the output pipes.\n"
+    "    os.setsid()\n"
+    "    devnull = os.open(os.devnull, os.O_RDWR)\n"
+    "    for fd in (0, 1, 2):\n"
+    "        os.dup2(devnull, fd)\n"
+    "    deadline = time.monotonic() + 25\n"
+    "    while not (home / 'release-child').exists() and time.monotonic() < deadline:\n"
+    "        time.sleep(0.02)\n"
+    "    os._exit(0)\n"
+    "if (home / 'hold-script').exists():\n"
+    "    deadline = time.monotonic() + 25\n"
+    "    while not (home / 'release-script').exists():\n"
+    "        assert time.monotonic() < deadline\n"
+    "        time.sleep(0.02)\n"
+    "with (home / 'effects').open('a') as f:\n"
+    "    f.write('finished\\n')\n"
+    "print('synthetic job output')\n"
+)
+
+
+def _write_config(home, *, binding=BINDING, routes=(RULE,)):
+    cron = {"script_timeout_seconds": 35}
+    if binding is not ABSENT:
+        cron["owner_run_now"] = binding
+    config = {"cron": cron}
+    if routes is not None:
+        config["gateway"] = {"api_server": {"allowed_routes": list(routes)}}
+    (home / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+
+
+@pytest.fixture
+def world(monkeypatch):
+    from hermes_cli import profiles
+
+    home = Path(os.environ["HERMES_HOME"]).resolve()
+    (home / "profiles").mkdir(exist_ok=True)
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: home)
+    monkeypatch.setattr(profiles, "_get_profiles_root", lambda: home / "profiles")
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: home)
+    (home / "cron").mkdir(exist_ok=True)
+    (home / "scripts").mkdir(exist_ok=True)
+    (home / "scripts" / "job.py").write_text(SCRIPT, encoding="utf-8")
+    job = {
+        "id": JOB_ID, "name": "Synthetic pilot", "enabled": True, "state": "scheduled",
+        "schedule": {"kind": "interval", "minutes": 240}, "next_run_at": SLOT.isoformat(),
+        "repeat": {"times": None, "completed": 7}, "no_agent": True,
+        "script": "job.py", "deliver": "local",
+    }
+    store = home / "cron" / "jobs.json"
+    store.write_text(json.dumps({"jobs": [job]}, indent=4) + "\n", encoding="utf-8")
+    _write_config(home)
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: BEFORE)
+    monkeypatch.setattr(scheduler, "_hermes_now", lambda: BEFORE)
+    monkeypatch.setattr(api_server, "_CRON_AVAILABLE", True)
+    runner = SimpleNamespace(
+        adapters={},
+        _profile_adapters={},
+        config=SimpleNamespace(multiplex_profiles=False, multiplex_profile_allowlist=None),
+        _draining=False,
+        _external_drain_active=False,
+    )
+    monkeypatch.setattr("gateway.run._gateway_runner_ref", lambda: runner)
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": KEY}))
+    adapter.gateway_runner = runner
+    yield SimpleNamespace(home=home, store=store, runner=runner, adapter=adapter)
+    for name in ("release-script", "release-child"):
+        (home / name).touch()
+
+
+def _client(adapter):
+    """The adapter's routes as ``connect()`` serves them, behind the profile and allowlist middlewares."""
+    app = web.Application(
+        middlewares=[
+            adapter._make_profile_prefix_middleware(),
+            adapter._make_route_allowlist_middleware(),
+        ]
+    )
+    for method, path, handler in adapter._http_route_table():
+        app.router.add_route(method, path, handler)
+        app.router.add_route(method, f"/p/{{profile}}{path}", handler)
+    return TestClient(TestServer(app))
+
+
+def _body(request_id, mode="start", owner=OWNER):
+    return {"request_id": request_id, "mode": mode, "owner_key": owner}
+
+
+async def _post(cli, body=None, *, key=KEY, query=None, path=PATH, raw=None, content_type=None):
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    params = [("profile", PROFILE)] if query is None else query
+    if raw is None:
+        raw = json.dumps(body).encode("utf-8")
+    headers["Content-Type"] = content_type or "application/json"
+    return await cli.post(path, params=params, data=raw, headers=headers)
+
+
+def _effects(home):
+    path = home / "effects"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def _manual_rows(home):
+    db = home / "cron" / "executions.db"
+    if not db.exists():
+        return []
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        return conn.execute(
+            "SELECT id, status FROM executions WHERE source='owner_manual' ORDER BY claimed_at"
+        ).fetchall()
+
+
+async def _until(check, description, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, description
+        await asyncio.sleep(0.02)
+
+
+def _nothing_started(world, before):
+    assert _effects(world.home) == []
+    assert _manual_rows(world.home) == []
+    assert world.store.read_bytes() == before
+    assert world.adapter._pending_agent_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_one_start_runs_once_keeps_the_slot_and_a_retry_reads_the_same_receipt(world, monkeypatch):
+    prior = executions.create_execution(
+        JOB_ID, source="builtin", scheduled_instant=(SLOT - timedelta(hours=4)).isoformat(),
+    )
+    prior = executions.finish_execution(prior["id"], success=True)
+    before = world.store.read_bytes()
+    request_id = str(uuid4())
+
+    async with _client(world.adapter) as cli:
+        first = await _post(cli, _body(request_id))
+        receipt = await first.json()
+        again = await _post(cli, _body(request_id))
+        status = await _post(cli, _body(request_id, "status"))
+
+        assert first.status == 202
+        assert set(receipt) == RECEIPT_FIELDS
+        assert receipt["status"] == "completed"
+        assert (again.status, await again.json()) == (200, receipt)
+        assert (status.status, await status.json()) == (200, receipt)
+
+    assert _effects(world.home) == ["started", "finished"]
+    assert _manual_rows(world.home) == [(receipt["id"], "completed")]
+    assert world.store.read_bytes() == before
+    assert executions.list_executions(job_id=JOB_ID) == [prior]
+    assert world.adapter._pending_agent_requests == 0
+    text = json.dumps(receipt)
+    assert OWNER not in text and request_id not in text and "synthetic job output" not in text
+
+    # The later tick still takes the original occurrence.
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: SLOT)
+    monkeypatch.setattr(scheduler, "_hermes_now", lambda: SLOT)
+    assert scheduler.tick(verbose=False) == 1
+    assert scheduler.tick(verbose=False) == 0
+    slot_rows = [
+        (row["scheduled_instant"], row["source"], row["status"])
+        for row in executions.list_executions(job_id=JOB_ID)
+        if row["scheduled_instant"] == SLOT.isoformat()
+    ]
+    assert slot_rows == [(SLOT.isoformat(), "builtin", "completed")]
+    stored = json.loads(world.store.read_text(encoding="utf-8"))["jobs"][0]
+    assert stored["next_run_at"] == (SLOT + timedelta(hours=4)).isoformat()
+    assert _manual_rows(world.home) == [(receipt["id"], "completed")]
+
+
+@pytest.mark.asyncio
+async def test_status_without_a_receipt_is_404_no_run_recorded_and_reserves_nothing(world):
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4()), "status"))
+        assert response.status == 404
+        assert await response.json() == {"detail": {"code": "no_run_recorded"}}
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "binding",
+    [
+        pytest.param(ABSENT, id="default-off-key-absent"),
+        pytest.param(None, id="null-default"),
+        pytest.param({}, id="empty-binding"),
+        pytest.param({**BINDING, "extra": 1}, id="extra-binding-field"),
+        pytest.param({k: v for k, v in BINDING.items() if k != "job_id"}, id="missing-binding-field"),
+        pytest.param({**BINDING, "enabled": "yes"}, id="enabled-not-boolean"),
+        pytest.param({**BINDING, "enabled": 0}, id="enabled-zero"),
+        pytest.param({**BINDING, "owner_key": ""}, id="empty-owner-key"),
+        pytest.param({**BINDING, "owner_key": "synthetic-öwner"}, id="multibyte-owner-key"),
+        pytest.param({**BINDING, "job_id": -1}, id="negative-job-id"),
+        pytest.param({**BINDING, "profile": "Default"}, id="alias-profile"),
+        pytest.param({**BINDING, "profile": "planner"}, id="other-profile"),
+        pytest.param({**BINDING, "job_id": OTHER_JOB_ID}, id="other-job"),
+        pytest.param({**BINDING, "owner_key": "another-owner-key"}, id="other-owner"),
+        pytest.param(["enabled", "owner_key"], id="list-binding"),
+    ],
+)
+async def test_missing_malformed_or_mismatched_binding_grants_nothing(world, binding):
+    _write_config(world.home, binding=binding)
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        for mode in ("start", "status"):
+            response = await _post(cli, _body(str(uuid4()), mode))
+            assert response.status == 404
+            assert await response.json() == {"detail": {"code": "not_found"}}
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner,path,query",
+    [
+        pytest.param("another-owner-key", PATH, None, id="wrong-owner"),
+        pytest.param(OWNER, f"/api/cron/jobs/{OTHER_JOB_ID}/run-now", None, id="wrong-job"),
+        pytest.param(OWNER, f"/p/planner{PATH}", [("profile", "planner")], id="unserved-profile-prefix"),
+    ],
+)
+async def test_wrong_target_or_owner_is_a_generic_404(world, owner, path, query):
+    (world.home / "profiles" / "planner").mkdir()
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4()), owner=owner), path=path, query=query)
+        assert response.status in (401, 404)
+        if response.status == 404:
+            assert await response.json() == {"detail": {"code": "not_found"}}
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_forwarded_profile_must_equal_the_serving_profile(world):
+    (world.home / "profiles" / "planner").mkdir()
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())), query=[("profile", "planner")])
+        assert response.status == 404
+        assert await response.json() == {"detail": {"code": "not_found"}}
+    _nothing_started(world, before)
+
+
+def _raw(request_id, **changes):
+    body = _body(request_id)
+    body.update(changes)
+    return json.dumps(body).encode("utf-8")
+
+
+GOOD_KEY = "5f0c8d2e-3b7a-4c19-8e6d-2a4b6c8d0e1f"
+MALFORMED = [
+    pytest.param({"path": "/api/cron/jobs/C1329DCE3901/run-now"}, id="uppercase-job-id"),
+    pytest.param({"path": "/api/cron/jobs/c1329dce390/run-now"}, id="short-job-id"),
+    pytest.param({"path": "/api/cron/jobs/-1329dce3901/run-now"}, id="negative-job-id"),
+    pytest.param({"query": []}, id="missing-profile"),
+    pytest.param({"query": [("profile", "")]}, id="empty-profile"),
+    pytest.param({"query": [("profile", "Default")]}, id="alias-profile"),
+    pytest.param({"query": [("profile", "default"), ("profile", "default")]}, id="duplicate-profile"),
+    pytest.param({"query": [("profile", "default"), ("script", "x")]}, id="extra-query"),
+    pytest.param({"raw": b""}, id="empty-body"),
+    pytest.param({"raw": b"0"}, id="zero-body"),
+    pytest.param({"raw": b"run"}, id="not-json"),
+    pytest.param({"raw": b"[]"}, id="array-body"),
+    pytest.param({"raw": b"{}"}, id="empty-object"),
+    pytest.param({"raw": _raw(GOOD_KEY) + b" {}"}, id="trailing-content"),
+    pytest.param(
+        {"raw": ('{"request_id":"%s","request_id":"%s","mode":"start","owner_key":"%s"}'
+                 % (GOOD_KEY, GOOD_KEY, OWNER)).encode()},
+        id="duplicate-field",
+    ),
+    pytest.param({"raw": json.dumps({"request_id": GOOD_KEY, "owner_key": OWNER}).encode()}, id="missing-mode"),
+    pytest.param({"raw": _raw(GOOD_KEY, script="job.py")}, id="extra-script"),
+    pytest.param({"raw": _raw(GOOD_KEY, schedule={"kind": "interval"})}, id="extra-schedule"),
+    pytest.param({"raw": _raw(GOOD_KEY, deliver="telegram")}, id="extra-delivery"),
+    pytest.param({"raw": _raw(GOOD_KEY.upper())}, id="uppercase-request-key"),
+    pytest.param({"raw": _raw(str(uuid1()))}, id="uuid-v1-request-key"),
+    pytest.param({"raw": _raw("00000000-0000-0000-0000-000000000000")}, id="zero-request-key"),
+    pytest.param({"raw": _raw(-1)}, id="negative-request-key"),
+    pytest.param({"raw": _raw(GOOD_KEY, mode="run")}, id="unknown-mode"),
+    pytest.param({"raw": _raw(GOOD_KEY, mode=None)}, id="null-mode"),
+    pytest.param({"raw": _raw(GOOD_KEY, owner_key="")}, id="empty-owner"),
+    pytest.param({"raw": _raw(GOOD_KEY, owner_key=0)}, id="zero-owner"),
+    pytest.param({"raw": _raw(GOOD_KEY, owner_key="synthetic-öwner")}, id="multibyte-owner"),
+    pytest.param({"raw": _raw(GOOD_KEY, owner_key="synthetic\x00owner")}, id="nul-owner"),
+    pytest.param({"raw": _raw(GOOD_KEY).replace(b"start", b"st\xffrt")}, id="invalid-utf8"),
+    pytest.param({"raw": b"\xef\xbb\xbf" + _raw(GOOD_KEY)}, id="utf8-bom"),
+    pytest.param({"raw": _raw(GOOD_KEY)[:-1] + b"," + b'"pad":"' + b"x" * 1100 + b'"}'}, id="oversized"),
+    pytest.param({"content_type": "text/plain"}, id="text-media-type"),
+    pytest.param({"content_type": "application/json; charset=latin-1"}, id="latin1-charset"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", MALFORMED)
+async def test_malformed_input_is_a_fixed_400_before_any_read(world, change):
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(GOOD_KEY), **change)
+        assert response.status == 400
+        assert await response.json() == {"detail": {"code": "invalid_request"}}
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routes",
+    [
+        pytest.param(None, id="unrestricted-default"),
+        pytest.param(("/api/cron",), id="path-prefix"),
+        pytest.param(("/",), id="root-prefix"),
+        pytest.param(("POST /api/cron/jobs/{job_id}/run",), id="other-rule"),
+    ],
+)
+async def test_only_the_exact_route_rule_gives_authority(world, routes):
+    _write_config(world.home, routes=routes)
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 403
+        assert (await response.json())["error"]["code"] == ROUTE_NOT_ALLOWED
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        pytest.param("GET", PATH, id="get"),
+        pytest.param("PUT", PATH, id="put"),
+        pytest.param("POST", PATH + "/extra", id="extra-segment"),
+        pytest.param("POST", PATH.replace("run-now", "run_now"), id="other-spelling"),
+        pytest.param("POST", PATH.replace("/run-now", "/run"), id="legacy-trigger"),
+    ],
+)
+async def test_unknown_routes_and_the_legacy_trigger_get_no_authority_from_the_rule(world, method, path):
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await cli.request(
+            method,
+            path,
+            params=[("profile", PROFILE)],
+            data=json.dumps(_body(str(uuid4()))).encode("utf-8"),
+            headers={"Authorization": f"Bearer {KEY}", "Content-Type": "application/json"},
+        )
+        assert response.status == 403
+        assert (await response.json())["error"]["code"] == ROUTE_NOT_ALLOWED
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_malformed_config_denies_the_route(world):
+    (world.home / "config.yaml").write_text("cron: [unclosed\n", encoding="utf-8")
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 403
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_a_binding_read_that_raises_grants_nothing(world, monkeypatch):
+    def broken(_root):
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(run_now, "binding_from_config", broken)
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 404
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["wrong-key-0123456789abcdef0123", "", "x"])
+async def test_wrong_or_missing_key_is_refused(world, key):
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())), key=key)
+        assert response.status == 401
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_keyless_listener_is_refused(world, monkeypatch):
+    monkeypatch.delenv("API_SERVER_KEY", raising=False)
+    adapter = APIServerAdapter(PlatformConfig(enabled=True))
+    adapter.gateway_runner = world.runner
+    assert adapter._check_auth(make_mocked_request("POST", PATH)) is None  # keyless local wiring
+    before = world.store.read_bytes()
+    async with _client(adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())), key=None)
+        assert response.status == 401
+        assert (await response.json())["error"]["code"] == "gateway_auth_failed"
+    assert _manual_rows(world.home) == [] and world.store.read_bytes() == before
+
+
+class _Transport:
+    def __init__(self, peer):
+        self.peer = peer
+
+    def get_extra_info(self, name, default=None):
+        return self.peer if name == "peername" else default
+
+    def is_closing(self):
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer",
+    [
+        pytest.param(("203.0.113.7", 40000), id="remote-ipv4"),
+        pytest.param(("2001:db8::7", 40000, 0, 0), id="remote-ipv6"),
+        pytest.param("", id="unix-socket"),
+        pytest.param(None, id="no-peer"),
+    ],
+)
+async def test_false_forwarded_peer_is_refused(world, peer):
+    handler = run_now.route(world.adapter)
+    request = make_mocked_request(
+        "POST",
+        f"{PATH}?profile={PROFILE}",
+        headers={
+            "Authorization": f"Bearer {KEY}",
+            "X-Forwarded-For": "127.0.0.1",
+            "X-Real-IP": "127.0.0.1",
+            "Content-Type": "application/json",
+        },
+        match_info={"job_id": JOB_ID},
+        transport=_Transport(peer),
+    )
+    before = world.store.read_bytes()
+    response = await handler(request)
+    assert response.status == 403
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gate", ["draining", "external_drain", "no_runner", "journeys_hold", "estop"])
+async def test_detectable_hold_or_drain_starts_nothing_but_a_receipt_stays_readable(world, monkeypatch, gate):
+    recorded = str(uuid4())
+    async with _client(world.adapter) as cli:
+        first = await _post(cli, _body(recorded))
+        assert first.status == 202
+        receipt = await first.json()
+        before = world.store.read_bytes()
+        effects = _effects(world.home)
+
+        if gate == "draining":
+            world.runner._draining = True
+        elif gate == "external_drain":
+            world.runner._external_drain_active = True
+        elif gate == "no_runner":
+            world.adapter.gateway_runner = None
+            monkeypatch.setattr("gateway.run._gateway_runner_ref", lambda: None)
+        elif gate == "journeys_hold":
+            from hermes_cli import journeys_hold
+
+            monkeypatch.setattr(
+                journeys_hold, "state",
+                lambda now: {"active": True, "reason": "running", "latest_end": now + 60},
+            )
+        else:
+            monkeypatch.setattr("agent.estop.is_engaged", lambda: True)
+
+        refused = await _post(cli, _body(str(uuid4())))
+        assert refused.status == 503
+        assert await refused.json() == {"detail": {"code": "gateway_unavailable"}}
+        for mode in ("start", "status"):
+            replay = await _post(cli, _body(recorded, mode))
+            assert (replay.status, await replay.json()) == (200, receipt)
+
+    assert _effects(world.home) == effects == ["started", "finished"]
+    assert _manual_rows(world.home) == [(receipt["id"], "completed")]
+    assert world.store.read_bytes() == before
+    assert world.adapter._pending_agent_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_a_hold_read_that_raises_counts_as_no_hold(world, monkeypatch):
+    from hermes_cli import journeys_hold
+
+    def broken(_now):
+        raise OSError("unreadable hold")
+
+    monkeypatch.setattr(journeys_hold, "state", broken)
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 202
+    assert _effects(world.home) == ["started", "finished"]
+
+
+@pytest.mark.asyncio
+async def test_disabled_binding_replays_a_prior_receipt_and_starts_no_new_key(world):
+    recorded = str(uuid4())
+    async with _client(world.adapter) as cli:
+        first = await _post(cli, _body(recorded))
+        receipt = await first.json()
+        _write_config(world.home, binding={**BINDING, "enabled": False})
+        before = world.store.read_bytes()
+
+        for mode in ("start", "status"):
+            replay = await _post(cli, _body(recorded, mode))
+            assert (replay.status, await replay.json()) == (200, receipt)
+        fresh = str(uuid4())
+        refused = await _post(cli, _body(fresh))
+        assert refused.status == 409
+        assert await refused.json() == {"detail": {"code": "not_eligible", "reason": "disabled"}}
+        unknown = await _post(cli, _body(fresh, "status"))
+        assert unknown.status == 404
+        assert await unknown.json() == {"detail": {"code": "no_run_recorded"}}
+
+    assert _effects(world.home) == ["started", "finished"]
+    assert _manual_rows(world.home) == [(receipt["id"], "completed")]
+    assert world.store.read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_ineligible_job_is_a_fixed_409_before_submission(world):
+    stored = json.loads(world.store.read_text())
+    stored["jobs"][0]["enabled"] = False
+    stored["jobs"][0]["state"] = "paused"
+    world.store.write_text(json.dumps(stored, indent=4) + "\n", encoding="utf-8")
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 409
+        assert await response.json() == {"detail": {"code": "not_eligible", "reason": "ineligible"}}
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_start_outliving_the_wait_is_202_with_its_durable_receipt_and_blocks_a_second_key(
+    world, monkeypatch
+):
+    monkeypatch.setattr(run_now, "WAIT_SECONDS", 1.0)
+    (world.home / "hold-script").touch()
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        first = await _post(cli, _body(request_id))
+        assert first.status == 202
+        receipt = await first.json()
+        assert receipt["status"] in ("claimed", "running")
+        assert world.adapter._pending_agent_requests == 1
+
+        same = await _post(cli, _body(request_id))
+        assert same.status == 200
+        assert (await same.json())["id"] == receipt["id"]
+        other = await _post(cli, _body(str(uuid4())))
+        assert other.status == 409
+        assert await other.json() == {"detail": {"code": "not_eligible", "reason": "busy"}}
+
+        (world.home / "release-script").touch()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+        done = await _post(cli, _body(request_id, "status"))
+        finished = await done.json()
+        assert (done.status, finished["id"], finished["status"]) == (200, receipt["id"], "completed")
+
+    assert _effects(world.home) == ["started", "finished"]
+    assert _manual_rows(world.home) == [(receipt["id"], "completed")]
+
+
+@pytest.mark.asyncio
+async def test_client_disconnect_cannot_cancel_the_run_or_its_reservation(world):
+    (world.home / "hold-script").touch()
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(_post(cli, _body(request_id)), 0.5)
+        await _until(lambda: _effects(world.home) == ["started"], "script entry")
+        assert world.adapter._pending_agent_requests == 1
+        (world.home / "release-script").touch()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+        status = await _post(cli, _body(request_id, "status"))
+        assert status.status == 200
+        assert (await status.json())["status"] == "completed"
+    assert _effects(world.home) == ["started", "finished"]
+    assert len(_manual_rows(world.home)) == 1
+
+
+@pytest.mark.asyncio
+async def test_reservation_lasts_until_a_surviving_child_releases_the_native_fence(world):
+    (world.home / "survive").touch()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 202
+        receipt = await response.json()
+        assert receipt["status"] == "running"
+        await asyncio.sleep(1.0)
+        assert world.adapter._pending_agent_requests == 1
+        assert executions._owner_manual_worker_is_live(JOB_ID)
+
+        (world.home / "release-child").touch()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+    assert not executions._owner_manual_worker_is_live(JOB_ID)
+
+
+@pytest.mark.asyncio
+async def test_unreadable_fence_is_never_proof_of_teardown(world, monkeypatch):
+    (world.home / "hold-script").touch()
+    live = {"value": True}
+    monkeypatch.setattr(run_now, "_fence_may_be_held", lambda _job_id: live["value"])
+    monkeypatch.setattr(run_now, "WAIT_SECONDS", 0.5)
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 202
+        (world.home / "release-script").touch()
+        await _until(lambda: _effects(world.home) == ["started", "finished"], "script finished")
+        await asyncio.sleep(1.0)
+        assert world.adapter._pending_agent_requests == 1
+        live["value"] = False
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+
+
+@pytest.mark.asyncio
+async def test_drain_that_wins_starts_nothing_and_a_reservation_that_wins_is_seen_by_the_drain(world):
+    async with _client(world.adapter) as cli:
+        world.runner._draining = True
+        refused = await _post(cli, _body(str(uuid4())))
+        assert refused.status == 503
+        assert _manual_rows(world.home) == []
+        world.runner._draining = False
+
+        (world.home / "hold-script").touch()
+        task = asyncio.ensure_future(_post(cli, _body(str(uuid4()))))
+        await _until(lambda: _effects(world.home) == ["started"], "script entry")
+        world.runner._draining = True  # the drain starts after the reservation
+        assert world.adapter._pending_agent_requests == 1
+        (world.home / "release-script").touch()
+        response = await task
+        assert response.status == 202
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+    assert _effects(world.home) == ["started", "finished"]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_duplicate_keys_get_one_execution_and_the_same_receipt(world, monkeypatch):
+    monkeypatch.setattr(run_now, "WAIT_SECONDS", 1.5)
+    (world.home / "hold-script").touch()
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        answers = await asyncio.gather(*(_post(cli, _body(request_id)) for _ in range(3)))
+        results = [(answer.status, await answer.json()) for answer in answers]
+        (world.home / "release-script").touch()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservations released")
+    ids = {body["id"] for status, body in results if status in (200, 202)}
+    assert len(ids) == 1
+    assert all(
+        status in (200, 202) or body == {"detail": {"code": "not_eligible", "reason": "busy"}}
+        for status, body in results
+    )
+    assert [row[0] for row in _manual_rows(world.home)] == list(ids)
+    assert _effects(world.home) == ["started", "finished"]
+
+
+@pytest.mark.asyncio
+async def test_two_distinct_keys_get_one_live_execution(world, monkeypatch):
+    monkeypatch.setattr(run_now, "WAIT_SECONDS", 1.5)
+    (world.home / "hold-script").touch()
+    async with _client(world.adapter) as cli:
+        answers = await asyncio.gather(*(_post(cli, _body(str(uuid4()))) for _ in range(2)))
+        results = sorted([(answer.status, await answer.json()) for answer in answers], key=lambda r: r[0])
+        (world.home / "release-script").touch()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservations released")
+    assert [status for status, _ in results] == [202, 409]
+    assert results[1][1] == {"detail": {"code": "not_eligible", "reason": "busy"}}
+    assert len(_manual_rows(world.home)) == 1
+    assert _effects(world.home) == ["started", "finished"]
+
+
+@pytest.mark.asyncio
+async def test_unproved_core_failure_without_a_receipt_is_outcome_unconfirmed(world, monkeypatch):
+    real = owner_manual.owner_run_now
+
+    def failing(grant, *, mode="start", **kwargs):
+        if mode == "start":
+            raise OwnerRunNowRefused("unavailable")
+        return real(grant, mode=mode, **kwargs)
+
+    monkeypatch.setattr(owner_manual, "owner_run_now", failing)
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(request_id))
+        assert response.status == 502
+        assert await response.json() == {"detail": {"code": "outcome_unconfirmed"}}
+        # The same key is the only way to learn more; a missing record proves nothing new.
+        status = await _post(cli, _body(request_id, "status"))
+        assert status.status == 404
+    assert _effects(world.home) == []
+
+
+@pytest.mark.asyncio
+async def test_core_failure_after_commit_is_202_with_the_durable_receipt(world, monkeypatch):
+    monkeypatch.setattr(executions, "mark_execution_running", lambda _execution_id: None)
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(request_id))
+        assert response.status == 202
+        receipt = await response.json()
+        again = await _post(cli, _body(request_id))
+        assert again.status == 200
+        assert (await again.json())["id"] == receipt["id"]
+    assert _effects(world.home) == []
+    assert [row[0] for row in _manual_rows(world.home)] == [receipt["id"]]
+
+
+def test_route_is_registered_once_with_an_empty_role_list(world):
+    rows = [(method, path) for method, path, _ in world.adapter._http_route_table()]
+    assert rows.count(("POST", "/api/cron/jobs/{job_id}/run-now")) == 1
+    profiles = json.loads(
+        (Path(api_server.__file__).parent / "api_server_route_profiles.json").read_text(encoding="utf-8")
+    )
+    assert profiles[RULE] == []
+    assert api_server._normalize_api_route_rule(RULE) == RULE == run_now.RULE
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ({"id": "a" * 32, "status": "completed", "claimed_at": "2035-01-03T10:00:00+00:00",
+          "started_at": None, "finished_at": None}, True),
+        ({"id": "a" * 32, "status": "completed", "claimed_at": "2035-01-03T10:00:00+00:00",
+          "started_at": None, "finished_at": None, "owner_request_digest": "x"}, False),
+        ({"id": "A" * 32, "status": "completed", "claimed_at": "2035-01-03T10:00:00+00:00",
+          "started_at": None, "finished_at": None}, False),
+        ({"id": "a" * 32, "status": "exploded", "claimed_at": "2035-01-03T10:00:00+00:00",
+          "started_at": None, "finished_at": None}, False),
+        ({"id": "a" * 32, "status": "failed", "claimed_at": "not a time",
+          "started_at": None, "finished_at": None}, False),
+        (None, False),
+        ([], False),
+    ],
+)
+def test_receipt_projection_carries_only_the_known_fields(value, expected):
+    assert (run_now.receipt_projection(value) is not None) is expected
