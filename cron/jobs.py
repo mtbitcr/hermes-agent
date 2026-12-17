@@ -311,6 +311,7 @@ def _jobs_lock(*, require_file: bool = False):
         # section read it. Reset on entry/exit so stale stamps from unlocked
         # loads or prior sections can never suppress a needed merge.
         _jobs_lock_state.load_stamp = None
+        _jobs_lock_state.owed_rows = None  # rows owing a booking, as loaded here (#60703)
         lock_fd = None
         try:
             try:
@@ -382,6 +383,47 @@ def _jobs_lock(*, require_file: bool = False):
             _jobs_lock_state.depth = 0
             _jobs_lock_state.file_locked = False
             _jobs_lock_state.load_stamp = None
+            _jobs_lock_state.owed_rows = None
+
+
+@contextlib.contextmanager
+def _jobs_file_lock_once():
+    """Yield whether the cross-process ``.jobs.lock`` was taken, tried once
+    without waiting; a taken lock is held until the block ends.
+
+    For a ``_jobs_lock()`` section running without that lock after its #60703
+    timeout: a holder elsewhere means "not taken" now, never a second wait.
+    """
+    lock_fd = None
+    try:
+        lock_fd = open(_jobs_lock_file(), "a+", encoding="utf-8")
+        lock_fd.seek(0)
+        if fcntl is not None:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:
+            getattr(msvcrt, "locking")(lock_fd.fileno(), getattr(msvcrt, "LK_NBLCK"), 1)
+        else:
+            raise OSError("no cross-process lock backend")
+    except (OSError, IOError):
+        if lock_fd is not None:
+            try:
+                lock_fd.close()
+            except OSError:
+                pass
+            lock_fd = None
+    try:
+        yield lock_fd is not None
+    finally:
+        if lock_fd is not None:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                elif msvcrt is not None:
+                    getattr(msvcrt, "locking")(lock_fd.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
+            except (OSError, IOError):
+                pass
+            finally:
+                lock_fd.close()
 
 
 @contextlib.contextmanager
@@ -1412,7 +1454,7 @@ def load_jobs(*, repair: bool = True) -> List[Dict[str, Any]]:
             # Hit control-character corruption — rewrite with proper escaping.
             save_jobs(jobs)
             logger.warning("Auto-repaired jobs.json (had invalid control characters)")
-        _record_load_stamp(pre_read_stamp)
+        _record_load_stamp(pre_read_stamp, jobs)
         return jobs
     if isinstance(data, list):
         # Bare array — likely saved/edited outside save_jobs(). Wrap it back
@@ -1420,7 +1462,7 @@ def load_jobs(*, repair: bool = True) -> List[Dict[str, Any]]:
         if data and file_locked:
             save_jobs(data)
             logger.warning("Auto-repaired jobs.json (bare list wrapped as dict)")
-        _record_load_stamp(pre_read_stamp)
+        _record_load_stamp(pre_read_stamp, data)
         return data
 
     raise RuntimeError(
@@ -1453,6 +1495,20 @@ def _peek_jobs_unlocked() -> Optional[List[Dict[str, Any]]]:
     return None
 
 
+def _peek_jobs_known() -> Optional[List[Dict[str, Any]]]:
+    """``_peek_jobs_unlocked()`` for a save that writes rows only as read:
+    ``None`` whenever the rows on disk are unknown — unreadable, a read that
+    raised, or no jobs.json at all (a missing file proves no row gone)."""
+    jobs_file = _current_cron_store().jobs_file
+    try:
+        if not jobs_file.exists():
+            return None
+        disk_jobs = _peek_jobs_unlocked()
+        return disk_jobs if jobs_file.exists() else None
+    except Exception:
+        return None
+
+
 def _jobs_file_stamp(jobs_file: Path) -> Optional[Tuple[int, int, int]]:
     """Cheap change-detection stamp for jobs.json: ``(mtime_ns, size, ino)``.
 
@@ -1472,7 +1528,7 @@ def _jobs_file_stamp(jobs_file: Path) -> Optional[Tuple[int, int, int]]:
         return None
 
 
-def _record_load_stamp(stamp: Optional[Tuple[int, int, int]]) -> None:
+def _record_load_stamp(stamp: Optional[Tuple[int, int, int]], jobs: Any = None) -> None:
     """Remember jobs.json's stamp for the enclosing _jobs_lock() section.
 
     No-op outside a critical section. Lets the save path skip the
@@ -1483,16 +1539,126 @@ def _record_load_stamp(stamp: Optional[Tuple[int, int, int]]) -> None:
     (fail-safe direction). Stamping after the read would let that sibling's
     write be certified as "seen" without being in the loaded payload,
     wrongly suppressing the recovery.
+
+    ``jobs`` are the rows a load returned. In a section without the
+    cross-process lock (#60703) a copy of each row whose job owes a booking
+    is kept, the first load's winning: ``save_jobs`` tells from it whether
+    the writer changed that row. Without ``jobs`` (no file, or a write) the
+    copies are dropped with the stamp.
     """
     if not getattr(_jobs_lock_state, "depth", 0):
         return
     _jobs_lock_state.load_stamp = stamp
+    if jobs is None or _jobs_lock_state.file_locked:
+        _jobs_lock_state.owed_rows = None
+        return
+    from cron.executions import _owed_job_ids
+
+    owed = _owed_job_ids(_current_cron_store())
+    rows = _jobs_lock_state.owed_rows = getattr(_jobs_lock_state, "owed_rows", None) or {}
+    for job in jobs:
+        if isinstance(job, dict) and job.get("id") and str(job["id"]) in owed:
+            rows.setdefault(str(job["id"]), copy.deepcopy(job))
+
+
+class _SaveDeferred(OSError):
+    """A save made without the cross-process lock (#60703) that keeps or
+    removes the row of a job still owing a booking, deferred: that lock was
+    held elsewhere, the rows on disk were unknown, or the writer's change to
+    such a row met another change on disk. Nothing was written."""
+
+
+class _Deferral(int):
+    """The outcome of a dispatch boundary whose save was deferred (_SaveDeferred):
+    nothing written. Falsy and 0, so a caller that does not know it still runs
+    nothing; never a lost claim, a rejected dispatch or nothing to advance."""
+
+
+_DEFERRED = _Deferral(0)  # advance_next_runs, claim_dispatch
+_CLAIM_DEFERRED = _Deferral(0)  # claim_job_for_fire
+# What this process's dispatches wrote, for the undo of one that never started
+# (_undo_unstarted_fire), one entry per job, keyed (its job store, job id): the
+# tick's committed advance (next_run_at before, after), and a committed fire claim
+# (owner, claim, the occurrence's next_run_at, the next_run_at it wrote, the due
+# scan's run claim).
+_advanced: Dict[tuple, tuple] = {}
+_fire_writes: Dict[tuple, tuple] = {}
+# Undos not yet written for want of the cross-process lock, keyed (job store, job
+# id): (the owner of the fire claim the row must still hold, {field: (the value
+# this dispatch wrote, the value it replaced)}). Retried before a due scan of
+# that same store only.
+_pending_undos: Dict[tuple, tuple] = {}
+
+
+def _undo_unstarted_fire(job: Dict[str, Any], outcome: Any) -> None:
+    """Undo what a dispatch that never started wrote to its job, its boundary's
+    save deferred (``outcome``): for a deferred fire claim, this tick's advance
+    of the occurrence and the due scan's run claim; past a committed claim, that
+    exact fire claim, the next_run_at it and the advance moved past the
+    occurrence and the run claim it kept. Under the store's cross-process lock,
+    while the row's fire claim is still the one this dispatch saw (or wrote), each
+    value is undone only while the row holds exactly it; an owner's edit, rename,
+    pause or removal meanwhile wins. Not written yet, it is kept and retried
+    before a later due scan (_retry_unstarted_undos)."""
+    key, undo = (_current_cron_store(), str(job.get("id") or "")), {}
+    run_claim, owner = job.get("run_claim"), _fire_claim_owner(job.get("fire_claim"))
+    if outcome is _CLAIM_DEFERRED:
+        advanced = _advanced.pop(key, None)
+        if advanced and advanced[0] == job.get("next_run_at"):
+            undo["next_run_at"] = (advanced[1], advanced[0])
+    else:
+        fire = _fire_writes.get(key)
+        if not fire or not owner or fire[0] != owner:
+            return  # no claim of this process's dispatch to undo
+        _fire_writes.pop(key, None)
+        _owner, claim, origin, written, run_claim = fire
+        undo["fire_claim"] = (claim, None)  # this fire's claim, refreshed or not
+        if written != origin:
+            undo["next_run_at"] = (written, origin)
+    if isinstance(run_claim, dict) and run_claim.get("by") == _machine_id():
+        undo["run_claim"] = (run_claim, None)
+    if undo:
+        _pending_undos[key] = (owner, undo)
+        _retry_unstarted_undos()
+
+
+def _fire_claim_owner(claim: Any) -> Optional[str]:
+    return str(claim.get("by") or "") or None if isinstance(claim, dict) else None
+
+
+def _retry_unstarted_undos() -> None:
+    """Write the undos still kept (_undo_unstarted_fire) for the current job store
+    only, under its cross-process lock; one whose row is gone or holds another
+    fire's claim no longer applies. Another store's undos are never read or
+    retired here. Kept while that lock is not taken or the read or write fails."""
+    store = _current_cron_store()
+    kept = {key[1]: entry for key, entry in list(_pending_undos.items()) if key[0] == store}
+    if not kept:
+        return
+    try:
+        with _jobs_lock(require_file=True):
+            jobs, changed = load_jobs(), False
+            for job in jobs:
+                owner, undo = kept.get(str(job.get("id")), (None, {}))
+                for field, (written, restore) in undo.items() if _fire_claim_owner(job.get("fire_claim")) == owner else ():
+                    if field == "fire_claim" or job.get(field) == written:
+                        job[field], changed = restore, True
+            if changed:
+                save_jobs(jobs)
+            for job_id, entry in kept.items():  # exactly those applied or no longer applying
+                if _pending_undos.get((store, job_id)) is entry:
+                    _pending_undos.pop((store, job_id), None)
+    except Exception:  # unread or unwritten: kept
+        logger.warning("Cron: undo of a deferred dispatch not written yet; retried before the next due scan",
+                       exc_info=True)
 
 
 def _merge_unexpected_disk_jobs(
     jobs: List[Dict[str, Any]],
     *,
     removed_ids: Optional[Collection[str]] = None,
+    deferred_ids: Optional[Collection[str]] = None,
+    applied: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Return *jobs* plus any on-disk jobs missing from the save payload (#80624).
 
@@ -1508,18 +1674,43 @@ def _merge_unexpected_disk_jobs(
     back before the atomic write. The caller's list is never mutated — a
     new list is returned when anything was recovered.
 
-    Fast path: when the enclosing critical section recorded a load stamp
-    and the file's ``(mtime_ns, size)`` still matches, nothing can have
-    changed underneath us, so the read+parse is skipped entirely — one
-    ``stat()`` on the healthy no-race save.
-    """
-    stamp = getattr(_jobs_lock_state, "load_stamp", None)
-    if stamp is not None and _jobs_file_stamp(_current_cron_store().jobs_file) == stamp:
-        return jobs
+    ``deferred_ids`` (``save_jobs``' protected save, under the cross-process
+    lock) names rows written only as read: each is taken from a fresh read,
+    or left out when that read shows it gone, so an owner's edit, pause or
+    removal stands. ``applied`` maps the rows of such jobs that the writer
+    changed or removed to their copies as loaded: the change is written only
+    while that read still shows each copy exactly. ``_SaveDeferred`` is
+    raised when it does not, or when that read fails, raises or finds no
+    jobs.json — the rows are unknown, so nothing may be written.
 
-    disk_jobs = _peek_jobs_unlocked()
-    if disk_jobs is None:
-        return jobs
+    Fast path (not for ``deferred_ids``): when the enclosing critical section
+    recorded a load stamp and the file's ``(mtime_ns, size)`` still matches,
+    nothing can have changed underneath us, so the read+parse is skipped
+    entirely — one ``stat()`` on the healthy no-race save.
+    """
+    deferred = {str(i) for i in (deferred_ids or ()) if i}
+    if deferred or applied:
+        disk_jobs = _peek_jobs_known()
+        if disk_jobs is None:
+            raise _SaveDeferred("Cron jobs on disk are unknown; nothing written")
+        on_disk = {str(j["id"]): j for j in disk_jobs if isinstance(j, dict) and j.get("id")}
+        if any(row is None or on_disk.get(i) != row for i, row in (applied or {}).items()):
+            raise _SaveDeferred("A job owing a booking changed on disk; nothing written")
+        current: List[Dict[str, Any]] = []
+        for job in jobs:
+            job_id = str(job["id"]) if isinstance(job, dict) and job.get("id") else None
+            if job_id not in deferred:
+                current.append(job)
+            elif job_id in on_disk:
+                current.append(on_disk[job_id])
+        jobs = current
+    else:
+        stamp = getattr(_jobs_lock_state, "load_stamp", None)
+        if stamp is not None and _jobs_file_stamp(_current_cron_store().jobs_file) == stamp:
+            return jobs
+        disk_jobs = _peek_jobs_unlocked()
+        if disk_jobs is None:
+            return jobs
 
     intended_remove = {str(i) for i in (removed_ids or ()) if i}
     new_ids: Set[str] = set()
@@ -1557,13 +1748,21 @@ def _save_jobs_unlocked(
     *,
     removed_ids: Optional[Collection[str]] = None,
     replace: bool = False,
-):
-    """Save all jobs to storage. Caller must hold _jobs_lock().
+    deferred_ids: Optional[Collection[str]] = None,
+    applied: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Save all jobs to storage and return the rows written. Caller must hold _jobs_lock().
 
     ``removed_ids`` lists job ids this mutation intentionally deleted.
     ``replace=True`` skips the shrink-merge guard (tests / disaster recovery
     that mean to rewrite the store wholesale).
+    ``deferred_ids`` and ``applied`` (``save_jobs``' protected save only)
+    list rows written only as a fresh read shows them, and rows changed by
+    the writer, written only while that read shows them as loaded; a merge
+    or verify read that fails, raises or finds no jobs.json raises
+    ``_SaveDeferred`` and writes nothing (see ``_merge_unexpected_disk_jobs``).
     """
+    deferred = {str(i) for i in (deferred_ids or ()) if i}
     jobs_file = _current_cron_store().jobs_file
     ensure_dirs()
     # Snapshot the current owner BEFORE the atomic replace so a privileged
@@ -1590,7 +1789,9 @@ def _save_jobs_unlocked(
     try:
         for _attempt in range(5):
             if not replace:
-                jobs = _merge_unexpected_disk_jobs(jobs, removed_ids=removed_ids)
+                jobs = _merge_unexpected_disk_jobs(
+                    jobs, removed_ids=removed_ids, deferred_ids=deferred, applied=applied
+                )
             fd, tmp_path = tempfile.mkstemp(
                 dir=str(jobs_file.parent), suffix=".tmp", prefix=".jobs_"
             )
@@ -1621,7 +1822,12 @@ def _save_jobs_unlocked(
                 _unchanged = (
                     _stamp is not None and _jobs_file_stamp(jobs_file) == _stamp
                 )
-                disk_jobs = None if _unchanged else _peek_jobs_unlocked()
+                if deferred or applied:
+                    disk_jobs = _peek_jobs_known()
+                    if disk_jobs is None:  # rows on disk unknown: write nothing
+                        raise _SaveDeferred("Cron jobs on disk are unknown; nothing written")
+                else:
+                    disk_jobs = None if _unchanged else _peek_jobs_unlocked()
                 if disk_jobs is not None:
                     payload_ids = {
                         str(j["id"])
@@ -1629,12 +1835,24 @@ def _save_jobs_unlocked(
                         if isinstance(j, dict) and j.get("id")
                     }
                     intended = {str(i) for i in (removed_ids or ()) if i}
+
+                    def _rows(rows, ids):
+                        return {
+                            str(r["id"]): r for r in rows
+                            if isinstance(r, dict) and r.get("id") and str(r["id"]) in ids
+                        }
+
+                    # A deferred row that changed, appeared or vanished on
+                    # disk since the merge also restages, so the disk row wins;
+                    # an applied row that did so restages, so the merge defers.
                     if any(
                         isinstance(dj, dict)
                         and dj.get("id")
                         and str(dj["id"]) not in payload_ids
                         and str(dj["id"]) not in intended
                         for dj in disk_jobs
+                    ) or _rows(disk_jobs, deferred) != _rows(jobs, deferred) or (
+                        applied and _rows(disk_jobs, applied) != applied
                     ):
                         try:
                             os.unlink(tmp_path)
@@ -1656,11 +1874,11 @@ def _save_jobs_unlocked(
             # a degraded sibling landing between replace and stat. Later
             # saves in this section simply take the full merge (fail-safe).
             _record_load_stamp(None)
-            return
+            return jobs
 
         # Exhausted retries — last merge + write without another re-peek.
         if not replace:
-            jobs = _merge_unexpected_disk_jobs(jobs, removed_ids=removed_ids)
+            jobs = _merge_unexpected_disk_jobs(jobs, removed_ids=removed_ids, deferred_ids=deferred, applied=applied)
         fd, tmp_path = tempfile.mkstemp(
             dir=str(jobs_file.parent), suffix=".tmp", prefix=".jobs_"
         )
@@ -1677,6 +1895,8 @@ def _save_jobs_unlocked(
         tmp_path = None
         _secure_file(jobs_file)
         _preserve_file_ownership(jobs_file, _stat_before)
+        _record_load_stamp(None)
+        return jobs
     except BaseException:
         if tmp_path is not None:
             try:
@@ -1691,14 +1911,53 @@ def save_jobs(
     *,
     removed_ids: Optional[Collection[str]] = None,
     replace: bool = False,
-):
-    """Save all jobs to storage.
+    deferred_ids: Optional[Collection[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Save all jobs to storage and return the rows written.
 
     See ``_save_jobs_unlocked`` for ``removed_ids`` / ``replace`` semantics
     (shrink-merge guard against concurrent-create clobber, #80624).
+
+    When this section runs without the cross-process lock (#60703 timeout)
+    and the payload keeps or removes the row of a job that still owes a
+    booking in this store, the save takes that lock once, without waiting,
+    and holds it from a fresh read through the replace. Such a row the
+    writer left as loaded, or one in ``deferred_ids`` (the due scan), is
+    written as on disk then (left out only when that read shows it gone);
+    one it changed or removed is written so only while that read shows it
+    as loaded. The rest merges against the same read. Lock not taken, such a
+    row changed on disk too, or a read that fails, raises or finds no
+    jobs.json: nothing is written and ``_SaveDeferred`` is raised. A section
+    holding the lock, ``replace`` or no such row saves as before.
     """
     with _jobs_lock():
-        _save_jobs_unlocked(jobs, removed_ids=removed_ids, replace=replace)
+        deferred = {str(i) for i in (deferred_ids or ()) if i}
+        removed = {str(i) for i in (removed_ids or ()) if i}
+        rows = {str(j["id"]): j for j in jobs if isinstance(j, dict) and j.get("id")}
+        if replace or _jobs_lock_state.file_locked:
+            return _save_jobs_unlocked(jobs, removed_ids=removed_ids, replace=replace)
+        from cron.executions import _owed_job_ids
+
+        deferred &= removed | rows.keys()
+        owed = (_owed_job_ids(_current_cron_store()) & (removed | rows.keys())) - deferred
+        if not deferred and not owed:
+            return _save_jobs_unlocked(jobs, removed_ids=removed_ids)
+        loaded = getattr(_jobs_lock_state, "owed_rows", None) or {}
+        deferred |= {i for i in owed if i in loaded and rows.get(i) == loaded[i]}
+        with _jobs_file_lock_once() as taken:
+            if not taken:
+                logger.warning(
+                    "Cron jobs lock (%s) still held elsewhere — not saving jobs "
+                    "with a booking still owed (%s) from a load made without it "
+                    "(#60703); the next tick saves again.",
+                    _jobs_lock_file(),
+                    sorted(deferred | owed),
+                )
+                raise _SaveDeferred("Cron jobs lock held elsewhere; nothing written")
+            return _save_jobs_unlocked(
+                jobs, removed_ids=removed - deferred, deferred_ids=deferred,
+                applied={i: loaded.get(i) for i in owed - deferred},
+            )
 
 
 def _normalize_workdir(workdir: Optional[str]) -> Optional[str]:
@@ -2924,8 +3183,11 @@ def claim_dispatch(job_id: str) -> bool:
     Only claims jobs with ``schedule.kind == "once"`` and ``repeat.times > 0``.
     Recurring jobs (they use ``advance_next_run``) and infinite-repeat / no-repeat
     jobs are left unchanged and always allowed to proceed.
+
+    A save deferred without the cross-process lock (``_SaveDeferred``) claims
+    nothing and removes nothing: ``_DEFERRED`` (falsy), and no diagnostic.
     """
-    with _jobs_lock():
+    with contextlib.suppress(_SaveDeferred), _jobs_lock():
         jobs = load_jobs()
         for i, job in enumerate(jobs):
             if job["id"] != job_id:
@@ -2988,6 +3250,7 @@ def claim_dispatch(job_id: str) -> bool:
             job_id,
         )
         return True
+    return _DEFERRED  # deferred: nothing saved
 
 
 def heartbeat_run_claim(job_id: str, *, expected_owner: str) -> bool:
@@ -3076,7 +3339,7 @@ def advance_next_runs(job_ids) -> int:
             return 0
         jobs = load_jobs()
         now = _hermes_now().isoformat()
-        advanced = 0
+        advanced, moved = 0, {}
         for job in jobs:
             if job["id"] not in ids:
                 continue
@@ -3085,10 +3348,18 @@ def advance_next_runs(job_ids) -> int:
                 continue
             new_next = compute_next_run(job["schedule"], now)
             if new_next and new_next != job.get("next_run_at"):
+                moved[job["id"]] = (job.get("next_run_at"), new_next)
                 job["next_run_at"] = new_next
                 advanced += 1
+        store = _current_cron_store()
+        for job_id in ids:
+            _advanced.pop((store, job_id), None)
         if advanced:
-            save_jobs(jobs)
+            try:
+                save_jobs(jobs)
+            except _SaveDeferred:
+                return _DEFERRED  # nothing advanced (#60703): the claim advances, else the next tick
+            _advanced.update(((store, job_id), move) for job_id, move in moved.items())
         return advanced
 
 
@@ -3177,6 +3448,8 @@ def _claim_job_for_fire_locked(
     from cron.executions import active_owner_manual_jobs
 
     with _jobs_lock():
+        key = (_current_cron_store(), job_id)  # this store's dispatch writes
+        advanced = _advanced.pop(key, None)  # the tick's advance: read by one claim only
         if job_id in active_owner_manual_jobs():
             return False
         jobs = load_jobs()
@@ -3215,12 +3488,22 @@ def _claim_job_for_fire_locked(
             # claim merely because hostname + PID are unchanged.
             owner = f"{_machine_id()}:{uuid.uuid4().hex}"
             job["fire_claim"] = {"at": now.isoformat(), "by": owner}
+            before = job.get("next_run_at")
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
                 nxt = compute_next_run(job["schedule"], now.isoformat())
                 if nxt:
                     job["next_run_at"] = nxt
-            save_jobs(jobs)
+            try:
+                save_jobs(jobs)
+            except _SaveDeferred:
+                if advanced:
+                    _advanced[key] = advanced  # for the undo of this tick's advance
+                return _CLAIM_DEFERRED  # not claimed (#60703): the next tick decides again
+            origin = advanced[0] if advanced and advanced[1] == before else before
+            _fire_writes[key] = (
+                owner, copy.deepcopy(job["fire_claim"]), origin, job.get("next_run_at"), copy.deepcopy(job.get("run_claim")),
+            )
             return copy.deepcopy(job) if return_job else True
         return False
 
@@ -3357,20 +3640,24 @@ def get_due_jobs() -> List[Dict[str, Any]]:
 
     Note: firing once on catch-up flows through ``mark_job_run``, so a job with
     a ``repeat.times`` limit consumes one of its runs on that catch-up fire.
+    An undo of a deferred dispatch still kept is written first (_retry_unstarted_undos).
     """
     with _jobs_lock():
+        if _jobs_lock_state.file_locked:
+            _retry_unstarted_undos()
         return _get_due_jobs_locked()
 
 
 def _get_due_jobs_locked() -> List[Dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
-    from cron.executions import active_owner_manual_jobs
+    from cron.executions import _owed_job_ids, active_owner_manual_jobs
 
     now = _hermes_now()
     raw_jobs = load_jobs()
     manual_job_ids = active_owner_manual_jobs() if raw_jobs else set()
     needs_save = False
     intentionally_removed: Set[str] = set()
+    wedged: List[Dict[str, Any]] = []  # its diagnostic waits for the save that removes it
 
     # Repair id-less records BEFORE anything keys off ``job["id"]``. A direct
     # jobs.json edit that bypassed add_job() can leave a record without an "id"
@@ -3761,8 +4048,9 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                             # The claimed run never completed here by
                             # definition (last_run_at unwritten is what made
                             # the entry look due) — leave an operator-visible
-                            # diagnostic instead of vanishing silently (#73973).
-                            _write_wedged_oneshot_diagnostic(job)
+                            # diagnostic instead of vanishing silently (#73973),
+                            # once the save below has removed it.
+                            wedged.append(job)
                             continue
 
                 # Durably claim a one-shot for the DURATION of its run before
@@ -3799,7 +4087,22 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
             continue
 
     if needs_save:
-        save_jobs(raw_jobs, removed_ids=intentionally_removed or None)
+        # A job still owing a booking keeps its row as jobs.json has it under the
+        # cross-process lock; without that lock nothing is saved this scan (see
+        # save_jobs). The due jobs are returned either way, and
+        # claim_job_for_fire() still refuses a second dispatch of each.
+        try:
+            written = save_jobs(
+                raw_jobs,
+                removed_ids=intentionally_removed or None,
+                deferred_ids=_owed_job_ids(_current_cron_store()) or None,
+            )
+        except _SaveDeferred:
+            return due  # nothing written: the next scan decides again
+        kept = {str(j.get("id")) for j in written if isinstance(j, dict)}
+        for job in wedged:  # only a removal this save committed
+            if str(job["id"]) not in kept:
+                _write_wedged_oneshot_diagnostic(job)
 
     return due
 
