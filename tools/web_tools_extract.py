@@ -122,22 +122,19 @@ def _validate_extract_urls(urls: List[Any]):
 def _resolve_extract_provider(backend: str):
     """Resolve the extract provider for *backend*; returns ``(provider, error_json)``.
 
-    A search-only backend picked via ``web.extract_backend`` / ``web.backend`` is a typed error (never a
-    silent switch); an autodetected one is skipped and the walk below continues (keyless tier included).
-    An unregistered name with a stored web selection is a strict-selection error; with no selection, fall
-    through to the walk.
+    A registered search-only backend is a typed error (never a silent switch). An unregistered name with
+    a stored web selection is a strict-selection error; with no selection, fall through to the walk.
     """
     from agent.web_search_registry import get_active_extract_provider, get_provider as _wsp_get_provider
-    from tools.web_tools import _configured_backend
     provider = _wsp_get_provider(backend) if backend else None
     if provider is not None and provider.supports_extract():
         return provider, None
-    if provider is not None and (_configured_backend("extract_backend") or _configured_backend()):
+    if provider is not None:
         return None, _extract_error_json(
             f"{provider.display_name} is a search-only backend and cannot extract URL content. "
             "Set web.extract_backend to " + _EXTRACT_BACKENDS_HINT
         )
-    if provider is None and backend and selection_exists("web"):
+    if backend and selection_exists("web"):
         return None, _extract_error_json(_strict_selection_error("extract", backend))
     provider = get_active_extract_provider()
     if provider is None:

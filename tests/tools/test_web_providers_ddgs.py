@@ -568,11 +568,89 @@ class TestDDGSRoutingAvailableNotChosen:
         assert present["search_reached"] == ["ddgs-worker"]
         assert present["extract"]["error"].startswith(_DDGS_SEARCH_ONLY_ERROR)
 
-    # R2 covers every registered search-only provider, not only ddgs
-    @pytest.mark.parametrize("backend", ["searxng", "brave-free", "test-search-only"])
-    def test_extract_autodetect_skips_any_search_only_backend_but_a_pick_stays_strict(self, backend):
+    # Extraction resolution, observed through the real dispatcher -------------------------------
+    def _extract_label(self) -> str:
+        """``_get_extract_backend()`` for the current profile, at the ring position dispatch starts from."""
+        import plugins.web.keyless_mcp as keyless_mcp
+        from tools import web_tools
+
+        self._mp.setattr(keyless_mcp, "_ring_cursor", 0)
+        try:
+            return web_tools._get_extract_backend()
+        except Exception as exc:  # noqa: BLE001 — a read that raises is part of the observation
+            return f"raised {type(exc).__name__}"
+
+    def _extract(self, config, *, ddgs_present: bool, env=None, raw_config: str = None) -> tuple:
+        """(web_extract answer via handle_function_call, what it reached, the active-extract label)."""
         import model_tools
+
+        self._profile(config, ddgs_present=ddgs_present, raw_config=raw_config)
+        for key, value in (env or {}).items():
+            self._mp.setenv(key, value)
+        label = self._extract_label()
+        del self.reached[:]
+        answer = json.loads(model_tools.handle_function_call("web_extract", {"urls": ["https://example.com/page"]}))
+        return answer, list(self.reached), label
+
+    def _register_extract_plugins(self, *names) -> None:
+        """Available, extraction-capable plugin providers with non-legacy names (no web credential needed)."""
         from agent.web_search_registry import register_provider
+        from plugins.web._common import BaseWebSearchProvider
+
+        reached = self.reached
+        for plugin_name in names:
+            class _ExtractPlugin(BaseWebSearchProvider):
+                NAME, DISPLAY_NAME, EXTRACT = plugin_name, f"Test extractor {plugin_name}", True
+
+                def is_available(self):
+                    return True
+
+                def search(self, query, limit=5):
+                    reached.append(f"plugin-search:{self.NAME}")
+                    return {"success": True, "data": {"web": []}}
+
+                def extract(self, urls, **_kwargs):
+                    reached.append(f"plugin-extract:{self.NAME}")
+                    return [{"url": u, "title": "P", "content": f"page via {self.NAME}", "error": None} for u in urls]
+
+            register_provider(_ExtractPlugin())
+
+    # T1: the active-extract label names the provider dispatch reached ---------------------------
+    @pytest.mark.parametrize("config", [_T1, {}, {"web": None}], ids=["keyless-on", "no-web-section", "null-web"])
+    def test_t1_extract_label_names_the_provider_dispatch_reached(self, config):
+        from tools import web_tools
+
+        absent = self._extract(config, ddgs_present=False)
+        present = self._extract(config, ddgs_present=True)
+        assert present == absent
+        answer, reached, label = present
+        assert reached == [f"keyless-extract:{label}"]
+        # Only extraction skips ddgs: search autodetect (_get_backend() without arguments) still lands on it.
+        assert web_tools._get_search_backend() == "ddgs"
+
+    # F1: extraction autodetect skips ddgs only and keeps the existing order -----------------------
+    @pytest.mark.parametrize("ddgs_present", [False, True], ids=["ddgs-absent", "ddgs-present"])
+    @pytest.mark.parametrize("plugins", [("test-extract-a", "test-extract-b"), ("test-extract-a",)],
+                             ids=["two-plugins", "one-plugin-control"])
+    def test_extract_autodetect_reaches_the_same_plugin_extractor_with_and_without_ddgs(self, plugins, ddgs_present):
+        self._register_extract_plugins(*plugins)
+        absent = self._extract(_T1, ddgs_present=False)
+        answer, reached, label = absent
+        assert label in plugins and reached == [f"plugin-extract:{label}"]
+        assert answer["results"][0]["error"] is None
+        if ddgs_present:
+            assert self._extract(_T1, ddgs_present=True) == absent
+
+    # R2 as decided by the owner: only ddgs is skipped -------------------------------------------
+    @pytest.mark.parametrize("ddgs_present", [False, True], ids=["ddgs-absent", "ddgs-present"])
+    @pytest.mark.parametrize("keyless", [True, False], ids=["keyless-on", "keyless-off"])
+    @pytest.mark.parametrize("backend", ["searxng", "brave-free", "test-search-only"])
+    def test_another_search_only_backend_keeps_its_extract_error_with_and_without_ddgs(
+        self, backend, keyless, ddgs_present
+    ):
+        """An autodetected searxng, brave-free or search-only plugin keeps today's search-only error;
+        an explicit web.backend / web.extract_backend pick of it stays strict."""
+        from agent.web_search_registry import get_provider, register_provider
         from plugins.web._common import BaseWebSearchProvider, search_fail
 
         class _SearchOnlyPlugin(BaseWebSearchProvider):
@@ -581,25 +659,64 @@ class TestDDGSRoutingAvailableNotChosen:
             def search(self, query, limit=5):
                 return search_fail("not used")
 
-        def _extract(config, env=None):
-            self._profile(config, ddgs_present=False)
-            for key, value in (env or {}).items():
-                self._mp.setenv(key, value)
-            del self.reached[:]
-            answer = json.loads(model_tools.handle_function_call("web_extract", {"urls": ["https://example.com/page"]}))
-            return answer, list(self.reached)
-
         register_provider(_SearchOnlyPlugin())
         credential = {
             "searxng": {"SEARXNG_URL": "http://searxng.invalid"},
             "brave-free": {"BRAVE_SEARCH_API_KEY": "test-key"},
             "test-search-only": {"TEST_SEARCH_ONLY_KEY": "test-key"},
         }[backend]
-        no_credentials = _extract(_T1)
-        autodetected = _extract(_T1, credential)
-        assert no_credentials[1] and no_credentials[1][0].startswith("keyless-extract:")
-        assert autodetected == no_credentials
-        for key in ("backend", "extract_backend"):
-            picked, reached = _extract({"web": {key: backend}}, credential)
-            assert picked["success"] is False and "is a search-only backend" in picked["error"]
-            assert reached == []
+        error = f"{get_provider(backend).display_name} is a search-only backend and cannot extract URL content"
+        for pick in ({}, {"backend": backend}, {"extract_backend": backend}):
+            config = {"web": {"keyless_fallback": keyless, **pick}}
+            absent = self._extract(config, ddgs_present=False, env=credential)
+            answer, reached, label = absent
+            assert answer["success"] is False and answer["error"].startswith(error)
+            assert reached == [] and label == backend
+            if ddgs_present:
+                assert self._extract(config, ddgs_present=True, env=credential) == absent
+
+    # Edge cases of the extraction reads (web.extract_backend / web.backend) ---------------------
+    @pytest.mark.parametrize(
+        "web",
+        [
+            {"extract_backend": ""}, {"extract_backend": "   ", "backend": "   "},
+            {"extract_backend": None, "backend": None}, {"extract_backend": 0},
+            {"extract_backend": "ddgs\x00"}, {"backend": "ddgs\x00"},
+            {"extract_backend": "ｄｄｇｓ"}, {"backend": "ｄｄｇｓ"},
+            {"extract_backend": -1}, {"backend": 5},
+        ],
+        ids=[
+            "empty", "whitespace-only", "null", "zero", "nul-suffix-extract", "nul-suffix-shared",
+            "fullwidth-extract", "fullwidth-shared", "negative-read-raises", "int-shared-read-raises",
+        ],
+    )
+    def test_extract_values_that_do_not_name_ddgs_extract_as_without_ddgs(self, web):
+        absent = self._extract({"web": web}, ddgs_present=False)
+        present = self._extract({"web": web}, ddgs_present=True)
+        assert present == absent
+        assert _DDGS_SEARCH_ONLY_ERROR not in json.dumps(present[0])
+
+    @pytest.mark.parametrize("key", ["extract_backend", "backend"])
+    @pytest.mark.parametrize("value", ["  DDGS ", "Ddgs"])
+    def test_cased_or_padded_ddgs_extract_pick_stays_strict(self, value, key):
+        for ddgs_present in (False, True):
+            answer, reached, label = self._extract({"web": {key: value}}, ddgs_present=ddgs_present)
+            assert answer["error"].startswith(_DDGS_SEARCH_ONLY_ERROR)
+            assert reached == [] and label == "ddgs"
+
+    @pytest.mark.parametrize("keyless", [True, False])
+    def test_extract_with_a_stored_web_selection_resolves_as_today(self, keyless):
+        """A stored selection without web.backend (here web.search_backend) keeps today's firecrawl, no ladder."""
+        config = {"web": {"keyless_fallback": keyless, "search_backend": "ddgs"}}
+        absent = self._extract(config, ddgs_present=False)
+        assert absent[2] == "firecrawl"
+        assert self._extract(config, ddgs_present=True) == absent
+
+    def test_extract_autodetect_with_no_candidate_after_the_skip_ends_at_the_firecrawl_default(self):
+        """Keyless on but no keyless vendor to walk: after the ddgs skip the walk ends where it ends without ddgs."""
+        import agent.web_search_registry as web_search_registry
+
+        self._mp.setattr(web_search_registry, "_keyless_preference", lambda: ())
+        absent = self._extract(_T1, ddgs_present=False)
+        assert absent[2] == "firecrawl"
+        assert self._extract(_T1, ddgs_present=True) == absent
