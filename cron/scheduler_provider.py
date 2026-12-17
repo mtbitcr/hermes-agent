@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import os
 import threading
 from abc import ABC, abstractmethod
 from typing import Any
@@ -183,8 +184,15 @@ class CronScheduler(ABC):
         external scheduler, then pass the exact owner-bearing snapshot to
         ``fire_claimed`` in tracked background work.
         """
-        from cron.executions import create_execution, finish_execution
-        from cron.jobs import claim_job_for_fire
+        from cron.executions import (
+            _PROCESS_ID,
+            _ledger_path,
+            _owed_unstarted,
+            _transaction,
+            create_execution,
+            finish_execution,
+        )
+        from cron.jobs import _CLAIM_DEFERRED, _SaveDeferred, claim_job_for_fire
 
         execution = create_execution(job_id, source=self.name)
         claim_kwargs = {"return_job": True}
@@ -199,6 +207,28 @@ class CronScheduler(ABC):
                 error=f"Fire claim failed before dispatch: {type(exc).__name__}: {exc}",
             )
             raise
+        if claimed_job is _CLAIM_DEFERRED:
+            # Deferred, not a duplicate (#60703): the jobs lock was held elsewhere, so
+            # nothing was written and the occurrence stays due. Remove only the row
+            # this request created, under _retry_unstarted_deletes' guard (still
+            # claimed, never handed off, this process's); that helper would also
+            # remove rows other dispatches owe, so it gets this row only if the busy
+            # ledger refuses the delete. Then fail transiently: the webhook's 503.
+            owed = (str(_ledger_path()), execution["id"])
+            _owed_unstarted.add(owed)
+            try:
+                with _transaction() as conn:
+                    conn.execute(
+                        "DELETE FROM executions WHERE id=? AND status='claimed' "
+                        "AND handoff_pending=0 AND process_id=? AND pid=?",
+                        (execution["id"], _PROCESS_ID, os.getpid()),
+                    )
+                _owed_unstarted.discard(owed)  # removed, or no longer that never-started row
+            except Exception:  # the ledger busy or unwritten: kept owed
+                pass
+            raise _SaveDeferred(
+                "Fire claim deferred: the cron jobs lock was held elsewhere; nothing written"
+            )
         if not isinstance(claimed_job, dict):
             finish_execution(
                 execution["id"],
