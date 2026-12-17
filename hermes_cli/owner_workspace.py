@@ -5513,6 +5513,14 @@ class DatedProjectScope:
         default_factory=threading.Event, compare=False, repr=False
     )
     cancel: Any = field(default=None, compare=False, repr=False)
+    # Private, for this one run: each snapshot read of exactly the bound ID, by any agent sharing
+    # the run's scope, appends ("attempt", token, tool call ID or "", bound ID) as it begins, before
+    # its admission; the admitted read appends ("settled", token, "not_found" or "ok") as part of its
+    # own completion, before it raises project_not_found or returns its snapshot ("ok" only while the
+    # fire is open), so under the board's register lock, in the order the reads held it. The token is
+    # that read's own object(), never a model-supplied ID; the scheduler counts an attempt left
+    # unsettled (refused, failed otherwise, unfinished when it captures) unknown.
+    _lookup_settled: list = field(default_factory=list, init=False, compare=False, repr=False)
 
     def is_open(self) -> bool:
         """Whether the fire is still open: not ended, not cancelled, its claim
@@ -5988,17 +5996,38 @@ def project_steward_snapshot(
     dated_scope = _dated_project_scope.get()
     if dated_scope is None:
         return _project_steward_snapshot(project_id, lookback_days, owner_waiting)
+    attempt = None
+    try:  # a read of exactly the bound ID is noted as it begins, before its admission
+        if type(project_id) is str and dated_scope.project_id is not None and project_id == dated_scope.project_id:
+            attempt, call_id = object(), ""  # this read's own token, never a model-supplied ID
+            with contextlib.suppress(Exception):
+                from tools.approval_context import _approval_tool_call_id
+
+                call_id = _approval_tool_call_id.get() or ""
+            dated_scope._lookup_settled.append(
+                ("attempt", attempt, call_id if type(call_id) is str else "", project_id)
+            )
+    except Exception:  # noting never changes the read, its result or who is admitted
+        pass
+
+    def settle(kind: str) -> None:  # noted by the admitted read as part of its own completion
+        if attempt is not None and (kind == "not_found" or dated_scope.is_open()):  # a success needs an open fire
+            with contextlib.suppress(Exception):  # noting never changes the read's own result
+                dated_scope._lookup_settled.append(("settled", attempt, kind))
+
     with _dated_project_admission(dated_scope, project_id):
         return _project_steward_snapshot(
-            project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug,
+            project_id, lookback_days, owner_waiting, bound_slug=dated_scope.slug, settle=settle,
         )
 
 
 def _project_steward_snapshot(
     project_id: str, lookback_days: int, owner_waiting: bool,
-    bound_slug: Optional[str] = None,
+    bound_slug: Optional[str] = None, settle: Any = None,
 ) -> dict:
-    """The snapshot read; ``bound_slug`` is a dated run's admitted board."""
+    """The snapshot read; ``bound_slug`` is a dated run's admitted board, and its read
+    notes through ``settle`` its own not-found or success before it hands that back."""
+    settle = settle or (lambda _kind: None)
     project_id = _bounded_text(project_id, "project_id", limit=100)
     if (
         isinstance(lookback_days, bool)
@@ -6044,6 +6073,7 @@ def _project_steward_snapshot(
         or bool(project["archived"])
         or not project["board_slug"]
     ):
+        settle("not_found")
         raise OwnerWorkspaceError(
             "project_not_found", "the Project is unavailable"
         )
@@ -6053,6 +6083,7 @@ def _project_steward_snapshot(
         board_slug != bound_slug or not kanban_db.board_exists(board_slug)
     ):
         # A dated run never takes the completed-removal projection below.
+        settle("not_found")
         raise OwnerWorkspaceError("project_not_found", "the Project is unavailable")
     if not kanban_db.board_exists(board_slug):
         # The same root registry, read-only: _completed_removal_state opens
@@ -6065,9 +6096,9 @@ def _project_steward_snapshot(
         except (OSError, sqlite3.Error, OwnerWorkspaceError):
             removal_state = None
         if removal_state is not None and removal_state["phase"] == "done":
-            return _deleted_project_steward(
-                project["name"], lookback_days, removal_state,
-            )
+            snapshot = _deleted_project_steward(project["name"], lookback_days, removal_state)
+            settle("ok")
+            return snapshot
         raise OwnerWorkspaceError(
             "snapshot_unavailable", "the Project board is unavailable"
         )
@@ -6083,6 +6114,7 @@ def _project_steward_snapshot(
         metadata.get("ownership_verified") is not True
         or metadata.get("project_id") != project_id
     ):
+        settle("not_found")
         raise OwnerWorkspaceError("project_not_found", "the Project is unavailable")
     if board_slug == kanban_db.DEFAULT_BOARD:
         board_path = kanban_db.kanban_home() / "kanban.db"
@@ -6369,7 +6401,7 @@ def _project_steward_snapshot(
         execution_summary = (
             "Raphael is waiting for an approved milestone before starting work."
         )
-    return {
+    snapshot = {
         "schema_version": 2,
         "project": {"name": owner_project_name(project["name"])},
         "generated_at": _owner_timestamp(now),
@@ -6400,6 +6432,8 @@ def _project_steward_snapshot(
             "stale_candidates": len(stale_rows) > _PROJECT_STEWARD_LIMIT,
         },
     }
+    settle("ok")
+    return snapshot
 
 
 # ---------------------------------------------------------------------------

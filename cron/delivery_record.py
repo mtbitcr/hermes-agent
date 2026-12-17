@@ -138,6 +138,17 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_in_progress "
         "ON attempts(execution_id) WHERE state='in_progress'"
     )
+    # A run's delivered target that Telegram's own acknowledgement proved accepted at its saved chat
+    # and topic, a distinct id per part. No send this recorder sees carries that acknowledgement, so it
+    # never adds a row; a new recording of a run drops that run's rows. Its own table, so a store
+    # written before it keeps what it holds.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS acceptance_verified (
+             execution_id TEXT NOT NULL,
+             position INTEGER NOT NULL,
+             PRIMARY KEY (execution_id, position)
+           )"""
+    )
 
 
 def _decoded(value: bytes) -> str:
@@ -193,6 +204,7 @@ def _prune_unlocked(conn: sqlite3.Connection, now: float) -> None:
     )
     conn.execute("DELETE FROM targets WHERE execution_id NOT IN (SELECT execution_id FROM records)")
     conn.execute("DELETE FROM attempts WHERE execution_id NOT IN (SELECT execution_id FROM records)")
+    conn.execute("DELETE FROM acceptance_verified WHERE execution_id NOT IN (SELECT execution_id FROM records)")
 
 
 # --- recording -----------------------------------------------------------------------------------
@@ -274,10 +286,12 @@ class _Recorder:
         if self._index < 0 or self._outcome is None or self._outcome == self._written:
             return
         state, reason = self._outcome
-        self._write(
-            "UPDATE targets SET state=?, reason=?, updated_at=? WHERE execution_id=? AND position=?",
-            (state, reason, _clock(), self.execution_id, self._index),
-        )
+        if self._path is not None:
+            with _transaction(self._path) as conn:
+                conn.execute(
+                    "UPDATE targets SET state=?, reason=?, updated_at=? WHERE execution_id=? AND position=?",
+                    (state, reason, _clock(), self.execution_id, self._index),
+                )
         self._written = self._outcome
 
     def _note(self, state: str, reason: Optional[str]) -> None:
@@ -307,6 +321,7 @@ class _Recorder:
                 (self.execution_id, self.job_id, now, _kept(text), json.dumps(attachments)),
             )
             conn.execute("DELETE FROM targets WHERE execution_id=?", (self.execution_id,))
+            conn.execute("DELETE FROM acceptance_verified WHERE execution_id=?", (self.execution_id,))
             conn.executemany(
                 "INSERT INTO targets (execution_id, position, platform, chat_id, thread_id, state, "
                 "updated_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
@@ -354,6 +369,8 @@ class _Recorder:
 
     @_guarded
     def note_sent(self, complete: bool) -> None:
+        """The live adapter took the target's text, and every attachment when ``complete``.
+        No reply marks acceptance."""
         if complete:
             self._note("delivered", None)
         else:
@@ -387,7 +404,7 @@ class _Recorder:
     @_guarded
     def standalone_result(self, result: Any, text: str, platform: Any, media_files: list) -> None:
         """Classify the standalone sender's reply. Its refusal shows nothing was sent only with no
-        message id, no attachment and text that went out as a single part."""
+        message id, no attachment and text that went out as a single part. No reply marks acceptance."""
         from gateway.dead_targets import classify_dead_error
 
         if not isinstance(result, dict) or not (result.get("error") or result.get("success")):

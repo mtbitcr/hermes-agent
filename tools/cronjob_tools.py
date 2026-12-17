@@ -674,6 +674,14 @@ def _format_job(job: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+# A claim deferred by the store's cross-process lock (#60703, _CLAIM_DEFERRED):
+# nothing ran and nothing was written, so the occurrence is still due.
+_CLAIM_DEFERRED_RUN_ERROR = (
+    "Job was not started: another process held the cron job store's lock, so nothing "
+    "ran and its schedule is unchanged. This is temporary; run it again shortly."
+)
+
+
 def _execute_job_now(
     job: Dict[str, Any], extra_prompt: Optional[str] = None
 ) -> Dict[str, Any]:
@@ -695,8 +703,14 @@ def _execute_job_now(
     job_id = job["id"]
     claimed_job = None
     try:
+        from cron.jobs import _CLAIM_DEFERRED
+
         # At-most-once claim: bail without running if a tick/other fire owns it.
         claimed_job = claim_job_for_fire(job_id, return_job=True)
+        if claimed_job is _CLAIM_DEFERRED:
+            # Deferred, not lost: the jobs lock is held elsewhere, so this run
+            # is retryable and not started — nothing to record or consume.
+            return {"claimed": False, "success": False, "error": _CLAIM_DEFERRED_RUN_ERROR}
         if not isinstance(claimed_job, dict):
             # claim_job_for_fire returns False for paused/disabled/missing
             # jobs too — don't mislabel those as "already being fired"
@@ -1040,9 +1054,15 @@ def _try_dispatch_background_run(
         except Exception:
             pass
 
+        from cron.jobs import _CLAIM_DEFERRED
+
         # Same snapshot claim as _execute_job_now: carry the owner-bearing
         # record into the run so terminal writes stay fenced by this owner.
         claimed_job = claim_job_for_fire(job_id, return_job=True)
+        if claimed_job is _CLAIM_DEFERRED:
+            # Deferred, not lost: same retryable not-started result as
+            # _execute_job_now, and nothing dispatched.
+            return {"claimed": False, "success": False, "error": _CLAIM_DEFERRED_RUN_ERROR}
         if not isinstance(claimed_job, dict):
             refreshed = get_job(job_id)
             if refreshed is None:
