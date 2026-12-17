@@ -97,10 +97,11 @@ def _probe(provider, method: str, context: str = "") -> Optional[bool]:
         return None
 
 
-def _get_backend() -> str:
+def _get_backend(*, skip_ddgs: bool = False) -> str:
     """Shared web backend name. A stored ``web.backend`` is returned as-is — no availability probe, no
     fallback — so a broken selection surfaces the vendor's honest error rather than silently rerouting.
-    Autodetect runs ONLY when no web selection has ever been stored."""
+    Autodetect runs ONLY when no web selection has ever been stored; ``skip_ddgs`` (extraction autodetect
+    only) treats the search-only ddgs candidate as unavailable, so the rest of the order is unchanged."""
     configured = _configured_backend()
     if configured:
         # "nous" (managed subscription) is serviced by firecrawl, routed through the managed Tool Gateway.
@@ -118,7 +119,8 @@ def _get_backend() -> str:
         ("parallel", _has_env("PARALLEL_API_KEY")), ("keenable", _has_env("KEENABLE_API_KEY")),
         ("firecrawl", _has_env("FIRECRAWL_API_KEY") or _has_env("FIRECRAWL_API_URL")),
         ("firecrawl", _is_tool_gateway_ready()), ("searxng", _has_env("SEARXNG_URL")),
-        ("brave-free", _has_env("BRAVE_SEARCH_API_KEY")), ("ddgs", _ddgs_package_importable()),
+        ("brave-free", _has_env("BRAVE_SEARCH_API_KEY")),
+        ("ddgs", not skip_ddgs and _is_backend_available("ddgs")),
     )
     for backend, available in backend_candidates:
         if available:
@@ -151,8 +153,9 @@ def _get_search_backend() -> str:
 
 
 def _get_extract_backend() -> str:
-    """Backend for web_extract: ``web.extract_backend`` (strict, no probe) > ``web.backend`` > autodetect."""
-    return _configured_backend("extract_backend") or _get_backend()
+    """Backend for web_extract: ``web.extract_backend`` (strict, no probe) > ``web.backend`` > autodetect.
+    Autodetect never lands on ddgs (search-only); an explicit ddgs pick keeps the search-only error."""
+    return _configured_backend("extract_backend") or _get_backend(skip_ddgs=True)
 
 
 def _ddgs_package_importable() -> bool:
@@ -162,6 +165,19 @@ def _ddgs_package_importable() -> bool:
         return True
     except ImportError:
         return False
+
+
+def _ddgs_selectable() -> bool:
+    """May ddgs be used here? An installed package means available, not chosen: ddgs is anonymous and keyless,
+    so package presence may auto-select it only while the keyless tier (``web.keyless_fallback``) is on; with
+    it off only an explicit ``web.backend`` / ``web.search_backend`` pick counts. One rule for tool exposure,
+    autodetect and the registry walk (via the ddgs provider's ``is_available()``)."""
+    try:
+        if "ddgs" in (_configured_backend(), _configured_backend("search_backend")):
+            return True
+    except Exception as exc:  # noqa: BLE001 — a malformed web section is no pick
+        logger.debug("web backend config unreadable: %s", exc)
+    return bool(_registry_call("_keyless_tier_enabled", True))
 
 
 def _xai_available() -> bool:
@@ -187,7 +203,7 @@ _BUILTIN_AVAILABILITY = {
     "perplexity": lambda: _has_env("PERPLEXITY_API_KEY"),
     "searxng": lambda: _has_env("SEARXNG_URL"),
     "brave-free": lambda: _has_env("BRAVE_SEARCH_API_KEY"),
-    "ddgs": lambda: _ddgs_package_importable(),
+    "ddgs": lambda: _ddgs_package_importable() and _ddgs_selectable(),
     "xai": _xai_available,
 }
 _LEGACY_WEB_BACKENDS = frozenset(_BUILTIN_AVAILABILITY)

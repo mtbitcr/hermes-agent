@@ -75,7 +75,6 @@ tests/cron/test_oneshot_guard_warning.py
 tests/cron/test_restart_safe_worker.py
 tests/cron/test_run_error_diagnostics.py
 tests/cron/test_scheduled_occurrence.py
-tests/cron/test_scheduler_completion_verification.py
 tests/cron/test_stale_module_leaf_imports.py
 tests/cron/test_terminal_job_rearm.py
 tests/gateway/test_api_delegation_delivery_contract.py
