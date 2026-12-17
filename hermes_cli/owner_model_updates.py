@@ -584,7 +584,13 @@ def _rolled_back_event(entry: dict) -> Optional[tuple[str, str, int]]:
     ctx = resolve_owner_context()
     subject = f"{_PREFIX}{entry['provider']}:{entry['from_model']}:{entry['to_model']}:%"
     for project in list_committed_projects(ctx):
-        with contextlib.closing(kanban_db.connect(board=project["board"])) as conn:
+        try:
+            conn = kanban_db.connect(board=project["board"])
+        except kanban_db.BoardFenceClosedError as exc:
+            # A removed board holds no suggestion: the undo goes on with the other Projects.
+            _log.warning("model update undo: board skipped (%s)", type(exc).__name__)
+            continue
+        with contextlib.closing(conn):
             rows = conn.execute(
                 "SELECT id, (SELECT COUNT(*) FROM task_events WHERE task_id = tasks.id AND kind = ?) AS done "
                 "FROM tasks WHERE task_kind = 'recommendation' "
