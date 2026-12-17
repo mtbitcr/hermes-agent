@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-12-03T19:14:51.864845725Z"
+exclude-newer = "2026-12-03T21:54:09.998290472Z"
 exclude-newer-span = "P14D"
 
 [options.exclude-newer-package]
@@ -1698,7 +1698,7 @@ dependencies = [
     { name = "concurrent-log-handler", marker = "sys_platform == 'win32'" },
     { name = "croniter" },
     { name = "cryptography" },
-    { name = "ddgs" },
+    { name = "ddgs", marker = "'android' not in platform_release and sys_platform != 'android'" },
     { name = "fastapi" },
     { name = "fire" },
     { name = "firecrawl-anydoc" },
@@ -1967,7 +1967,7 @@ requires-dist = [
     { name = "croniter", specifier = "==6.0.0" },
     { name = "cryptography", specifier = "==50.0.0" },
     { name = "daytona", marker = "extra == 'daytona'", specifier = "==0.155.0" },
-    { name = "ddgs", specifier = "==9.16.1" },
+    { name = "ddgs", marker = "'android' not in platform_release and sys_platform != 'android'", specifier = "==9.16.1" },
     { name = "debugpy", marker = "extra == 'dev'", specifier = "==1.8.20" },
     { name = "defusedxml", marker = "extra == 'wecom'", specifier = "==0.7.1" },
     { name = "dingtalk-stream", marker = "extra == 'dingtalk'", specifier = "==0.24.3" },

@@ -157,7 +157,10 @@ dependencies = [
   # the "ddgs" probe in tools/web_tools.py): no API key, search only; the planner
   # profile's web search uses it. Pure-Python wheel; pulls click (already locked),
   # lxml and primp.
-  "ddgs==9.16.1",
+  # Android guard: lxml 6.2.1 and primp 2.0.2 publish no Android wheel, so Termux
+  # would build lxml from source without libxml2 and libxslt. Same guard as the
+  # nemo-relay pin below, same limit: pre-GKI devices can still slip through.
+  "ddgs==9.16.1; sys_platform != 'android' and 'android' not in platform_release",
   # Windows log rotation. Stdlib ``RotatingFileHandler.doRollover()`` uses
   # ``os.rename()`` which fails with ``PermissionError [WinError 32]`` on
   # Windows whenever any other process holds an append-mode handle on
