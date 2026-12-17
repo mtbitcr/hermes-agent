@@ -133,13 +133,14 @@ def binding_from_config(root: Any) -> Optional[dict]:
     return {field: binding[field] for field in ("enabled", "owner_key", "profile", "job_id")}
 
 
-def read_binding(path: Any) -> Optional[dict]:
-    """The binding in one config file, read so that no mapping on the way can be ambiguous.
+def _read_strict_root(path: Any, absent: Any = None, *, blank_is_absent: bool = False) -> Any:
+    """The YAML root of one config file, read so that no mapping in it can be ambiguous.
 
     The general loader keeps the last of two equal keys. Here a mapping that names one key twice
-    loads as None, so an ambiguous mapping on the path to the binding or inside it gives no
-    binding. A missing file has none; a file that cannot be read or parsed raises, and the caller
-    grants nothing. Nothing else reads configuration this way.
+    loads as None, so an ambiguous mapping on the path to a setting or inside it gives no setting.
+    A missing file is ``absent``; with ``blank_is_absent`` so is one with no YAML content (blank
+    or only comments), as in ``_read_raw_config_root``. A file that cannot be read or parsed
+    raises, and the caller grants nothing. Nothing but this route reads configuration this way.
     """
     import yaml
 
@@ -155,8 +156,33 @@ def read_binding(path: Any) -> Optional[dict]:
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
     except FileNotFoundError:
-        return None
-    return binding_from_config(yaml.load(text, Loader=StrictLoader))
+        return absent
+    if blank_is_absent and not any(
+        line.strip() and not line.lstrip().startswith("#") for line in text.splitlines()
+    ):
+        return absent
+    return yaml.load(text, Loader=StrictLoader)
+
+
+def read_binding(path: Any) -> Optional[dict]:
+    """The binding in one config file read by :func:`_read_strict_root`; None when it has none."""
+    return binding_from_config(_read_strict_root(path))
+
+
+def read_config_snapshot(path: Any) -> tuple:
+    """``(mode, patterns, root)`` of the gateway's config file from one duplicate-aware read.
+
+    The route rule is classified by the allowlist's own pure classifier, so its normalization is
+    the allowlist's; only the reading differs, and an ambiguous mapping on the path to the rule
+    gives no rule. The caller takes the binding from the same ``root``. Raises when the file cannot
+    be read, parsed or classified.
+    """
+    from gateway.platforms import api_server_route_list
+    from gateway.platforms.api_server import _CONFIG_ROOT_ABSENT
+
+    root = _read_strict_root(path, _CONFIG_ROOT_ABSENT, blank_is_absent=True)
+    mode, patterns = api_server_route_list._classify_allowed_routes(root)
+    return mode, patterns, root
 
 
 def binding_admits(binding: Optional[dict], *, owner_key: str, profile: str, job_id: str) -> bool:
@@ -245,6 +271,13 @@ def _fence_may_be_held(job_id: str) -> bool:
         return True
 
 
+def _hold_active() -> bool:
+    """Whether a journeys hold is detectable now, with the clock read where the hold is read."""
+    from hermes_cli import journeys_hold
+
+    return bool(journeys_hold.state(time.time()).get("active"))
+
+
 def _call_core(grant: Any, call: dict, mode: str) -> Optional[dict]:
     from cron import owner_manual
 
@@ -318,7 +351,13 @@ def route(adapter: Any) -> Any:
         if not has_usable_secret(adapter._expected_api_key(), min_length=16):
             # _check_auth admits a keyless default listener for local wiring; this route never does.
             return web.json_response(GATEWAY_REFUSALS[401], status=401)
-        mode, patterns = gw._resolve_api_server_allowed_routes()
+        try:
+            from hermes_cli.config import get_config_path
+
+            # One read gives both the exact rule and, below, the binding.
+            mode, patterns, config = await asyncio.to_thread(read_config_snapshot, get_config_path())
+        except Exception:
+            return route_not_allowed()
         if mode != gw._ROUTES_ALLOWLIST or RULE not in patterns:
             return route_not_allowed()
 
@@ -341,7 +380,6 @@ def route(adapter: Any) -> Any:
         profile = query[0][1]
 
         try:
-            from hermes_cli.config import get_config_path
             from hermes_cli.profiles import profile_name_for_home
 
             served = gw._api_request_profile.get()
@@ -349,7 +387,7 @@ def route(adapter: Any) -> Any:
                 served = served or profile_name_for_home(get_hermes_home())
             elif request.match_info["profile"] != served:
                 served = None  # a mirror counts only for the canonical prefix the resolver selected
-            binding = await asyncio.to_thread(read_binding, get_config_path())
+            binding = binding_from_config(config)
         except Exception:
             served = binding = None
         if served != profile or not binding_admits(
@@ -390,9 +428,7 @@ def route(adapter: Any) -> Any:
             ):
                 return answer(UNAVAILABLE)
             try:
-                from hermes_cli import journeys_hold
-
-                held = bool((await asyncio.to_thread(journeys_hold.state, time.time())).get("active"))
+                held = await asyncio.to_thread(_hold_active)
             except Exception:
                 held = False  # an unreadable hold is not a detectable one
             if held or getattr(runner, "_draining", False) or getattr(runner, "_external_drain_active", False):

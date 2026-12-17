@@ -206,7 +206,7 @@ async def test_one_start_runs_once_keeps_the_slot_and_a_retry_reads_the_same_rec
     assert _manual_rows(world.home) == [(receipt["id"], "completed")]
     assert world.store.read_bytes() == before
     assert executions.list_executions(job_id=JOB_ID) == [prior]
-    assert world.adapter._pending_agent_requests == 0
+    await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
     text = json.dumps(receipt)
     assert OWNER not in text and request_id not in text and "synthetic job output" not in text
 
@@ -500,14 +500,21 @@ async def test_an_ambiguous_binding_on_disk_grants_nothing_and_never_reaches_the
     text = cron_yaml + ROUTES_YAML
     assert run_now.binding_from_config(yaml.safe_load(text)) == BINDING
     (world.home / "config.yaml").write_text(text, encoding="utf-8")
+    # A root key named twice leaves the route rule unproven too, so the rule check refuses first.
+    keys = [key.value for key, _ in yaml.compose(text).value]
+    status = 403 if len(keys) != len(set(keys)) else 404
     calls = []
     monkeypatch.setattr(run_now, "_call_core", lambda *args: calls.append(args))
     before = world.store.read_bytes()
     async with _client(world.adapter) as cli:
         for mode in ("start", "status"):
             response = await _post(cli, _body(str(uuid4()), mode))
-            assert response.status == 404
-            assert await response.json() == {"detail": {"code": "not_found"}}
+            assert response.status == status
+            reply = await response.json()
+            if status == 403:
+                assert reply["error"]["code"] == ROUTE_NOT_ALLOWED
+            else:
+                assert reply == {"detail": {"code": "not_found"}}
     assert calls == []
     _nothing_started(world, before)
 
@@ -521,6 +528,8 @@ RAISES = object()
         pytest.param(None, None, id="missing-file"),
         pytest.param(b"", None, id="empty-file"),
         pytest.param(b"  \n# only a comment\n", None, id="whitespace-and-comment"),
+        # Blank to Python but not to YAML: the dashboard's reader still raises on it.
+        pytest.param(b"\x0c\n# only a comment\n", RAISES, id="form-feed-and-comment"),
         pytest.param(yaml.safe_dump({"cron": {"owner_run_now": BINDING}}).encode(), BINDING,
                      id="written-by-the-previous-version"),
         pytest.param(("model:\n  name: first\n  name: second\ncron:\n" + _binding_yaml(*BINDING_LINES)).encode(),
@@ -575,10 +584,209 @@ async def test_a_binding_read_error_below_the_reader_grants_nothing(world, monke
     before = world.store.read_bytes()
     async with _client(world.adapter) as cli:
         response = await _post(cli, _body(str(uuid4())))
-        assert response.status == 404
-        assert await response.json() == {"detail": {"code": "not_found"}}
+        # The route's one config read gives the rule as well, so the failed read proves no rule.
+        assert response.status == 403
+        assert (await response.json())["error"]["code"] == ROUTE_NOT_ALLOWED
     assert calls == []
     _nothing_started(world, before)
+
+
+# Each one is the exact rule to the general YAML loader, which keeps the last of two equal keys.
+AMBIGUOUS_POLICY = [
+    pytest.param(
+        "gateway:\n  api_server:\n    allowed_routes:\n    - /api/cron\n    allowed_routes:\n    - '" + RULE + "'\n",
+        id="allowed-routes-twice",
+    ),
+    pytest.param(
+        "gateway:\n  api_server:\n    allowed_routes: '" + RULE + "'\n    allowed_routes: '" + RULE + "'\n",
+        id="same-rule-twice",
+    ),
+    pytest.param("gateway:\n  api_server:\n    allowed_routes: []\n  api_server:\n    allowed_routes:\n    - '"
+                 + RULE + "'\n", id="api-server-twice"),
+    pytest.param("gateway:\n  api_server:\n    allowed_routes:\n    - /\n" + ROUTES_YAML, id="gateway-twice"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_yaml", AMBIGUOUS_POLICY)
+async def test_an_ambiguous_route_policy_on_disk_grants_nothing_and_never_reaches_the_core(
+    world, monkeypatch, policy_yaml
+):
+    from gateway.platforms.api_server_route_list import _classify_allowed_routes
+
+    text = "cron:\n" + _binding_yaml(*BINDING_LINES) + policy_yaml
+    legacy = yaml.safe_load(text)
+    assert _classify_allowed_routes(legacy) == (api_server._ROUTES_ALLOWLIST, [RULE])
+    assert run_now.binding_from_config(legacy) == BINDING
+    (world.home / "config.yaml").write_text(text, encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(run_now, "_call_core", lambda *args: calls.append(args))
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        for mode in ("start", "status"):
+            response = await _post(cli, _body(str(uuid4()), mode))
+            assert response.status == 403
+            assert (await response.json())["error"]["code"] == ROUTE_NOT_ALLOWED
+    assert calls == []
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy_yaml",
+    [
+        pytest.param("model:\n  name: first\n  name: second\n" + ROUTES_YAML, id="duplicate-in-another-section"),
+        pytest.param("gateway:\n  other:\n    name: first\n    name: second\n" + ROUTES_YAML[len("gateway:\n"):],
+                     id="duplicate-beside-api-server"),
+        pytest.param("gateway:\n  api_server:\n    other:\n      name: first\n      name: second\n"
+                     + ROUTES_YAML[len("gateway:\n  api_server:\n"):], id="duplicate-beside-the-rule"),
+        pytest.param(ROUTES_YAML, id="unambiguous-rule"),
+        pytest.param("gateway:\n  api_server:\n    allowed_routes: 'post  /api/cron/jobs/{job_id}/run-now/'\n",
+                     id="unambiguous-rule-normalized"),
+    ],
+)
+async def test_a_duplicate_off_the_policy_path_or_an_unambiguous_rule_still_works(world, policy_yaml):
+    (world.home / "config.yaml").write_text("cron:\n" + _binding_yaml(*BINDING_LINES) + policy_yaml, encoding="utf-8")
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        first = await _post(cli, _body(request_id))
+        assert first.status == 202
+        receipt = await first.json()
+        status = await _post(cli, _body(request_id, "status"))
+        assert (status.status, await status.json()) == (200, receipt)
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+    assert _effects(world.home) == ["started", "finished"]
+    assert _manual_rows(world.home) == [(receipt["id"], "completed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "on_disk,route_reads,expected",
+    [
+        pytest.param("both", "binding-only", (403, ROUTE_NOT_ALLOWED), id="its-read-has-no-rule"),
+        pytest.param("both", "rule-only", (404, "not_found"), id="its-read-has-no-binding"),
+        pytest.param("rule-only", "both", (404, "no_run_recorded"), id="its-read-has-both"),
+    ],
+)
+async def test_one_request_takes_the_rule_and_the_binding_from_its_one_config_read(
+    world, monkeypatch, on_disk, route_reads, expected
+):
+    """The route's own read of the config path is served from memory; the middleware still reads the disk."""
+    import builtins
+    import io
+
+    contents = {
+        "both": "cron:\n" + _binding_yaml(*BINDING_LINES) + ROUTES_YAML,
+        "binding-only": "cron:\n" + _binding_yaml(*BINDING_LINES),
+        "rule-only": ROUTES_YAML,
+    }
+    config = os.fspath(world.home / "config.yaml")
+    (world.home / "config.yaml").write_text(contents[on_disk], encoding="utf-8")
+    real_open, opened = builtins.open, []
+
+    def route_read(file, *args, **kwargs):
+        if isinstance(file, (str, os.PathLike)) and os.fspath(file) == config:
+            opened.append(file)
+            return io.StringIO(contents[route_reads])
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", route_read)
+    real_core, modes = run_now._call_core, []
+    monkeypatch.setattr(run_now, "_call_core", lambda grant, call, mode: modes.append(mode) or real_core(grant, call, mode))
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4()), "status"))
+        reply = await response.json()
+    assert len(opened) == 1
+    if expected[0] == 403:
+        assert (response.status, reply["error"]["code"]) == expected
+    else:
+        assert (response.status, reply) == (expected[0], {"detail": {"code": expected[1]}})
+    assert modes == (["status"] if expected[1] == "no_run_recorded" else [])
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_a_config_snapshot_that_raises_grants_nothing(world, monkeypatch):
+    def broken(_path):
+        raise ValueError("unclassifiable")
+
+    monkeypatch.setattr(run_now, "read_config_snapshot", broken)
+    calls = []
+    monkeypatch.setattr(run_now, "_call_core", lambda *args: calls.append(args))
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        for mode in ("start", "status"):
+            response = await _post(cli, _body(str(uuid4()), mode))
+            assert response.status == 403
+            assert (await response.json())["error"]["code"] == ROUTE_NOT_ALLOWED
+    assert calls == []
+    _nothing_started(world, before)
+
+
+UNRESTRICTED, DENY_ALL, ALLOWLIST = api_server._ROUTES_UNRESTRICTED, api_server._ROUTES_DENY_ALL, api_server._ROUTES_ALLOWLIST
+
+
+@pytest.mark.parametrize(
+    "content,expected",
+    [
+        pytest.param(None, (UNRESTRICTED, [], None), id="missing-file"),
+        pytest.param(b"", (UNRESTRICTED, [], None), id="empty-file"),
+        pytest.param(b"  \n# only a comment\n", (UNRESTRICTED, [], None), id="whitespace-and-comment"),
+        # Blank by _read_raw_config_root's own test, so absent as there.
+        pytest.param(b"\x0c\n# only a comment\n", (UNRESTRICTED, [], None), id="form-feed-and-comment"),
+        pytest.param(b"null\n", (DENY_ALL, [], None), id="explicit-null-root"),
+        pytest.param(b"- a\n- b\n", (DENY_ALL, [], None), id="list-root"),
+        pytest.param(yaml.safe_dump({"cron": {"owner_run_now": BINDING},
+                                     "gateway": {"api_server": {"allowed_routes": [RULE]}}}).encode(),
+                     (ALLOWLIST, [RULE], BINDING), id="written-by-the-previous-version"),
+        pytest.param(b"gateway:\n  api_server:\n    allowed_routes: 0\n", (DENY_ALL, [], None), id="zero"),
+        pytest.param(b"gateway:\n  api_server:\n    allowed_routes: -1\n", (DENY_ALL, [], None), id="negative"),
+        pytest.param(b"gateway:\n  api_server:\n    allowed_routes: []\n", (UNRESTRICTED, [], None), id="empty-list"),
+        pytest.param(b"gateway:\n  api_server:\n    allowed_routes: ''\n", (DENY_ALL, [], None), id="empty-string"),
+        pytest.param(("model: modèle\n" + ROUTES_YAML).encode("utf-8"), (ALLOWLIST, [RULE], None),
+                     id="multibyte-text-off-the-path"),
+        pytest.param(ROUTES_YAML.replace("run-now", "run-nöw").encode("utf-8"),
+                     (ALLOWLIST, [RULE.replace("run-now", "run-nöw")], None), id="multibyte-rule-is-another-rule"),
+        pytest.param(("model:\n  name: first\n  name: second\ncron:\n" + _binding_yaml(*BINDING_LINES)
+                      + ROUTES_YAML).encode(), (ALLOWLIST, [RULE], BINDING), id="duplicate-off-the-path"),
+        pytest.param(ROUTES_YAML.encode() + b"\x00\n", RAISES, id="nul-byte"),
+        pytest.param(b"\xff\xfegateway: {}\n", RAISES, id="invalid-utf8"),
+        pytest.param(b"gateway: [unclosed\n", RAISES, id="unparseable"),
+        pytest.param(b"gateway: {}\n---\ngateway: {}\n", RAISES, id="two-documents"),
+    ],
+)
+def test_the_strict_config_snapshot(tmp_path, content, expected):
+    path = tmp_path / "config.yaml"
+    if content is not None:
+        path.write_bytes(content)
+    if expected is RAISES:
+        with pytest.raises((yaml.YAMLError, ValueError)):
+            run_now.read_config_snapshot(path)
+        return
+    mode, patterns, root = run_now.read_config_snapshot(path)
+    assert (mode, patterns, run_now.binding_from_config(root)) == expected
+
+
+@pytest.mark.parametrize("policy_yaml", AMBIGUOUS_POLICY)
+def test_the_strict_config_snapshot_gives_no_rule_for_an_ambiguous_policy(tmp_path, policy_yaml):
+    path = tmp_path / "config.yaml"
+    path.write_text(policy_yaml, encoding="utf-8")
+    mode, patterns, _root = run_now.read_config_snapshot(path)
+    assert mode != api_server._ROUTES_ALLOWLIST and patterns == []
+
+
+def test_a_config_snapshot_that_cannot_be_classified_raises(tmp_path, monkeypatch):
+    from gateway.platforms import api_server_route_list
+
+    def broken(_raw):
+        raise TypeError("unclassifiable")
+
+    monkeypatch.setattr(api_server_route_list, "_classify_allowed_routes", broken)
+    path = tmp_path / "config.yaml"
+    path.write_text(ROUTES_YAML, encoding="utf-8")
+    with pytest.raises(TypeError):
+        run_now.read_config_snapshot(path)
 
 
 @pytest.mark.asyncio
@@ -712,7 +920,7 @@ async def test_detectable_hold_or_drain_starts_nothing_but_a_receipt_stays_reada
     assert _effects(world.home) == effects == ["started", "finished"]
     assert _manual_rows(world.home) == [(receipt["id"], "completed")]
     assert world.store.read_bytes() == before
-    assert world.adapter._pending_agent_requests == 0
+    await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
 
 
 @pytest.mark.asyncio
@@ -727,6 +935,50 @@ async def test_a_hold_read_that_raises_counts_as_no_hold(world, monkeypatch):
         response = await _post(cli, _body(str(uuid4())))
         assert response.status == 202
     assert _effects(world.home) == ["started", "finished"]
+
+
+@pytest.mark.asyncio
+async def test_a_delayed_hold_check_uses_the_time_of_the_check(world, monkeypatch):
+    """A real journeys marker whose run starts while the queued hold check waits for a worker holds the start."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hermes_cli import journeys_hold
+
+    monkeypatch.setattr(journeys_hold, "get_default_hermes_root", lambda: world.home)
+    marker_start = int(time.time()) + 2  # a whole second, one to two seconds ahead
+    (world.home / "journeys").mkdir()
+    (world.home / "journeys" / "settings").touch()
+    started = datetime.fromtimestamp(marker_start, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    (world.home / "journeys" / "result").write_text(f"result=started\nstarted={started}\n", encoding="utf-8")
+    real_state = journeys_hold.state
+    assert real_state(time.time())["active"] is False
+
+    # One executor worker: the status read leaves it busy until the run has started, so the hold
+    # check queued after it is delayed past the marker's start.
+    executor = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(executor)
+    real_core, checked = run_now._call_core, []
+
+    def status_then_busy_worker(grant, call, mode):
+        result = real_core(grant, call, mode)
+        if mode == "status":
+            executor.submit(lambda: time.sleep(max(0.0, marker_start + 0.25 - time.time())))
+        return result
+
+    def recorded_state(now):
+        checked.append(now)
+        return real_state(now)
+
+    monkeypatch.setattr(run_now, "_call_core", status_then_busy_worker)
+    monkeypatch.setattr(journeys_hold, "state", recorded_state)
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 503
+        assert await response.json() == {"detail": {"code": "gateway_unavailable"}}
+    assert len(checked) == 1 and checked[0] >= marker_start
+    assert real_state(checked[0])["active"] is True
+    _nothing_started(world, before)
 
 
 @pytest.mark.asyncio
@@ -765,6 +1017,8 @@ async def test_ineligible_job_is_a_fixed_409_before_submission(world):
         response = await _post(cli, _body(str(uuid4())))
         assert response.status == 409
         assert await response.json() == {"detail": {"code": "not_eligible", "reason": "ineligible"}}
+    # The core refused on the worker: the reply can come before the worker queues the release.
+    await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
     _nothing_started(world, before)
 
 
