@@ -70,6 +70,8 @@ PAGE_CHECK_RETRY_WAIT_SECONDS = 30
 PAGE_CHECK_RETRY_MIN_SECONDS = 120
 PAGE_CHECK_OUTPUT_BYTES = 16000
 PAGE_CHECK_LINES = 20
+PAGE_CHECK_NOTE_SECONDS = 0.5  # whole-tree mode: one scan of the descendants at most this often (it reads /proc)
+PAGE_CHECK_STOP_SECONDS = 10  # whole-tree mode: the longest wait for the tree's end after its kill
 # A page check line is kept only in the fixed form: FAIL <words> or the count line, 200 characters at most.
 _PAGE_LINE = re.compile(r"(?=.{1,200}\Z)(FAIL [A-Za-z0-9 :_()-]*|page check failed: [0-9]+ failure\(s\))")
 # The dashboard serving Connections and Models runs as the default profile; one job runs the
@@ -831,9 +833,10 @@ def _http_send(method: str, url: str, body: Optional[Dict[str, Any]], key: str):
         return response.status_code, None
 
 
-def _read_page_check_output(proc, deadline: float) -> Optional[bytes]:
+def _read_page_check_output(proc, deadline: float, note: Optional[Callable[[], None]] = None) -> Optional[bytes]:
     """One loop in the calling thread: keeps the first PAGE_CHECK_OUTPUT_BYTES of the pipe and drops the rest, so the
-    child never blocks. It ends with the direct child (one last read of what is ready), never at the end of the pipe."""
+    child never blocks. It ends with the direct child (one last read of what is ready), never at the end of the pipe.
+    ``note``, in whole-tree mode, notes the script's descendants at each turn."""
     data = b""
     try:
         with selectors.DefaultSelector() as selector:  # unlike select.select, no limit on the descriptor number
@@ -841,6 +844,8 @@ def _read_page_check_output(proc, deadline: float) -> Optional[bytes]:
             while True:
                 if time.monotonic() >= deadline:
                     return data
+                if note is not None:
+                    note()
                 ended = proc.poll() is not None
                 if selector.select(0 if ended else 0.05):
                     chunk = os.read(proc.stdout.fileno(), 65536)
@@ -854,35 +859,148 @@ def _read_page_check_output(proc, deadline: float) -> Optional[bytes]:
         return None
 
 
-def _run_page_check(path: str, deadline: float):
+class PageCheckTreeRunning(RuntimeError):
+    """Whole-tree mode: a process of the page check's tree still ran PAGE_CHECK_STOP_SECONDS after its kill."""
+
+
+class _PageCheckTree:
+    """Whole-tree mode of _run_page_check. The script leads a new session and process group. While it runs, every
+    descendant seen is noted (a browser may detach into a session of its own); on every way out the script with its
+    live descendants, each noted process still running, and every process of the script's group or session are
+    frozen and killed, and their end is confirmed before the script is reaped."""
+
+    def __init__(self, proc) -> None:
+        import psutil  # whole-tree mode only: the hourly watch never loads it
+        from agent.deadline import kill_process_tree
+
+        self.proc, self.psutil, self.kill_tree = proc, psutil, kill_process_tree
+        self.noted: Dict[tuple, Any] = {}  # (pid, create time): the process, so that a reused pid is never taken for it
+        self.noted_at: Optional[float] = None
+
+    def note(self) -> None:
+        now = time.monotonic()
+        if self.noted_at is not None and now - self.noted_at < PAGE_CHECK_NOTE_SECONDS:
+            return
+        self.noted_at = now
+        self._note()
+
+    def _note(self) -> None:
+        if self.proc.returncode is not None:  # reaped: its pid may be another process's now
+            return
+        try:
+            descendants = self.psutil.Process(self.proc.pid).children(recursive=True)
+        except self.psutil.Error:
+            return
+        for process in descendants:
+            try:
+                self.noted.setdefault((process.pid, process.create_time()), process)
+            except self.psutil.Error:
+                continue
+
+    def wait(self, deadline: float) -> Optional[int]:
+        """The poll loop in place of the plain wait: the script's exit status, None when the deadline passed first."""
+        while True:
+            self.note()
+            status = self.proc.poll()
+            if status is not None:
+                return status
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            time.sleep(min(0.05, left))
+
+    def _running(self) -> list:
+        """Each process of the tree that still runs; a zombie has ended. The script's pid is its group's and its
+        session's id; once the script is reaped, a live process of that pid is another one, and then no process of
+        the old group or session is left (their id would still be taken)."""
+        psutil, pid = self.psutil, self.proc.pid
+        found = list(self.noted.values())
+        if self.proc.returncode is None:
+            found.append(psutil.Process(pid))
+        if self.proc.returncode is None or not psutil.pid_exists(pid):
+            for other in psutil.pids():  # a scan that raises is no confirmed end
+                try:
+                    if pid in (os.getsid(other), os.getpgid(other)):
+                        found.append(psutil.Process(other))
+                except (OSError, psutil.Error):
+                    continue
+        running, seen = [], set()
+        for process in found:
+            try:
+                if process.pid not in seen and process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                    seen.add(process.pid)
+                    running.append(process)
+            except psutil.Error:
+                continue
+        return running
+
+    def stop(self) -> None:
+        if self.proc.returncode is None:  # not reaped, so its pid is still its own
+            self._note()  # the last look at its descendants before they are killed
+            self.kill_tree(self.proc.pid)  # frozen, then killed with its live descendants and its group
+        for process in self._running():  # the noted, the group and the session, each with its live descendants
+            if process.pid != self.proc.pid and process.is_running():  # identity by create time
+                self.kill_tree(process.pid)
+        end = time.monotonic() + PAGE_CHECK_STOP_SECONDS
+        while running := self._running():
+            for process in running:
+                try:
+                    process.kill()  # psutil checks the identity before the signal
+                except self.psutil.Error:
+                    continue
+            time.sleep(0.05)
+            if time.monotonic() >= end and self._running():
+                raise PageCheckTreeRunning("a process of the page check still runs after its kill")
+        self.proc.wait()
+
+
+def _run_page_check(path: str, deadline: float, *, env: Optional[Dict[str, str]] = None, whole_tree: bool = False):
     """``(outcome, page_lines)``: page_lines is the kept lines of the script's standard output, None when none were captured.
-    ``deadline`` is the absolute time.monotonic() limit, taken before the first launch."""
+    ``deadline`` is the absolute time.monotonic() limit, taken before the first launch. ``env``: the script's whole
+    environment, for both launches. ``whole_tree``: the script leads a new session, and the runner returns only once
+    every process of its tree has ended (see _PageCheckTree); else PageCheckTreeRunning."""
     floor = PAGE_CHECK_RETRY_MIN_SECONDS if isinstance(deadline, _RetryDeadline) else 0
+    options: Dict[str, Any] = {} if env is None else {"env": env}
+    if whole_tree:
+        options["start_new_session"] = True
     for stdout in (subprocess.PIPE, subprocess.DEVNULL):  # no pipe: run the script as before, with no lines
         left = deadline - time.monotonic()
         if left <= 0 or left < floor:  # every launch, the fallback too, needs its time
             return None if floor else (UNKNOWN, None)
         try:
-            proc = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL,
+                                    **options)
             break
         except OSError:
             pass
     else:
         return FAIL, None
+    tree = _PageCheckTree(proc) if whole_tree else None
     try:
-        data = _read_page_check_output(proc, deadline) if proc.stdout else None
+        data = _read_page_check_output(proc, deadline, tree and tree.note) if proc.stdout else None
         try:
             left = deadline - time.monotonic()
             if left <= 0:  # an exit first seen after the deadline decides nothing
                 raise subprocess.TimeoutExpired(path, 0)
-            outcome = PASS if proc.wait(timeout=left) == 0 else FAIL
+            if tree is None:
+                outcome = PASS if proc.wait(timeout=left) == 0 else FAIL
+            else:
+                status = tree.wait(deadline)
+                if status is None:
+                    raise subprocess.TimeoutExpired(path, 0)
+                outcome = PASS if status == 0 else FAIL
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            if tree is None:
+                proc.kill()
+                proc.wait()
             outcome = UNKNOWN
     finally:
-        if proc.stdout:
-            proc.stdout.close()
+        try:
+            if tree is not None:
+                tree.stop()
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
     if data is None:
         return outcome, None
     lines = data.decode("utf-8", "replace").split("\n")
