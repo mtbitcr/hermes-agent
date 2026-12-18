@@ -280,8 +280,9 @@ def test_the_one_run_has_one_absolute_deadline_600_seconds_after_the_check_began
     monkeypatch.setattr(owner_write_watch, "_run_page_check", run)
 
     assert release_owner_app_after.check_pages(7) == NO_PAGE.format(7)
-    assert runs == [(str(_hourly(root)), 1600.0, {"env": _allowed(), "whole_tree": True})]
-    assert type(runs[0][1]) is float
+    assert [(path, deadline, {k: v for k, v in keywords.items() if k != "hold_fd"}) for path, deadline, keywords in runs] == [
+        (str(_hourly(root)), 1600.0, {"env": _allowed(), "whole_tree": True})]
+    assert type(runs[0][1]) is float and type(runs[0][2]["hold_fd"]) is int  # the journeys run lock, for the supervisor
 
 
 @pytest.mark.parametrize("home", ["root", "profile", "profile-elsewhere"])
@@ -379,47 +380,88 @@ def test_f2_a_launch_error_never_shows_its_text(root, monkeypatch, capsys):
     assert line == NOT_FINISHED.format(7, NOT_STARTED)
     # One run: the runner's own launch with a pipe, then without one, as in the hourly watch.
     assert [launch["options"]["stdout"] for launch in made] == [subprocess.PIPE, subprocess.DEVNULL]
-    assert {tuple(launch["argv"]) for launch in made} == {(str(_hourly(root)),)}
+    assert {(*launch["argv"][:5], *launch["argv"][7:]) for launch in made} == {
+        (sys.executable, "-I", "-S", "-c", owner_write_watch._PAGE_CHECK_SUPERVISOR, str(_hourly(root)), *_allowed())}
     assert SECRET not in line and capsys.readouterr() == ("", "")
 
 
-@pytest.mark.linux_only
-@pytest.mark.live_system_guard_bypass  # the whole-tree stop signals the script's own new group
-@pytest.mark.parametrize(
-    ("runs_for", "line"),
-    [(601.0, NOT_FINISHED.format(7, TOO_LONG)), (600.0, PASSED.format(7))],
-    ids=["past-600-seconds", "at-600-seconds"],
-)
-def test_f3_the_one_run_is_stopped_at_its_600_second_deadline(root, monkeypatch, capsys, runs_for, line):
-    """F3: a run past 600 seconds is killed, with point 12 (d); one launch, no retry. The whole-tree
-    runner polls the script up to the deadline, its last look exactly at it."""
-    _script(root)
-    clock = Clock(still=10**6).install(monkeypatch)
-    with _owned_process() as owned:
-        made = _launches(monkeypatch, lambda argv, **options: Process(runs_for, 0, clock, owned))
+def _clock_moves_when_read(monkeypatch, start: float, moves: dict) -> list:
+    """time.monotonic of the check and of its runner: ``start``, then the value of ``moves`` (the runner's read size:
+    64 for the supervisor's status pipe, 65536 for the script's output) as soon as the runner has read a chunk of that
+    size whose start is the key's text. The reads themselves are real."""
+    now = [start]
 
-        assert release_owner_app_after.check_pages(7) == line
-        [launch] = made
-        assert launch["argv"] == [str(_hourly(root))] and launch["options"]["stdin"] == subprocess.DEVNULL
-        assert (launch["options"]["env"], launch["options"]["start_new_session"]) == (_allowed(), True)
-        process = launch["process"]
-        assert process.polls[0] == 1000.0 and process.polls[-1] == 1600.0 and max(process.polls) == 1600.0
-        assert process.waits == [None] and process.killed is (runs_for > 600)
+    def read(fd, size):
+        chunk = os.read(fd, size)
+        for (moved_by, text), to in moves.items():
+            if size == moved_by and chunk.startswith(text):
+                now[0] = to
+        return chunk
+
+    monkeypatch.setattr(owner_write_watch, "os", SimpleNamespace(**{**vars(os), "read": read}))
+    for module in (release_owner_app_after, owner_write_watch):
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+    return now
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    ("read_at", "line"),
+    [(1601.0, NOT_FINISHED.format(7, TOO_LONG)), (1600.0, NOT_FINISHED.format(7, TOO_LONG)), (1599.5, PASSED.format(7))],
+    ids=["past-600-seconds", "at-600-seconds", "before-600-seconds"],
+)
+def test_f3_the_one_run_is_stopped_at_its_600_second_deadline(root, monkeypatch, capsys, read_at, line):
+    """F3 and finding C: the script's exit 0 counts only when the clock is still before the deadline right after its
+    status was read; read at or past 600 seconds, it is the ten-minute line. One launch, no retry, and the end of the
+    tree is confirmed either way (the supervisor exited 0)."""
+    _script(root)
+    _clock_moves_when_read(monkeypatch, 1000.0, {(64, b"S "): read_at})
+    made = _launches(monkeypatch, subprocess.Popen)
+
+    assert release_owner_app_after.check_pages(7) == line
+    [launch] = made
+    assert launch["argv"][7:] == [str(_hourly(root)), *_allowed()] and launch["options"]["stdin"] == subprocess.PIPE
+    assert (launch["options"]["env"], launch["options"]["start_new_session"]) == (_allowed(), True)
+    assert launch["process"].returncode == 0 and _free(root)
     assert capsys.readouterr() == ("", "")
 
 
-@pytest.mark.live_system_guard_bypass  # the whole-tree stop signals the script's own new group
 @pytest.mark.linux_only
-def test_f3_a_real_script_still_running_at_the_deadline_is_killed(root, monkeypatch, capfd):
-    """F3 with a real script: the clock passes the deadline while it runs, so the runner kills it;
-    the FAIL line it wrote first is not shown."""
-    _script(root, text=f"#!/bin/sh\necho '{FAILS[0]}'\nexec sleep 1000\n")
-    Clock(still=2, step=300.0).install(monkeypatch)
+@pytest.mark.parametrize("launch", ["early-end-of-output", "no-pipe-fallback"])
+def test_finding_c_a_status_first_read_after_the_cutoff_is_unknown_and_the_end_is_still_confirmed(
+    root, tmp_path, monkeypatch, capsys, launch
+):
+    """Finding C: after an early end of the script's standard output, and on the no-pipe fallback, an exit 0 whose
+    status is first read past the deadline gives the ten-minute line; the supervisor still confirms the tree's end."""
+    _script(root, text="#!/bin/sh\necho 'FAIL home 390 no_overflow'\nexec >&-\nsleep 0.3\nexit 0\n")
+    _clock_moves_when_read(monkeypatch, 1000.0, {(64, b"S "): 1600.5})
+    real = subprocess.Popen
+
+    def popen(argv, **options):
+        if launch == "no-pipe-fallback" and options["stdout"] == subprocess.PIPE:
+            raise OSError(24, "Too many open files")
+        return real(argv, **options)
+
+    made = _launches(monkeypatch, popen)
+
+    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, TOO_LONG)
+    assert made[-1]["options"]["stdout"] == (subprocess.PIPE if launch == "early-end-of-output" else subprocess.DEVNULL)
+    assert made[-1]["process"].returncode == 0 and _free(root)
+    assert release_owner_app_after._LOCKS_KEPT_TO_THE_END == [] and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.linux_only
+def test_f3_a_real_script_still_running_at_the_deadline_is_killed(root, tmp_path, monkeypatch, capfd):
+    """F3 with a real script: the clock passes the deadline while it runs (once its FAIL line was read), so the
+    supervisor kills it and confirms the end; the FAIL line it wrote first is not shown."""
+    pid_file = tmp_path / "pid"
+    _script(root, text=f"#!/bin/sh\necho $$ > '{pid_file}'\necho '{FAILS[0]}'\nexec sleep 1000\n")
+    _clock_moves_when_read(monkeypatch, 1000.0, {(65536, b"FAIL"): 1700.0})
     made = _launches(monkeypatch, subprocess.Popen)
 
     assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, TOO_LONG)
     [launch] = made
-    assert launch["process"].returncode == -signal.SIGKILL
+    assert launch["process"].returncode == 0 and not _running_pid(int(pid_file.read_text()))
     assert capfd.readouterr() == ("", "")
 
 
@@ -546,9 +588,13 @@ def test_f8_an_exception_inside_the_check_gives_its_type_only(root, monkeypatch,
 def test_a_read_of_the_output_that_raises_leaves_the_exit_status_to_decide(root, monkeypatch, capfd):
     """A read that raises: the runner keeps no line, and exit 0 is still a pass."""
     _script(root, _output(*OTHER), 0)
-    monkeypatch.setattr(owner_write_watch, "os", SimpleNamespace(
-        read=_raising(OSError(5, SECRET)), getsid=os.getsid, getpgid=os.getpgid,  # the whole-tree stop's own reads
-    ))
+
+    def read(fd, size):  # the script's output only (65536 at a time); the supervisor's status pipe is read as ever
+        if size == 65536:
+            raise OSError(5, SECRET)
+        return os.read(fd, size)
+
+    monkeypatch.setattr(owner_write_watch, "os", SimpleNamespace(**{**vars(os), "read": read}))
 
     assert release_owner_app_after.check_pages(7) == PASSED.format(7)
     assert capfd.readouterr() == ("", "")
@@ -584,16 +630,17 @@ def test_the_check_never_opens_the_scripts_access_files_and_loads_no_module(root
 
     assert line == NOT_PASSED.format(7, "; ".join(FAILS[:2]))
     env = _allowed()
-    assert [args for event, args in events if event == "subprocess.Popen"] == [(str(script), [str(script)], None, env)]
+    [(executable, argv, cwd, popen_env)] = [args for event, args in events if event == "subprocess.Popen"]
+    supervisor = [sys.executable, "-I", "-S", "-c", owner_write_watch._PAGE_CHECK_SUPERVISOR]
+    assert (executable, argv[:5], argv[7:], cwd, popen_env) == (sys.executable, supervisor, [str(script), *env], None, env)
     assert set(env) <= set(release_owner_app_after._ENV_NAMES)
     opened = [args[0] for event, args in events if event == "open"]
-    # Paths: the journeys run lock, the runner's no standard input, and the process table under
-    # /proc (the whole-tree stop); numbers: the pipe of the script's output.
+    # Paths: the journeys run lock and the supervisor's no standard error; numbers: the pipes. The process table is
+    # the supervisor's to read, never this process's.
     paths = [os.fsdecode(path) for path in opened if not isinstance(path, int)]
-    assert paths[0] == str(root / "journeys" / "run.lock") and paths.count(os.devnull) == 1
-    assert [path for path in paths[1:] if path != os.devnull and not path.startswith("/proc/")] == []
+    assert paths == [str(root / "journeys" / "run.lock"), os.devnull]
     listed = [os.fsdecode(args[0]) for event, args in events if event in ("os.listdir", "os.scandir")]
-    assert set(listed) <= {"/proc"}
+    assert listed == []
     assert not [event for event, args in events if "secrets" in repr(args) or "page-check/" in repr(args)]
     assert not [args[0] for event, args in events if event == "import"]
     assert capfd.readouterr() == ("", "")
@@ -761,7 +808,7 @@ def _no_start(root, monkeypatch):
 
 def _past_the_deadline(root, monkeypatch):
     _script(root, text=f"#!/bin/sh\necho '{FAILS[0]}'\nexec sleep 1000\n")
-    Clock(still=2, step=300.0).install(monkeypatch)
+    _clock_moves_when_read(monkeypatch, 1000.0, {(65536, b"FAIL"): 1700.0})
 
 
 def _raises_inside(root, monkeypatch):
@@ -1128,31 +1175,111 @@ def test_finding_2_a_lock_that_fails_after_its_open_gives_an_error_line_closes_i
     assert made == [] and opened == closed and len(opened) == 1
 
 
-@pytest.mark.parametrize("error", [owner_write_watch.PageCheckTreeRunning(SECRET), RuntimeError(SECRET)])
-def test_finding_2_a_runner_that_raises_keeps_the_lock_to_the_end_of_the_process(root, monkeypatch, kept_locks, error):
-    """The tree may still run: the lock stays held (start.sh then refuses the journeys) and the
-    descriptor is kept; PageCheckTreeRunning gives the ten-minute line, another error its type."""
+@pytest.mark.parametrize(("error", "reason"), [
+    (owner_write_watch.PageCheckTreeRunning(SECRET, deadline_passed=True), TOO_LONG),
+    (owner_write_watch.PageCheckTreeRunning(SECRET), ERROR.format("PageCheckTreeRunning")),
+    (RuntimeError(SECRET), ERROR.format("RuntimeError")),
+], ids=["tree-running-past-the-deadline", "tree-running-before-the-deadline", "another-error"])
+def test_finding_2_a_runner_that_raises_keeps_the_lock_to_the_end_of_the_process(
+    root, monkeypatch, kept_locks, error, reason
+):
+    """The tree may still run: the lock stays held (start.sh then refuses the journeys) and the descriptor is kept.
+    Finding D: PageCheckTreeRunning gives the ten-minute line only when the deadline had passed, else its type."""
     _script(root)
     monkeypatch.setattr(owner_write_watch, "_run_page_check", _raising(error))
 
-    line = release_owner_app_after.check_pages(7)
-    if isinstance(error, owner_write_watch.PageCheckTreeRunning):
-        assert line == NOT_FINISHED.format(7, TOO_LONG)
-    else:
-        assert line == NOT_FINISHED.format(7, ERROR.format("RuntimeError"))
+    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, reason)
     assert len(kept_locks) == 1 and not _free(root)
     assert fcntl.fcntl(kept_locks[0], fcntl.F_GETFD) & fcntl.FD_CLOEXEC  # out of _tell_owner's send and start.sh
 
 
-@pytest.mark.linux_only
-def test_finding_2_the_real_runner_raising_page_check_tree_running_keeps_the_lock(root, monkeypatch, kept_locks):
-    _script(root)
-    monkeypatch.setattr(owner_write_watch, "PAGE_CHECK_STOP_SECONDS", 0.2)
-    stays = SimpleNamespace(pid=None, kill=lambda: None, is_running=lambda: False)  # never a pid
-    monkeypatch.setattr(owner_write_watch._PageCheckTree, "_running", lambda self: [stays])
+# A stand-in supervisor whose stop is never confirmed: it reports exit 0 (or nothing) and stays; it holds what it got.
+_STAYS = "import os, sys, time\nos.write(int(sys.argv[2]), b'S 0\\n')\ntime.sleep(30)\n"
+_SILENT = "import os, sys, time\nos.close(0)\ntime.sleep(30)\n"
 
-    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, TOO_LONG)
-    assert len(kept_locks) == 1 and not _free(root)
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(("supervisor", "seconds", "reason"), [
+    (_STAYS, 600, ERROR.format("PageCheckTreeRunning")),
+    (_SILENT, 0.5, TOO_LONG),
+], ids=["unconfirmed-before-the-deadline", "unconfirmed-after-the-deadline"])
+def test_finding_b_d_an_unconfirmed_stop_keeps_the_lock_while_the_supervisor_lives(
+    root, monkeypatch, kept_locks, supervisor, seconds, reason
+):
+    """Findings B and D with the real runner: the supervisor never confirms the end. One line: its type when the
+    deadline had not passed, the ten-minute line when it had. The lock stays held, by the supervisor too, so it is
+    still held once this process let its copy go, and free only once the supervisor has ended."""
+    _script(root)
+    monkeypatch.setattr(owner_write_watch, "_PAGE_CHECK_SUPERVISOR", supervisor)
+    monkeypatch.setattr(owner_write_watch, "PAGE_CHECK_STOP_SECONDS", 0.3)
+    monkeypatch.setattr(release_owner_app_after, "_DEADLINE_SECONDS", seconds)
+    made = _launches(monkeypatch, subprocess.Popen)
+    try:
+        assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, reason)
+        [launch] = made
+        assert len(kept_locks) == 1 and not _free(root) and launch["process"].poll() is None
+        os.close(kept_locks.pop())  # as at the end of the release process
+        assert not _free(root)  # the supervisor's copy
+    finally:
+        made[0]["process"].kill()
+        made[0]["process"].wait()
+    assert _free(root)
+
+
+_RELEASE_SIDE = """
+import fcntl, os, sys, threading, time
+from hermes_cli import owner_write_watch
+lock = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+if sys.argv[3] == "exits":
+    threading.Timer(1.0, os._exit, (0,)).start()
+owner_write_watch._run_page_check(sys.argv[2], time.monotonic() + 600, env={"PATH": os.environ["PATH"]},
+                                  whole_tree=True, hold_fd=lock)
+"""
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("end", ["killed", "exits"])
+def test_finding_b_the_lock_outlives_the_release_process_until_the_tree_has_ended(tmp_path, end):
+    """Finding B: the release-side process (a child Python process) is killed, or exits, while the check's detached
+    browser stand-in still runs: the lock is never free while that process lives, and it is free once it has ended."""
+    lock_path, pid_file = tmp_path / "run.lock", tmp_path / "pids"
+    helper = tmp_path / "detach.py"
+    helper.write_text("import os, sys, time\nif os.fork() == 0:\n    os.setsid()\n    if os.fork() == 0:\n"
+                      "        open(sys.argv[1], 'w').write(str(os.getpid()))\n        time.sleep(1000)\n"
+                      "    os._exit(0)\nos._exit(0)\n")
+    script = tmp_path / "page-check-hourly.sh"
+    script.write_text(f"#!/bin/sh\n'{sys.executable}' '{helper}' '{pid_file}'\nexec sleep 1000\n")
+    script.chmod(0o755)
+    release = subprocess.Popen([sys.executable, "-c", _RELEASE_SIDE, str(lock_path), str(script), end],
+                               cwd=Path(__file__).resolve().parents[2])
+    try:
+        give_up = time.monotonic() + 10
+        while not (pid_file.exists() and pid_file.read_text()) and time.monotonic() < give_up:
+            time.sleep(0.02)
+        browser = int(pid_file.read_text())
+        if end == "killed":
+            release.kill()
+        release.wait(timeout=10)
+        free_while_it_lived = []
+        while time.monotonic() < give_up:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                free_while_it_lived.append(_running_pid(browser))
+                break
+            except BlockingIOError:
+                time.sleep(0.01)
+            finally:
+                os.close(fd)
+        assert free_while_it_lived == [False]
+    finally:
+        if release.poll() is None:
+            release.kill()
+            release.wait()
+        if pid_file.exists() and pid_file.read_text():
+            with contextlib.suppress(OSError):
+                os.kill(int(pid_file.read_text()), signal.SIGKILL)
 
 
 @pytest.mark.live_system_guard_bypass  # the whole-tree stop signals the script's own new group
@@ -1164,7 +1291,7 @@ def test_finding_2_in_a_release_the_journeys_start_with_the_lock_free_and_the_ch
     """hermes release run: when the journeys start, the lock can be taken and every process the
     check script started (one detached into its own session, as Playwright's browser) has ended.
     The check runs on the real clock, as in production: the release's test clock stands still
-    between its waits, and the runner notes the tree's processes at most every half second."""
+    between its waits."""
     real = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep)  # taken before _run's clock
     monkeypatch.setattr(owner_write_watch, "time", real)
     monkeypatch.setattr(release_owner_app_after, "time", real)

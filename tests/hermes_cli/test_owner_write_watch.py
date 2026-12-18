@@ -4333,14 +4333,13 @@ def test_run_page_check_whole_tree_never_signals_a_process_outside_its_tree(tmp_
 
 
 @pytest.mark.linux_only
-def test_run_page_check_whole_tree_scans_no_group_once_the_scripts_pid_is_another_process(tmp_path, monkeypatch):
-    """After the reap, a live process of the script's pid is another one (the kernel keeps a pid while a group or a
-    session uses it): the old group and session are empty, so no scan is made and nothing of that pid is taken."""
+def test_run_page_check_whole_tree_reads_no_process_table_in_the_calling_process(tmp_path, monkeypatch):
+    """The supervisor, a process of its own, is the tree's boundary: the caller scans no process table."""
     script = tmp_path / "page-check-hourly.sh"
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o755)
-    monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
-    monkeypatch.setattr(psutil, "pids", _denied)  # a scan would raise
+    monkeypatch.setattr(psutil, "pids", _never_called)
+    monkeypatch.setattr(psutil, "Process", _never_called)
     result = watch._run_page_check(str(script), time.monotonic() + 20, whole_tree=True)
     assert result == (watch.PASS, {"lines": [], "not_kept": 0})
 
@@ -4360,68 +4359,239 @@ def test_run_page_check_whole_tree_ends_the_sleep_of_a_waiting_shell_on_the_no_p
     try:
         assert watch._run_page_check(str(script), time.monotonic() + 1.5, whole_tree=True) == (watch.UNKNOWN, None)
         [pid] = [int(word) for word in pids.read_text().split()]
-        assert _ended(pid) and launched[0].returncode == -signal.SIGKILL
+        assert _ended(pid) and launched[0].returncode == 0  # the supervisor confirmed the end
         assert [options["start_new_session"] for options in made] == [True, True]
         assert [options["stdout"] for options in made] == [subprocess.PIPE, subprocess.DEVNULL]
     finally:
         _kill_listed(pids)
 
 
+_STAYS = "import os, sys, time\nos.write(int(sys.argv[2]), b'S 0\\n')\ntime.sleep(30)\n"
+
+
+def _recorded_launches(monkeypatch):
+    """The runner's real launches, each noted."""
+    launched = []
+    real = subprocess.Popen
+    monkeypatch.setattr(watch, "subprocess", SimpleNamespace(
+        Popen=lambda argv, **options: launched.append(real(argv, **options)) or launched[-1],
+        PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired))
+    return launched
+
+
 @pytest.mark.linux_only
-def test_run_page_check_whole_tree_raises_when_a_tree_process_does_not_end(tmp_path, monkeypatch):
-    """The end check sees a process that stays (a stand-in): PageCheckTreeRunning after PAGE_CHECK_STOP_SECONDS."""
+@pytest.mark.parametrize(("supervisor", "seconds", "passed"), [
+    (_STAYS, 20.0, False),
+    ("import os, time\nos.close(0)\ntime.sleep(30)\n", 0.5, True),
+    ("import os, sys\nos.write(int(sys.argv[2]), b'S 0\\n')\nsys.exit(1)\n", 20.0, False),
+], ids=["status-then-stays", "silent-past-the-deadline", "exits-1"])
+def test_run_page_check_whole_tree_raises_when_the_supervisor_does_not_confirm_the_end(
+    tmp_path, monkeypatch, supervisor, seconds, passed
+):
+    """A supervisor that stays PAGE_CHECK_STOP_SECONDS after the status or the stop request, or exits other than 0, is
+    no confirmed end: PageCheckTreeRunning, saying whether the absolute deadline had passed (finding D)."""
     script = tmp_path / "page-check-hourly.sh"
     script.write_text("#!/bin/sh\nexit 0\n")
     script.chmod(0o755)
     monkeypatch.setattr(watch, "PAGE_CHECK_STOP_SECONDS", 0.3)
-    stays = SimpleNamespace(pid=None, kills=[], is_running=lambda: False)  # never a pid: nothing real is signalled
-    stays.kill = lambda: stays.kills.append(1)
-    monkeypatch.setattr(watch._PageCheckTree, "_running", lambda self: [stays])
+    monkeypatch.setattr(watch, "_PAGE_CHECK_SUPERVISOR", supervisor)
+    launched = _recorded_launches(monkeypatch)
     start = time.monotonic()
-    with pytest.raises(watch.PageCheckTreeRunning):
-        watch._run_page_check(str(script), start + 20, whole_tree=True)
-    assert 0.3 <= time.monotonic() - start < 3 and stays.kills
+    try:
+        with pytest.raises(watch.PageCheckTreeRunning) as raised:
+            watch._run_page_check(str(script), start + seconds, whole_tree=True)
+        assert raised.value.deadline_passed is passed and time.monotonic() - start < 3
+    finally:
+        for process in launched:
+            process.kill()
+            process.wait()
 
 
-def _denied(*args, **kwargs):
-    raise psutil.AccessDenied(1)
+_DOUBLE_FORK = (
+    "import os, sys, time\n"
+    "if os.fork() == 0:\n"
+    "    os.setsid()\n"
+    "    if os.fork() == 0:\n"
+    "        open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "        time.sleep(1000)\n"
+    "    os._exit(0)\n"
+    "os._exit(0)\n"  # the launcher ends at once: its grandchild is an orphan in a session of its own
+)
+
+
+def _kill_launched(pids_file):
+    """The test's own cleanup: the detached process it listed, when it still runs (by its command line)."""
+    if pids_file.exists() and pids_file.read_text():
+        try:
+            process = psutil.Process(int(pids_file.read_text()))
+            if "launcher.py" in " ".join(process.cmdline()):
+                process.kill()
+        except psutil.Error:
+            pass
+
+
+def _launching_script(tmp_path, before, after):
+    helper = tmp_path / "launcher.py"
+    helper.write_text(_DOUBLE_FORK)
+    pids = tmp_path / "pids"
+    script = tmp_path / "page-check-hourly.sh"
+    script.write_text(f"#!/bin/sh\n{before}'{sys.executable}' '{helper}' '{pids}'\n"
+                      f"while [ ! -s '{pids}' ]; do sleep 0.01; done\n{after}")
+    script.chmod(0o755)
+    return script, pids
+
+
+@pytest.mark.live_system_guard_bypass  # the supervisor kills the script's detached descendants
+@pytest.mark.linux_only
+@pytest.mark.parametrize(("before", "after", "seconds", "outcome"), [
+    ("", "exit 0\n", 20.0, watch.PASS),
+    ("sleep 0.6\n", "sleep 0.2\nexit 1\n", 20.0, watch.FAIL),
+    ("", "exec sleep 1000\n", 1.5, watch.UNKNOWN),
+], ids=["launcher-ends-at-once", "started-late-in-the-run", "still-running-at-a-short-deadline"])
+def test_run_page_check_whole_tree_ends_a_double_forked_session_whose_launcher_ended(
+    tmp_path, before, after, seconds, outcome
+):
+    """Finding A: a short-lived launcher starts a detached process (double fork, new session) and ends at once; when
+    the runner returns, that process is gone, while the lock the supervisor held was never let go before."""
+    import fcntl
+
+    script, pids = _launching_script(tmp_path, before, after)
+    lock = os.open(tmp_path / "run.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        start = time.monotonic()
+        result = watch._run_page_check(str(script), start + seconds, whole_tree=True, hold_fd=lock)
+        detached = int(pids.read_text())
+        assert result[0] == outcome and _ended(detached) and time.monotonic() - start < seconds + 3
+    finally:
+        os.close(lock)
+        _kill_launched(pids)
+    other = os.open(tmp_path / "run.lock", os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)  # free once both copies are gone
+    finally:
+        os.close(other)
 
 
 @pytest.mark.linux_only
-def test_run_page_check_whole_tree_a_note_that_raises_keeps_the_outcome(tmp_path, monkeypatch):
-    """A scan of the descendants that raises notes nothing; the stop still covers the group and the session."""
+def test_run_page_check_whole_tree_the_lock_descriptor_and_the_status_pipe_stay_out_of_the_script(tmp_path):
+    fds = tmp_path / "fds"
     script = tmp_path / "page-check-hourly.sh"
-    script.write_text("#!/bin/sh\necho 'FAIL home 390 no_overflow'\nexit 1\n")
+    script.write_text(f"#!{sys.executable} -I\nimport os\nlinks = {{f: os.readlink('/proc/self/fd/' + f) for f in "
+                      f"os.listdir('/proc/self/fd') if os.path.exists('/proc/self/fd/' + f)}}\nopen({str(fds)!r}, 'w').write(repr(links))\n")
     script.chmod(0o755)
-    monkeypatch.setattr(psutil.Process, "children", _denied)
-
-    assert watch._run_page_check(str(script), time.monotonic() + 20, whole_tree=True) == (
-        watch.FAIL, {"lines": ["FAIL home 390 no_overflow"], "not_kept": 0})
+    lock = os.open(tmp_path / "run.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        assert watch._run_page_check(str(script), time.monotonic() + 20, whole_tree=True, hold_fd=lock)[0] == watch.PASS
+    finally:
+        os.close(lock)
+    links = eval(fds.read_text())
+    assert links["0"] == links["2"] == os.devnull and links["1"].startswith("pipe:")
+    assert not [target for target in links.values() if "run.lock" in target]
+    assert {target for target in links.values() if target.startswith("pipe:")} == {links["1"]}  # no status pipe
 
 
 @pytest.mark.linux_only
-def test_run_page_check_whole_tree_a_session_scan_that_raises_is_no_confirmed_end(tmp_path, monkeypatch):
-    """The process table cannot be read: the end is not confirmed, so the runner raises instead of returning."""
+@pytest.mark.parametrize("env", [{}, {"PATH": "/usr/bin:/bin", "HOME": "/home/ö"}], ids=["empty", "names"])
+def test_run_page_check_whole_tree_gives_the_script_exactly_env_in_a_c_locale(tmp_path, env):
+    """Rule 4: the supervisor's interpreter, in a C locale, adds LC_CTYPE (PEP 538) to its own environment; the
+    script gets exactly ``env``, as execve passed it."""
+    seen = tmp_path / "environ"
     script = tmp_path / "page-check-hourly.sh"
-    script.write_text("#!/bin/sh\nexit 0\n")
+    script.write_text(f"#!/bin/sh\ncat /proc/$$/environ > '{seen}'\n")
     script.chmod(0o755)
-    monkeypatch.setattr(psutil, "pids", _denied)
-
-    with pytest.raises(psutil.AccessDenied):
-        watch._run_page_check(str(script), time.monotonic() + 20, whole_tree=True)
+    assert watch._run_page_check(str(script), time.monotonic() + 20, env=env, whole_tree=True)[0] == watch.PASS
+    got = dict(entry.split(b"=", 1) for entry in seen.read_bytes().split(b"\0") if entry)
+    assert got == {name.encode(): value.encode() for name, value in env.items()}
 
 
 @pytest.mark.linux_only
-def test_run_page_check_whole_tree_notes_at_most_every_half_second(tmp_path, monkeypatch):
+def test_run_page_check_whole_tree_no_subreaper_starts_nothing_and_answers_as_no_launch(tmp_path, monkeypatch):
+    """The supervisor cannot become a child subreaper (a prctl that fails): it starts nothing and says so; the runner
+    answers as when neither launch started the script."""
+    ran = tmp_path / "ran"
     script = tmp_path / "page-check-hourly.sh"
-    script.write_text("#!/bin/sh\nsleep 1.6\nexit 0\n")
+    script.write_text(f"#!/bin/sh\ntouch '{ran}'\n")
     script.chmod(0o755)
-    scans = []
-    real_children = psutil.Process.children
-    monkeypatch.setattr(psutil.Process, "children",
-                        lambda self, recursive=False: scans.append(time.monotonic()) or real_children(self, recursive))
-    assert watch.PAGE_CHECK_NOTE_SECONDS == 0.5
-    assert watch._run_page_check(str(script), time.monotonic() + 20, whole_tree=True) == (
-        watch.PASS, {"lines": [], "not_kept": 0})
-    # The script was reaped by the read loop, so every scan is a note made while it ran.
-    assert len(scans) >= 2 and all(later - earlier >= 0.45 for earlier, later in zip(scans, scans[1:]))
+    monkeypatch.setattr(watch, "_PAGE_CHECK_SUPERVISOR", watch._PAGE_CHECK_SUPERVISOR.replace(".prctl(36,", ".prctl(-1,"))
+    assert watch._run_page_check(str(script), time.monotonic() + 20, whole_tree=True) == (watch.FAIL, None)
+    assert not ran.exists()
+
+
+@pytest.mark.live_system_guard_bypass  # the supervisor kills the script's descendants
+@pytest.mark.linux_only
+def test_run_page_check_whole_tree_a_sigterm_to_the_supervisor_stops_and_confirms_the_tree(tmp_path, monkeypatch):
+    script, pids = _launching_script(tmp_path, "", "exec sleep 1000\n")
+    launched = _recorded_launches(monkeypatch)
+    threading.Thread(target=lambda: (time.sleep(1.0), launched[0].send_signal(signal.SIGTERM)), daemon=True).start()
+    try:
+        start = time.monotonic()
+        outcome, lines = watch._run_page_check(str(script), start + 20, whole_tree=True)
+        assert outcome == watch.FAIL and _ended(int(pids.read_text())) and time.monotonic() - start < 5
+        assert launched[0].returncode == 0
+    finally:
+        _kill_launched(pids)
+
+
+@pytest.mark.linux_only
+def test_run_page_check_whole_tree_the_last_read_takes_only_a_ready_output_pipe():
+    """The supervisor reported its status and died without its cleanup (the status pipe at its end) while a leftover
+    holds the output pipe open and silent: the last read must not wake on the status pipe and block on the output."""
+    status_r, status_w = os.pipe()
+    out_r, out_w = os.pipe()
+    os.write(status_w, b"S 0\n")
+    os.close(status_w)
+    stdout = os.fdopen(out_r, "rb", buffering=0)
+    result = []
+    reader = threading.Thread(target=lambda: result.append(watch._read_page_check_tree(
+        SimpleNamespace(stdout=stdout), time.monotonic() + 3, status_r)), daemon=True)
+    try:
+        start = time.monotonic()
+        reader.start()
+        reader.join(1.0)
+        assert result == [(b"", 0)] and time.monotonic() - start < 1
+    finally:
+        os.close(out_w)  # ends a read that blocked
+        reader.join(2.0)
+        stdout.close()
+        os.close(status_r)
+
+
+@pytest.mark.live_system_guard_bypass  # the test kills the leftover the stand-in supervisor started
+@pytest.mark.linux_only
+def test_run_page_check_whole_tree_a_supervisor_killed_after_its_status_beside_a_silent_leftover_raises(
+        tmp_path, monkeypatch):
+    """A stand-in supervisor starts a leftover that holds its stdout (the output pipe) open and silent, reports the
+    status and kills itself with SIGKILL: the runner raises PageCheckTreeRunning at once instead of blocking."""
+    leftover = tmp_path / "leftover"
+    script = tmp_path / "page-check-hourly.sh"
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(watch, "_PAGE_CHECK_SUPERVISOR", (
+        "import os, signal, subprocess, sys\n"
+        "pid = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(1000)']).pid\n"
+        f"with open({str(leftover)!r}, 'w') as f:\n"
+        "    f.write(str(pid))\n"
+        "os.write(int(sys.argv[2]), b'S 0\\n')\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n"))
+    raised = []
+
+    def run():
+        try:
+            watch._run_page_check(str(script), time.monotonic() + 20, whole_tree=True)
+        except watch.PageCheckTreeRunning as exc:
+            raised.append(exc)
+
+    runner = threading.Thread(target=run, daemon=True)
+    try:
+        start = time.monotonic()
+        runner.start()
+        runner.join(5.0)
+        assert len(raised) == 1 and time.monotonic() - start < 5
+    finally:
+        if leftover.exists():
+            try:
+                os.kill(int(leftover.read_text()), signal.SIGKILL)  # ends a read that blocked
+            except ProcessLookupError:
+                pass
+        runner.join(5.0)
