@@ -7,6 +7,7 @@ receipt checker judges the records the reader emits.
 """
 import calendar
 import functools
+import gzip
 import http.client
 import importlib
 import io
@@ -152,6 +153,12 @@ def page(*rows, total=None, more=False):
     return 200, {"total_count": len(rows) if total is None else total, "check_runs": list(rows)}, more
 
 
+def ref_body(branch, sha=MERGE, **changes):
+    """What GitHub answers for one branch ref: the ref it names and the object it points at, with the kind of that object;
+    `changes` puts another value (any, None too) as `ref` or as the object's `type`."""
+    return {"ref": changes.get("ref", f"refs/heads/{branch}"), "object": {"sha": sha, "type": changes.get("type", "commit")}}
+
+
 class Hub:
     """GitHub: the answer to each exchange the transport makes, by ref name or check-run page."""
 
@@ -163,8 +170,9 @@ class Hub:
         if method == "POST":
             return 201, {"token": TOKEN, "permissions": payload["permissions"], "repositories": [{"full_name": REAL}]}, None
         if "/git/ref/heads/" in target:
-            answer = self.refs[target.rsplit("/", 1)[1]]
-            answer = (200, {"object": {"sha": answer}}, False) if isinstance(answer, str) else answer
+            branch = target.rsplit("/", 1)[1]
+            answer = self.refs[branch]
+            answer = (200, ref_body(branch, answer), False) if isinstance(answer, str) else answer
         else:
             answer = page(run(target.split("/commits/")[1].split("/")[0])) if self.runs is None else self.runs
         if isinstance(answer, Exception):
@@ -1193,13 +1201,13 @@ def _unusable(env, raw, reason="served_unavailable"):
     _served_failure(env, [reply(), raw], reason, requests=2)
 
 
-def _refused(env, raw):
+def _refused(env, raw, reason="served_unavailable"):
     """The reply is no served record in either sample and changes nothing else: the same refs, the same quality, the same
     reasons, no second sample after a failed first one."""
     for steps, requests in (([raw, reply()], 1), ([reply(), raw], 2)):
-        result = _served_failure(env, steps, "served_unavailable", requests=requests)
+        result = _served_failure(env, steps, reason, requests=requests)
         assert result == {"main": main_rec(), "live": live_rec(), "served": None, "operation": None,
-                          "reasons": {"operation": NO_OP, "served": "served_unavailable"}, "incomplete": True}
+                          "reasons": {"operation": NO_OP, "served": reason}, "incomplete": True}
         assert len(env.wire.requests) == requests
 
 
@@ -1897,6 +1905,119 @@ def test_the_body_stream_that_the_refusals_leave_unread_is_the_one_that_a_framed
     assert len(spies) == 2 and all(spy.calls for spy in spies)
 
 
+# Review finding F3: the marker is uncoded when the reply has no Content-Encoding field, or exactly one whose whole value is the token
+# identity (any letter case, blanks around it). Every other reply is a coded marker or says something this reader does not understand:
+# no served record, the fixed reason of a wrong media type, and the rest of the receipt stays.
+CODED = {  # the value of the one Content-Encoding field, as text that framed() writes
+    "gzip": "gzip", "x-gzip": "x-gzip", "deflate": "deflate", "brotli": "br", "compress": "compress", "zstd": "zstd", "upper-case-gzip": "GZIP",
+    "wildcard": "*", "empty": "", "blanks-only": " \t ", "identity-then-gzip": "identity, gzip", "gzip-then-identity": "gzip, identity",
+    "two-identities": "identity, identity", "two-identities-without-blanks": "identity,identity", "trailing-comma": "identity,",
+    "leading-comma": ",identity", "lone-comma": ",", "with-a-parameter": "identity;q=1", "longer-token": "identityx",
+    "longer-token-before": "xidentity", "quoted": '"identity"', "identity-and-a-word": "identity gzip", "split-token": "ide ntity",
+    "with-a-colon": "identity:", "multibyte-text": _utf8("identité"), "latin-1-letter": "identit\xe9", "multibyte-alone": _utf8("é"),
+}
+REPEATED = {  # the values of several Content-Encoding fields: a list is not one field, even when every value says identity
+    "identity-twice": ("identity", "identity"), "identity-three-times": ("identity",) * 3, "identity-then-gzip": ("identity", "gzip"),
+    "gzip-then-identity": ("gzip", "identity"), "gzip-twice": ("gzip", "gzip"), "identity-then-empty": ("identity", ""),
+    "empty-then-identity": ("", "identity"), "empty-twice": ("", ""), "identity-then-multibyte": ("identity", _utf8("é")),
+}
+UNCODED = {  # the Content-Encoding fields of a reply that is uncoded
+    "no-field": (), "identity": ("Content-Encoding: identity",), "upper-case": ("Content-Encoding: IDENTITY",),
+    "mixed-case": ("Content-Encoding: iDeNtItY",), "capitalized": ("Content-Encoding: Identity",),
+    "blanks-around": ("Content-Encoding:   identity \t ",), "tabs-around": ("Content-Encoding:\tidentity\t",),
+    "no-blank-after-the-colon": ("Content-Encoding:identity",), "lower-case-name": ("content-encoding: identity",),
+    "upper-case-name": ("CONTENT-ENCODING: identity",), "mixed-case-name": ("cOnTeNt-EnCoDiNg: Identity",),
+}
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+@pytest.mark.parametrize("value", CODED.values(), ids=list(CODED))
+def test_a_content_encoding_that_is_not_the_one_token_identity_is_an_invalid_marker_in_either_sample(env, value, framing):
+    fields, body = FRAMINGS[framing]
+    _refused(env, framed(*fields, f"Content-Encoding: {value}", body=body), "served_invalid_marker")
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+@pytest.mark.parametrize("spread", [False, True], ids=["together", "apart"])
+@pytest.mark.parametrize("values", REPEATED.values(), ids=list(REPEATED))
+def test_more_than_one_content_encoding_field_is_an_invalid_marker_even_when_each_says_identity(env, values, spread, framing):
+    fields, body = FRAMINGS[framing]
+    codings = [f"Content-Encoding: {value}" for value in values]
+    section = (codings[0], *fields, *codings[1:]) if spread else (*fields, *codings)
+    _refused(env, framed(*section, body=body), "served_invalid_marker")
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_the_letter_case_of_the_field_name_does_not_turn_two_content_encoding_fields_into_one(env, framing):
+    fields, body = FRAMINGS[framing]
+    _refused(env, framed(*fields, "content-encoding: identity", "CONTENT-ENCODING: identity", body=body), "served_invalid_marker")
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+@pytest.mark.parametrize("place", ["before-the-framing", "after-the-framing", "after-the-type"])
+@pytest.mark.parametrize("codings", UNCODED.values(), ids=list(UNCODED))
+def test_no_content_encoding_field_or_one_that_says_identity_leaves_the_marker_uncoded(env, codings, place, framing):
+    fields, body = FRAMINGS[framing]
+    if place == "after-the-type":
+        raw = framed(*fields, TYPE_FIELD, *codings, body=body, ctype=None)
+    else:
+        raw = framed(*(codings + fields if place == "before-the-framing" else fields + codings), body=body)
+    _accepted(env, raw)
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_a_gzip_coded_marker_is_an_invalid_marker_in_either_sample(env, framing):
+    squeezed = gzip.compress(GOOD)
+    fields, body = (f"Content-Length: {len(squeezed)}",), squeezed
+    if framing == "chunked":
+        fields, body = (CHUNKED,), chunks(squeezed)
+    _refused(env, framed(*fields, "Content-Encoding: gzip", body=body), "served_invalid_marker")
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_the_status_is_judged_before_the_content_encoding(env, framing):
+    fields, body = FRAMINGS[framing]
+    _unusable(env, framed(*fields, "Content-Encoding: gzip", status="404 Not Found", body=body), "served_http_status")
+    _unusable(env, framed(*fields, "Content-Encoding: gzip", "Content-Encoding: gzip", status="204 No Content", body=body), "served_http_status")
+
+
+@pytest.mark.parametrize("raw", [framed("Content-Encoding: gzip"), framed(LENGTH_FIELD, CHUNKED, "Content-Encoding: gzip", body=WHOLE),
+                                 framed(LENGTH_FIELD, "Content-Encoding: gzip", "no colon here"), framed("Content-Length: -1", "Content-Encoding: gzip"),
+                                 framed(LENGTH_FIELD, "Content-Encoding: gzip\0")],
+                         ids=["no-framing", "two-framings", "defective-section", "bad-length", "nul-in-the-field"])
+def test_the_framing_is_judged_before_the_content_encoding(env, raw):
+    _refused(env, raw)
+
+
+NUL_CODINGS = {  # a Content-Encoding value that holds a NUL or another control character: the line is no field line
+    "identity-and-a-nul": "identity\0", "a-nul-alone": "\0", "a-nul-inside-the-token": "ident\0ity", "gzip-and-a-nul": "gzip\0",
+    "multibyte-text-and-a-nul": _utf8("identité") + "\0", "identity-and-a-control": "identity\x01", "identity-and-a-delete": "identity\x7f"}
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+@pytest.mark.parametrize("value", NUL_CODINGS.values(), ids=list(NUL_CODINGS))
+def test_a_content_encoding_line_with_a_nul_or_a_control_character_is_no_field_line_so_the_head_is_unavailable(env, value, framing):
+    fields, body = FRAMINGS[framing]
+    _refused(env, framed(*fields, f"Content-Encoding: {value}", body=body))
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+def test_a_coded_reply_with_a_cut_body_is_refused_for_its_coding_before_its_body_is_looked_at(env, framing):
+    cut = framed(f"Content-Length: {LENGTH + 40}", "Content-Encoding: gzip") if framing == "length" else framed(CHUNKED, "Content-Encoding: gzip", body=b"%x\r\n{" % LENGTH)
+    _refused(env, cut, "served_invalid_marker")
+
+
+@pytest.mark.parametrize("sample", [1, 2])
+@pytest.mark.parametrize("framing", FRAMINGS)
+@pytest.mark.parametrize("coding", ["Content-Encoding: gzip", "Content-Encoding:", "Content-Encoding: identity, identity"])
+def test_a_coded_reply_is_refused_before_any_byte_of_its_body_is_read(env, monkeypatch, coding, framing, sample):
+    fields, body = FRAMINGS[framing]
+    raw = framed(*fields, coding, body=body)
+    spies = _spy_bodies(monkeypatch)
+    _served_failure(env, [reply(), raw] if sample == 2 else [raw, reply()], "served_invalid_marker", requests=sample)
+    assert len(spies) == sample and spies[sample - 1].calls == []
+
+
 READ_FAILURES = {"timeout": (TimeoutError, "served_timeout"), "os-error": (OSError, "served_unavailable"), "tls-error": (ssl.SSLError, "served_unavailable"),
                  "value-error": (ValueError, "served_unavailable"), "http-error": (http.client.HTTPException, "served_unavailable")}
 READS = {"length": framed(f"Content-Length: {LENGTH}"), "length-and-connection-close": framed(f"Content-Length: {LENGTH}", "Connection: close"),
@@ -2063,28 +2184,35 @@ def test_a_failed_read_never_promotes_an_older_sample(env):
     assert (env.wire.opened, env.wire.steps) == (5, [reply(commit=MERGE)])
 
 
-REFS = {
-    "absent": (404, None, False), "no-sha": (200, {"object": {}}, False), "no-object": (200, {"ref": "refs/heads/x"}, False),
-    "malformed": (200, {"object": {"sha": "xyz"}}, False), "uppercase": MERGE.upper(), "short": MERGE[:-1], "long": MERGE + "0",
+REFS = {  # a function of the branch where the answer names it
+    "absent": (404, None, False), "no-sha": lambda b: (200, {"ref": f"refs/heads/{b}", "object": {"type": "commit"}}, False),
+    "no-object": (200, {"ref": "refs/heads/x"}, False), "malformed": lambda b: (200, ref_body(b, "xyz"), False),
+    "uppercase": MERGE.upper(), "short": MERGE[:-1], "long": MERGE + "0",
     "zero": "0" * 40, "multibyte": "é" * 40, "fullwidth": "１" * 40, "nul": MERGE[:-1] + "\0", "newline": MERGE + "\n", "empty": "",
-    "number": (200, {"object": {"sha": 12}}, False), "list-body": (200, [], False), "no-body": (200, None, False),
-    "created": (201, {"object": {"sha": MERGE}}, False), "partial": (206, {"object": {"sha": MERGE}}, False),
+    "number": lambda b: (200, ref_body(b, 12), False), "list-body": (200, [], False), "no-body": (200, None, False),
+    "created": lambda b: (201, ref_body(b), False), "partial": lambda b: (206, ref_body(b), False),
     "server-error": (500, None, False), "forbidden": (403, None, False), "unauthorized": (401, None, False),
     "bad-response": gh.GitHubTransportError("bad_response"), "network": gh.GitHubTransportError("network_error"),
     "oserror": OSError(LEAK), "unexpected": RuntimeError(LEAK),
 }
 
 
-@pytest.mark.parametrize("branch", ["main", "live"])
-@pytest.mark.parametrize("answer", REFS.values(), ids=list(REFS))
-def test_ref_absent_invalid_or_unreadable_leaves_that_record_none_and_keeps_the_others(env, branch, answer):
-    env.hub.refs[branch] = answer
+def _only_that_ref_is_unavailable(env, branch):
+    """The receipt after a ref read that was refused: the other ref and the marker stay, the reason is the existing one, and
+    the reads are those that the earlier records allow (the check runs are asked only when main was read)."""
     result = env.observe()
     expected = {"main": main_rec(), "live": live_rec(n=80 if branch == "main" else 81), "served": served_rec(n=81)}
     expected[branch] = None
     assert {slot: result[slot] for slot in expected} == expected
     assert result["reasons"] == {branch: f"{branch}_unavailable", "operation": NO_OP}
     assert len(env.hub.gets) == (2 if branch == "main" else 3) and env.wire.opened == 2
+
+
+@pytest.mark.parametrize("branch", ["main", "live"])
+@pytest.mark.parametrize("answer", REFS.values(), ids=list(REFS))
+def test_ref_absent_invalid_or_unreadable_leaves_that_record_none_and_keeps_the_others(env, branch, answer):
+    env.hub.refs[branch] = answer(branch) if callable(answer) else answer
+    _only_that_ref_is_unavailable(env, branch)
 
 
 def test_both_refs_unreadable_still_reads_the_marker_and_asks_for_no_quality(env):
@@ -2403,3 +2531,394 @@ def test_hosting_read_disabled_is_carried_in_every_outcome(env):
         result = env.observe()
         assert (result["operation"], result["reasons"]["operation"], result["incomplete"]) == (None, NO_OP, True)
     assert env.observe("bad")["reasons"]["operation"] == NO_OP
+
+
+# ---- GitHub's answers reach the reader through the shared receiver: a defective message is refused whole ----
+# These tests run the REAL receiver (gh._exchange, which the `env` fixture replaces with the Hub) over scripted raw bytes at the
+# connection seam, so the reader's own reads (token, both refs, the check runs) are judged as they are made.
+
+REAL_EXCHANGE = gh._exchange
+
+
+def _message(body, code=200, status=None, fields=None):
+    """One intact answer carrying `body`, with the changes that a case makes to its status line or its fields."""
+    status = b"HTTP/1.1 %d OK\r\n" % code if status is None else status
+    return status + (b"Content-Length: %d\r\n" % len(body) if fields is None else fields) + b"\r\n" + body
+
+
+def _in_chunks(body, *, extension=b"", trailer=b"", fields=b"Transfer-Encoding: chunked\r\n", code=200):
+    half = len(body) // 2
+    data = b"".join(b"%x%s\r\n%s\r\n" % (len(piece), extension, piece) for piece in (body[:half], body[half:]))
+    return b"HTTP/1.1 %d OK\r\n" % code + fields + b"\r\n" + data + b"0\r\n" + trailer + b"\r\n"
+
+
+class GitHubWire:
+    """GitHub as raw bytes: the answer to each of the four reads that the reader makes, by endpoint."""
+
+    def __init__(self):
+        self.requests, self.sockets, self.answers = [], 0, {}
+
+    def answer(self, sent):
+        line = sent.split(b"\r\n", 1)[0].decode()
+        self.requests.append(line)
+        slot = ("mint" if line.startswith("POST ") else "checks" if "/check-runs?" in line
+                else "main" if "/git/ref/heads/main " in line else "live")
+        if slot in self.answers:
+            made = self.answers[slot]
+            return made(sent) if callable(made) else made
+        if slot == "mint":
+            asked = json.loads(sent.partition(b"\r\n\r\n")[2])
+            return _message(self.body("mint", asked["permissions"]), 201)
+        return _message(self.body(slot))
+
+    @staticmethod
+    def body(slot, permissions=None):
+        """The JSON bytes that GitHub answers for this endpoint."""
+        value = {"mint": {"token": TOKEN, "permissions": permissions, "repositories": [{"full_name": REAL}]},
+                 "main": {"ref": "refs/heads/main", "object": {"sha": MERGE, "type": "commit"}},
+                 "live": {"ref": "refs/heads/live", "object": {"sha": OLD_LIVE, "type": "commit"}},
+                 "checks": {"total_count": 1, "check_runs": [run()]}}[slot]
+        return json.dumps(value).encode()
+
+
+class _GitHubSocket:
+    def __init__(self, hub):
+        self.hub, self.sent = hub, b""
+
+    def sendall(self, data):
+        self.sent += data
+
+    def makefile(self, *args, **kwargs):
+        answer = self.hub.answer(self.sent)
+        return (_Reset if isinstance(answer, Dies) else io.BytesIO)(bytes(answer))
+
+    def close(self):
+        pass
+
+
+@pytest.fixture
+def raw_hub(env, monkeypatch):
+    """GitHubWire in the place of GitHub: the real receiver is back, the connection seam is the scripted wire, and no other
+    way to a socket is open (a read around the transport would be recorded in env.touched)."""
+    hub = GitHubWire()
+
+    class Connection(http.client.HTTPConnection):
+        def connect(self):
+            hub.sockets += 1
+            self.sock = _GitHubSocket(hub)
+
+    def blocked(name):
+        def refuse(*args, **kwargs):
+            env.touched.append(name)
+            raise AssertionError(name)
+        return refuse
+
+    monkeypatch.setattr(gh, "_exchange", REAL_EXCHANGE)
+    monkeypatch.setattr(gh, "_connect", lambda: Connection("github.invalid", timeout=5))
+    monkeypatch.setattr(socket, "create_connection", blocked("socket"))
+    monkeypatch.setattr(socket.socket, "connect", blocked("socket"))
+    return hub
+
+
+def _routes(hub):
+    """The request lines of one observe: method and path, without the query."""
+    return [" ".join(line.split(" ")[:2]).split("?")[0] for line in hub.requests]
+
+
+MINT_LINE = f"POST /app/installations/{gh.INSTALLATION_ID}/access_tokens"
+MAIN_LINE, LIVE_LINE = f"GET /repos/{REAL}/git/ref/heads/main", f"GET /repos/{REAL}/git/ref/heads/live"
+CHECKS_LINE = f"GET /repos/{REAL}/commits/{MERGE}/check-runs"
+FULL = {"main": main_rec(), "live": live_rec(), "served": served_rec(), "operation": None, "reasons": {"operation": NO_OP}, "incomplete": True}
+
+
+def test_intact_answers_over_the_real_receiver_give_the_receipt_of_the_stand_in_with_the_same_four_requests(env, raw_hub):
+    assert env.observe() == FULL
+    assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE] and raw_hub.sockets == 4
+    assert (env.made, env.touched, env.wire.opened) == ([(("read_checks", REAL), {})], [], 2)
+    assert f"filter=latest&check_name=quality&per_page=100 HTTP/1.1" in raw_hub.requests[3] and env.hub.calls == []
+
+
+SLOTS = ["mint", "main", "live", "checks"]
+ROUTES = {"mint": [MINT_LINE, MINT_LINE], "main": [MINT_LINE, MAIN_LINE, LIVE_LINE], "live": [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE],
+          "checks": [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE]}
+
+
+def _left(slot):
+    """The receipt that a refused read of this endpoint leaves: what that read carried is gone, with its fixed reason."""
+    if slot == "checks":
+        return {**FULL, "main": main_rec(quality=None), "reasons": {"quality": "quality_unavailable", "operation": NO_OP}}
+    if slot == "main":
+        return {**FULL, "main": None, "live": live_rec(n=80), "served": served_rec(n=81), "reasons": {"main": "main_unavailable", "operation": NO_OP}}
+    if slot == "live":
+        return {**FULL, "live": None, "served": served_rec(n=81), "reasons": {"live": "live_unavailable", "operation": NO_OP}}
+    return {**FULL, "main": None, "live": None, "served": served_rec(n=80),
+            "reasons": {"main": "main_unavailable", "live": "live_unavailable", "operation": NO_OP}}
+
+
+def _shape(hub, slots, build):
+    """Answer each of `slots` with build(body, code), where body is the JSON that GitHub would answer there."""
+    for slot in slots:
+        def made(sent, slot=slot):
+            asked = json.loads(sent.partition(b"\r\n\r\n")[2]) if slot == "mint" else {}
+            return build(hub.body(slot, asked.get("permissions")), 201 if slot == "mint" else 200)
+        hub.answers[slot] = made
+
+
+LEGAL = {  # intact messages in each spelling that the old receiver and the strict one both read
+    "plain": lambda body, code: _message(body, code),
+    "empty-reason-phrase": lambda body, code: _message(body, status=b"HTTP/1.1 %d \r\n" % code),
+    "http-1.0": lambda body, code: _message(body, status=b"HTTP/1.0 %d OK\r\n" % code),
+    "length-name-in-lower-case": lambda body, code: _message(body, code, fields=b"content-length: %d\r\n" % len(body)),
+    "length-name-in-upper-case": lambda body, code: _message(body, code, fields=b"CONTENT-LENGTH: %d\r\nCONTENT-TYPE: application/json\r\n" % len(body)),
+    "other-fields-around-the-length": lambda body, code: _message(
+        body, code, fields=b"Server: GitHub.com\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %d\r\nX-Request-Id: 8A1B:2C3D\r\n" % len(body)),
+    "blanks-around-the-length": lambda body, code: _message(body, code, fields=b"Content-Length:  %d \t\r\n" % len(body)),
+    "chunked": lambda body, code: _in_chunks(body, code=code),
+    "chunked-in-other-letter-case": lambda body, code: _in_chunks(body, code=code, fields=b"TRANSFER-ENCODING: Chunked\r\n"),
+    "chunk-extension": lambda body, code: _in_chunks(body, extension=b";name=value", code=code),
+    "chunk-trailer": lambda body, code: _in_chunks(body, trailer=b"X-Trailer: 1\r\n", code=code),
+}
+
+DEFECTS = {  # messages that http.client reads (all but the last two) and the strict receiver must refuse
+    "status-with-a-sign": lambda body, code: _message(body, status=b"HTTP/1.1 +%d OK\r\n" % code),
+    "status-with-an-underscore": lambda body, code: _message(body, status=b"HTTP/1.1 %d_%02d OK\r\n" % (code // 100, code % 100)),
+    "bare-lf-line-ends": lambda body, code: _message(body, code).replace(b"\r\n", b"\n"),
+    "bare-lf-after-one-field": lambda body, code: _message(body, code, fields=b"Server: GitHub.com\nContent-Length: %d\r\n" % len(body)),
+    "space-in-a-field-name": lambda body, code: _message(body, code, fields=b"X Odd: 1\r\nContent-Length: %d\r\n" % len(body)),
+    "space-before-the-colon": lambda body, code: _message(body, code, fields=b"Content-Length : %d\r\n" % len(body)),
+    "folded-field-line": lambda body, code: _message(body, code, fields=b"Server: a\r\n b\r\nContent-Length: %d\r\n" % len(body)),
+    "no-length-and-no-chunking": lambda body, code: _message(body, code, fields=b""),
+    "length-minus-one": lambda body, code: _message(body, code, fields=b"Content-Length: -1\r\n"),
+    "length-with-a-plus": lambda body, code: _message(body, code, fields=b"Content-Length: +%d\r\n" % len(body)),
+    "length-with-an-underscore": lambda body, code: _message(body, code, fields=b"Content-Length: 0_%d\r\n" % len(body)),
+    "two-different-lengths": lambda body, code: _message(body, code, fields=b"Content-Length: %d\r\nContent-Length: %d\r\n" % (len(body), len(body) + 1)),
+    "two-equal-lengths": lambda body, code: _message(body, code, fields=b"Content-Length: %d\r\nContent-Length: %d\r\n" % (len(body), len(body))),
+    "length-and-chunked-together": lambda body, code: _in_chunks(body, code=code, fields=b"Content-Length: %d\r\nTransfer-Encoding: chunked\r\n" % len(body)),
+    "chunk-size-with-a-sign": lambda body, code: _in_chunks(body, code=code).replace(b"\r\n\r\n", b"\r\n\r\n+", 1),
+    "chunk-trailer-that-is-no-field": lambda body, code: _in_chunks(body, trailer=b"not a field\r\n", code=code),
+    "length-shorter-than-the-body": lambda body, code: _message(body, code, fields=b"Content-Length: %d\r\n" % (len(body) - 3)),
+    "body-shorter-than-the-length": lambda body, code: _message(body, code, fields=b"Content-Length: %d\r\n" % (len(body) + 9)),
+}
+
+REPEATS = {  # per endpoint: a member of its answer, and that member after a key came twice with the last value the good one
+    "mint": [(f'"token": "{TOKEN}"', f'"token": "ghs_Other0123456789", "token": "{TOKEN}"'),
+             ('"checks": "read"', '"checks": "write", "checks": "read"')],
+    "main": [('"ref": "refs/heads/main"', '"ref": "refs/heads/live", "ref": "refs/heads/main"'),
+             (f'"sha": "{MERGE}"', f'"sha": "{OTHER}", "sha": "{MERGE}"'),
+             (f'"sha": "{MERGE}"', f'"\\u0073ha": "{OTHER}", "sha": "{MERGE}"'),
+             (f'"sha": "{MERGE}"', f'"sha": "{MERGE}", "sha": "{MERGE}"')],
+    "live": [('"ref": "refs/heads/live"', '"ref": "refs/heads/main", "ref": "refs/heads/live"'),
+             (f'"sha": "{OLD_LIVE}"', f'"sha": "{OTHER}", "sha": "{OLD_LIVE}"'),
+             (f'"sha": "{OLD_LIVE}"', f'"sha": "{OLD_LIVE}", "\\u0073ha": "{OLD_LIVE}"')],
+    "checks": [('"total_count": 1', '"total_count": 7, "total_count": 1'),
+               ('"conclusion": "success"', '"conclusion": "failure", "conclusion": "success"'),
+               ('"conclusion": "success"', '"\\u0063onclusion": "failure", "conclusion": "success"'),
+               ('"conclusion": "success"', '"conclusion": "success", "conclusion": "success"')],
+}
+
+
+@pytest.mark.parametrize("slot", SLOTS)
+@pytest.mark.parametrize("spelling", LEGAL, ids=list(LEGAL))
+def test_a_legal_spelling_of_an_answer_is_read_like_any_other_on_each_of_the_four_reads(env, raw_hub, slot, spelling):
+    _shape(raw_hub, [slot], LEGAL[spelling])
+    assert env.observe() == FULL
+    assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE] and env.touched == []
+
+
+@pytest.mark.parametrize("slot", SLOTS)
+@pytest.mark.parametrize("defect", DEFECTS, ids=list(DEFECTS))
+def test_a_defective_message_is_refused_whole_and_costs_the_receipt_only_what_that_read_carried(env, raw_hub, slot, defect):
+    _shape(raw_hub, [slot], DEFECTS[defect])
+    assert env.observe() == _left(slot)
+    assert _routes(raw_hub) == ROUTES[slot] and (env.made, env.touched, env.hub.calls) == ([(("read_checks", REAL), {})], [], [])
+
+
+@pytest.mark.parametrize("slot, old, new", [(slot, old, new) for slot, pairs in REPEATS.items() for old, new in pairs],
+                         ids=[f"{slot}{n}" for slot, pairs in REPEATS.items() for n in range(len(pairs))])
+def test_a_json_key_that_comes_twice_at_any_depth_refuses_the_read_whatever_its_values(env, raw_hub, slot, old, new):
+    def twice(body, code):
+        assert old.encode() in body
+        return _message(body.replace(old.encode(), new.encode(), 1), code)
+
+    _shape(raw_hub, [slot], twice)
+    assert env.observe() == _left(slot) and _routes(raw_hub) == ROUTES[slot]
+
+
+class Dies(bytes):
+    """Answer bytes after which the connection resets, where a stream would end."""
+
+
+class _Reset(io.BytesIO):
+    def readline(self, limit=-1):
+        line = super().readline(limit)
+        if not line.endswith(b"\n") and (limit < 0 or len(line) < limit):
+            raise ConnectionResetError(LEAK)
+        return line
+
+    def read(self, size=-1):
+        data = super().read(size)
+        if size is None or size < 0 or len(data) < size:
+            raise ConnectionResetError(LEAK)
+        return data
+
+
+CUTS = {  # the intact message of an endpoint, cut after some bytes, and then a reset in the place of the end of the stream
+    "before-anything": lambda whole: b"",
+    "inside-the-status-line": lambda whole: whole[:9],
+    "after-the-status-line": lambda whole: whole[:whole.index(b"\r\n") + 2],
+    "inside-a-field-line": lambda whole: whole[:whole.index(b"Content-Length") + 8],
+    "after-the-head": lambda whole: whole[:whole.index(b"\r\n\r\n") + 4],
+    "inside-the-body": lambda whole: whole[:-7],
+}
+TEXTS = {  # a member put in front of the answer's own: whether the read goes through
+    "multibyte": ('"note": "héllo ✓ \U0001f600"'.encode(), True), "escaped-nul": (b'"note": "a\\u0000b"', True),
+    "raw-nul": (b'"note": "a\x00b"', False), "invalid-utf8": (b'"note": "\xff"', False),
+    "encoded-surrogate": (b'"note": "\xed\xa0\x80"', False),
+}
+
+
+@pytest.mark.parametrize("slot", SLOTS)
+@pytest.mark.parametrize("cut", CUTS, ids=list(CUTS))
+def test_a_read_that_raises_inside_the_message_refuses_the_read_and_leaks_nothing(env, raw_hub, slot, cut):
+    _shape(raw_hub, [slot], lambda body, code: Dies(CUTS[cut](_message(body, code))))
+    assert env.observe() == _left(slot) and _routes(raw_hub) == ROUTES[slot]
+
+
+@pytest.mark.parametrize("slot", SLOTS)
+@pytest.mark.parametrize("text", TEXTS, ids=list(TEXTS))
+def test_multibyte_and_nul_text_in_an_answer_is_judged_as_json_text(env, raw_hub, slot, text):
+    member, accepted = TEXTS[text]
+    _shape(raw_hub, [slot], lambda body, code: _message(body.replace(b"{", b"{" + member + b", ", 1), code))
+    assert env.observe() == (FULL if accepted else _left(slot))
+
+
+def test_a_defective_token_answer_is_asked_again_for_the_second_ref_and_leaves_no_quality_read(env, raw_hub):
+    _shape(raw_hub, SLOTS, DEFECTS["status-with-a-sign"])
+    result = env.observe()
+    assert (result["main"], result["live"], result["served"]) == (None, None, served_rec(n=80))
+    assert result["reasons"] == {"main": "main_unavailable", "live": "live_unavailable", "operation": NO_OP}
+    assert _routes(raw_hub) == ROUTES["mint"]
+
+
+# ---- A ref's answer must name the ref that was asked and say that its object is a commit before its sha is taken ----
+
+OTHER_BRANCH = {"main": "live", "live": "main"}
+BRANCH_SHA = {"main": MERGE, "live": OLD_LIVE}
+UNBOUND = {  # 200 answers with a valid sha that bind it neither to the asked ref nor to a commit
+    "the-other-branch": lambda b: ref_body(b, ref=f"refs/heads/{OTHER_BRANCH[b]}"),
+    "the-other-branchs-whole-answer": lambda b: ref_body(OTHER_BRANCH[b], BRANCH_SHA[OTHER_BRANCH[b]]),
+    "branch-in-upper-case": lambda b: ref_body(b, ref=f"refs/heads/{b.upper()}"),
+    "branch-in-title-case": lambda b: ref_body(b, ref=f"refs/heads/{b.title()}"),
+    "last-letter-in-upper-case": lambda b: ref_body(b, ref=f"refs/heads/{b[:-1]}{b[-1].upper()}"),
+    "prefix-in-upper-case": lambda b: ref_body(b, ref=f"REFS/HEADS/{b}"),
+    "a-tag": lambda b: ref_body(b, ref=f"refs/tags/{b}"),
+    "a-remote-branch": lambda b: ref_body(b, ref=f"refs/remotes/origin/{b}"),
+    "the-bare-name": lambda b: ref_body(b, ref=b),
+    "without-the-refs-prefix": lambda b: ref_body(b, ref=f"heads/{b}"),
+    "a-longer-name": lambda b: ref_body(b, ref=f"refs/heads/{b}2"),
+    "a-name-under-a-prefix": lambda b: ref_body(b, ref=f"refs/heads/feature/{b}"),
+    "a-slash-after-the-name": lambda b: ref_body(b, ref=f"refs/heads/{b}/"),
+    "a-blank-before": lambda b: ref_body(b, ref=f" refs/heads/{b}"),
+    "a-blank-after": lambda b: ref_body(b, ref=f"refs/heads/{b} "),
+    "a-newline-after": lambda b: ref_body(b, ref=f"refs/heads/{b}\n"),
+    "a-nul-after": lambda b: ref_body(b, ref=f"refs/heads/{b}\0"),
+    "a-multibyte-letter": lambda b: ref_body(b, ref=f"refs/heads/{b[0]}é{b[2:]}"),
+    "a-fullwidth-letter": lambda b: ref_body(b, ref=f"refs/heads/{b[:-1]}{chr(ord(b[-1]) + 0xFEE0)}"),
+    "a-ref-past-the-size-limit": lambda b: ref_body(b, ref=f"refs/heads/{b}" + "x" * 300),
+    "the-token-in-the-ref": lambda b: ref_body(b, ref=f"refs/heads/{b}{TOKEN}"),
+    "no-ref": lambda b: {"object": ref_body(b)["object"]},
+    "null-ref": lambda b: ref_body(b, ref=None),
+    "zero-ref": lambda b: ref_body(b, ref=0),
+    "number-ref": lambda b: ref_body(b, ref=7),
+    "list-ref": lambda b: ref_body(b, ref=[f"refs/heads/{b}"]),
+    "map-ref": lambda b: ref_body(b, ref={"ref": f"refs/heads/{b}"}),
+    "empty-ref": lambda b: ref_body(b, ref=""),
+    "a-tag-object": lambda b: ref_body(b, type="tag"),
+    "a-tree-object": lambda b: ref_body(b, type="tree"),
+    "a-blob-object": lambda b: ref_body(b, type="blob"),
+    "type-in-title-case": lambda b: ref_body(b, type="Commit"),
+    "type-in-upper-case": lambda b: ref_body(b, type="COMMIT"),
+    "type-with-a-blank-before": lambda b: ref_body(b, type=" commit"),
+    "type-with-a-blank-after": lambda b: ref_body(b, type="commit "),
+    "type-with-a-newline-after": lambda b: ref_body(b, type="commit\n"),
+    "type-with-a-nul-after": lambda b: ref_body(b, type="commit\0"),
+    "type-in-the-plural": lambda b: ref_body(b, type="commits"),
+    "type-with-a-multibyte-letter": lambda b: ref_body(b, type="cömmit"),
+    "type-past-the-size-limit": lambda b: ref_body(b, type="commit" + " " * 300),
+    "no-type": lambda b: {"ref": f"refs/heads/{b}", "object": {"sha": MERGE}},
+    "null-type": lambda b: ref_body(b, type=None),
+    "negative-type": lambda b: ref_body(b, type=-1),
+    "number-type": lambda b: ref_body(b, type=1),
+    "list-type": lambda b: ref_body(b, type=["commit"]),
+    "map-type": lambda b: ref_body(b, type={"type": "commit"}),
+    "empty-type": lambda b: ref_body(b, type=""),
+    "the-other-branch-and-a-tag-object": lambda b: ref_body(b, ref=f"refs/heads/{OTHER_BRANCH[b]}", type="tag"),
+    "neither-ref-nor-type": lambda b: {"object": {"sha": MERGE}},
+}
+BOUND = {  # answers that name the asked ref and a commit, with whatever else GitHub puts around those two members
+    "plain": lambda b, sha: ref_body(b, sha),
+    "members-around": lambda b, sha: {"node_id": "MDM6UmVm", "url": f"https://api.github.com/repos/{REAL}/git/refs/heads/{b}",
+                                      **ref_body(b, sha), "extra": {"a": [1, None]}},
+    "members-in-the-object": lambda b, sha: {"ref": f"refs/heads/{b}", "object": {"url": "https://api.github.com/x", "type": "commit", "sha": sha, "extra": 1}},
+    "object-before-ref": lambda b, sha: {"object": {"type": "commit", "sha": sha}, "ref": f"refs/heads/{b}"},
+}
+RAW_BOUND = {  # the same, as the bytes of JSON in other spellings
+    "pretty-printed": lambda b, sha: json.dumps(ref_body(b, sha), indent=4).encode(),
+    "escaped-slashes": lambda b, sha: json.dumps(ref_body(b, sha)).replace("/", "\\/").encode(),
+    "escaped-letters-in-a-value": lambda b, sha: json.dumps(ref_body(b, sha)).replace('"commit"', '"comm\\u0069t"').encode(),
+    "escaped-letters-in-a-name": lambda b, sha: json.dumps(ref_body(b, sha)).replace('"type"', '"\\u0074ype"').replace('"ref"', '"r\\u0065f"').encode(),
+}
+RAW_UNBOUND = {  # an escape in the JSON that decodes to another ref than the one asked
+    "an-escaped-upper-case-letter": lambda b, sha: json.dumps(ref_body(b, sha)).replace(f'/{b}"', f'/{b[:-1]}\\u00{ord(b[-1].upper()):02x}"').encode(),
+    "an-escaped-nul": lambda b, sha: json.dumps(ref_body(b, sha)).replace(f'/{b}"', f'/{b}\\u0000"').encode(),
+}
+
+
+@pytest.mark.parametrize("branch", ["main", "live"])
+@pytest.mark.parametrize("name", UNBOUND, ids=list(UNBOUND))
+def test_a_ref_answer_that_does_not_bind_its_sha_to_the_asked_ref_and_a_commit_leaves_that_record_none_and_keeps_the_others(env, branch, name):
+    env.hub.refs[branch] = (200, UNBOUND[name](branch), False)
+    _only_that_ref_is_unavailable(env, branch)
+
+
+@pytest.mark.parametrize("branch", ["main", "live"])
+@pytest.mark.parametrize("name", BOUND, ids=list(BOUND))
+def test_a_ref_answer_that_names_the_asked_ref_and_a_commit_is_read_whatever_else_it_carries(env, branch, name):
+    env.hub.refs[branch] = (200, BOUND[name](branch, BRANCH_SHA[branch]), False)
+    assert env.observe() == FULL and len(env.hub.gets) == 3 and env.wire.opened == 2
+
+
+@pytest.mark.parametrize("main, live", [("the-other-branchs-whole-answer", "the-other-branchs-whole-answer"),
+                                        ("the-other-branch", "a-tag-object"), ("neither-ref-nor-type", "no-ref")])
+def test_when_neither_ref_binds_both_are_unavailable_the_marker_is_read_and_no_check_run_is_asked(env, main, live):
+    env.hub.refs.update(main=(200, UNBOUND[main]("main"), False), live=(200, UNBOUND[live]("live"), False))
+    result = env.observe()
+    assert (result["main"], result["live"], result["served"]) == (None, None, served_rec(n=80))
+    assert result["reasons"] == {"main": "main_unavailable", "live": "live_unavailable", "operation": NO_OP}
+    assert len(env.hub.gets) == 2 and env.wire.opened == 2
+
+
+@pytest.mark.parametrize("slot", ["main", "live"])
+@pytest.mark.parametrize("name", UNBOUND, ids=list(UNBOUND))
+def test_an_unbound_ref_answer_over_the_real_receiver_refuses_that_ref_alone_with_the_same_requests(env, raw_hub, slot, name):
+    raw_hub.answers[slot] = _message(json.dumps(UNBOUND[name](slot)).encode())
+    assert env.observe() == _left(slot)
+    assert _routes(raw_hub) == ROUTES[slot] and (env.made, env.touched, env.hub.calls) == ([(("read_checks", REAL), {})], [], [])
+
+
+@pytest.mark.parametrize("slot", ["main", "live"])
+@pytest.mark.parametrize("name", RAW_UNBOUND, ids=list(RAW_UNBOUND))
+def test_an_escape_that_decodes_to_another_ref_is_judged_after_decoding(env, raw_hub, slot, name):
+    made = RAW_UNBOUND[name](slot, BRANCH_SHA[slot])
+    assert made != json.dumps(ref_body(slot, BRANCH_SHA[slot])).encode()
+    raw_hub.answers[slot] = _message(made)
+    assert env.observe() == _left(slot) and _routes(raw_hub) == ROUTES[slot]
+
+
+@pytest.mark.parametrize("slot", ["main", "live"])
+@pytest.mark.parametrize("name", [*BOUND, *RAW_BOUND], ids=[*BOUND, *RAW_BOUND])
+def test_a_bound_ref_answer_over_the_real_receiver_is_read_in_any_spelling_with_the_same_requests(env, raw_hub, slot, name):
+    made = {**BOUND, **RAW_BOUND}[name](slot, BRANCH_SHA[slot])
+    raw_hub.answers[slot] = _message(made if isinstance(made, bytes) else json.dumps(made).encode())
+    assert env.observe() == FULL
+    assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE] and (env.made, env.touched) == ([(("read_checks", REAL), {})], [])

@@ -1657,3 +1657,734 @@ def test_the_existing_projection_of_every_endpoint_is_what_it_was_without_the_op
     assert [sorted(note) for note in annotations["data"]] == [["message", "title"]] * 2 and "next_page" not in annotations
     pull = read.request("GET", f"/repos/{REPO}/pulls/7")
     assert "next_page" not in pull and pull["data"]["head"] == {"sha": HEAD, "ref": "[redacted]"}
+
+
+# ---- The shared receiver judges the whole message, and passes nothing on from a defective one ----
+# Each case runs the real _exchange over scripted bytes. http.client alone accepts a sign or underscore in the status code or the
+# length, a bare LF as a line end, a name with a space, a body without framing, a lax chunk decoder and the last of two equal keys.
+
+BODY = b'{"number": 7, "state": "open"}'
+VALUE = {"number": 7, "state": "open"}
+SIZE = len(BODY)
+SIZED = b"Content-Length: %d\r\n" % SIZE
+OK = b"HTTP/1.1 200 OK\r\n"
+CHUNKED = b"Transfer-Encoding: chunked\r\n"
+READ = (200, VALUE, False)  # what an intact answer with BODY comes to: its status, its value, no next page
+
+
+class _Stream(io.BytesIO):
+    """The bytes the connection reads and then the end of the stream; close() keeps how far they were read."""
+
+    def close(self):
+        if not self.closed:
+            self.read_to = self.tell()
+        super().close()
+
+
+class _Dying(_Stream):
+    """As _Stream, but a read the script cannot fill raises instead of meeting the end of the stream."""
+
+    def readline(self, limit=-1):
+        line = super().readline(limit)
+        if not line.endswith(b"\n") and (limit < 0 or len(line) < limit):
+            raise ConnectionResetError("reset")
+        return line
+
+    def read(self, size=-1):
+        data = super().read(size)
+        if size is None or size < 0 or len(data) < size:
+            raise ConnectionResetError("reset")
+        return data
+
+
+class _WireSocket:
+    def __init__(self, answer, stream):
+        self.sent, self.answer, self.stream = b"", answer, stream
+
+    def sendall(self, data):
+        self.sent += data
+
+    def makefile(self, mode, *args, **kwargs):
+        self.reading = self.stream(self.answer(self.sent) if callable(self.answer) else self.answer)
+        return self.reading
+
+    def close(self):
+        pass
+
+
+def _wire(monkeypatch, *answers, stream=_Stream):
+    """The connection seam answering one request per scripted answer (bytes, or a function of the request's bytes); the
+    sockets it opened come back."""
+    queue, opened = list(answers), []
+
+    class Connection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = _WireSocket(queue.pop(0), stream)
+            opened.append(self.sock)
+
+    monkeypatch.setattr(_module(), "_connect", lambda: Connection("github.invalid", timeout=5))
+    return opened
+
+
+def _over(monkeypatch, answer, method="GET", target=f"/repos/{REPO}/pulls/7", stream=_Stream):
+    """What the real receiver makes of `answer`: its (status, value, next page), or the reason of the error it raises."""
+    mod, opened = _module(), _wire(monkeypatch, answer, stream=stream)
+    try:
+        outcome = mod._exchange(method, target, f"Bearer {TOKEN}")
+    except mod.GitHubTransportError as refused:
+        outcome = refused.reason
+    assert len(opened) == 1
+    return outcome
+
+
+def _framed(status=OK, fields=SIZED, end=b"\r\n", body=BODY):
+    return status + fields + end + body
+
+
+STATUS_LINES = {  # a complete line that is no status line, ahead of an intact head and body
+    "sign": b"HTTP/1.1 +200 OK\r\n", "underscore": b"HTTP/1.1 2_00 OK\r\n", "minus": b"HTTP/1.1 -200 OK\r\n",
+    "leading-zero": b"HTTP/1.1 020 OK\r\n", "four-digits": b"HTTP/1.1 2000 OK\r\n", "two-digits": b"HTTP/1.1 20 OK\r\n",
+    "letters": b"HTTP/1.1 abc OK\r\n", "non-ascii-digits": "HTTP/1.1 ٢٠٠ OK\r\n".encode(),
+    "no-blank-after-the-code": b"HTTP/1.1 200\r\n", "two-blanks-before-the-code": b"HTTP/1.1  200 OK\r\n",
+    "no-blank-before-the-code": b"HTTP/1.1200 OK\r\n", "lower-case-protocol": b"http/1.1 200 OK\r\n",
+    "other-protocol": b"HTTP/2 200 OK\r\n", "other-version": b"HTTP/1.10 200 OK\r\n", "leading-blank": b" HTTP/1.1 200 OK\r\n",
+    "nul-in-the-reason": b"HTTP/1.1 200 O\x00K\r\n", "bare-cr-in-the-reason": b"HTTP/1.1 200 O\rK\r\n",
+    "bare-lf-end": b"HTTP/1.1 200 OK\n", "bare-cr-joins-the-next-line": b"HTTP/1.1 200 OK\r",
+    "html": b"<html>Bad gateway</html>\r\n", "empty-line": b"\r\n", "over-long": b"HTTP/1.1 200 " + b"x" * 70000 + b"\r\n"}
+LINE_ENDS = {  # a head whose line ends are not all CR LF
+    "field-line-ends-in-a-bare-lf": b"HTTP/1.1 200 OK\r\nContent-Length: %d\n\r\n" % SIZE + BODY,
+    "blank-line-is-a-bare-lf": OK + SIZED + b"\n" + BODY,
+    "every-line-ends-in-a-bare-lf": b"HTTP/1.1 200 OK\nContent-Length: %d\n\n" % SIZE + BODY,
+    "second-field-ends-in-a-bare-lf": OK + b"X-A: 1\n" + SIZED + b"\r\n" + BODY,
+    "bare-cr-joins-two-fields": OK + b"X-A: 1\r" + SIZED + b"\r\n" + BODY,
+    "bare-cr-before-the-crlf": OK + b"X-A: 1\r\r\n" + SIZED + b"\r\n" + BODY}
+FIELD_LINES = {  # one line that is no field line, among intact fields
+    "space-in-the-name": b"X A: 1\r\n", "space-before-the-colon": b"X-A : 1\r\n", "tab-in-the-name": b"X\tA: 1\r\n",
+    "empty-name": b": 1\r\n", "no-colon": b"X-A 1\r\n", "folded-line": b"X-A: 1\r\n continued\r\n",
+    "folded-line-after-a-tab": b"X-A: 1\r\n\tcontinued\r\n", "nul-in-the-value": b"X-A: 1\x002\r\n",
+    "control-in-the-value": b"X-A: 1\x012\r\n", "del-in-the-value": b"X-A: 1\x7f2\r\n",
+    "non-ascii-name": "X-é: 1\r\n".encode(), "envelope-line": b"From a@b.example Mon Jan  1 00:00:00 2024\r\n",
+    "over-long": b"X-A: " + b"x" * 70000 + b"\r\n"}
+SOUND_HEADS = {  # legal spellings of an intact head: each is accepted
+    "reason-phrase": (OK, SIZED), "empty-reason-after-the-blank": (b"HTTP/1.1 200 \r\n", SIZED),
+    "http-1-0": (b"HTTP/1.0 200 OK\r\n", SIZED), "reason-with-bytes-above-ascii": (b"HTTP/1.1 200 caf\xc3\xa9\r\n", SIZED),
+    "reason-with-a-tab": (b"HTTP/1.1 200 O\tK\r\n", SIZED), "lower-case-name": (OK, b"content-length: %d\r\n" % SIZE),
+    "upper-case-name": (OK, b"CONTENT-LENGTH: %d\r\n" % SIZE), "mixed-case-name": (OK, b"cOnTeNt-LeNgTh: %d\r\n" % SIZE),
+    "leading-zeros": (OK, b"Content-Length: 000%d\r\n" % SIZE), "blanks-around-the-value": (OK, b"Content-Length: \t %d \t\r\n" % SIZE),
+    "no-blank-after-the-colon": (OK, b"Content-Length:%d\r\n" % SIZE),
+    "other-fields-first": (OK, b"Server: github.com\r\nX-Empty:\r\nX-Echo: " + TOKEN.encode() + b"\r\n" + SIZED),
+    "field-value-with-bytes-above-ascii": (OK, b"X-Note: caf\xc3\xa9\r\n" + SIZED),
+    "ninety-nine-fields": (OK, b"".join(b"X-%d: 1\r\n" % n for n in range(98)) + SIZED),
+    "interim-reply-first": (b"HTTP/1.1 100 Continue\r\n\r\n" + OK, SIZED)}
+
+
+@pytest.mark.parametrize("status", STATUS_LINES.values(), ids=STATUS_LINES)
+def test_a_status_line_that_is_not_exactly_one_is_refused_whatever_follows(monkeypatch, status):
+    assert _over(monkeypatch, _framed(status=status)) == "bad_response"
+
+
+@pytest.mark.parametrize("answer", LINE_ENDS.values(), ids=LINE_ENDS)
+def test_a_head_with_a_line_that_does_not_end_in_cr_lf_is_refused(monkeypatch, answer):
+    assert _over(monkeypatch, answer) == "bad_response"
+
+
+@pytest.mark.parametrize("line", FIELD_LINES.values(), ids=FIELD_LINES)
+def test_a_line_of_the_head_that_is_no_field_line_is_refused_before_the_framing_is_looked_at(monkeypatch, line):
+    assert _over(monkeypatch, OK + line + SIZED + b"\r\n" + BODY) == "bad_response"
+    assert _over(monkeypatch, OK + SIZED + line + b"\r\n" + BODY) == "bad_response"
+    assert _over(monkeypatch, OK + line + b"\r\n" + BODY) == "bad_response"  # and where it stands in place of the framing
+
+
+def test_a_length_field_whose_name_holds_a_space_frames_nothing(monkeypatch):
+    assert _over(monkeypatch, OK + b"Content Length: %d\r\n\r\n" % SIZE + BODY) == "bad_response"
+
+
+def test_a_head_of_a_hundred_fields_is_refused_and_a_section_of_a_hundred_lines_is_not(monkeypatch):
+    assert _over(monkeypatch, OK + b"".join(b"X-%d: 1\r\n" % n for n in range(99)) + SIZED + b"\r\n" + BODY) == "bad_response"
+    assert _over(monkeypatch, OK + b"".join(b"X-%d: 1\r\n" % n for n in range(98)) + SIZED + b"\r\n" + BODY) == READ
+
+
+@pytest.mark.parametrize("status,fields", SOUND_HEADS.values(), ids=SOUND_HEADS)
+def test_every_legal_spelling_of_an_intact_head_is_accepted(monkeypatch, status, fields):
+    assert _over(monkeypatch, _framed(status=status, fields=fields)) == READ
+
+
+def _chunks(*pieces, last=b"0\r\n\r\n"):
+    return b"".join(b"%x\r\n%s\r\n" % (len(piece), piece) for piece in pieces) + last
+
+
+LENGTHS = {  # a Content-Length value that is no plain run of ASCII digits, over a body of exactly SIZE bytes
+    "minus-one": b"-1", "minus-zero": b"-0", "sign": b"+%d" % SIZE, "underscore": b"0_%d" % SIZE, "hex": b"0x%x" % SIZE,
+    "float": b"%d.0" % SIZE, "exponent": b"3e1", "empty": b"", "digits-and-a-letter": b"%dx" % SIZE,
+    "digits-blank-digits": b"3 0", "list": b"%d, %d" % (SIZE, SIZE), "quoted": b'"%d"' % SIZE,
+    "non-ascii-digits": "٣٠".encode(), "full-width-digits": "３０".encode()}
+REPEATED_LENGTHS = {  # two Content-Length fields, even when they agree
+    "different": (SIZED, b"Content-Length: %d\r\n" % (SIZE + 1)), "different-the-shorter-first": (
+        b"Content-Length: %d\r\n" % (SIZE - 1), SIZED),
+    "equal": (SIZED, SIZED), "other-letter-case": (SIZED, b"content-length: %d\r\n" % SIZE),
+    "one-empty": (SIZED, b"Content-Length:\r\n"), "another-field-between": (SIZED, b"X-A: 1\r\n" + SIZED)}
+CODINGS = {  # a head that is not exactly one Transfer-Encoding of chunked (the body is chunked, whatever the head says)
+    "chunked-and-a-length": SIZED + CHUNKED, "chunked-twice": CHUNKED + CHUNKED, "gzip-and-chunked": b"Transfer-Encoding: gzip, chunked\r\n",
+    "chunked-and-gzip": b"Transfer-Encoding: chunked, gzip\r\n", "identity": b"Transfer-Encoding: identity\r\n",
+    "gzip": b"Transfer-Encoding: gzip\r\n", "a-parameter": b"Transfer-Encoding: chunked;q=1\r\n",
+    "empty": b"Transfer-Encoding:\r\n", "a-misspelling": b"Transfer-Encoding: chunk\r\n",
+    "a-longer-word": b"Transfer-Encoding: chunkedx\r\n", "two-words": b"Transfer-Encoding: chunked x\r\n"}
+NO_FRAMING = {  # nothing says where the body ends but the end of the connection
+    "nothing": OK + b"\r\n" + BODY, "connection-close": OK + b"Connection: close\r\n\r\n" + BODY,
+    "http-1-0": b"HTTP/1.0 200 OK\r\n\r\n" + BODY, "no-body-either": OK + b"\r\n", "other-fields-only": OK + b"Server: x\r\n\r\n" + BODY,
+    "http-1-0-chunked": b"HTTP/1.0 200 OK\r\n" + CHUNKED + b"\r\n" + _chunks(BODY)}
+
+
+@pytest.mark.parametrize("value", LENGTHS.values(), ids=LENGTHS)
+def test_a_content_length_that_is_no_plain_decimal_number_is_refused(monkeypatch, value):
+    assert _over(monkeypatch, OK + b"Content-Length: " + value + b"\r\n\r\n" + BODY) == "bad_response"
+
+
+@pytest.mark.parametrize("first,second", REPEATED_LENGTHS.values(), ids=REPEATED_LENGTHS)
+def test_two_content_length_fields_are_refused_even_when_they_agree(monkeypatch, first, second):
+    assert _over(monkeypatch, OK + first + second + b"\r\n" + BODY) == "bad_response"
+    assert _over(monkeypatch, OK + second + first + b"\r\n" + BODY) == "bad_response"
+
+
+@pytest.mark.parametrize("fields", CODINGS.values(), ids=CODINGS)
+def test_a_head_that_is_not_exactly_one_chunked_coding_is_refused_whatever_the_body_looks_like(monkeypatch, fields):
+    assert _over(monkeypatch, OK + fields + b"\r\n" + _chunks(BODY)) == "bad_response"
+    assert _over(monkeypatch, OK + fields + b"\r\n" + BODY) == "bad_response"
+
+
+@pytest.mark.parametrize("answer", NO_FRAMING.values(), ids=NO_FRAMING)
+def test_a_body_that_only_the_end_of_the_connection_ends_is_refused(monkeypatch, answer):
+    assert _over(monkeypatch, answer) == "bad_response"
+
+
+@pytest.mark.parametrize("fields", [SIZED, b"content-length: %d\r\n" % SIZE, b"Content-Length: 0%d\r\n" % SIZE,
+                                    CHUNKED, b"TRANSFER-ENCODING: Chunked\r\n", b"transfer-encoding: \t chunked \t\r\n"],
+                         ids=["length", "length-lower-case", "length-leading-zero", "chunked", "chunked-upper-case",
+                              "chunked-blanks"])
+def test_one_length_or_one_chunked_coding_frames_the_same_body_in_any_letter_case(monkeypatch, fields):
+    body = _chunks(BODY) if b"transfer" in fields.lower() else BODY
+    assert _over(monkeypatch, OK + fields + b"\r\n" + body) == READ
+
+
+@pytest.mark.parametrize("body", [BODY[:-1], BODY[:1], b"", BODY[: SIZE // 2]], ids=["one-short", "one-byte", "none", "half"])
+def test_a_body_shorter_than_its_content_length_is_a_dropped_connection(monkeypatch, body):
+    assert _over(monkeypatch, OK + SIZED + b"\r\n" + body) == "network_error"
+
+
+def test_a_content_length_past_any_body_is_a_dropped_connection_not_an_allocation(monkeypatch):
+    for digits in (b"9" * 23, b"1" + b"0" * 30, b"%d" % 2**40):
+        assert _over(monkeypatch, OK + b"Content-Length: " + digits + b"\r\n\r\n" + BODY) == "network_error"
+
+
+def test_a_content_length_that_stops_inside_the_json_is_a_bad_response(monkeypatch):
+    assert _over(monkeypatch, OK + b"Content-Length: %d\r\n\r\n" % (SIZE - 1) + BODY) == "bad_response"
+
+
+@pytest.mark.parametrize("status,reason", [(204, b"No Content"), (304, b"Not Modified")])
+def test_an_answer_that_has_no_body_by_its_status_is_ended_by_its_empty_line(monkeypatch, status, reason):
+    head = b"HTTP/1.1 %d %s\r\n\r\n" % (status, reason)
+    assert _over(monkeypatch, head) == (status, None, False)
+    assert _over(monkeypatch, head.replace(b"\r\n\r\n", b"\r\nContent-Length: 5\r\n\r\n")) == (status, None, False)
+
+
+@pytest.mark.parametrize("status", [200, 404, 409])
+def test_a_zero_content_length_is_an_empty_answer_and_passes_no_value(monkeypatch, status):
+    assert _over(monkeypatch, b"HTTP/1.1 %d X\r\nContent-Length: 0\r\n\r\n" % status) == (status, None, False)
+
+
+def _sent_chunked(size=b"1e\r\n", data=BODY, after=b"\r\n", last=b"0\r\n\r\n"):
+    return OK + CHUNKED + b"\r\n" + size + data + after + last
+
+
+SIZE_LINES = {  # a chunk-size line, ahead of SIZE bytes of data, that is no chunk-size line
+    "sign": b"+1e\r\n", "minus": b"-1e\r\n", "hex-prefix": b"0x1e\r\n", "underscore": b"1_e\r\n", "leading-blank": b" 1e\r\n",
+    "trailing-blank": b"1e \r\n", "trailing-tab": b"1e\t\r\n", "empty": b"\r\n", "not-hex": b"zz\r\n", "bare-lf": b"1e\n",
+    "bare-cr-joins-the-data": b"1e\r", "nul": b"1e\x00\r\n", "full-width": "１e\r\n".encode(), "empty-extension": b"1e;\r\n",
+    "two-semicolons": b"1e;;a\r\n", "extension-with-no-value": b"1e;a=\r\n", "unterminated-quote": b'1e;a="x\r\n',
+    "space-in-the-name": b"1e;a b=1\r\n", "over-long": b"1e" + b"0" * 2000 + b"\r\n"}
+SOUND_SIZE_LINES = {  # each is accepted
+    "lower-case-hex": b"1e\r\n", "upper-case-hex": b"1E\r\n", "leading-zeros": b"001e\r\n", "extension": b"1e;ext\r\n",
+    "extension-value": b"1e;ext=val\r\n", "blanks-around-the-extension": b"1e \t;\t ext \t=\t val\r\n",
+    "quoted-value": b'1e;ext="a \\" b"\r\n', "two-extensions": b"1e;a=1;b=2\r\n"}
+AFTER_DATA = {  # the two bytes after a chunk's data that are not CR LF
+    "letters": b"XX", "lf-lf": b"\n\n", "lf-cr": b"\n\r", "cr-letter": b"\rX", "none": b"", "bare-lf": b"\n"}
+ENDS = {  # what follows the last chunk's zero line, each with the reason it is refused for
+    "no-final-line": (b"0\r\n", "network_error"), "final-line-is-a-bare-lf": (b"0\r\n\n", "bad_response"),
+    "trailer-that-is-no-field": (b"0\r\nnot a field\r\n\r\n", "bad_response"),
+    "space-in-a-trailer-name": (b"0\r\nX A: 1\r\n\r\n", "bad_response"),
+    "folded-trailer": (b"0\r\nX-A: 1\r\n more\r\n\r\n", "bad_response"),
+    "trailer-with-a-bare-lf": (b"0\r\nX-A: 1\n\r\n", "bad_response"), "nul-in-a-trailer": (b"0\r\nX-A: \x00\r\n\r\n", "bad_response"),
+    "over-long-trailer": (b"0\r\nX-A: " + b"x" * 1100 + b"\r\n\r\n", "bad_response"),
+    "sixty-five-trailers": (b"0\r\n" + b"X-A: 1\r\n" * 65 + b"\r\n", "bad_response"),
+    "trailer-cut-inside-a-line": (b"0\r\nX-A: 1", "network_error"), "trailer-and-then-nothing": (b"0\r\nX-A: 1\r\n", "network_error"),
+    "last-line-cut": (b"0", "network_error"), "last-line-without-lf": (b"0\r", "network_error")}
+SOUND_ENDS = {"no-trailer": b"0\r\n\r\n", "a-trailer": b"0\r\nX-Trailer: 1\r\n\r\n", "sixty-four-trailers": b"0\r\n" + b"X-A: 1\r\n" * 64 + b"\r\n",
+              "extension-on-the-last-chunk": b"0;ext=1\r\n\r\n", "zeros": b"000\r\n\r\n", "trailer-with-an-empty-value": b"0\r\nX-A:\r\n\r\n"}
+CUTS = {  # the stream ends inside a chunked answer
+    "in-the-size-line": b"1e", "after-the-size-line": b"1e\r\n", "in-the-data": b"1e\r\n" + BODY[:10], "after-the-data": b"1e\r\n" + BODY,
+    "after-the-data-and-a-cr": b"1e\r\n" + BODY + b"\r", "before-the-last-chunk": b"1e\r\n" + BODY + b"\r\n",
+    "a-chunk-size-past-any-body": b"ffffffffffffffffffff\r\n" + BODY + b"\r\n0\r\n\r\n"}
+
+
+@pytest.mark.parametrize("size", SIZE_LINES.values(), ids=SIZE_LINES)
+def test_a_chunk_size_line_that_is_not_exactly_one_is_refused(monkeypatch, size):
+    assert _over(monkeypatch, _sent_chunked(size=size)) == "bad_response"
+
+
+@pytest.mark.parametrize("size", SOUND_SIZE_LINES.values(), ids=SOUND_SIZE_LINES)
+def test_every_legal_chunk_size_line_is_accepted(monkeypatch, size):
+    assert _over(monkeypatch, _sent_chunked(size=size)) == READ
+
+
+@pytest.mark.parametrize("after", AFTER_DATA.values(), ids=AFTER_DATA)
+def test_the_two_bytes_after_a_chunks_data_must_be_cr_lf(monkeypatch, after):
+    assert _over(monkeypatch, _sent_chunked(after=after)) == "bad_response"
+
+
+@pytest.mark.parametrize("last,reason", ENDS.values(), ids=ENDS)
+def test_the_end_of_a_chunked_answer_must_be_whole_and_every_trailer_line_a_field_line(monkeypatch, last, reason):
+    assert _over(monkeypatch, _sent_chunked(last=last)) == reason
+
+
+@pytest.mark.parametrize("last", SOUND_ENDS.values(), ids=SOUND_ENDS)
+def test_every_legal_end_of_a_chunked_answer_is_accepted(monkeypatch, last):
+    assert _over(monkeypatch, _sent_chunked(last=last)) == READ
+
+
+@pytest.mark.parametrize("answer", CUTS.values(), ids=CUTS)
+def test_a_chunked_answer_cut_inside_an_element_is_a_dropped_connection(monkeypatch, answer):
+    assert _over(monkeypatch, OK + CHUNKED + b"\r\n" + answer) == "network_error"
+
+
+def test_chunked_answers_the_code_took_before_are_still_taken(monkeypatch):
+    assert _over(monkeypatch, OK + CHUNKED + b"\r\n" + _chunks(BODY[:10], BODY[10:20], BODY[20:])) == READ
+    assert _over(monkeypatch, OK + CHUNKED + b"\r\n" + _chunks(*(BODY[n:n + 1] for n in range(SIZE)))) == READ
+    assert _over(monkeypatch, OK + CHUNKED + b"\r\n" + b"0\r\n\r\n") == (200, None, False)  # no data: no value
+    assert _over(monkeypatch, b"HTTP/1.1 404 Not Found\r\n" + CHUNKED + b"\r\n" + _chunks(b"not json")) == (404, None, False)
+
+
+def test_a_multibyte_character_may_be_split_across_two_chunks(monkeypatch):
+    text = '{"title": "café ☕"}'.encode()
+    cut = text.index(b"\xc3") + 1
+    assert _over(monkeypatch, OK + CHUNKED + b"\r\n" + _chunks(text[:cut], text[cut:])) == (200, {"title": "café ☕"}, False)
+
+
+def _sized(body, status=OK):
+    return status + b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+
+DUPLICATE_KEYS = {  # JSON with a key twice in one object, at any depth; keys are compared after they are decoded
+    "top": b'{"a": 1, "a": 2}', "same-value": b'{"a": 1, "a": 1}', "nested": b'{"a": {"b": 1, "b": 2}}',
+    "in-a-list": b'[{"a": 1}, {"b": 1, "b": 2}]', "deep": b'{"x": [{"y": {"z": 1, "z": 2}}]}',
+    "escaped": b'{"a": 1, "\\u0061": 2}', "multibyte-escaped": '{"é": 1, "\\u00e9": 2}'.encode(),
+    "surrogate-pair": b'{"\\ud83d\\ude00": 1, "\\ud83d\\ude00": 2}', "after-other-keys": b'{"a": 1, "b": 2, "c": 3, "b": 4}'}
+SOUND_JSON = {  # each is accepted, and comes to the value
+    "keys-of-another-letter-case": (b'{"a": 1, "A": 2}', {"a": 1, "A": 2}),
+    "one-key-at-two-depths": (b'{"a": {"a": 1}}', {"a": {"a": 1}}),
+    "equal-objects-in-a-list": (b'[{"a": 1}, {"a": 1}]', [{"a": 1}, {"a": 1}]), "equal-values": (b'{"a": [1, 1]}', {"a": [1, 1]}),
+    "empty-object": (b"{}", {}), "empty-list": (b"[]", []), "float": (b'{"a": 1.5e3}', {"a": 1500.0}),
+    "escaped-nul": (b'{"a": "x\\u0000y"}', {"a": "x\x00y"}), "multibyte": ('{"é": "☕"}'.encode(), {"é": "☕"}),
+    "blanks-around": (b' \n{"a": 1}\r\n\t', {"a": 1})}
+BAD_JSON = {  # a 2xx body that is no JSON object or list, or not the one JSON the standard parser would make of it
+    "not-json": b"<html>Bad gateway</html>", "two-values": b"{} {}", "trailing-comma": b'{"a": 1,}', "single-quotes": b"{'a': 1}",
+    "nan": b"[NaN]", "infinity": b'{"a": Infinity}', "minus-infinity": b"[-Infinity]", "bom": b"\xef\xbb\xbf" + BODY,
+    "utf-16": BODY.decode().encode("utf-16"), "utf-16-le": BODY.decode().encode("utf-16-le"),
+    "utf-16-be": BODY.decode().encode("utf-16-be"), "utf-32": BODY.decode().encode("utf-32"),
+    "invalid-utf-8": b'{"a": "\xff"}', "raw-nul": b'{"a": "x\x00y"}', "number": b"7", "string": b'"s"', "null": b"null",
+    "true": b"true", "huge-integer": b'{"a": ' + b"9" * 5000 + b"}", "nested-too-deep": NESTED, "cut": BODY[:-1],
+    "blank": b" ", "lone-surrogate-bytes": b'{"a": "\xed\xa0\x80"}'}
+
+
+@pytest.mark.parametrize("body", DUPLICATE_KEYS.values(), ids=DUPLICATE_KEYS)
+def test_json_with_a_repeated_key_at_any_depth_is_refused_before_any_value_is_taken(monkeypatch, body):
+    assert _over(monkeypatch, _sized(body)) == "bad_response"
+    assert _over(monkeypatch, OK + CHUNKED + b"\r\n" + _chunks(body[:5], body[5:])) == "bad_response"
+
+
+@pytest.mark.parametrize("body", BAD_JSON.values(), ids=BAD_JSON)
+def test_a_2xx_body_that_is_not_one_json_object_or_list_is_a_bad_response(monkeypatch, body):
+    assert _over(monkeypatch, _sized(body)) == "bad_response"
+
+
+@pytest.mark.parametrize("body,value", SOUND_JSON.values(), ids=SOUND_JSON)
+def test_json_that_has_no_repeated_key_is_taken_whole(monkeypatch, body, value):
+    assert _over(monkeypatch, _sized(body)) == (200, value, False)
+
+
+def test_a_body_of_many_reads_is_taken_whole_and_has_no_size_limit_of_its_own(monkeypatch):
+    rows = [{"id": n, "name": "x" * 40} for n in range(8000)]
+    assert len(json.dumps(rows)) > 300000
+    assert _over(monkeypatch, _sized(json.dumps(rows).encode())) == (200, rows, False)
+
+
+@pytest.mark.parametrize("status", [201, 202, 203, 299])
+def test_any_2xx_status_passes_its_value_on(monkeypatch, status):
+    assert _over(monkeypatch, _sized(BODY, b"HTTP/1.1 %d X\r\n" % status)) == (status, VALUE, False)
+
+
+@pytest.mark.parametrize("status", [301, 302, 400, 401, 404, 409, 422, 500, 502, 599])
+@pytest.mark.parametrize("body", [BODY, b"not json", DUPLICATE_KEYS["top"], NESTED, b"", b"\xff\xfe"], ids=[
+    "json", "text", "repeated-key", "nested", "empty", "not-utf-8"])
+def test_a_non_2xx_answer_is_framed_and_read_but_its_body_is_never_parsed(monkeypatch, status, body):
+    assert _over(monkeypatch, _sized(body, b"HTTP/1.1 %d X\r\n" % status)) == (status, None, False)
+    assert _over(monkeypatch, b"HTTP/1.1 %d X\r\n" % status + CHUNKED + b"\r\n" + _chunks(body) if body else _sized(
+        body, b"HTTP/1.1 %d X\r\n" % status)) == (status, None, False)
+
+
+@pytest.mark.parametrize("status", [404, 500])
+def test_a_non_2xx_answer_is_refused_as_any_other_when_its_framing_is_not_intact(monkeypatch, status):
+    head = b"HTTP/1.1 %d X\r\n" % status
+    assert _over(monkeypatch, head + b"\r\n" + BODY) == "bad_response"
+    assert _over(monkeypatch, head + SIZED + SIZED + b"\r\n" + BODY) == "bad_response"
+    assert _over(monkeypatch, head + b"Content-Length: +%d\r\n\r\n" % SIZE + BODY) == "bad_response"
+    assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY[:-1]) == "network_error"
+
+
+LINK = b'<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=9>; rel="last"'
+
+
+@pytest.mark.parametrize("fields,more", [
+    (b"", False), (b"Link: " + LINK + b"\r\n", True), (b"LINK: " + LINK + b"\r\n", True),
+    (b'Link: <https://api.github.com/x?page=1>; rel="prev"\r\nLink: <https://api.github.com/x?page=3>; rel="next"\r\n', True),
+    (b'Link: <https://api.github.com/x?page=1>; rel="prev"\r\nlink: <https://api.github.com/x?page=0>; rel="first"\r\n', False),
+    (b"Link: not a link\r\n", None), (b'Link: <https://x>; rel="next"\r\nLink: oops\r\n', None),
+    (b"Link: <https://x>; rel=\"caf\xc3\xa9\"\r\n", None)],
+    ids=["none", "next", "upper-case-name", "two-fields-the-second-next", "two-fields-no-next", "unreadable", "second-unreadable",
+         "bytes-above-ascii"])
+def test_the_link_header_comes_to_whether_it_names_a_next_page_and_nothing_more(monkeypatch, fields, more):
+    assert _over(monkeypatch, OK + fields + SIZED + b"\r\n" + BODY) == (200, VALUE, more)
+    assert _over(monkeypatch, OK + fields + CHUNKED + b"\r\n" + _chunks(BODY)) == (200, VALUE, more)
+
+
+MERGE = f"/repos/{REPO}/pulls/7/merge"
+CONFLICT = b"HTTP/1.1 409 Conflict\r\n"
+
+
+@pytest.mark.parametrize("framing,body", [
+    (SIZED, BODY), (b"Content-Length: 99999999\r\n", BODY), (CHUNKED, _chunks(BODY)), (SIZED, DUPLICATE_KEYS["top"]),
+    (b"Content-Length: %d\r\n" % len(NESTED), NESTED)], ids=["length", "length-past-the-body", "chunked", "repeated-key", "nested"])
+def test_a_merges_answer_is_its_status_alone_and_its_body_is_never_read(monkeypatch, framing, body):
+    mod, head = _module(), CONFLICT + framing + b"\r\n"
+    opened = _wire(monkeypatch, head + body)
+
+    assert mod._exchange("PUT", MERGE, f"Bearer {TOKEN}", {"sha": HEAD, "merge_method": "merge"}) == (409, None, None)
+
+    assert opened[0].reading.read_to == len(head) and opened[0].reading.closed
+    assert _over(monkeypatch, head + body, "PUT", MERGE, stream=_Dying) == (409, None, None)  # a read of the body would raise
+
+
+@pytest.mark.parametrize("status", [200, 405, 409, 422])
+def test_a_merges_head_is_judged_like_any_other_head(monkeypatch, status):
+    head = b"HTTP/1.1 %d X\r\n" % status
+    assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY, "PUT", MERGE) == (status, None, None)
+    assert _over(monkeypatch, head.replace(b"%d" % status, b"+%d" % status) + SIZED + b"\r\n", "PUT", MERGE) == "bad_response"
+    assert _over(monkeypatch, head + b"\r\n" + BODY, "PUT", MERGE) == "bad_response"
+    assert _over(monkeypatch, head + SIZED + SIZED + b"\r\n" + BODY, "PUT", MERGE) == "bad_response"
+    assert _over(monkeypatch, head + b"Content-Length: -1\r\n\r\n" + BODY, "PUT", MERGE) == "bad_response"
+    assert _over(monkeypatch, head + b"Content Length: %d\r\n\r\n" % SIZE + BODY, "PUT", MERGE) == "bad_response"
+    assert _over(monkeypatch, head + SIZED, "PUT", MERGE) == "network_error"  # cut before the empty line
+    assert _over(monkeypatch, b"", "PUT", MERGE) == "network_error"
+
+
+DYING = {  # the connection fails, rather than ends, after these bytes
+    "before-any-byte": b"", "inside-the-status-line": b"HTTP/1.1 20", "after-the-status-line": OK, "inside-a-field": OK + b"X-A: ",
+    "before-the-body": OK + SIZED + b"\r\n", "inside-the-body": OK + SIZED + b"\r\n" + BODY[:7],
+    "inside-a-size-line": OK + CHUNKED + b"\r\n1", "inside-a-chunk": OK + CHUNKED + b"\r\n1e\r\n" + BODY[:7],
+    "after-a-chunk": OK + CHUNKED + b"\r\n1e\r\n" + BODY, "in-the-trailer": OK + CHUNKED + b"\r\n1e\r\n" + BODY + b"\r\n0\r\n"}
+
+
+@pytest.mark.parametrize("sent", DYING.values(), ids=DYING)
+def test_a_read_that_raises_at_any_point_is_a_network_error(monkeypatch, sent):
+    assert _over(monkeypatch, sent, stream=_Dying) == "network_error"
+    assert _over(monkeypatch, sent) == "network_error"  # and so is the same message ending there
+
+
+def test_every_stream_is_closed_whatever_the_outcome(monkeypatch):
+    for answer in (_framed(), _sized(b"[1]", b"HTTP/1.1 404 X\r\n"), _framed(status=b"HTTP/1.1 +200 OK\r\n"), _framed(fields=b""),
+                   OK + SIZED + b"\r\n" + BODY[:3], _sized(b"nope"), _sized(DUPLICATE_KEYS["top"]), CONFLICT + SIZED + b"\r\n"):
+        opened = _wire(monkeypatch, answer)
+        try:
+            _module()._exchange("GET", f"/repos/{REPO}/pulls/7", f"Bearer {TOKEN}")
+        except _module().GitHubTransportError:
+            pass
+        assert [socket_.reading.closed for socket_ in opened] == [True], answer
+
+
+def test_no_error_of_the_receiver_carries_a_word_of_the_reply(monkeypatch):
+    echo = TOKEN.encode()
+    answers = [
+        b"HTTP/1.1 2_00 " + echo + b"\r\n" + SIZED + b"\r\n" + BODY, OK + b"X Echo: " + echo + b"\r\n" + SIZED + b"\r\n" + BODY,
+        OK + b"X-Echo: " + echo + b"\r\n\r\n" + BODY, _sized(b'{"token": "' + echo + b'", "token": "' + echo + b'"}'),
+        _sized(b'{"token": "' + echo + b'"'), OK + b"Content-Length: 500\r\n\r\n" + b'{"token": "' + echo + b'"}',
+        OK + CHUNKED + b"\r\nzz" + echo + b"\r\n", OK + CHUNKED + b"\r\n1e\r\n" + echo + b"\r\n0\r\n\r\n",
+        OK + CHUNKED + b"\r\n" + _chunks(b'{"a": "' + echo + b'"}', last=b"0\r\nnot a field " + echo + b"\r\n\r\n"),
+        _sized(b"[NaN, " + echo + b"]"), _sized(b'"' + echo + b'"')]
+    for answer in answers:
+        mod = _module()
+        _wire(monkeypatch, answer)
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            mod._exchange("GET", f"/repos/{REPO}/pulls/7", f"Bearer {TOKEN}")
+        assert refused.value.args == (refused.value.reason,) and refused.value.reason in {"bad_response", "network_error"}
+        assert refused.value.__cause__ is None and refused.value.__context__ is None
+        assert TOKEN not in _error_text(refused.value), answer
+
+
+STALLS = {  # a server that goes quiet after these bytes, with the connection open
+    "in-the-status-line": b"HTTP/1.1 20", "in-the-head": OK + b"X-A: 1\r\n", "in-the-length-body": OK + SIZED + b"\r\n" + BODY[:5],
+    "in-a-chunk": OK + CHUNKED + b"\r\n1e\r\n" + BODY[:5], "in-the-trailer": OK + CHUNKED + b"\r\n1e\r\n" + BODY + b"\r\n0\r\n"}
+
+
+@pytest.mark.parametrize("sent", STALLS.values(), ids=STALLS)
+def test_a_reply_that_goes_quiet_ends_at_the_connections_own_timeout_as_a_network_error(monkeypatch, sent):
+    release, mod = threading.Event(), _module()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def serve():
+        connection, _ = listener.accept()
+        with connection:
+            asked = b""
+            while b"\r\n\r\n" not in asked:
+                more = connection.recv(4096)
+                if not more:
+                    return
+                asked += more
+            connection.sendall(sent)
+            release.wait(30)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    port = listener.getsockname()[1]
+    monkeypatch.setattr(mod, "_connect", lambda: http.client.HTTPConnection("127.0.0.1", port, timeout=2))
+    started = time.monotonic()
+    try:
+        with pytest.raises(mod.GitHubTransportError) as quiet:
+            mod._exchange("GET", f"/repos/{REPO}/pulls/7", f"Bearer {TOKEN}")
+    finally:
+        release.set()
+        thread.join()
+        listener.close()
+
+    assert quiet.value.reason == "network_error" and time.monotonic() - started < 25
+
+
+# The transport on top of it: a refusal of the receiver is the transport's own, whole; no half of an answer is projected.
+
+PULL = json.dumps({"number": 7, "state": "open", "head": {"sha": HEAD, "ref": "card-1"}, "base": {"sha": BASE, "ref": "main"}}).encode()
+CHECKS = json.dumps({"total_count": 1, "check_runs": [{"id": 9, "name": "quality", "head_sha": HEAD, "status": "completed",
+                                                         "conclusion": "success"}]}).encode()
+
+
+@pytest.fixture(scope="module")
+def wire_key(tmp_path_factory):
+    key_file = tmp_path_factory.mktemp("wire-key") / "app.pem"
+    key_file.write_bytes(_pem(_new_key()))
+    return key_file
+
+
+def _minted(sent, tail=b"", lead=b"", fields=None, status=b"HTTP/1.1 201 Created\r\n"):
+    """GitHub's answer to the token request that `sent` holds: the scope asked for, with the changes the cases make."""
+    asked = json.loads(sent.partition(b"\r\n\r\n")[2])
+    reply = json.dumps({"token": TOKEN, "permissions": asked["permissions"],
+                        "repositories": [{"full_name": f"mtbitcr/{name}"} for name in asked["repositories"]]}).encode()
+    reply = b"{" + lead + reply[1:-1] + tail + b"}"
+    return status + (b"Content-Length: %d\r\n" % len(reply) if fields is None else fields) + b"\r\n" + reply
+
+
+def _ask(monkeypatch, key_file, mint, answer, path=f"/repos/{REPO}/pulls/7", **options):
+    """One read_checks request over scripted bytes, the token's answer and then the endpoint's: its result or the reason of
+    the error it raises, and the sockets it opened."""
+    mod, opened = _module(), _wire(monkeypatch, mint, answer)
+    try:
+        outcome = mod.GitHubTransport("read_checks", REPO, key_path=key_file).request("GET", path, **options)
+    except mod.GitHubTransportError as refused:
+        outcome = refused.reason
+    return outcome, opened
+
+
+def test_the_scripted_answers_carry_a_request_through_the_real_receiver_with_its_scope_unchanged(monkeypatch, wire_key):
+    mod = _module()
+
+    answer, opened = _ask(monkeypatch, wire_key, _minted, _sized(PULL))
+
+    assert answer == {"status": 200, "data": {"number": 7, "state": "open", "head": {"sha": HEAD, "ref": "card-1"},
+                                              "base": {"sha": BASE, "ref": "main"}}}
+    mint, read = (socket_.sent for socket_ in opened)
+    assert mint.startswith(b"POST /app/installations/%d/access_tokens HTTP/1.1\r\n" % mod.INSTALLATION_ID)
+    assert json.loads(mint.partition(b"\r\n\r\n")[2]) == {"repositories": ["hermes-agent"],
+                                                         "permissions": dict(mod.STEP_PERMISSIONS["read_checks"])}
+    assert read.startswith(f"GET /repos/{REPO}/pulls/7 HTTP/1.1\r\n".encode()) and f"Authorization: Bearer {TOKEN}".encode() in read
+    assert b"Accept-Encoding: identity" in read
+
+
+@pytest.mark.parametrize("answer", [
+    _framed(status=b"HTTP/1.1 +200 OK\r\n", body=PULL, fields=b"Content-Length: %d\r\n" % len(PULL)),
+    OK + b"\r\n" + PULL, _sized(PULL).replace(b"Content-Length: ", b"Content-Length: 0_"),
+    OK + SIZED + SIZED + b"\r\n" + PULL, _sized(PULL).replace(b"\r\n", b"\n", 1),
+    OK + CHUNKED + b"\r\n" + _chunks(PULL, last=b"0\r\nnot a field\r\n\r\n"),
+    _sized(PULL[:-1] + b', "state": "closed"}')], ids=[
+    "status-sign", "no-framing", "length-underscore", "two-lengths", "bare-lf", "bad-trailer", "repeated-key"])
+def test_a_defective_answer_of_an_endpoint_is_a_bad_response_and_is_projected_to_nothing(monkeypatch, wire_key, answer):
+    outcome, opened = _ask(monkeypatch, wire_key, _minted, answer)
+    assert outcome == "bad_response" and len(opened) == 2
+    outcome, opened = _ask(monkeypatch, wire_key, _minted, answer, f"/repos/{REPO}/pulls/7", facts=True)
+    assert outcome == "bad_response" and len(opened) == 2
+
+
+def test_a_cut_answer_of_an_endpoint_is_a_network_error(monkeypatch, wire_key):
+    outcome, opened = _ask(monkeypatch, wire_key, _minted, OK + SIZED + b"\r\n" + PULL[:10])
+    assert outcome == "network_error" and len(opened) == 2
+
+
+@pytest.mark.parametrize("mint,reason", [
+    (lambda sent: _minted(sent, fields=b""), "bad_response"),
+    (lambda sent: _minted(sent).replace(b"Content-Length: ", b"Content-Length: +"), "bad_response"),
+    (lambda sent: _minted(sent, status=b"HTTP/1.1 2_01 Created\r\n"), "bad_response"),
+    (lambda sent: _minted(sent).replace(b"\r\n", b"\n", 1), "bad_response"),
+    (lambda sent: _minted(sent, tail=b', "token": "' + STRAY.encode() + b'"'), "bad_response"),
+    (lambda sent: _minted(sent, lead=b'"permissions": {"administration": "write"}, '), "bad_response"),
+    (lambda sent: _minted(sent, tail=b', "repositories": [{"full_name": "mtbitcr/other"}]'), "bad_response"),
+    (lambda sent: _minted(sent)[:-9], "network_error")],
+    ids=["no-framing", "length-sign", "status-underscore", "bare-lf", "token-twice", "permissions-twice", "repositories-twice", "cut"])
+def test_a_defective_token_answer_mints_nothing_and_no_endpoint_is_asked(monkeypatch, wire_key, mint, reason):
+    outcome, opened = _ask(monkeypatch, wire_key, mint, _sized(PULL))
+    assert outcome == reason and len(opened) == 1
+
+
+def test_a_defective_token_answer_carries_none_of_the_reply_in_its_error(monkeypatch, wire_key):
+    mod = _module()
+    _wire(monkeypatch, lambda sent: _minted(sent, tail=b', "token": "' + STRAY.encode() + b'"'))
+    with pytest.raises(mod.GitHubTransportError) as refused:
+        mod.GitHubTransport("read_checks", REPO, key_path=wire_key).request("GET", f"/repos/{REPO}/pulls/7")
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
+    assert TOKEN not in _error_text(refused.value) and STRAY not in _error_text(refused.value)
+
+
+def test_a_check_run_row_with_a_repeated_key_fails_the_whole_read_for_the_classifier_too(monkeypatch, wire_key):
+    path = f"/repos/{REPO}/commits/{HEAD}/check-runs"
+    query = {"filter": "latest", "check_name": "quality", "per_page": 100}
+    twice = CHECKS.replace(b'"conclusion": "success"', b'"conclusion": "success", "conclusion": "failure"')
+    for body in (CHECKS, twice):
+        mod, opened = _module(), _wire(monkeypatch, _minted, _sized(body))
+        read = mod.GitHubTransport("read_checks", REPO, key_path=wire_key)
+        if body is CHECKS:
+            assert read.request("GET", path, query=query, facts=True)["data"]["check_runs"][0]["conclusion"] == "success"
+        else:
+            with pytest.raises(mod.GitHubTransportError) as refused:
+                read.request("GET", path, query=query, facts=True)
+            assert refused.value.reason == "bad_response" and len(opened) == 2
+
+
+# ---- The ref answer of the classification projection names its ref and the kind of its object ----
+
+REF = f"/repos/{REPO}/git/ref/heads/main"
+WHOLE_REF = {"ref": "refs/heads/main", "node_id": TOKEN, "url": TOKEN, "object": {"sha": HEAD, "type": "commit", "url": TOKEN}}
+FACT_REF = {"ref": "refs/heads/main", "object": {"sha": HEAD, "type": "commit"}}
+
+
+def _asked_ref(monkeypatch, value, *, status=200, **option):
+    """The read of one branch ref as the transport answers it, for the answer ``value`` that GitHub gives: ``option`` is
+    ``facts=True`` for the classification projection and nothing for the standard one."""
+    mod, sent = _answering(monkeypatch, {REF: (status, value, False)})
+    answer = mod.GitHubTransport("read_checks", REPO).request("GET", REF, **option)
+    assert sent == [("GET", REF)]
+    return answer
+
+
+def _holding(member, value):
+    """FACT_REF with ``value`` as its ``member`` (ref, sha or type)."""
+    shaped = {"ref": FACT_REF["ref"], "object": dict(FACT_REF["object"])}
+    (shaped if member == "ref" else shaped["object"])[member] = value
+    return shaped
+
+
+def test_the_ref_answer_for_classification_names_the_ref_its_object_and_the_kind_of_that_object_only(monkeypatch):
+    answer = _asked_ref(monkeypatch, WHOLE_REF, facts=True)
+    assert answer == {"status": 200, "next_page": False, "data": FACT_REF} and TOKEN not in repr(answer)
+
+
+@pytest.mark.parametrize("member", ["ref", "sha", "type"])
+@pytest.mark.parametrize("bad", [None, 7, 0, -1, True, 1.5, [], ["commit"], {}, {"a": 1}, TOKEN, "ghs_Zq81Lw0Xp3Tn", "t" * 257, "t" * 5000],
+                         ids=["null", "int", "zero", "negative", "bool", "float", "empty-list", "list", "empty-map", "map",
+                              "credential", "credential-shaped", "257-chars", "5000-chars"])
+def test_a_member_of_the_ref_answer_that_is_not_whole_text_is_none_and_the_others_stay(monkeypatch, member, bad):
+    answer = _asked_ref(monkeypatch, _holding(member, bad), facts=True)
+    assert answer["data"] == _holding(member, None) and TOKEN not in repr(answer) and "t" * 257 not in repr(answer)
+
+
+@pytest.mark.parametrize("member", ["ref", "sha", "type"])
+def test_a_member_missing_from_the_ref_answer_is_none_and_the_others_stay(monkeypatch, member):
+    value = _holding(member, None)
+    (value if member == "ref" else value["object"]).pop(member)
+    assert _asked_ref(monkeypatch, value, facts=True)["data"] == _holding(member, None)
+
+
+@pytest.mark.parametrize("value", [{}, {"ref": "refs/heads/main"}, {"object": None}, {"object": []}, {"object": "commit"},
+                                   {"ref": "refs/heads/main", "object": 7}],
+                         ids=["empty", "no-object", "null-object", "list-object", "text-object", "number-object"])
+def test_a_ref_answer_without_an_object_keeps_its_ref_and_carries_none_for_the_object(monkeypatch, value):
+    answer = _asked_ref(monkeypatch, value, facts=True)
+    assert answer["data"] == {"ref": value.get("ref"), "object": {"sha": None, "type": None}}
+
+
+@pytest.mark.parametrize("value", [[], [WHOLE_REF], "refs/heads/main", 7, 0, True, None], ids=["empty-list", "list", "text", "int", "zero", "bool", "null"])
+def test_a_ref_answer_that_is_no_object_gives_no_data(monkeypatch, value):
+    assert _asked_ref(monkeypatch, value, facts=True) == {"status": 200, "next_page": False, "data": None}
+
+
+@pytest.mark.parametrize("ref, kind", [("refs/heads/ü日本", "cömmit"), ("refs/heads/" + "b" * 245, "c" * 256), ("refs/heads/ma\x00in", "commit\x00"),
+                                       ("", ""), ("refs/heads/main\n", " commit")],
+                         ids=["multibyte", "256-chars", "nul", "empty", "blanks"])
+def test_text_the_projection_keeps_whole_stays_exactly_as_sent_in_the_ref_answer(monkeypatch, ref, kind):
+    assert len(ref) <= 256 and len(kind) <= 256
+    assert _asked_ref(monkeypatch, {"ref": ref, "object": {"sha": HEAD, "type": kind}}, facts=True)["data"] == {
+        "ref": ref, "object": {"sha": HEAD, "type": kind}}
+
+
+@pytest.mark.parametrize("status", [404, 403, 500, 301, 199])
+def test_a_ref_answer_that_is_no_success_gives_its_status_and_no_data_whatever_its_body_says(monkeypatch, status):
+    assert _asked_ref(monkeypatch, WHOLE_REF, status=status, facts=True) == {"status": status, "next_page": False, "data": None}
+
+
+def test_the_standard_projection_of_a_ref_answer_is_unchanged_and_carries_no_kind(monkeypatch):
+    answer = _asked_ref(monkeypatch, WHOLE_REF)
+    assert answer == {"status": 200, "data": {"ref": "refs/heads/main", "object": {"sha": HEAD}}} and TOKEN not in repr(answer)
+
+
+def test_branch_head_still_reads_the_sha_from_the_standard_projection(monkeypatch):
+    mod, sent = _answering(monkeypatch, {REF: (200, WHOLE_REF, False), f"/repos/{REPO}/git/ref/heads/gone": (404, None, False)})
+    transport = mod.GitHubTransport("read_checks", REPO)
+    assert (transport.branch_head("main"), transport.branch_head("gone")) == (HEAD, None) and len(sent) == 2
+
+
+EXTRAS = {"ref": "refs/heads/main", "type": "commit", "object": {"sha": HEAD, "type": "commit"}}
+FACT_RUN = {"id": 31, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "success"}
+FACT_JOB = {"id": 3, "run_id": 5, "run_attempt": 1, "head_sha": HEAD, "name": "quality", "status": "completed", "conclusion": "success"}
+OTHER_FACTS = {  # the other seven facts endpoints: path, query, GitHub's answer with a ref, a kind and an object added everywhere, the projection
+    "check-runs": (f"/repos/{REPO}/commits/{HEAD}/check-runs", {"filter": "latest", "check_name": "quality", "per_page": 100},
+                   {"total_count": 1, "check_runs": [{**FACT_RUN, "check_suite": {"id": 1, **EXTRAS}, "output": {"annotations_count": 0, **EXTRAS}, **EXTRAS}], **EXTRAS},
+                   {"total_count": 1, "check_runs": [{**FACT_RUN, "check_suite": {"id": 1}, "output": {"annotations_count": 0}}]}),
+    "workflow-runs": (f"/repos/{REPO}/actions/runs", {"head_sha": HEAD, "per_page": 100, "page": 1},
+                      {"total_count": 1, "workflow_runs": [{**ACTIVE_RUN, **EXTRAS}], **EXTRAS},
+                      {"total_count": 1, "workflow_runs": [ACTIVE_RUN]}),
+    "jobs": (f"/repos/{REPO}/actions/runs/5/jobs", {"filter": "latest", "per_page": 100},
+             {"total_count": 1, "jobs": [{**FACT_JOB, **EXTRAS, "steps": [{"number": 1, "name": "s", "status": "completed", "conclusion": "success", **EXTRAS}]}], **EXTRAS},
+             {"total_count": 1, "jobs": [{**FACT_JOB, "check_run_id": None, "steps": [{"number": 1, "name": "s", "status": "completed", "conclusion": "success"}]}]}),
+    "annotations": (f"/repos/{REPO}/check-runs/9/annotations", None, [{"title": "t", "message": "m", "annotation_level": "failure", **EXTRAS}],
+                    [{"title": "t", "message": "m", "level": "failure"}]),
+    "files": (f"/repos/{REPO}/pulls/7/files", None, [{"filename": "a.py", **EXTRAS}], [{"filename": "a.py"}]),
+    "check-run": (f"/repos/{REPO}/check-runs/31", None, {**FACT_RUN, "check_suite": {"id": 1, **EXTRAS}, "output": {"annotations_count": 0, **EXTRAS}, **EXTRAS},
+                  {**FACT_RUN, "check_suite": {"id": 1}, "output": {"annotations_count": 0}}),
+    "pull": (f"/repos/{REPO}/pulls/7", None, {"number": 7, "state": "open", "mergeable": True, "changed_files": 2, "head": {"sha": HEAD, **EXTRAS}, "base": {"sha": HEAD, **EXTRAS}, **EXTRAS},
+             {"number": 7, "state": "open", "mergeable": True, "changed_files": 2, "head": {"sha": HEAD}, "base": {"sha": HEAD}}),
+}
+
+
+@pytest.mark.parametrize("endpoint", OTHER_FACTS, ids=list(OTHER_FACTS))
+def test_a_ref_and_a_kind_are_facts_of_the_ref_answer_alone_no_other_endpoint_projects_them(monkeypatch, endpoint):
+    path, query, answer, projected = OTHER_FACTS[endpoint]
+    target = path + ("?" + "&".join(f"{key}={value}" for key, value in query.items()) if query else "")
+    mod, sent = _answering(monkeypatch, {target: (200, answer, False)})
+    shown = mod.GitHubTransport("read_checks", REPO).request("GET", path, query=query, facts=True)["data"]
+    assert shown == projected and sent == [("GET", target)]

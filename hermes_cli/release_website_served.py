@@ -215,6 +215,12 @@ def _stopped(state, cancelled):
     return cancelled.is_set() or _monotonic() > state["deadline"]
 
 
+def _uncoded(fields):
+    """True when the reply has no Content-Encoding field, or exactly one whose whole value is the token identity (any letter case)."""
+    codings = [value for name, value in fields if name == b"content-encoding"]
+    return not codings or (len(codings) == 1 and codings[0].lower() == b"identity")
+
+
 def _get(state, cancelled):
     """The whole GET on the worker thread; its marker or fixed reason goes into state. Nothing escapes or prints: the default
     thread hook would print the exception text."""
@@ -239,7 +245,7 @@ def _get(state, cancelled):
             raise _Stop("served_http_status")
         framing = _framing(response)
         types = [value for name, value in response.fields if name == b"content-type"]  # one field, not several joined
-        if len(types) != 1 or not _utf8_json(types[0]):
+        if len(types) != 1 or not _utf8_json(types[0]) or not _uncoded(response.fields):
             raise _Stop("served_invalid_marker")
         state["marker"] = _identity(_body(response) if framing == "length" else _chunked(response.fp))
     except _Stop as stop:
@@ -298,11 +304,17 @@ def _served(key):
 
 
 def _ref(transport, key, name, ref):
-    """The record of one ref as GitHub holds it now, stamped when the read completed; None for a ref not read validly."""
+    """The record of one ref as GitHub holds it now, stamped when the read completed; None for a ref not read validly: the
+    answer must be a 200 that names exactly this ref and says that its object is a commit, and its sha must be one."""
     if transport is None:
         return None
     try:
-        head = transport.branch_head(name)
+        answer = transport.request("GET", f"/repos/{REPOSITORY}/git/ref/heads/{name}", facts=True)
+        data = answer["data"]
+        target = data.get("object") if isinstance(data, dict) else None
+        if not (answer["status"] == 200 and isinstance(target, dict) and data.get("ref") == ref and target.get("type") == "commit"):
+            return None
+        head = target.get("sha")
     except Exception:
         return None
     if not _is_sha(head):
