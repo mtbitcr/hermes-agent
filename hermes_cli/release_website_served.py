@@ -21,7 +21,15 @@ _HOST, _PATH, _MAX_BODY = "raphael.agentsbridge.net", "/version.json", 1024
 _TIMEOUT, _GRACE = 10, 0.5
 _HEADERS = {"Accept": "application/json", "Cache-Control": "no-cache", "User-Agent": "hermes-release-website-reader"}
 _SHA, _DEPLOYMENT = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{8}")
-_MEDIA_TYPE = re.compile(r"application/json(?:\s*;\s*charset=utf-8)?", re.IGNORECASE)
+# The one UTF-8 charset, bare or quoted, and nothing else; ASCII-only so that no other letter folds into these. The email
+# package's parameter parser would accept escapes, repeats and odd spacing.
+_MEDIA_TYPE = re.compile(r'application/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?', re.ASCII | re.IGNORECASE)
+# Framing: the standard parser takes the first of several Content-Length fields, a number with a sign or underscores, and a body
+# without any framing field to the end of the stream, so a cut reply passes as complete. Digits and the coding are matched as ASCII.
+_DIGITS = re.compile(r"[0-9]+")
+_CHUNKED = re.compile(r"chunked", re.ASCII | re.IGNORECASE)
+_CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)(?:;[\t\x20-\x7e]*)?\r\n")
+_MAX_LINE, _MAX_TRAILER = 1024, 64  # one size or trailer line with its CR LF; trailer lines
 
 
 class _Stop(Exception):
@@ -30,6 +38,10 @@ class _Stop(Exception):
 
 def _utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _monotonic():
+    return time.monotonic()
 
 
 def _is_sha(value):
@@ -68,6 +80,54 @@ def _body(response):
     return body
 
 
+def _framing(response):
+    """How the header fields frame the body: "length" or "chunked" when exactly one of the two proves it complete, else _Stop.
+    Judged before any body byte is read."""
+    lengths = response.headers.get_all("Content-Length") or []  # getheader would join repeated fields and hide the repetition
+    codings = response.headers.get_all("Transfer-Encoding") or []
+    if len(lengths) == 1 and not codings:
+        value = lengths[0].strip(" \t")
+        if _DIGITS.fullmatch(value) and response.length is not None and int(value) == response.length:
+            return "length"
+    elif len(codings) == 1 and not lengths and response.chunked and _CHUNKED.fullmatch(codings[0].strip(" \t")):
+        return "chunked"
+    raise _Stop("served_unavailable")
+
+
+def _line(fp):
+    line = fp.readline(_MAX_LINE + 1)
+    if len(line) > _MAX_LINE or not line.endswith(b"\r\n"):
+        raise _Stop("served_unavailable")
+    return line
+
+
+def _chunked(fp):
+    """The body of a chunked reply, decoded from the stream here: the standard decoder takes a sign, an underscore or blanks as a
+    size, never looks at the two bytes after the data and takes the end of the stream for the end of the trailer."""
+    body = b""
+    while True:
+        size = _CHUNK_SIZE.fullmatch(_line(fp))
+        if size is None:
+            raise _Stop("served_unavailable")
+        left = int(size[1], 16)
+        if not left:
+            break
+        while left:
+            data = fp.read(min(left, _MAX_BODY + 1 - len(body)))
+            if not data:
+                raise _Stop("served_unavailable")
+            body += data
+            left -= len(data)
+            if len(body) > _MAX_BODY:
+                raise _Stop("served_invalid_marker")
+        if fp.read(2) != b"\r\n":
+            raise _Stop("served_unavailable")
+    for _ in range(_MAX_TRAILER + 1):  # trailer lines are dropped; the empty line ends the body
+        if _line(fp) == b"\r\n":
+            return body
+    raise _Stop("served_unavailable")
+
+
 def _identity(body):
     try:
         marker = json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates)
@@ -81,22 +141,34 @@ def _identity(body):
     return commit, deployment
 
 
+def _stopped(state, cancelled):
+    return cancelled.is_set() or _monotonic() > state["deadline"]
+
+
 def _get(state, cancelled):
     """The whole GET on the worker thread; its marker or fixed reason goes into state. Nothing escapes or prints: the default
     thread hook would print the exception text."""
     connection = None
     try:
         connection = state["connection"] = _open_marker()
+        if connection.sock is None:
+            connection.connect()  # request() would connect on its own and send at once, however late the connect ended
+        state["sock"] = connection.sock  # a closing reply hands the socket over to the response
+        if _stopped(state, cancelled):
+            return
         connection.request("GET", _PATH, headers=_HEADERS)
-        state["sock"] = getattr(connection, "sock", None)  # a closing reply hands the socket over to the response
         if cancelled.is_set():
             return
         response = connection.getresponse()
+        if _stopped(state, cancelled):
+            return
         if response.status != 200:
             raise _Stop("served_http_status")
-        if not _MEDIA_TYPE.fullmatch((response.getheader("Content-Type") or "").strip()):
+        framing = _framing(response)
+        types = response.headers.get_all("Content-Type")  # getheader would join repeated fields and hide the repetition
+        if types is None or len(types) != 1 or not _MEDIA_TYPE.fullmatch(types[0].strip(" \t")):
             raise _Stop("served_invalid_marker")
-        state["marker"] = _identity(_body(response))
+        state["marker"] = _identity(_body(response) if framing == "length" else _chunked(response.fp))
     except _Stop as stop:
         state["reason"] = stop.args[0]
     except TimeoutError:
@@ -107,6 +179,7 @@ def _get(state, cancelled):
         if connection is not None:
             with contextlib.suppress(Exception):
                 connection.close()
+        state["finished"] = _monotonic()  # the very last thing the worker does
 
 
 def _abort(state):
@@ -120,18 +193,22 @@ def _abort(state):
 
 def _sample():
     """One GET of the marker on a connection and a worker thread of its own: (commit, deployment), or _Stop with the reason."""
-    state, cancelled = {}, threading.Event()
+    deadline = _monotonic() + _TIMEOUT
+    state, cancelled = {"deadline": deadline}, threading.Event()
     # The deadline lives on a thread: a socket timeout bounds inactivity, not the whole read.
     worker = threading.Thread(target=_get, args=(state, cancelled), daemon=True)
     try:
         worker.start()
     except RuntimeError:
         raise _Stop("served_unavailable") from None
-    worker.join(_TIMEOUT)
+    worker.join(max(0.0, deadline - _monotonic()))
     if worker.is_alive():
         cancelled.set()
         _abort(state)
         worker.join(_GRACE)
+        raise _Stop("served_timeout")
+    finished = state.get("finished")
+    if finished is not None and finished > deadline:  # a sample that ended late is none, whatever it ended with
         raise _Stop("served_timeout")
     if "marker" in state:
         return state["marker"]
@@ -168,11 +245,14 @@ def _quality(transport, head):
         if answer["status"] != 200 or answer["next_page"] is not False or not isinstance(data, dict):
             return None
         rows, count = data.get("check_runs"), data.get("total_count")
+        # Every row is judged before any is selected: the transport turns a name it cannot show whole into None, and such a
+        # row may be the newest quality run that selecting by name would silently skip.
         if not (isinstance(rows, list) and _is_int(count) and 0 <= count <= 100 and count == len(rows)
-                and all(isinstance(row, dict) and _is_int(row.get("id")) for row in rows)
+                and all(isinstance(row, dict) and _is_int(row.get("id")) and row["id"] > 0 and isinstance(row.get("name"), str)
+                        and row.get("head_sha") == head for row in rows)
                 and len({row["id"] for row in rows}) == len(rows)):
             return None
-        runs = [row for row in rows if row.get("name") == CHECK_NAME]
+        runs = [row for row in rows if row["name"] == CHECK_NAME]
         if len(runs) > 1:
             suites = [(row.get("check_suite") or {}).get("id") for row in runs]
             if not all(_is_int(suite) and suite > 0 for suite in suites):
@@ -181,7 +261,7 @@ def _quality(transport, head):
         if len(runs) != 1:
             return None
         run = runs[0]
-        if run.get("head_sha") != head or run.get("status") != "completed" or run.get("conclusion") not in _CONCLUSIONS:
+        if run.get("status") != "completed" or run.get("conclusion") not in _CONCLUSIONS:
             return None
         return {"name": CHECK_NAME, "head": head, "conclusion": run["conclusion"]}
     except Exception:

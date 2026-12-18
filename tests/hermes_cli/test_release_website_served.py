@@ -93,6 +93,8 @@ class _Socket:
 
 
 class _Connection:
+    sock = None  # as http.client's connection before its connect(): the reader connects it itself
+
     def __init__(self, wire, step):
         self.wire, self.step = wire, step
 
@@ -100,11 +102,17 @@ class _Connection:
         if isinstance(self.step, tuple) and self.step[0] == stage:
             raise self.step[1]
 
+    def connect(self):
+        self.wire.events.append("connect")
+        self._fails("connect")
+
     def request(self, method, path, body=None, headers=None):
+        self.wire.events.append("request")
         self._fails("request")
         self.wire.requests.append((method, path, dict(headers or {})))
 
     def getresponse(self):
+        self.wire.events.append("getresponse")
         self._fails("status")
         failing = isinstance(self.step, tuple)  # the only step left is ("read", error)
         response = http.client.HTTPResponse(_Socket(reply() if failing else self.step))
@@ -120,15 +128,17 @@ class _Connection:
 class Wire:
     """The public host: one scripted step per connection, raw reply bytes or (stage, error)."""
 
+    connection = _Connection  # a test may put another class here: it is made with (wire, step)
+
     def __init__(self, *steps):
-        self.steps, self.requests, self.opened, self.closed = list(steps), [], 0, 0
+        self.steps, self.requests, self.opened, self.closed, self.events = list(steps), [], 0, 0, []
 
     def __call__(self):
         self.opened += 1
         step = self.steps.pop(0)
         if isinstance(step, tuple) and step[0] == "open":
             raise step[1]
-        return _Connection(self, step)
+        return self.connection(self, step)
 
 
 def run(head=MERGE, **fields):
@@ -292,6 +302,9 @@ LEAKY = {
     "marker-open": _steps(("open", TimeoutError(LEAK))),
     "marker-request": _steps(("request", OSError(LEAK))),
     "marker-tls": _steps(("request", ssl.SSLCertVerificationError(LEAK))),
+    "marker-connect": _steps(("connect", OSError(LEAK))),
+    "marker-connect-tls": _steps(("connect", ssl.SSLCertVerificationError(LEAK))),
+    "marker-connect-timeout": _steps(("connect", TimeoutError(LEAK))),
     "marker-status": _steps(("status", ConnectionResetError(LEAK))),
     "marker-read": _steps(("read", http.client.IncompleteRead(LEAK.encode(), 5))),
     "marker-redirect": _steps(reply(LEAK.encode(), status="302 Found", extra=(f"X-Leak: {LEAK}", f"Location: https://evil.example/{LEAK}"))),
@@ -428,8 +441,8 @@ class Exchange:
         return [feeder for feeder in self.feeders if feeder.is_alive()]
 
 
-def _parts(close=False):
-    raw = reply(extra=(f"X-Leak: {LEAK}", *(["Connection: close"] if close else [])))
+def _parts(close=False, raw=None):
+    raw = raw or reply(extra=(f"X-Leak: {LEAK}", *(["Connection: close"] if close else [])))
     status, headers = raw.index(b"\r\n") + 2, raw.index(b"\r\n\r\n") + 4
     return {"status line": raw[:status], "header block": raw[status:headers], "body": raw[headers:]}
 
@@ -446,8 +459,8 @@ def local(env, budget, monkeypatch):
     """Start the local exchange in place of the reader's connection opener; at teardown every feeder ends and every socket closes."""
     started = []
 
-    def start(slow=None, close=False):
-        started.append(Exchange(_parts(close), slow))
+    def start(slow=None, close=False, raw=None):
+        started.append(Exchange(_parts(close, raw), slow))
         monkeypatch.setattr(env.reader, "_open_marker", started[-1])
         return started[-1]
 
@@ -490,9 +503,14 @@ def test_the_same_exchange_without_a_pause_gives_the_usual_served_record_from_tw
 class _Stalled:
     """A connection that never returns from request() until released. It has no socket, so nothing can abort it."""
 
+    sock = None
+
     def __init__(self):
         self.release, self.closed, self.asked = threading.Event(), threading.Event(), []
         self.requested, self.closers = [], []  # the threads that called request() and close()
+
+    def connect(self):
+        pass
 
     def request(self, method, path, body=None, headers=None):
         self.requested.append(threading.current_thread())
@@ -616,6 +634,342 @@ def test_the_abort_ignores_a_missing_socket_and_a_dead_one(env):
     peer.close()
 
 
+class _Hanging:
+    """A connection with no socket whose connect() returns only when released, as a connect nobody answers would: nothing can
+    abort it. Every call it gets is noted with the thread that made it."""
+
+    sock = None
+
+    def __init__(self):
+        self.release, self.closed, self.calls = threading.Event(), threading.Event(), []
+
+    @property
+    def names(self):
+        return [name for name, _ in self.calls]
+
+    def connect(self):
+        self.calls.append(("connect", threading.current_thread()))
+        self.release.wait(30)
+
+    def request(self, method, path, body=None, headers=None):
+        self.calls.append(("request", threading.current_thread()))
+
+    def getresponse(self):
+        self.calls.append(("getresponse", threading.current_thread()))
+        raise AssertionError(LEAK)
+
+    def close(self):
+        self.calls.append(("close", threading.current_thread()))
+        self.closed.set()
+
+
+class _Dialing:
+    """A connection that opens its socket the way http.client's connect() does and then stalls reading it: inside connect() (a
+    handshake nobody answers), or with `where` "request" inside request(), after the connection let go of its socket attribute.
+    Only a shutdown of that socket frees the worker: the socket's own timeout is 30 s."""
+
+    sock = None
+
+    def __init__(self, where):
+        self.where, self.mine, self.peer, self.closed, self.calls = where, None, None, threading.Event(), []
+
+    @property
+    def names(self):
+        return [name for name, _ in self.calls]
+
+    def connect(self):
+        self.calls.append(("connect", threading.current_thread()))
+        self.mine, self.peer = socket.socketpair()
+        self.mine.settimeout(30)
+        self.sock = self.mine
+        if self.where == "connect":
+            self.mine.recv(1)
+
+    def request(self, method, path, body=None, headers=None):
+        self.calls.append(("request", threading.current_thread()))
+        if self.where == "request":
+            self.sock = None
+            self.mine.recv(1)
+
+    def getresponse(self):
+        self.calls.append(("getresponse", threading.current_thread()))
+        raise AssertionError(LEAK)
+
+    def close(self):
+        self.calls.append(("close", threading.current_thread()))
+        if self.mine is not None:
+            self.mine.close()
+        self.closed.set()
+
+
+class _Clock:
+    """The reader's monotonic clock as a test holds it: it moves only when a stand-in moves it."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def _moving(clock, **seconds):
+    """A connection class for Wire whose connect, request, status (the arrival of the reply's head) and close each take the given
+    seconds of the clock. The responses it handed out are kept in .responses."""
+    responses = []
+
+    class Moving(_Connection):
+        def connect(self):
+            super().connect()
+            clock.now += seconds.get("connect", 0)
+
+        def request(self, method, path, body=None, headers=None):
+            super().request(method, path, body, headers)
+            clock.now += seconds.get("request", 0)
+
+        def getresponse(self):
+            response = super().getresponse()
+            responses.append(response)
+            clock.now += seconds.get("status", 0)
+            return response
+
+        def close(self):
+            super().close()
+            clock.now += seconds.get("close", 0)
+
+    Moving.responses = responses
+    return Moving
+
+
+def test_a_connect_that_outlasts_the_deadline_is_a_marker_timeout_and_the_released_worker_sends_nothing(env, budget, monkeypatch, capfd, caplog):
+    caplog.set_level(0)
+    escaped, hanging, opened = _watch_threads(monkeypatch), _Hanging(), []
+    monkeypatch.setattr(env.reader, "_open_marker", lambda: opened.append(hanging) or hanging)
+    try:
+        started = time.monotonic()
+        result = env.observe()
+        elapsed = time.monotonic() - started
+        assert (result["served"], result["reasons"]["served"]) == (None, "served_timeout")
+        assert (result["main"], result["live"]) == (main_rec(), live_rec()) and elapsed < 4 and len(opened) == 1
+        assert hanging.names == ["connect"] and not hanging.closed.is_set()  # still inside connect(): nothing sent, nothing closed
+    finally:
+        hanging.release.set()
+    assert hanging.closed.wait(10)
+    assert hanging.names == ["connect", "close"]  # released: the worker saw the cancel, sent nothing, asked for no reply, and closed
+    assert {thread for _, thread in hanging.calls} == {hanging.calls[0][1]} and hanging.calls[0][1].daemon  # only the worker
+    out, err = capfd.readouterr()
+    assert (out, err, escaped) == ("", "", []) and LEAK not in caplog.text
+
+
+def test_a_connect_inside_the_deadline_gives_the_usual_served_record_and_each_connection_is_connected_once(env, budget, monkeypatch, capfd):
+    escaped = _watch_threads(monkeypatch)
+
+    class Connecting(_Connection):
+        def connect(self):
+            super().connect()
+            time.sleep(0.15)  # a third of the sample's half second
+
+    env.wire.connection = Connecting
+    assert env.observe() == {"main": main_rec(), "live": live_rec(), "served": served_rec(), "operation": None,
+                             "reasons": {"operation": NO_OP}, "incomplete": True}
+    assert env.wire.events == ["connect", "request", "getresponse"] * 2 and len(env.wire.requests) == 2
+    assert (capfd.readouterr(), escaped) == (("", ""), [])
+
+
+def test_a_connect_that_ends_after_the_deadline_but_inside_the_grace_is_still_a_marker_timeout(env, budget, monkeypatch, capfd, caplog):
+    caplog.set_level(0)
+    escaped, hanging = _watch_threads(monkeypatch), _Hanging()
+    monkeypatch.setattr(env.reader, "_monotonic", _Clock())  # frozen: only the cancel can stop the worker, not the clock
+    monkeypatch.setattr(env.reader, "_GRACE", 3)
+    monkeypatch.setattr(env.reader, "_open_marker", lambda: hanging)
+    timer = threading.Timer(0.9, hanging.release.set)  # after the 0.5 s deadline, long before the 3 s grace is over
+    timer.daemon = True
+    try:
+        timer.start()
+        started = time.monotonic()
+        result = env.observe()
+        elapsed = time.monotonic() - started
+    finally:
+        timer.cancel()
+        hanging.release.set()
+    assert (result["served"], result["reasons"]["served"]) == (None, "served_timeout")
+    assert (result["main"], result["live"]) == (main_rec(), live_rec()) and elapsed < 2.5  # the grace wait ended with the worker
+    assert hanging.closed.is_set() and hanging.names == ["connect", "close"]  # closed when the sample returned, and nothing sent
+    out, err = capfd.readouterr()
+    assert (out, err, escaped) == ("", "", []) and LEAK not in caplog.text
+
+
+@pytest.mark.parametrize("where, names", [("connect", ["connect", "close"]), ("request", ["connect", "request", "close"])],
+                         ids=["stalled-inside-connect", "stalled-inside-request-on-a-socket-the-connection-let-go-of"])
+def test_a_worker_stalled_on_the_socket_the_connect_opened_is_woken_by_the_abort_and_closes(env, budget, monkeypatch, capfd, where, names):
+    escaped, dialing = _watch_threads(monkeypatch), _Dialing(where)
+    monkeypatch.setattr(env.reader, "_open_marker", lambda: dialing)
+    try:
+        started = time.monotonic()
+        result = env.observe()
+        elapsed = time.monotonic() - started
+        assert (result["served"], result["reasons"]["served"]) == (None, "served_timeout") and elapsed < 4
+        assert (result["main"], result["live"]) == (main_rec(), live_rec())
+        assert dialing.closed.is_set() and dialing.names == names  # woken by the shutdown, not by its 30 s timeout; closed; no reply asked
+        assert len({thread for _, thread in dialing.calls}) == 1  # only the worker touched it
+    finally:
+        for end in (dialing.mine, dialing.peer):
+            if end is not None:
+                end.close()
+    assert (capfd.readouterr(), escaped) == (("", ""), [])
+
+
+def test_a_worker_whose_connect_returned_after_the_deadline_sends_nothing_without_waiting_for_the_cancel(env, budget, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    env.wire.connection = _moving(clock, connect=1)  # the connect takes two budgets of the clock, and returns
+    _served_failure(env, [reply(), reply()], "served_timeout")
+    assert env.wire.events == ["connect"] and env.wire.opened == 1  # no request, no reply asked for, no second sample
+
+
+def test_a_reply_that_arrived_after_the_deadline_is_not_read_and_is_a_marker_timeout(env, budget, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    moving = env.wire.connection = _moving(clock, status=1)  # the reply's head arrives two budgets late; its body is already waiting
+    _served_failure(env, [reply(), reply()], "served_timeout")
+    (response,) = moving.responses
+    assert env.wire.events == ["connect", "request", "getresponse"] and response.fp.tell() == reply().index(b"\r\n\r\n") + 4
+
+
+def test_a_cancel_that_arrives_while_the_reply_is_awaited_keeps_the_released_worker_from_reading_it(env, budget, monkeypatch):
+    clock, release = _Clock(), threading.Event()  # the clock stays put: only the cancel can stop the worker
+
+    class Waiting(_moving(clock)):
+        def getresponse(self):
+            release.wait(30)
+            return super().getresponse()
+
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    monkeypatch.setattr(env.reader, "_GRACE", 3)
+    env.wire.connection = Waiting
+    timer = threading.Timer(0.9, release.set)
+    timer.daemon = True
+    try:
+        timer.start()
+        _served_failure(env, [reply(), reply()], "served_timeout")
+    finally:
+        timer.cancel()
+        release.set()
+    (response,) = Waiting.responses
+    assert env.wire.events == ["connect", "request", "getresponse"] and response.fp.tell() == reply().index(b"\r\n\r\n") + 4
+
+
+def test_a_sample_that_finishes_after_its_deadline_is_a_marker_timeout_although_its_thread_has_ended(env, budget, monkeypatch, capfd, caplog):
+    caplog.set_level(0)
+    escaped, clock = _watch_threads(monkeypatch), _Clock()
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    env.wire.connection = _moving(clock, close=1)  # a valid reply, the marker is in hand, and the close ends two budgets late
+    _served_failure(env, [reply(), reply()], "served_timeout")
+    assert env.wire.opened == 1 and len(env.wire.requests) == 1  # the sample was read in full, and still no second sample
+    out, err = capfd.readouterr()
+    assert (out, err, escaped) == ("", "", []) and LEAK not in caplog.text
+
+
+def test_the_same_reply_finished_inside_the_deadline_gives_the_usual_served_record(env, budget, monkeypatch, capfd):
+    escaped, clock = _watch_threads(monkeypatch), _Clock()
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    env.wire.connection = _moving(clock, connect=0.1, request=0.1, status=0.1, close=0.1)  # 0.4 s of the clock for each sample
+    assert env.observe() == {"main": main_rec(), "live": live_rec(), "served": served_rec(), "operation": None,
+                             "reasons": {"operation": NO_OP}, "incomplete": True}
+    assert env.wire.events == ["connect", "request", "getresponse"] * 2 and len(env.wire.requests) == 2
+    assert (capfd.readouterr(), escaped) == (("", ""), [])
+
+
+LATE = {
+    "http-status": (reply(status="404 Not Found"), "served_http_status"),
+    "media-type": (reply(ctype="text/html"), "served_invalid_marker"),
+    "marker": (reply(b"{}"), "served_invalid_marker"),
+    "oversized": (reply(b" " * 2000), "served_invalid_marker"),
+    "connect-error": (("connect", ConnectionRefusedError(LEAK)), "served_unavailable"),
+    "request-error": (("request", BrokenPipeError(LEAK)), "served_unavailable"),
+    "status-error": (("status", http.client.BadStatusLine(LEAK)), "served_unavailable"),
+    "read-error": (("read", RuntimeError(LEAK)), "served_unavailable"),
+    "connect-timeout": (("connect", TimeoutError(LEAK)), "served_timeout"),
+}
+
+
+@pytest.mark.parametrize("step, reason", LATE.values(), ids=list(LATE))
+def test_a_failed_sample_that_finished_after_its_deadline_is_a_marker_timeout_not_its_own_reason(env, budget, monkeypatch, step, reason):
+    clock = _Clock()
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    env.wire.connection = _moving(clock)
+    _served_failure(env, [step, reply()], reason)  # in time: its own reason
+    env.wire.connection = _moving(clock, close=1)
+    _served_failure(env, [step, reply()], "served_timeout")  # the same sample, its close two budgets late: lateness decides first
+    assert env.wire.opened == 1
+
+
+def test_each_sample_has_a_deadline_of_its_own(env, budget, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    env.wire.connection = _moving(clock, connect=0.3)  # 0.3 s of 0.5 each; the second would be late on the first one's deadline
+    assert env.observe() == {"main": main_rec(), "live": live_rec(), "served": served_rec(), "operation": None,
+                             "reasons": {"operation": NO_OP}, "incomplete": True}
+    assert env.wire.events == ["connect", "request", "getresponse"] * 2
+
+
+def test_the_deadline_is_taken_before_the_worker_starts(env, budget, monkeypatch):
+    clock, start = _Clock(), threading.Thread.start
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+
+    def slow_start(thread):
+        clock.now += 1  # the thread takes two budgets to come up
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", slow_start)
+    _served_failure(env, [reply(), reply()], "served_timeout")
+    assert env.wire.events == ["connect"] and env.wire.opened == 1
+
+
+def test_a_thread_still_alive_after_the_deadline_is_refused_although_it_ends_with_a_marker_inside_the_grace(env, budget, monkeypatch):
+    clock, release = _Clock(), threading.Event()  # the clock stays put: the sample is not late by it, its thread alone is
+
+    class Closing(_Connection):
+        def close(self):
+            super().close()
+            release.wait(30)  # the reply was read and judged; the worker is held in its own close()
+
+    monkeypatch.setattr(env.reader, "_monotonic", clock)
+    monkeypatch.setattr(env.reader, "_GRACE", 3)
+    env.wire.connection = Closing
+    timer = threading.Timer(0.9, release.set)
+    timer.daemon = True
+    try:
+        timer.start()
+        _served_failure(env, [reply(), reply()], "served_timeout")
+    finally:
+        timer.cancel()
+        release.set()
+    assert env.wire.opened == 1 and len(env.wire.requests) == 1
+
+
+def test_connect_is_not_called_on_a_connection_that_already_has_its_socket(env, monkeypatch):
+    class Connected(_Connection):
+        sock = object()
+
+        def connect(self):
+            raise AssertionError("a connection that has its socket is not connected again")
+
+    env.wire.connection = Connected
+    assert env.observe() == {"main": main_rec(), "live": live_rec(), "served": served_rec(), "operation": None,
+                             "reasons": {"operation": NO_OP}, "incomplete": True}
+    assert env.wire.events == ["request", "getresponse"] * 2
+
+
+@pytest.mark.parametrize("error, reason", [
+    (TimeoutError(LEAK), "served_timeout"), (socket.timeout(LEAK), "served_timeout"), (ConnectionRefusedError(LEAK), "served_unavailable"),
+    (socket.gaierror(LEAK), "served_unavailable"), (ssl.SSLCertVerificationError(LEAK), "served_unavailable"),
+    (ssl.SSLError(LEAK), "served_unavailable"), (OSError(LEAK), "served_unavailable"), (RuntimeError(LEAK), "served_unavailable"),
+], ids=["timeout", "socket-timeout", "refused", "dns", "certificate", "tls", "oserror", "unexpected"])
+def test_a_connect_that_fails_ends_the_sample_before_any_request(env, error, reason):
+    _served_failure(env, [("connect", error), reply()], reason)
+    assert (env.wire.opened, env.wire.events) == (1, ["connect"])
+
+
 @pytest.mark.parametrize("step", [
     ("open", ConnectionRefusedError(LEAK)), ("open", ssl.SSLCertVerificationError(LEAK)), ("open", socket.gaierror(LEAK)),
     ("request", BrokenPipeError(LEAK)), ("status", http.client.RemoteDisconnected(LEAK)), ("status", http.client.BadStatusLine(LEAK)),
@@ -697,6 +1051,638 @@ def test_marker_identity_member_missing_duplicate_extra_malformed_or_null(env, b
 def test_a_json_media_type_with_the_utf8_charset_is_accepted(env, ctype):
     env.wire.steps[:] = [reply(ctype=ctype, deployment="00000000")] * 2
     assert env.observe()["served"] == served_rec(deployment="00000000")
+
+
+BARE_UTF8, QUOTED_UTF8 = "application/json; charset=utf-8", 'application/json; charset="utf-8"'
+# One UTF-8 charset, bare or quoted, compared in ASCII without case, with spaces and tabs only around the semicolon.
+UTF8_FORMS = {
+    "quoted": QUOTED_UTF8, "quoted-upper": 'application/json; charset="UTF-8"', "quoted-no-space": 'application/json;charset="utf-8"',
+    "quoted-mixed-case": 'APPLICATION/JSON; Charset="Utf-8"', "quoted-upper-name": 'application/json; CHARSET="utf-8"',
+    "bare-no-space": "application/json;charset=utf-8", "space-before-the-semicolon": "application/json ; charset=utf-8",
+    "quoted-space-before-the-semicolon": 'application/json ; charset="utf-8"', "tabs-around-the-semicolon": 'application/json\t;\tcharset="utf-8"',
+    "several-blanks": "application/json \t ;  \t charset=utf-8", "quoted-trailing-blanks": 'application/json; charset="utf-8" \t ',
+    "bare-trailing-tab": "application/json; charset=utf-8\t", "no-parameter-trailing-blanks": "application/json \t",
+}
+
+
+@pytest.mark.parametrize("ctype", UTF8_FORMS.values(), ids=list(UTF8_FORMS))
+def test_each_valid_utf8_charset_form_gives_exactly_the_served_record_of_the_bare_form(env, ctype):
+    env.wire.steps[:] = [reply(ctype=BARE_UTF8)] * 2 + [reply(ctype=ctype)] * 2
+    bare, other = env.observe()["served"], env.observe()["served"]
+    assert (bare, other) == (served_rec(), served_rec(n=85)) and {**other, "at": bare["at"]} == bare
+
+
+@pytest.mark.parametrize("first, second", [(BARE_UTF8, QUOTED_UTF8), (QUOTED_UTF8, BARE_UTF8)], ids=["bare-then-quoted", "quoted-then-bare"])
+def test_a_bare_and_a_quoted_charset_across_the_two_samples_give_the_served_record(env, first, second):
+    env.wire.steps[:] = [reply(ctype=first), reply(ctype=second)]
+    assert env.observe()["served"] == served_rec() and env.wire.opened == 2
+
+
+NOT_UTF8_FORMS = {
+    "unterminated-quote": 'application/json; charset="utf-8', "closing-quote-only": 'application/json; charset=utf-8"',
+    "text-after-the-closing-quote": 'application/json; charset="utf-8"x', "blank-and-text-after-the-closing-quote": 'application/json; charset="utf-8" x',
+    "text-before-the-opening-quote": 'application/json; charset=x"utf-8"', "empty-quoted": 'application/json; charset=""',
+    "empty-bare": "application/json; charset=", "single-quotes": "application/json; charset='utf-8'",
+    "escape-in-the-quotes": 'application/json; charset="ut\\f-8"', "escaped-closing-quote": 'application/json; charset="utf-8\\"',
+    "escaped-quotes-without-quoting": 'application/json; charset=\\"utf-8\\"', "extended-notation": "application/json; charset*=UTF-8''utf-8",
+    "extended-notation-quoted": 'application/json; charset*="utf-8"', "quoted-latin-1": 'application/json; charset="latin-1"',
+    "quoted-utf-16": 'application/json; charset="utf-16"', "no-hyphen": "application/json; charset=utf8",
+    "quoted-no-hyphen": 'application/json; charset="utf8"', "longer-value": "application/json; charset=utf-88",
+    "blank-inside-the-opening-quote": 'application/json; charset=" utf-8"', "blank-inside-the-closing-quote": 'application/json; charset="utf-8 "',
+    "repeated-bare-bare": "application/json; charset=utf-8; charset=utf-8", "repeated-quoted-quoted": f'{QUOTED_UTF8}; charset="utf-8"',
+    "repeated-bare-quoted": f'{BARE_UTF8}; charset="utf-8"', "repeated-quoted-bare": f"{QUOTED_UTF8}; charset=utf-8",
+    "repeated-differing": f"{BARE_UTF8}; charset=latin-1", "quoted-then-another-parameter": f"{QUOTED_UTF8}; x=y",
+    "bare-then-another-parameter": f"{BARE_UTF8}; x=y", "another-parameter-first": 'application/json; x=y; charset="utf-8"',
+    "another-parameter-only": "application/json; x=y", "another-parameter-name": 'application/json; boundary="utf-8"',
+    "trailing-semicolon": "application/json;", "trailing-semicolon-after-bare": f"{BARE_UTF8};",
+    "trailing-semicolon-after-quoted": f"{QUOTED_UTF8};", "doubled-semicolon": "application/json;; charset=utf-8",
+    "comma-list": "application/json, text/html", "comma-list-after-the-charset": f"{QUOTED_UTF8}, text/html",
+    "comma-in-the-quotes": 'application/json; charset="utf-8,"', "space-before-the-equals-sign": "application/json; charset =utf-8",
+    "space-after-the-equals-sign": "application/json; charset= utf-8", "spaces-around-the-equals-sign-quoted": 'application/json; charset = "utf-8"',
+    "blank-in-the-type": "application/ json", "blank-before-the-slash": "application /json",
+    "parameter-without-a-semicolon": "application/json charset=utf-8", "colon-for-the-semicolon": "application/json: charset=utf-8",
+    "nul-after-the-type": "application/json\0", "nul-in-the-quotes": 'application/json; charset="utf-8\0"',
+    "nul-in-the-bare-value": "application/json; charset=utf-8\0", "nul-before-the-semicolon": "application/json\0; charset=utf-8",
+    "vertical-tab-before-the-parameter": "application/json;\x0bcharset=utf-8", "form-feed-at-the-end": "application/json; charset=utf-8\x0c",
+    "control-at-the-end": 'application/json; charset="utf-8"\x01', "delete-character": "application/json\x7f",
+    "folded-line": "application/json;\r\n charset=utf-8", "non-ascii-in-the-quotes": 'application/json; charset="utf-\u00e9"',
+    "non-ascii-bare": "application/json; charset=utf-\u00e9", "non-breaking-hyphen": "application/json; charset=utf\u20118",
+    "fullwidth-letters-quoted": 'application/json; charset="\uff55\uff54\uff46-8"', "cyrillic-letter-in-the-type": "application/js\u043en",
+    "non-breaking-space-after-the-semicolon": "application/json;\u00a0charset=utf-8", "multibyte-after-the-value": "application/json; charset=utf-8\u00e9",
+}
+
+
+@pytest.mark.parametrize("ctype", NOT_UTF8_FORMS.values(), ids=list(NOT_UTF8_FORMS))
+def test_any_other_form_of_the_media_type_is_no_served_record_in_either_sample(env, ctype):
+    _served_failure(env, [reply(ctype=ctype), reply()], "served_invalid_marker")
+    _served_failure(env, [reply(), reply(ctype=ctype)], "served_invalid_marker", requests=2)
+
+
+FIELD_LISTS = {
+    "none": (), "one-empty": ("",), "one-blank": (" \t",), "two-json": ("application/json", "application/json"),
+    "two-json-with-charset": (BARE_UTF8, BARE_UTF8), "two-quoted": (QUOTED_UTF8, QUOTED_UTF8), "bare-and-quoted": (BARE_UTF8, QUOTED_UTF8),
+    "three-json": ("application/json",) * 3, "json-then-html": ("application/json", "text/html"),
+    "html-then-json": ("text/html", "application/json"), "json-then-empty": ("application/json", ""), "empty-then-json": ("", "application/json"),
+}
+
+
+@pytest.mark.parametrize("values", FIELD_LISTS.values(), ids=list(FIELD_LISTS))
+def test_none_or_more_than_one_content_type_field_is_no_served_record_in_either_sample(env, values):
+    fields = tuple(f"Content-Type: {value}" for value in values)
+    _served_failure(env, [reply(ctype=None, extra=fields), reply()], "served_invalid_marker")
+    _served_failure(env, [reply(), reply(ctype=None, extra=fields)], "served_invalid_marker", requests=2)
+
+
+@pytest.mark.parametrize("value", ["application/j\u017fon", "appl\u0131cation/json", "appl\u0130cation/json", "application/json; char\u017fet=utf-8"],
+                         ids=["long-s", "dotless-i", "dotted-capital-i", "long-s-in-the-parameter"])
+def test_the_media_type_is_compared_without_case_in_ascii_only(env, monkeypatch, value):
+    original = _Connection.getresponse
+
+    def getresponse(self):
+        response = original(self)
+        response.headers.replace_header("Content-Type", value)  # a character that http.client's own decoding cannot produce
+        return response
+
+    monkeypatch.setattr(_Connection, "getresponse", getresponse)
+    _served_failure(env, [reply(), reply()], "served_invalid_marker")
+
+
+@pytest.mark.parametrize("body", [BODIES["bom"], BODIES["invalid-utf8"], BODIES["trailing-nul"]], ids=["bom", "invalid-utf8", "trailing-nul"])
+def test_a_quoted_utf8_charset_does_not_loosen_the_body_decoding(env, body):
+    _served_failure(env, [reply(body, ctype=QUOTED_UTF8), reply()], "served_invalid_marker")
+
+
+def test_a_header_read_that_raises_is_unavailable_and_leaks_nothing(env, monkeypatch):
+    monkeypatch.setattr(http.client.HTTPMessage, "get_all", _raiser(OSError(LEAK)))
+    closed(_served_failure(env, [reply(), reply()], "served_unavailable"))
+
+
+# Finding 3: a body counts only when its framing shows that it is complete. reply() always writes a Content-Length, so the
+# builders below write exactly the framing fields that a case needs.
+GOOD = json.dumps({"commit": MERGE, "deployment": DEPLOY}).encode()
+LENGTH, CHUNKED, HEX = len(GOOD), "Transfer-Encoding: chunked", b"%x" % len(GOOD)
+CAP = 1024
+
+
+def framed(*fields, body=GOOD, status="200 OK", ctype="application/json"):
+    """The raw bytes of one answer with exactly these header fields and this body (the fields are latin-1, as http.client reads them)."""
+    lines = [f"HTTP/1.1 {status}", *fields, *([f"Content-Type: {ctype}"] if ctype else [])]
+    return "\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + body
+
+
+def chunks(*pieces, last=b"0\r\n", trailer=b"", end=b"\r\n"):
+    """A chunked body: one chunk per piece, the last chunk, the trailer lines and the final empty line."""
+    return b"".join(b"%x\r\n%s\r\n" % (len(piece), piece) for piece in pieces) + last + trailer + end
+
+
+def padded(size):
+    """The marker followed by blanks up to `size` bytes: still the one JSON object, whatever its size."""
+    return GOOD + b" " * (size - LENGTH)
+
+
+def _unusable(env, raw, reason="served_unavailable"):
+    """The reply is no served record in the first sample (no second read after it) and in the second."""
+    _served_failure(env, [raw, reply()], reason)
+    _served_failure(env, [reply(), raw], reason, requests=2)
+
+
+def _accepted(env, raw):
+    """The reply gives the usual served record, whichever sample carries it."""
+    for steps in ([raw, raw], [reply(), raw], [raw, reply()]):
+        env.wire.steps[:] = steps
+        env.stamps.clear(), env.wire.requests.clear()
+        env.wire.opened = env.wire.closed = 0
+        assert env.observe()["served"] == served_rec()
+        assert (len(env.wire.requests), env.wire.opened, env.wire.closed) == (2, 2, 2)
+
+
+def _chunked(body):
+    return framed(CHUNKED, body=body)
+
+
+SIZE_LINES = {  # what stands where the size line of the one chunk should be
+    "word": b"zz", "hex-prefix": b"0x" + HEX, "plus-sign": b"+" + HEX, "minus-sign": b"-" + HEX, "underscore": HEX[:1] + b"_" + HEX[1:],
+    "blank-before": b" " + HEX, "blank-after": HEX + b" ", "tab-after": HEX + b"\t", "nul-after": HEX + b"\0", "nul-before": b"\0" + HEX,
+    "decimal-point": HEX + b".0", "multibyte": b"\xc3\xa9" + HEX, "latin-1-letter": b"\xe9" + HEX, "empty": b"", "blank": b" ",
+    "extension-only": b";x=1", "nul-in-the-extension": HEX + b";x=\0", "control-in-the-extension": HEX + b";x=\x01",
+    "multibyte-in-the-extension": HEX + b";x=\xc3\xa9", "second-size": HEX + b" " + HEX, "colon": HEX + b":",
+}
+
+
+@pytest.mark.parametrize("size", SIZE_LINES.values(), ids=list(SIZE_LINES))
+def test_a_size_line_that_is_not_hex_digits_and_an_optional_extension_is_unavailable_in_either_sample(env, size):
+    _unusable(env, _chunked(size + b"\r\n" + GOOD + b"\r\n0\r\n\r\n"))
+
+
+SIZE_ENDS = {  # a size line whose end is not CR LF, or that has no end or is too long to be one
+    "bare-lf": HEX + b"\n" + GOOD + b"\r\n0\r\n\r\n", "bare-cr": HEX + b"\r" + GOOD + b"\r\n0\r\n\r\n", "cr-cr-lf": HEX + b"\r\r\n" + GOOD + b"\r\n0\r\n\r\n",
+    "lf-cr": HEX + b"\n\r" + GOOD + b"\r\n0\r\n\r\n", "eof-after-the-digits": HEX, "eof-after-the-cr": HEX + b"\r", "eof-after-an-extension": HEX + b";x=1",
+    "bare-lf-after-an-extension": HEX + b";x=1\n" + GOOD + b"\r\n0\r\n\r\n", "bare-lf-on-the-last-chunk": chunks(GOOD, last=b"0\n", end=b"\r\n"),
+    "zero-padded-and-too-long": b"0" * 2000 + HEX + b"\r\n" + GOOD + b"\r\n0\r\n\r\n",
+    "extension-too-long": HEX + b";" + b"x" * 2000 + b"\r\n" + GOOD + b"\r\n0\r\n\r\n",
+    "longer-than-the-parsers-own-limit": HEX + b";" + b"x" * 70000 + b"\r\n" + GOOD + b"\r\n0\r\n\r\n",
+    "no-end-of-line": b"0" * 100000, "last-chunk-line-too-long": chunks(GOOD, last=b"0;" + b"x" * 2000 + b"\r\n"),
+    "later-size-line-too-long": chunks(GOOD[:10])[:-5] + b"0" * 2000 + b"%x\r\n" % (LENGTH - 10) + GOOD[10:] + b"\r\n0\r\n\r\n",
+}
+
+
+@pytest.mark.parametrize("body", SIZE_ENDS.values(), ids=list(SIZE_ENDS))
+def test_a_size_line_without_cr_lf_or_too_long_or_without_an_end_is_unavailable_in_either_sample(env, body):
+    _unusable(env, _chunked(body))
+
+
+AFTER_DATA = {  # what follows the chunk data in place of CR LF
+    "two-junk-bytes": b"XX0\r\n\r\n", "swapped": b"\n\r0\r\n\r\n", "lf-only": b"\n0\r\n\r\n", "cr-only": b"\r0\r\n\r\n",
+    "nothing-before-the-last-chunk": b"0\r\n\r\n", "nul-nul": b"\0\0" + b"0\r\n\r\n", "blanks": b"  0\r\n\r\n", "eof-at-once": b"", "cr-and-eof": b"\r",
+    "lf-and-eof": b"\n",
+}
+
+
+@pytest.mark.parametrize("after", AFTER_DATA.values(), ids=list(AFTER_DATA))
+def test_a_chunk_not_followed_by_cr_lf_is_unavailable_in_either_sample(env, after):
+    _unusable(env, _chunked(HEX + b"\r\n" + GOOD + after))
+
+
+DATA_DEFECTS = {
+    "data-shorter-than-its-size": b"%x\r\n" % (LENGTH + 10) + GOOD, "data-shorter-and-the-framing-taken-for-data": b"%x\r\n" % (LENGTH + 7) + GOOD + b"\r\n0\r\n\r\n",
+    "data-longer-than-its-size": b"%x\r\n" % (LENGTH - 1) + GOOD + b"\r\n0\r\n\r\n", "no-data-at-all": HEX + b"\r\n",
+    "one-byte-of-the-data": HEX + b"\r\n" + GOOD[:1], "second-chunk-shorter-than-its-size": chunks(GOOD[:10])[:-5] + b"%x\r\n" % 70 + GOOD[10:60],
+}
+
+
+@pytest.mark.parametrize("body", DATA_DEFECTS.values(), ids=list(DATA_DEFECTS))
+def test_chunk_data_that_does_not_match_its_size_is_unavailable_in_either_sample(env, body):
+    _unusable(env, _chunked(body))
+
+
+ENDS = {  # the chunked body that does not end with the last chunk, its trailer and the final empty line
+    "last-chunk-missing": chunks(GOOD, last=b"", end=b""), "final-line-missing": chunks(GOOD, end=b""),
+    "last-chunk-cut": chunks(GOOD, last=b"0", end=b""), "last-chunk-cut-after-the-cr": chunks(GOOD, last=b"0\r", end=b""),
+    "final-line-is-a-bare-lf": chunks(GOOD, end=b"\n"), "final-line-is-a-bare-cr": chunks(GOOD, end=b"\r"),
+    "trailer-ends-at-eof": chunks(GOOD, trailer=b"X-Trailer: 1\r\n", end=b""),
+    "two-trailer-lines-end-at-eof": chunks(GOOD, trailer=b"X-Trailer: 1\r\nX-Other: 2\r\n", end=b""),
+    "trailer-line-cut": chunks(GOOD, trailer=b"X-Trai", end=b""), "trailer-line-without-cr-lf": chunks(GOOD, trailer=b"X-Trailer: 1", end=b""),
+    "trailer-line-ends-in-a-bare-lf": chunks(GOOD, trailer=b"X-Trailer: 1\n"), "trailer-line-too-long": chunks(GOOD, trailer=b"X-Trailer: " + b"x" * 2000 + b"\r\n"),
+    "trailer-line-without-an-end": chunks(GOOD, trailer=b"X-Trailer: " + b"x" * 100000, end=b""),
+    "trailer-that-never-ends": chunks(GOOD, trailer=b"X-Trailer: 1\r\n" * 5000, end=b""),
+    "trailer-of-more-lines-than-any-trailer-needs": chunks(GOOD, trailer=b"X-Trailer: 1\r\n" * 1000),
+    "final-line-is-a-bare-cr-after-a-trailer-line": chunks(GOOD, trailer=b"X-Trailer: 1\r\n", end=b"\r"),
+}
+
+
+@pytest.mark.parametrize("body", ENDS.values(), ids=list(ENDS))
+def test_a_chunked_body_without_its_last_chunk_and_final_empty_line_is_unavailable_in_either_sample(env, body):
+    _unusable(env, _chunked(body))
+
+
+WHOLE = chunks(GOOD)
+FIELDS = {  # (header fields, body): not one of the two framings that prove a complete body, whatever the body looks like
+    "no-framing-field": ((), GOOD), "no-framing-field-and-connection-close": (("Connection: close",), GOOD),
+    "no-framing-field-and-keep-alive": (("Connection: keep-alive",), GOOD), "no-framing-field-and-a-chunked-looking-body": ((), WHOLE),
+    "length-and-chunked": ((f"Content-Length: {len(WHOLE)}", CHUNKED), WHOLE), "chunked-and-length": ((CHUNKED, f"Content-Length: {len(WHOLE)}"), WHOLE),
+    "length-of-the-marker-and-chunked": ((f"Content-Length: {LENGTH}", CHUNKED), WHOLE), "empty-length-and-chunked": (("Content-Length:", CHUNKED), WHOLE),
+    "gzip-then-chunked": (("Transfer-Encoding: gzip, chunked",), WHOLE), "chunked-then-gzip": (("Transfer-Encoding: chunked, gzip",), WHOLE),
+    "gzip": (("Transfer-Encoding: gzip",), GOOD), "identity": (("Transfer-Encoding: identity",), GOOD),
+    "identity-and-length": (("Transfer-Encoding: identity", f"Content-Length: {LENGTH}"), GOOD),
+    "empty-coding": (("Transfer-Encoding:",), GOOD), "blank-coding": (("Transfer-Encoding: \t",), GOOD),
+    "chunked-twice-in-one-field": (("Transfer-Encoding: chunked, chunked",), WHOLE), "chunked-in-two-fields": ((CHUNKED, CHUNKED), WHOLE),
+    "gzip-and-chunked-in-two-fields": (("Transfer-Encoding: gzip", CHUNKED), WHOLE), "chunked-and-gzip-in-two-fields": ((CHUNKED, "Transfer-Encoding: gzip"), WHOLE),
+    "chunked-and-identity-in-two-fields": ((CHUNKED, "Transfer-Encoding: identity"), WHOLE), "chunked-and-an-empty-field": ((CHUNKED, "Transfer-Encoding:"), WHOLE),
+    "chunked-with-a-parameter": (("Transfer-Encoding: chunked;q=1",), WHOLE),
+    "chunked-with-a-trailing-blank-that-the-standard-parser-does-not-see": (("Transfer-Encoding: chunked \t",), WHOLE),
+    "chunked-with-a-suffix": (("Transfer-Encoding: chunkedx",), WHOLE), "chunked-with-a-prefix": (("Transfer-Encoding: xchunked",), WHOLE),
+    "chunked-with-a-nul": (("Transfer-Encoding: chunked\0",), WHOLE), "chunked-with-a-multibyte-letter": (("Transfer-Encoding: chunk\xe9d",), WHOLE),
+    "two-equal-lengths": ((f"Content-Length: {LENGTH}",) * 2, GOOD), "three-lengths": ((f"Content-Length: {LENGTH}",) * 3, GOOD),
+    "two-lengths-the-first-right": ((f"Content-Length: {LENGTH}", f"Content-Length: {LENGTH + 1}"), GOOD),
+    "two-lengths-the-last-right": ((f"Content-Length: {LENGTH + 1}", f"Content-Length: {LENGTH}"), GOOD),
+    "length-and-an-empty-length": ((f"Content-Length: {LENGTH}", "Content-Length:"), GOOD), "empty-length-and-length": (("Content-Length:", f"Content-Length: {LENGTH}"), GOOD),
+    "two-lengths-in-different-case": ((f"Content-Length: {LENGTH}", f"content-length: {LENGTH}"), GOOD),
+}
+
+
+@pytest.mark.parametrize("fields, body", FIELDS.values(), ids=list(FIELDS))
+def test_header_fields_that_do_not_frame_the_body_in_exactly_one_proven_way_are_unavailable_in_either_sample(env, fields, body):
+    _unusable(env, framed(*fields, body=body))
+
+
+LENGTH_FORMS = {  # a Content-Length value that is not one plain ASCII number, with the whole marker as the body
+    "word": "abc", "negative": "-5", "plus": "+5", "underscore": "1_0", "inner-space": "5 5", "comma": "5,5", "empty": "", "hex-prefix": "0x5",
+    "decimal-point": "5.0", "superscript-digit": "²", "nul": "5\0",
+    # the same forms of the true length, which the standard parser reads as that length or ignores
+    "plus-length": f"+{LENGTH}", "underscore-length": "8_0", "inner-space-length": "8 0", "comma-length": "8,0", "decimal-length": f"{LENGTH}.0",
+    "hex-length": f"0x{LENGTH:x}", "octal-prefix-length": "0o120", "exponent-length": "8e1", "nul-length": f"{LENGTH}\0", "nul-inside-length": "8\x000",
+    "negative-length": f"-{LENGTH}", "length-and-text": f"{LENGTH} bytes", "length-and-semicolon": f"{LENGTH};", "length-and-comma": f"{LENGTH},",
+    "vertical-tab": f"{LENGTH}\x0b", "form-feed": f"{LENGTH}\x0c", "no-break-space": f"{LENGTH}\xa0", "next-line": f"{LENGTH}\x85",
+    "leading-no-break-space": f"\xa0{LENGTH}", "leading-vertical-tab": f"\x0b{LENGTH}", "superscript-digits": "³²", "latin-1-letter": f"{LENGTH}\xe9",
+    "more-digits-than-int-reads": "9" * 5000,
+}
+
+
+@pytest.mark.parametrize("value", LENGTH_FORMS.values(), ids=list(LENGTH_FORMS))
+def test_a_content_length_that_is_not_one_plain_ascii_number_is_unavailable_in_either_sample(env, value):
+    _unusable(env, framed(f"Content-Length: {value}"))
+    _unusable(env, framed(f"Content-Length: {value}", "Connection: close"))
+
+
+@pytest.mark.parametrize("value", ["٨٠", "８０"], ids=["arabic-indic-digits", "fullwidth-digits"])
+@pytest.mark.parametrize("sample", [1, 2])
+def test_non_ascii_digits_that_int_reads_as_the_length_are_unavailable_in_either_sample(env, monkeypatch, value, sample):
+    original, seen = _Connection.getresponse, []
+
+    def getresponse(self):
+        response = original(self)
+        seen.append(response)
+        if len(seen) == sample:
+            response.headers.replace_header("Content-Length", value)  # characters that http.client's own decoding cannot produce
+        return response
+
+    monkeypatch.setattr(_Connection, "getresponse", getresponse)
+    assert int(value) == LENGTH == seen_length(reply())
+    _served_failure(env, [reply(), reply()], "served_unavailable", requests=sample)
+
+
+def seen_length(raw):
+    """The length that the standard parser takes from a reply."""
+    response = http.client.HTTPResponse(_Socket(raw))
+    response.begin()
+    return response.length
+
+
+@pytest.mark.parametrize("sample", [1, 2])
+def test_a_coding_that_only_a_non_ascii_case_fold_reads_as_chunked_is_unavailable_in_either_sample(env, monkeypatch, sample):
+    original, seen = _Connection.getresponse, []
+
+    def getresponse(self):
+        response = original(self)
+        seen.append(response)
+        if len(seen) == sample:
+            response.headers.replace_header("Transfer-Encoding", "chun\u212aed")  # the Kelvin sign, which lower() turns into k
+        return response
+
+    monkeypatch.setattr(_Connection, "getresponse", getresponse)
+    assert "chun\u212aed".lower() == "chunked" and "chun\u212aed".isascii() is False
+    _served_failure(env, [_chunked(WHOLE), _chunked(WHOLE)], "served_unavailable", requests=sample)
+
+
+HEADER_BLOCK = framed("Content-Type: application/json", "Connection: close", f"Content-Length: {LENGTH}", ctype=None)
+CUTS = {  # the reply cut off inside its header block
+    "inside-the-version": HEADER_BLOCK[:7], "inside-the-status": HEADER_BLOCK[:12], "after-the-status-line": HEADER_BLOCK[:HEADER_BLOCK.index(b"\r\n") + 2],
+    "inside-the-first-field-name": HEADER_BLOCK[:HEADER_BLOCK.index(b"Content-Type") + 7],
+    "inside-the-first-field-value": HEADER_BLOCK[:HEADER_BLOCK.index(b"application/json") + 11],
+    "after-the-first-field": HEADER_BLOCK[:HEADER_BLOCK.index(b"Connection")], "after-the-second-field": HEADER_BLOCK[:HEADER_BLOCK.index(b"Content-Length")],
+    "inside-the-length-name": HEADER_BLOCK[:HEADER_BLOCK.index(b"Content-Length") + 7],
+    "inside-the-length-value": HEADER_BLOCK[:HEADER_BLOCK.index(b"Content-Length") + 16],
+    "after-the-length-without-its-line-end": HEADER_BLOCK[:HEADER_BLOCK.index(b"\r\n\r\n")],
+    "after-the-length-line": HEADER_BLOCK[:HEADER_BLOCK.index(b"\r\n\r\n") + 2], "inside-the-empty-line": HEADER_BLOCK[:HEADER_BLOCK.index(b"\r\n\r\n") + 3],
+}
+
+
+@pytest.mark.parametrize("raw", CUTS.values(), ids=list(CUTS))
+def test_a_reply_that_ends_inside_its_header_block_is_unavailable_in_either_sample(env, raw):
+    _unusable(env, raw)
+
+
+SHORT_BODIES = {  # a Content-Length larger than the bytes that came, with and without Connection: close
+    "length-larger-than-the-body": ((f"Content-Length: {LENGTH + 10}",), GOOD), "length-one-larger": ((f"Content-Length: {LENGTH + 1}",), GOOD),
+    "length-far-larger": (("Content-Length: 1" + "0" * 30,), GOOD), "empty-body": ((f"Content-Length: {LENGTH}",), b""),
+    "body-cut-in-the-middle": ((f"Content-Length: {LENGTH}",), GOOD[:40]), "body-one-byte-short": ((f"Content-Length: {LENGTH}",), GOOD[:-1]),
+    "length-over-the-cap-and-the-body-short-of-it": (("Content-Length: 5000",), padded(600)),
+}
+
+
+@pytest.mark.parametrize("closing", [False, True], ids=["keep-alive", "closing"])
+@pytest.mark.parametrize("fields, body", SHORT_BODIES.values(), ids=list(SHORT_BODIES))
+def test_a_body_shorter_than_its_content_length_is_unavailable_in_either_sample(env, fields, body, closing):
+    _unusable(env, framed(*fields, *(["Connection: close"] if closing else []), body=body))
+
+
+def _spread(body, size):
+    return [body[index:index + size] for index in range(0, len(body), size)]
+
+
+CONTROLS = {  # complete replies in either framing: the usual served record, whichever sample carries them
+    "length": framed(f"Content-Length: {LENGTH}"), "length-and-connection-close": framed(f"Content-Length: {LENGTH}", "Connection: close"),
+    "length-and-connection-keep-alive": framed(f"Content-Length: {LENGTH}", "Connection: keep-alive"),
+    "length-with-blanks-around-the-value": framed(f"Content-Length: \t {LENGTH} \t"), "length-with-leading-zeros": framed(f"Content-Length: 00{LENGTH}"),
+    "length-field-in-lower-case": framed(f"content-length: {LENGTH}"), "length-field-in-upper-case": framed(f"CONTENT-LENGTH: {LENGTH}"),
+    "length-after-another-field": framed("X-Other: 1", f"Content-Length: {LENGTH}"),
+    "length-and-a-field-that-only-resembles-the-coding": framed(f"Content-Length: {LENGTH}", "X-Transfer-Encoding: chunked"),
+    "chunked-and-a-field-that-only-resembles-the-length": framed(CHUNKED, "X-Content-Length: 5", body=WHOLE),
+    "one-chunk": _chunked(WHOLE), "one-chunk-and-connection-close": framed(CHUNKED, "Connection: close", body=WHOLE),
+    "several-chunks-that-split-the-json": _chunked(chunks(GOOD[:7], GOOD[7:33], GOOD[33:])),
+    "one-byte-chunks": _chunked(chunks(*_spread(GOOD, 1))),
+    "upper-case-hex-size": _chunked(b"A\r\n" + GOOD[:10] + b"\r\n46\r\n" + GOOD[10:] + b"\r\n0\r\n\r\n"),
+    "zero-padded-size": _chunked(b"00" + HEX + b"\r\n" + GOOD + b"\r\n0\r\n\r\n"),
+    "chunk-extension": _chunked(HEX + b";name=value\r\n" + GOOD + b"\r\n0\r\n\r\n"),
+    "chunk-extension-without-a-value": _chunked(HEX + b";name\r\n" + GOOD + b"\r\n0\r\n\r\n"),
+    "chunk-extension-with-a-quoted-value": _chunked(HEX + b';name="a b; c"\r\n' + GOOD + b"\r\n0\r\n\r\n"),
+    "extension-on-the-last-chunk": _chunked(chunks(GOOD, last=b"0;last=1\r\n")),
+    "extensions-on-every-chunk": _chunked(b"a;x=1\r\n" + GOOD[:10] + b"\r\n46;y=2\r\n" + GOOD[10:] + b"\r\n0;z=3\r\n\r\n"),
+    "trailer": _chunked(chunks(GOOD, trailer=b"X-Trailer: 1\r\n")), "empty-trailer-value": _chunked(chunks(GOOD, trailer=b"X-Trailer:\r\n")),
+    "several-trailer-lines": _chunked(chunks(GOOD, trailer=b"X-Trailer: 1\r\nX-Other: 2\r\nX-Third: 3\r\n")),
+    "trailer-line-with-any-bytes": _chunked(chunks(GOOD, trailer=b"X-Trailer: \xc3\xa9\0\x01\r\n")),
+    "trailer-and-extension-and-chunks": _chunked(b"19;x=1\r\n" + GOOD[:25] + b"\r\n37\r\n" + GOOD[25:] + b"\r\n0;y=2\r\nX-Trailer: 1\r\n\r\n"),
+    "coding-in-mixed-case": framed("Transfer-Encoding: Chunked", body=WHOLE), "coding-in-upper-case": framed("TRANSFER-ENCODING: CHUNKED", body=WHOLE),
+    "coding-field-in-lower-case": framed("transfer-encoding: chunked", body=WHOLE),
+    "coding-with-leading-blanks": framed("Transfer-Encoding: \t chunked", body=WHOLE),
+    "largest-body-with-a-length": framed(f"Content-Length: {CAP}", body=padded(CAP)),
+    "largest-body-with-a-length-and-connection-close": framed(f"Content-Length: {CAP}", "Connection: close", body=padded(CAP)),
+    "largest-body-in-one-chunk": _chunked(chunks(padded(CAP))),
+    "largest-body-in-several-chunks": _chunked(chunks(*_spread(padded(CAP), 100))),
+    "largest-body-in-one-byte-chunks": _chunked(chunks(*_spread(padded(CAP), 1))),
+}
+
+
+@pytest.mark.parametrize("raw", CONTROLS.values(), ids=list(CONTROLS))
+def test_a_body_framed_by_one_exact_content_length_or_one_complete_chunked_coding_gives_the_usual_served_record(env, raw):
+    _accepted(env, raw)
+
+
+OVERSIZED = {  # more than 1024 body bytes: no marker, and not a framing failure
+    "length-of-2000": framed("Content-Length: 2000", body=padded(2000)), "length-of-1025": framed(f"Content-Length: {CAP + 1}", body=padded(CAP + 1)),
+    "length-of-1025-and-connection-close": framed(f"Content-Length: {CAP + 1}", "Connection: close", body=padded(CAP + 1)),
+    "length-of-5000-and-1500-sent": framed("Content-Length: 5000", body=padded(1500)),
+    "length-of-5000-and-1500-sent-and-connection-close": framed("Content-Length: 5000", "Connection: close", body=padded(1500)),
+    "length-beyond-any-memory-and-2000-sent": framed("Content-Length: " + "9" * 30, body=padded(2000)),
+    "one-chunk-of-2000": _chunked(chunks(padded(2000))), "one-chunk-of-1025": _chunked(chunks(padded(CAP + 1))),
+    "one-chunk-of-1025-and-connection-close": framed(CHUNKED, "Connection: close", body=chunks(padded(CAP + 1))),
+    "several-chunks-over-the-cap": _chunked(chunks(*_spread(padded(2000), 700))),
+    "one-byte-over-in-a-second-chunk": _chunked(chunks(padded(CAP), b" ")),
+    "one-byte-chunks-over-the-cap": _chunked(chunks(*_spread(padded(CAP + 1), 1))),
+    "chunk-of-5000-and-1500-sent": _chunked(b"%x\r\n" % 5000 + padded(1500)),
+    "chunk-beyond-any-memory-and-2000-sent": _chunked(b"f" * 30 + b"\r\n" + padded(2000)),
+    "oversized-chunk-and-no-last-chunk": _chunked(chunks(padded(2000), last=b"", end=b"")),
+    "oversized-chunk-and-junk-after-its-data": _chunked(b"%x\r\n" % 2000 + padded(2000) + b"XX"),
+    "oversized-in-the-second-chunk-whose-end-is-missing": _chunked(chunks(padded(CAP)[:900])[:-5] + b"%x\r\n" % 200 + padded(CAP)[:200]),
+}
+
+
+@pytest.mark.parametrize("raw", OVERSIZED.values(), ids=list(OVERSIZED))
+def test_a_body_over_the_cap_is_an_invalid_marker_not_a_framing_failure_in_either_sample(env, raw):
+    _unusable(env, raw, "served_invalid_marker")
+
+
+AT_THE_CAP = {  # the cap itself is no failure of its own: whatever else is wrong with the body decides
+    "length-of-1025-and-1024-sent": framed(f"Content-Length: {CAP + 1}", body=padded(CAP)),
+    "length-of-1034-and-1024-sent-and-connection-close": framed(f"Content-Length: {CAP + 10}", "Connection: close", body=padded(CAP)),
+    "chunk-of-1024-and-no-last-chunk": _chunked(chunks(padded(CAP), last=b"", end=b"")),
+    "chunk-of-1024-and-no-final-line": _chunked(chunks(padded(CAP), end=b"")),
+    "chunk-of-1024-and-no-line-end-after-its-data": _chunked(b"%x\r\n" % CAP + padded(CAP)),
+    "chunk-of-1025-declared-and-1024-sent": _chunked(b"%x\r\n" % (CAP + 1) + padded(CAP)),
+    "chunk-of-5000-declared-and-600-sent": _chunked(b"%x\r\n" % 5000 + padded(600)),
+    "chunk-beyond-any-memory-and-10-bytes-sent": _chunked(b"f" * 30 + b"\r\n" + GOOD[:10]),
+}
+
+
+@pytest.mark.parametrize("raw", AT_THE_CAP.values(), ids=list(AT_THE_CAP))
+def test_a_body_that_ends_before_the_cap_is_passed_and_before_its_framing_is_complete_is_unavailable_in_either_sample(env, raw):
+    _unusable(env, raw)
+
+
+EMPTY = {
+    "chunked": _chunked(chunks()), "chunked-with-a-trailer": _chunked(chunks(trailer=b"X-Trailer: 1\r\n")),
+    "chunked-with-an-extension": _chunked(chunks(last=b"0;x=1\r\n")), "chunked-zero-padded": _chunked(b"000\r\n\r\n"),
+    "chunked-and-the-marker-as-a-trailer-line": _chunked(b"0\r\n" + GOOD + b"\r\n\r\n"),
+    "chunked-and-the-marker-after-the-last-chunk": _chunked(b"0\r\n\r\n" + GOOD),
+    "length-of-zero": framed("Content-Length: 0", body=b""), "length-of-zero-and-the-marker-after-it": framed("Content-Length: 0"),
+    "length-of-zero-with-connection-close": framed("Content-Length: 0", "Connection: close", body=b""),
+}
+
+
+@pytest.mark.parametrize("raw", EMPTY.values(), ids=list(EMPTY))
+def test_a_completely_framed_empty_body_is_an_invalid_marker_in_either_sample(env, raw):
+    _unusable(env, raw, "served_invalid_marker")
+
+
+@pytest.mark.parametrize("status", ["404 Not Found", "301 Moved Permanently", "500 Internal Server Error", "204 No Content", "304 Not Modified"])
+@pytest.mark.parametrize("fields", [(), (f"Content-Length: {LENGTH}", CHUNKED), (CHUNKED,), (CHUNKED, CHUNKED), ("Content-Length: x",)],
+                         ids=["no-framing", "both-framings", "chunked", "two-codings", "bad-length"])
+def test_the_status_is_judged_before_the_framing(env, status, fields):
+    _unusable(env, framed(*fields, status=status, body=WHOLE), "served_http_status")
+
+
+_GENUINE = _Connection.getresponse
+
+
+class _Spy(io.BytesIO):
+    """What is left of one reply after its header block (response.fp): records every read of it, and makes the read at
+    position `fail[0]` raise `fail[1]`."""
+
+    def __init__(self, data, fail=None):
+        super().__init__(data)
+        self.calls, self.fail = [], fail
+
+    def _use(self, name):
+        self.calls.append(name)
+        if self.fail is not None and len(self.calls) - 1 == self.fail[0]:
+            raise self.fail[1]
+
+    def read(self, *args):
+        self._use("read")
+        return super().read(*args)
+
+    def read1(self, *args):
+        self._use("read1")
+        return super().read1(*args)
+
+    def readline(self, *args):
+        self._use("readline")
+        return super().readline(*args)
+
+    def readinto(self, buffer):
+        self._use("readinto")
+        return super().readinto(buffer)
+
+    def readlines(self, *args):
+        self._use("readlines")
+        return super().readlines(*args)
+
+    def __next__(self):
+        self._use("next")
+        return super().__next__()
+
+
+def _spy_bodies(monkeypatch, fail=None, sample=None):
+    """Every reply's body stream becomes a _Spy, listed in the order the replies come; `fail` goes to the reply number `sample`."""
+    spies = []
+
+    def getresponse(self):
+        response = _GENUINE(self)
+        spy = response.fp = _Spy(response.fp.read(), fail if fail is not None and sample == len(spies) + 1 else None)
+        spies.append(spy)
+        return response
+
+    monkeypatch.setattr(_Connection, "getresponse", getresponse)
+    return spies
+
+
+REFUSED = {**{label: framed(*fields, body=body) for label, (fields, body) in FIELDS.items()},
+           **{f"length-{label}": framed(f"Content-Length: {value}") for label, value in LENGTH_FORMS.items()}}
+
+
+@pytest.mark.parametrize("raw", REFUSED.values(), ids=list(REFUSED))
+def test_a_reply_refused_on_its_header_fields_is_refused_before_any_byte_of_its_body_is_read(env, monkeypatch, raw):
+    spies = _spy_bodies(monkeypatch)
+    _served_failure(env, [raw, reply()], "served_unavailable")
+    assert [spy.calls for spy in spies] == [[]]
+
+
+@pytest.mark.parametrize("raw", [framed(f"Content-Length: {LENGTH}"), _chunked(WHOLE)], ids=["length", "chunked"])
+def test_the_body_stream_that_the_refusals_leave_unread_is_the_one_that_a_framed_reply_is_read_from(env, monkeypatch, raw):
+    spies = _spy_bodies(monkeypatch)
+    env.wire.steps[:] = [raw, raw]
+    assert env.observe()["served"] == served_rec()
+    assert len(spies) == 2 and all(spy.calls for spy in spies)
+
+
+READS = {"length": framed(f"Content-Length: {LENGTH}"), "length-and-connection-close": framed(f"Content-Length: {LENGTH}", "Connection: close"),
+         "one-chunk": _chunked(WHOLE), "chunks-with-an-extension-and-a-trailer": _chunked(
+             b"19;x=1\r\n" + GOOD[:25] + b"\r\n37\r\n" + GOOD[25:] + b"\r\n0;y=2\r\nX-Trailer: 1\r\n\r\n")}
+
+
+@pytest.mark.parametrize("failure, reason", [(TimeoutError, "served_timeout"), (OSError, "served_unavailable"), (ssl.SSLError, "served_unavailable"),
+                                             (ValueError, "served_unavailable"), (http.client.HTTPException, "served_unavailable")],
+                         ids=["timeout", "os-error", "tls-error", "value-error", "http-error"])
+@pytest.mark.parametrize("sample", [1, 2])
+@pytest.mark.parametrize("raw", READS.values(), ids=list(READS))
+def test_a_body_read_that_raises_at_any_point_gives_a_fixed_reason_and_leaks_nothing(env, monkeypatch, capfd, caplog, raw, sample, failure, reason):
+    caplog.set_level(0)
+    escaped = _watch_threads(monkeypatch)
+    spies = _spy_bodies(monkeypatch)
+    env.wire.steps[:] = [raw, raw]
+    assert env.observe()["served"] == served_rec()
+    reads = len(spies[sample - 1].calls)  # how many reads of its body this reply takes
+    assert reads >= 1
+    for position in range(reads):
+        spies = _spy_bodies(monkeypatch, (position, failure(LEAK)), sample)
+        result = _served_failure(env, [raw, raw], reason, requests=sample)
+        assert closed(result) and len(spies[sample - 1].calls) == position + 1  # nothing is read after the failed read
+    assert (capfd.readouterr(), escaped) == (("", ""), []) and LEAK not in caplog.text
+
+
+@pytest.mark.parametrize("sample", [1, 2])
+def test_a_non_ascii_digit_length_is_unavailable_before_its_body_is_read(env, monkeypatch, sample):
+    spies = _spy_bodies(monkeypatch)
+    spied = _Connection.getresponse
+
+    def getresponse(self):
+        response = spied(self)
+        if len(spies) == sample:
+            response.headers.replace_header("Content-Length", "\u0668\u0660")  # int() reads these as 80
+        return response
+
+    monkeypatch.setattr(_Connection, "getresponse", getresponse)
+    _served_failure(env, [reply(), reply()], "served_unavailable", requests=sample)
+    assert spies[sample - 1].calls == []
+
+
+REAL_CHUNKED = {  # complete chunked replies, as a real exchange sends them
+    "keep-alive": framed(CHUNKED, f"X-Leak: {LEAK}", body=b"19;ext=1\r\n" + GOOD[:25] + b"\r\n37\r\n" + GOOD[25:] + b"\r\n0\r\nX-Trailer: 1\r\n\r\n"),
+    "closing": framed(CHUNKED, "Connection: close", f"X-Leak: {LEAK}", body=chunks(GOOD[:25], GOOD[25:])),
+    "one-byte-chunks": framed(CHUNKED, f"X-Leak: {LEAK}", body=chunks(*_spread(GOOD, 1))),
+}
+
+
+@pytest.mark.parametrize("raw", REAL_CHUNKED.values(), ids=list(REAL_CHUNKED))
+def test_a_complete_chunked_reply_over_a_real_exchange_gives_the_usual_served_record_from_two_samples(env, local, monkeypatch, capfd, raw):
+    escaped = _watch_threads(monkeypatch)
+    exchange = local(None, False, raw)
+    assert env.observe() == {"main": main_rec(), "live": live_rec(), "served": served_rec(), "operation": None,
+                             "reasons": {"operation": NO_OP}, "incomplete": True}
+    assert [client.fileno() for client in exchange.clients] == [-1, -1]
+    assert exchange.finish() == [] and len(exchange.requests) == 2
+    assert (capfd.readouterr(), escaped) == (("", ""), [])
+
+
+TRUNCATED = {  # the exchange ends (its feeder closes the connection) before the chunked body is complete
+    "final-line-missing": chunks(GOOD, end=b""), "last-chunk-missing": chunks(GOOD, last=b"", end=b""),
+    "data-shorter-than-its-size": b"%x\r\n" % (LENGTH + 10) + GOOD, "trailer-not-ended": chunks(GOOD, trailer=b"X-Trailer: 1\r\n", end=b""),
+    "size-line-without-cr-lf": HEX, "line-end-after-the-data-missing": HEX + b"\r\n" + GOOD,
+}
+REAL_REFUSED = {  # replies that no framing proves complete, as a real exchange sends them
+    "no-framing-field": framed(f"X-Leak: {LEAK}"), "no-framing-field-and-connection-close": framed("Connection: close", f"X-Leak: {LEAK}"),
+    "length-larger-than-the-bytes-sent": framed(f"Content-Length: {LENGTH + 20}", f"X-Leak: {LEAK}"),
+    "length-larger-than-the-bytes-sent-and-connection-close": framed(f"Content-Length: {LENGTH + 20}", "Connection: close", f"X-Leak: {LEAK}"),
+    "length-and-chunked": framed(f"Content-Length: {len(WHOLE)}", CHUNKED, f"X-Leak: {LEAK}", body=WHOLE),
+    "gzip-then-chunked": framed("Transfer-Encoding: gzip, chunked", f"X-Leak: {LEAK}", body=WHOLE),
+    "two-lengths": framed(f"Content-Length: {LENGTH}", f"Content-Length: {LENGTH}", f"X-Leak: {LEAK}"),
+    "plus-length": framed(f"Content-Length: +{LENGTH}", f"X-Leak: {LEAK}"),
+    **{f"chunked-{label}": framed(CHUNKED, f"X-Leak: {LEAK}", body=body) for label, body in TRUNCATED.items()},
+    **{f"chunked-closing-{label}": framed(CHUNKED, "Connection: close", f"X-Leak: {LEAK}", body=body) for label, body in TRUNCATED.items()},
+}
+
+
+@pytest.mark.parametrize("raw", REAL_REFUSED.values(), ids=list(REAL_REFUSED))
+def test_a_reply_without_a_proof_of_its_end_over_a_real_exchange_is_unavailable_after_one_request(env, local, monkeypatch, capfd, caplog, raw):
+    caplog.set_level(0)
+    escaped = _watch_threads(monkeypatch)
+    exchange = local(None, False, raw)
+    started = time.monotonic()
+    result = env.observe()
+    assert time.monotonic() - started < 4
+    assert (result["served"], result["reasons"]["served"]) == (None, "served_unavailable")
+    assert (result["main"], result["live"]) == (main_rec(), live_rec()) and set(result["reasons"]) == {"operation", "served"}
+    assert [client.fileno() for client in exchange.clients] == [-1]  # the sample's own close is done when observe() returns
+    assert exchange.finish() == [] and len(exchange.requests) == 1  # no second sample after the failed first
+    out, err = capfd.readouterr()
+    assert (out, err, escaped) == ("", "", []) and LEAK not in caplog.text
+
+
+@pytest.mark.parametrize("slow", ["header block", "body"])
+def test_a_chunked_reply_that_keeps_arriving_past_the_total_budget_is_a_marker_timeout(env, local, monkeypatch, capfd, caplog, slow):
+    caplog.set_level(0)
+    escaped = _watch_threads(monkeypatch)
+    exchange = local(slow, False, framed(CHUNKED, f"X-Leak: {LEAK}", body=WHOLE))
+    started = time.monotonic()
+    result = env.observe()
+    elapsed = time.monotonic() - started
+    assert (result["served"], result["reasons"]["served"]) == (None, "served_timeout")
+    assert (result["main"], result["live"]) == (main_rec(), live_rec()) and set(result["reasons"]) == {"operation", "served"}
+    assert elapsed < 4  # the slow part alone needs 6 s
+    assert [client.fileno() for client in exchange.clients] == [-1]
+    assert exchange.finish() == [] and len(exchange.requests) == 1
+    out, err = capfd.readouterr()
+    assert (out, err, escaped) == ("", "", []) and LEAK not in caplog.text
 
 
 @pytest.mark.parametrize("first, second", [((MERGE, DEPLOY), (MERGE, REDEPLOY)), ((MERGE, REDEPLOY), (MERGE, DEPLOY))])
@@ -781,6 +1767,14 @@ def test_a_missing_or_invalid_app_key_leaves_both_refs_unavailable_without_a_cal
     assert result["reasons"] == {"main": "main_unavailable", "live": "live_unavailable", "operation": NO_OP}
 
 
+def _without(row, *keys):
+    return {key: value for key, value in row.items() if key not in keys}
+
+
+# What the transport turns into None: not a string, over 256 characters, or text its projection would redact or change.
+BAD_NAMES = {"none": None, "number": 7, "list": ["quality"], "long": "q" * 257, "token": f"quality {TOKEN}",
+             "token-shaped": "ghp_" + "a" * 36}
+
 UNUSABLE = {
     "no-runs": page(), "other-name": page(run(name="lint")), "name-case": page(run(name="Quality")),
     "name-padded": page(run(name="quality ")), "name-multibyte": page(run(name="qualité")), "name-nul": page(run(name="quality\0")),
@@ -804,6 +1798,30 @@ UNUSABLE = {
     "text-row": page(run(), "x", total=2), "not-found": (404, None, False), "server-error": (500, None, False),
     "forbidden": (403, None, False), "no-rows": (200, {"check_runs": "x"}, False), "list-body": (200, [], False),
     "created": (201, page(run())[1], False), "accepted": (202, page(run())[1], False), "partial": (206, page(run())[1], False),
+    # a malformed row makes the whole page unusable, whatever its name, even when another row is a valid newest quality run
+    "run-id-zero": page(run(id=0)), "run-id-negative": page(run(id=-7)), "run-id-missing": page(_without(run(), "id")),
+    "other-run-id-zero": page(run(id=1), run(id=0, name="lint", check_suite={"id": 11})),
+    "other-run-id-negative": page(run(id=1), run(id=-3, name="lint", check_suite={"id": 11})),
+    "other-run-id-missing": page(run(id=1), _without(run(id=2, name="lint", check_suite={"id": 11}), "id")),
+    "other-run-id-none": page(run(id=1), run(id=None, name="lint", check_suite={"id": 11})),
+    "other-run-id-bool": page(run(id=1), run(id=True, name="lint", check_suite={"id": 11})),
+    "other-run-id-duplicate": page(run(id=1), run(id=1, name="lint", check_suite={"id": 11})),
+    "other-row-null": page(run(id=1), None, run(id=2, name="lint", check_suite={"id": 11}), total=3),
+    "other-head-sha-another-commit": page(run(id=1), run(id=2, name="lint", check_suite={"id": 11}, head_sha=OTHER)),
+    "other-head-sha-none": page(run(id=1), run(id=2, name="lint", check_suite={"id": 11}, head_sha=None)),
+    "other-head-sha-missing": page(run(id=1), _without(run(id=2, name="lint", check_suite={"id": 11}), "head_sha")),
+    "other-head-sha-multibyte": page(run(id=1), run(id=2, name="lint", check_suite={"id": 11}, head_sha="é" * 40)),
+    "quality-head-sha-missing": page(_without(run(), "head_sha")),
+    "older-suite-false-head-next-to-a-valid-newest": page(run(id=1, head_sha=OTHER), run(id=2, check_suite={"id": 20})),
+    "newest-suite-first-and-older-false-head": page(run(id=2, check_suite={"id": 20}), run(id=1, head_sha=OTHER)),
+    "older-suite-no-head-next-to-a-valid-newest": page(run(id=1, head_sha=None), run(id=2, check_suite={"id": 20})),
+    **{f"name-{label}-alone": page(run(name=bad)) for label, bad in BAD_NAMES.items()},
+    **{f"name-{label}-in-the-newest-suite": page(run(id=1), run(id=2, name=bad, check_suite={"id": 20}))
+       for label, bad in BAD_NAMES.items()},
+    **{f"name-{label}-in-an-older-suite": page(run(id=1, name=bad, check_suite={"id": 5}), run(id=2, check_suite={"id": 10}))
+       for label, bad in BAD_NAMES.items()},
+    **{f"name-{label}-on-another-row": page(run(id=1), run(id=2, name=bad, check_suite={"id": 10}), run(id=3, name="lint"))
+       for label, bad in BAD_NAMES.items()},
     "network": gh.GitHubTransportError("network_error"), "oserror": OSError(LEAK), "unexpected": RuntimeError(LEAK),
 }
 
@@ -835,8 +1853,15 @@ def test_a_false_quality_target_is_no_quality(env, head):
           run(id=3, check_suite={"id": 20}, conclusion="failure")), "success"),
     (page(run(id=1), run(id=2, name="lint", check_suite={"id": 99}, conclusion="failure")), "success"),
     (page(*[run(id=n, name="lint", check_suite={"id": n}) for n in range(2, 101)], run()), "success"),
+    (page(run(id=1), run(id=2, name="lint", check_suite={"id": 11}, conclusion="failure"),
+          run(id=3, name="test", check_suite={"id": 12}, conclusion="cancelled"),
+          run(id=4, name="build", check_suite={"id": 13}, status="in_progress", conclusion=None)), "success"),
+    (page(run(id=1), run(id=2, name="qualité", check_suite={"id": 11}), run(id=3, name="lint\0", check_suite={"id": 12})), "success"),
+    (page(run(id=1), run(id=2, name="x" * 256, check_suite={"id": 11})), "success"),
+    (page(run(id=1), run(id=2, name="quality ", check_suite={"id": 11}), run(id=3, name="Quality", check_suite={"id": 12})), "success"),
 ], ids=["single", "single-no-suite-id", "single-zero-suite-id", "newest-suite", "newest-suite-last", "newest-suite-failure",
-        "newest-of-three", "other-names-ignored", "exactly-100"])
+        "newest-of-three", "other-names-ignored", "exactly-100", "other-checks-valid-and-failing",
+        "multibyte-and-nul-names-of-other-checks", "other-name-of-256-characters", "look-alike-names-are-other-checks"])
 def test_the_run_is_selected_before_its_conclusion_is_judged(env, answer, conclusion):
     env.hub.runs = answer
     assert env.observe()["main"] == main_rec(quality=conclusion)
