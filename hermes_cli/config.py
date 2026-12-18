@@ -4,6 +4,7 @@ validation, migration, and the ``hermes config`` command."""
 import contextvars
 import copy
 import difflib
+import errno
 import json
 import logging
 import os
@@ -2560,6 +2561,214 @@ class RouteRevisionConflict(RuntimeError):
 _ROUTE_LOCKS_HELD: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
     "hermes_route_locks_held", default=frozenset()
 )
+# The configuration files whose lock (see :func:`_config_file_lock`) this
+# context already holds, by canonical path: a nested write of the same file
+# re-enters the hold, as a second descriptor would block against the first.
+_CONFIG_FILE_LOCKS_HELD: contextvars.ContextVar[frozenset] = contextvars.ContextVar(
+    "hermes_config_file_locks_held", default=frozenset()
+)
+
+
+def _config_lock_alignment(
+    lock_uid: int, lock_gid: int, lock_mode: int, ref_uid: int, ref_gid: int, ref_mode: int, euid: int
+) -> Tuple[Optional[Tuple[int, int]], Optional[int]]:
+    """What aligning a configuration lock with its reference takes: ``(fchown
+    arguments or None, fchmod mode or None)``.
+
+    Root gives the lock the reference's owner and group, the lock's owner can
+    change only its group, anyone else changes nothing. The mode is the
+    reference's read and write bits plus the owner's, never more; while the
+    lock's group is not the reference's, its group and its others both get
+    only the bits the reference gives both its group and its others.
+    """
+    chown = None
+    if euid == 0 and (lock_uid, lock_gid) != (ref_uid, ref_gid):
+        chown = (ref_uid, ref_gid)
+    elif euid == lock_uid and lock_gid != ref_gid:
+        chown = (-1, ref_gid)
+    if lock_gid == ref_gid:
+        mode = (stat.S_IMODE(ref_mode) & 0o666) | 0o600
+    else:
+        common = ((ref_mode >> 3) & ref_mode) & 0o6
+        mode = 0o600 | (common << 3) | common
+    if euid not in (0, lock_uid) or stat.S_IMODE(lock_mode) == mode:
+        mode = None
+    return chown, mode
+
+
+def _align_config_lock(fd: int, dir_fd: int, name: str) -> None:
+    """Align the configuration lock this process has just created, open as
+    ``fd``, with the real configuration file ``name`` in the directory open as
+    ``dir_fd`` (with that directory while ``name`` is missing or not a regular
+    file there), as :func:`_config_lock_alignment` decides, through the
+    descriptor alone: the inode every holder locks is never replaced. Only the
+    process that creates the lock aligns it; an existing lock is never changed,
+    and a link at its name, or a lock that is not a regular file with exactly
+    one link, is refused before this (see :func:`_open_config_lock`). Best
+    effort: a read or change refused is logged and skipped. After a change of
+    owner it decides the mode with the group the lock then has (a lock that
+    cannot be read again counts as not in the reference's group).
+    """
+    try:
+        lock = os.fstat(fd)
+        try:
+            ref = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            ref = None
+        if ref is None or not stat.S_ISREG(ref.st_mode):
+            ref = os.fstat(dir_fd)
+    except OSError as exc:
+        logger.debug("the configuration lock of %s keeps its owner and mode: %s", name, exc)
+        return
+    euid = os.geteuid()  # windows-footgun: ok — POSIX-only: reached only through _config_file_lock's os.name == "posix" branch
+    chown, mode = _config_lock_alignment(
+        lock.st_uid, lock.st_gid, lock.st_mode, ref.st_uid, ref.st_gid, ref.st_mode, euid
+    )
+    if chown is not None:
+        try:
+            os.fchown(fd, *chown)
+        except OSError as exc:
+            logger.debug("the configuration lock of %s keeps its owner: %s", name, exc)
+        try:
+            gid = os.fstat(fd).st_gid
+        except OSError as exc:
+            logger.debug("the configuration lock of %s is not read again: %s", name, exc)
+            gid = -1  # unknown: not the reference's group
+        mode = _config_lock_alignment(
+            lock.st_uid, gid, lock.st_mode, ref.st_uid, ref.st_gid, ref.st_mode, euid
+        )[1]
+    if mode is not None:
+        try:
+            os.fchmod(fd, mode)
+        except OSError as exc:
+            logger.debug("the configuration lock of %s keeps its mode: %s", name, exc)
+
+
+def _open_config_lock(canonical: str) -> int:
+    """Open the lock of the real configuration file ``canonical`` (POSIX) and
+    return its descriptor.
+
+    The lock and the reference it follows are reached through one handle of
+    the file's directory, so both are read in the same directory. A link at
+    the lock's name is refused (``O_EXCL`` never follows one, ``O_NOFOLLOW``
+    refuses one), and so is an existing lock that is not a regular file with
+    exactly one link: each raises :class:`OSError`. Only a lock this open
+    creates is aligned (:func:`_align_config_lock`); an existing lock is never
+    changed, whoever owns it. A lock that vanishes between the attempt to
+    create it and the open of the existing one is tried again, three times in
+    all.
+    """
+    head, name = os.path.split(canonical)
+    dir_fd = os.open(head, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_PATH", 0))
+    try:
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+        for _ in range(3):
+            try:
+                fd, created = os.open(name + ".lock", flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd), True
+            except FileExistsError:
+                try:  # O_NONBLOCK: a FIFO or device at the name never blocks the open; it is refused below
+                    fd, created = os.open(name + ".lock", flags | os.O_NONBLOCK, dir_fd=dir_fd), False
+                except FileNotFoundError:  # it vanished in between
+                    continue
+            break
+        else:
+            raise FileNotFoundError(errno.ENOENT, "the lock vanished at each of three opens", canonical + ".lock")
+        try:
+            found = os.fstat(fd)
+            if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1:
+                raise OSError(errno.EPERM, "the lock is not a regular file with exactly one link")
+            if created:
+                _align_config_lock(fd, dir_fd, name)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+    finally:
+        os.close(dir_fd)
+
+
+@contextmanager
+def _config_file_lock(config_path: Path, *, wait_seconds: Optional[float] = None):
+    """Hold the cross-process lock of one configuration file.
+
+    The lock file is ``<real config file>.lock``: keyed to the canonical file,
+    so every process that writes this configuration — and the delivery
+    admission grant, which reads its settings and holds this lock through its
+    ledger commit — takes the same lock, whatever Kanban root, legacy board
+    pin or symlink it came through. It needs nothing of the board storage.
+    Taken under ``_CONFIG_LOCK``.
+
+    On POSIX only the process that creates the lock aligns it, through its
+    descriptor and as far as it may, with the owner and group of the real file
+    (of its directory while there is none) and that file's read and write bits
+    plus the owner's, never more. That is best effort; only the open and the
+    lock decide the write. An existing lock is never changed. A link at its
+    name, or a lock that is not a regular file with exactly one link, is
+    refused and the write fails closed naming it (:func:`_open_config_lock`).
+
+    ``wait_seconds`` None waits for the holder; a number polls until it has
+    passed (one attempt at zero or below) and then raises
+    :class:`TimeoutError`. A lock that cannot be opened or taken raises
+    :class:`RuntimeError` naming it: no write lands outside the lock.
+    """
+    canonical = os.path.realpath(config_path)
+    key = os.path.normcase(canonical)
+    held = _CONFIG_FILE_LOCKS_HELD.get()
+    if key in held:
+        yield
+        return
+    lock_path = Path(canonical + ".lock")
+    deadline = None if wait_seconds is None else time.monotonic() + max(wait_seconds, 0)
+    handle, taken = None, False
+    try:
+        if fcntl is None and msvcrt is None:  # pragma: no cover - exotic platform
+            raise OSError("no OS file-locking primitive is available")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            fd = _open_config_lock(canonical)
+            try:
+                handle = os.fdopen(fd, "a+b")
+            except BaseException:
+                os.close(fd)
+                raise
+        else:
+            handle = open(lock_path, "a+b")
+        while not taken:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if deadline is None else fcntl.LOCK_NB))
+                else:  # pragma: no cover - Windows-only path
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if deadline is None else msvcrt.LK_NBLCK, 1)
+                taken = True
+            except OSError as exc:
+                # Busy: flock's EWOULDBLOCK, or msvcrt refusing a non-blocking attempt.
+                if deadline is None or not (isinstance(exc, BlockingIOError) or fcntl is None):
+                    raise
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.05)
+    except OSError as exc:
+        if handle is not None:
+            handle.close()
+        raise RuntimeError(f"the configuration lock {lock_path} cannot be taken: {exc}") from None
+    if not taken:
+        handle.close()
+        raise TimeoutError(f"the configuration lock {lock_path} is busy")
+    token = _CONFIG_FILE_LOCKS_HELD.set(held | {key})
+    try:
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            else:  # pragma: no cover - Windows-only path
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        handle.close()
+        _CONFIG_FILE_LOCKS_HELD.reset(token)
 
 
 @contextmanager
@@ -2575,9 +2784,11 @@ def profile_route_write(
     body the caller does its read, its own mutation and its atomic write, so
     everything — the pre-read, the compare-and-swap, the policy validation, the
     owner-work fence, the write, and the revision the caller reports back —
-    happens while one cross-process, kernel-held lock for THIS profile is held.
-    Two writers that read the same revision therefore produce exactly one
-    success and one :class:`RouteRevisionConflict`.
+    happens while ``_CONFIG_LOCK``, this configuration file's lock (see
+    :func:`_config_file_lock`) and then the cross-process, kernel-held route
+    lock for THIS profile are held. Two writers that read the same revision
+    therefore produce exactly one success and one
+    :class:`RouteRevisionConflict`.
 
     A profile is governed only when it is EXPLICITLY enrolled into Raphael
     policy by the trusted Models-machine surface (see
@@ -2587,9 +2798,12 @@ def profile_route_write(
     unrestricted. Enrollment is never inferred from the current route.
 
     A profile that is not an admitted Raphael role id, with no stated revision,
-    keeps the historical behaviour exactly: no lock, no fence, no validation.
-    Such a profile can never become governed, because enrollment only ever
-    records an admitted id.
+    keeps the historical behaviour otherwise: no fence, no validation, no
+    compare-and-swap, and no route lock, so it needs nothing of the board
+    storage. It still takes ``_CONFIG_LOCK`` and then this configuration
+    file's lock, so its writes serialize with a delivery admission grant that
+    holds both through its ledger commit. Such a profile can never become
+    governed, because enrollment only ever records an admitted id.
 
     An admitted id is different: whether it is enrolled can change under an
     unlocked reader. Answering that question outside the lock and then writing
@@ -2607,26 +2821,35 @@ def profile_route_write(
     profile = profile_name_for_home(config_path.parent)
     if governed is None:
         governed = _profile_under_policy(profile)
-    if not governed and expected_revision is None and not _profile_is_admitted(profile):
-        yield False
-        return
+    ordinary = not governed and expected_revision is None and not _profile_is_admitted(profile)
 
     from hermes_cli.owner_workspace import profile_route_lock
 
     held = _ROUTE_LOCKS_HELD.get()
     key = str(config_path)
+    if ordinary:
+        # The two configuration locks only: the admission grant reads this
+        # file's settings under both, so a write of them lands before its read
+        # or after its commit. A nested write of the same file re-enters both.
+        with _CONFIG_LOCK, _config_file_lock(config_path):
+            yield False
+        return
     if key in held:
         # An enclosing frame (the multi-role batch) already holds this
-        # profile's lock. Taking the same kernel lock on a second descriptor
+        # profile's locks. Taking the same kernel lock on a second descriptor
         # would block against ourselves, so only the acquisition is skipped —
-        # the compare-and-swap and the policy decision still happen here.
-        with _route_write_decision(config_path, profile, expected_revision) as answer:
-            yield answer
+        # the two configuration locks are re-entered, and the compare-and-swap
+        # and the policy decision still happen here.
+        with _CONFIG_LOCK, _config_file_lock(config_path):
+            with _route_write_decision(config_path, profile, expected_revision) as answer:
+                yield answer
         return
     token = _ROUTE_LOCKS_HELD.set(held | {key})
     try:
         # THE lock order for every route-affecting write in this process:
-        # ``_CONFIG_LOCK`` first, then the per-profile kernel lock. Taking them
+        # the journal lock (a multi-role batch only), ``_CONFIG_LOCK``, the
+        # configuration-file locks (sorted), the per-profile kernel route
+        # locks (sorted), then the policy enrollment registry lock. Taking them
         # here — rather than leaving each caller to choose — is what makes the
         # order global. An ordinary single-profile writer already held
         # ``_CONFIG_LOCK`` on the way in (it is an ``RLock``, so re-entering is
@@ -2634,11 +2857,12 @@ def profile_route_write(
         # first and then enter ``save_config``: two writers in opposite orders,
         # which deadlocked permanently.
         with _CONFIG_LOCK:
-            with profile_route_lock(profile):
-                with _route_write_decision(
-                    config_path, profile, expected_revision
-                ) as answer:
-                    yield answer
+            with _config_file_lock(config_path):
+                with profile_route_lock(profile):
+                    with _route_write_decision(
+                        config_path, profile, expected_revision
+                    ) as answer:
+                        yield answer
     finally:
         _ROUTE_LOCKS_HELD.reset(token)
 
@@ -2782,7 +3006,8 @@ def _route_batch_journal_lock():
     either one performed unlocked can destroy the other's rollback evidence.
 
     THE global lock order for route work: this lock, then ``_CONFIG_LOCK``,
-    then each profile's route lock, then the policy enrollment registry lock.
+    then each configuration file's lock (sorted), then each profile's route
+    lock (sorted), then the policy enrollment registry lock.
     """
     if _route_journal_lock_held():
         _route_journal_lock_depth.value += 1
@@ -3192,6 +3417,10 @@ def apply_profile_route_batch(
         # an ordinary single-profile writer uses, so a concurrent batch and
         # single write deadlocked with no timeout and no recovery.
         stack.enter_context(_CONFIG_LOCK)
+        # Then every file's own configuration lock, sorted by its canonical
+        # key, before the route locks: the order a single write takes them in.
+        for path in sorted(paths.values(), key=lambda path: os.path.normcase(os.path.realpath(path))):
+            stack.enter_context(_config_file_lock(path))
         for profile, _ in ordered:
             stack.enter_context(profile_route_lock(profile))
         # Register every path as already locked, so the per-profile write each
