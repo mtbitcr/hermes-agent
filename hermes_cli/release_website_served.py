@@ -1,5 +1,6 @@
 """Read-only reader of the website's main and live refs, the quality check on main and the served version marker (release card 2)."""
 import contextlib
+import email.errors
 import http.client
 import json
 import re
@@ -28,7 +29,16 @@ _MEDIA_TYPE = re.compile(r'application/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf
 # without any framing field to the end of the stream, so a cut reply passes as complete. Digits and the coding are matched as ASCII.
 _DIGITS = re.compile(r"[0-9]+")
 _CHUNKED = re.compile(r"chunked", re.ASCII | re.IGNORECASE)
-_CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)(?:;[\t\x20-\x7e]*)?\r\n")
+# RFC 9112 7.1.1 and 5.1: a chunk line is the hex size and then extensions (blanks only around ";" and "="; a value is a token or a
+# quoted string); a trailer line is a field line. Both are matched whole, byte by byte, and then dropped.
+_TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_QUOTED = rb'"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
+_EXTENSION = rb"(?:[ \t]*;[ \t]*" + _TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED + rb"))?)*"
+_CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)" + _EXTENSION + rb"\r\n")
+_TRAILER = re.compile(_TOKEN + rb":[\t\x20-\x7e\x80-\xff]*\r\n")
+# A multipart media type makes the parser add these defects whatever the header lines are; it is judged after the framing.
+_MULTIPART_ARTEFACTS = (email.errors.NoBoundaryInMultipartDefect, email.errors.StartBoundaryNotFoundDefect,
+                        email.errors.MultipartInvariantViolationDefect, email.errors.InvalidMultipartContentTransferEncodingDefect)
 _MAX_LINE, _MAX_TRAILER = 1024, 64  # one size or trailer line with its CR LF; trailer lines
 
 
@@ -50,6 +60,11 @@ def _is_sha(value):
 
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_name(value):
+    # A check name that can be read whole: text that is not blank and holds no control, format or surrogate character.
+    return isinstance(value, str) and value != "" and not value.isspace() and value.isprintable()
 
 
 def _open_marker():
@@ -82,14 +97,17 @@ def _body(response):
 
 def _framing(response):
     """How the header fields frame the body: "length" or "chunked" when exactly one of the two proves it complete, else _Stop.
-    Judged before any body byte is read."""
+    Judged before any body byte is read, from a header section that the parser found sound, and never on HTTP/1.0 for a coding."""
+    rest = response.headers.get_payload()  # what the parser kept after its end of the section: a line that starts with a bare CR ends it
+    if (isinstance(rest, str) and rest) or any(not isinstance(defect, _MULTIPART_ARTEFACTS) for defect in response.headers.defects):
+        raise _Stop("served_unavailable")  # the fields behind a defective or an early-ending line are lost, the ones before it not to be trusted
     lengths = response.headers.get_all("Content-Length") or []  # getheader would join repeated fields and hide the repetition
     codings = response.headers.get_all("Transfer-Encoding") or []
     if len(lengths) == 1 and not codings:
         value = lengths[0].strip(" \t")
         if _DIGITS.fullmatch(value) and response.length is not None and int(value) == response.length:
             return "length"
-    elif len(codings) == 1 and not lengths and response.chunked and _CHUNKED.fullmatch(codings[0].strip(" \t")):
+    elif len(codings) == 1 and not lengths and response.version == 11 and _CHUNKED.fullmatch(codings[0].strip(" \t")):
         return "chunked"
     raise _Stop("served_unavailable")
 
@@ -103,7 +121,8 @@ def _line(fp):
 
 def _chunked(fp):
     """The body of a chunked reply, decoded from the stream here: the standard decoder takes a sign, an underscore or blanks as a
-    size, never looks at the two bytes after the data and takes the end of the stream for the end of the trailer."""
+    size, never looks at the two bytes after the data, takes the end of the stream for the end of the trailer and passes whatever
+    stands in an extension or a trailer line."""
     body = b""
     while True:
         size = _CHUNK_SIZE.fullmatch(_line(fp))
@@ -123,8 +142,11 @@ def _chunked(fp):
         if fp.read(2) != b"\r\n":
             raise _Stop("served_unavailable")
     for _ in range(_MAX_TRAILER + 1):  # trailer lines are dropped; the empty line ends the body
-        if _line(fp) == b"\r\n":
+        line = _line(fp)
+        if line == b"\r\n":
             return body
+        if _TRAILER.fullmatch(line) is None:
+            raise _Stop("served_unavailable")
     raise _Stop("served_unavailable")
 
 
@@ -245,10 +267,11 @@ def _quality(transport, head):
         if answer["status"] != 200 or answer["next_page"] is not False or not isinstance(data, dict):
             return None
         rows, count = data.get("check_runs"), data.get("total_count")
-        # Every row is judged before any is selected: the transport turns a name it cannot show whole into None, and such a
-        # row may be the newest quality run that selecting by name would silently skip.
+        # Every row is judged before any is selected: the transport turns a name it cannot show whole into None and keeps
+        # a name that is empty, blank or made of control characters; such a row may be the newest quality run that
+        # selecting by name would silently skip.
         if not (isinstance(rows, list) and _is_int(count) and 0 <= count <= 100 and count == len(rows)
-                and all(isinstance(row, dict) and _is_int(row.get("id")) and row["id"] > 0 and isinstance(row.get("name"), str)
+                and all(isinstance(row, dict) and _is_int(row.get("id")) and row["id"] > 0 and _is_name(row.get("name"))
                         and row.get("head_sha") == head for row in rows)
                 and len({row["id"] for row in rows}) == len(rows)):
             return None

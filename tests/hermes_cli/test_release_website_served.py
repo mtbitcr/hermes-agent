@@ -1164,9 +1164,9 @@ LENGTH, CHUNKED, HEX = len(GOOD), "Transfer-Encoding: chunked", b"%x" % len(GOOD
 CAP = 1024
 
 
-def framed(*fields, body=GOOD, status="200 OK", ctype="application/json"):
+def framed(*fields, body=GOOD, status="200 OK", ctype="application/json", version="HTTP/1.1"):
     """The raw bytes of one answer with exactly these header fields and this body (the fields are latin-1, as http.client reads them)."""
-    lines = [f"HTTP/1.1 {status}", *fields, *([f"Content-Type: {ctype}"] if ctype else [])]
+    lines = [f"{version} {status}", *fields, *([f"Content-Type: {ctype}"] if ctype else [])]
     return "\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + body
 
 
@@ -1184,6 +1184,16 @@ def _unusable(env, raw, reason="served_unavailable"):
     """The reply is no served record in the first sample (no second read after it) and in the second."""
     _served_failure(env, [raw, reply()], reason)
     _served_failure(env, [reply(), raw], reason, requests=2)
+
+
+def _refused(env, raw):
+    """The reply is no served record in either sample and changes nothing else: the same refs, the same quality, the same
+    reasons, no second sample after a failed first one."""
+    for steps, requests in (([raw, reply()], 1), ([reply(), raw], 2)):
+        result = _served_failure(env, steps, "served_unavailable", requests=requests)
+        assert result == {"main": main_rec(), "live": live_rec(), "served": None, "operation": None,
+                          "reasons": {"operation": NO_OP, "served": "served_unavailable"}, "incomplete": True}
+        assert len(env.wire.requests) == requests
 
 
 def _accepted(env, raw):
@@ -1289,9 +1299,12 @@ FIELDS = {  # (header fields, body): not one of the two framings that prove a co
     "gzip-and-chunked-in-two-fields": (("Transfer-Encoding: gzip", CHUNKED), WHOLE), "chunked-and-gzip-in-two-fields": ((CHUNKED, "Transfer-Encoding: gzip"), WHOLE),
     "chunked-and-identity-in-two-fields": ((CHUNKED, "Transfer-Encoding: identity"), WHOLE), "chunked-and-an-empty-field": ((CHUNKED, "Transfer-Encoding:"), WHOLE),
     "chunked-with-a-parameter": (("Transfer-Encoding: chunked;q=1",), WHOLE),
-    "chunked-with-a-trailing-blank-that-the-standard-parser-does-not-see": (("Transfer-Encoding: chunked \t",), WHOLE),
     "chunked-with-a-suffix": (("Transfer-Encoding: chunkedx",), WHOLE), "chunked-with-a-prefix": (("Transfer-Encoding: xchunked",), WHOLE),
     "chunked-with-a-nul": (("Transfer-Encoding: chunked\0",), WHOLE), "chunked-with-a-multibyte-letter": (("Transfer-Encoding: chunk\xe9d",), WHOLE),
+    # only a space and a tab are blanks around the coding: any other space character is part of it
+    "chunked-with-a-vertical-tab": (("Transfer-Encoding: chunked\x0b",), WHOLE), "chunked-with-a-form-feed": (("Transfer-Encoding: chunked\x0c",), WHOLE),
+    "chunked-with-a-no-break-space": (("Transfer-Encoding: chunked\xa0",), WHOLE), "chunked-with-a-next-line": (("Transfer-Encoding: chunked\x85",), WHOLE),
+    "chunked-after-a-no-break-space": (("Transfer-Encoding: \xa0chunked",), WHOLE), "chunked-with-an-inner-blank": (("Transfer-Encoding: chun ked",), WHOLE),
     "two-equal-lengths": ((f"Content-Length: {LENGTH}",) * 2, GOOD), "three-lengths": ((f"Content-Length: {LENGTH}",) * 3, GOOD),
     "two-lengths-the-first-right": ((f"Content-Length: {LENGTH}", f"Content-Length: {LENGTH + 1}"), GOOD),
     "two-lengths-the-last-right": ((f"Content-Length: {LENGTH + 1}", f"Content-Length: {LENGTH}"), GOOD),
@@ -1420,11 +1433,21 @@ CONTROLS = {  # complete replies in either framing: the usual served record, whi
     "extensions-on-every-chunk": _chunked(b"a;x=1\r\n" + GOOD[:10] + b"\r\n46;y=2\r\n" + GOOD[10:] + b"\r\n0;z=3\r\n\r\n"),
     "trailer": _chunked(chunks(GOOD, trailer=b"X-Trailer: 1\r\n")), "empty-trailer-value": _chunked(chunks(GOOD, trailer=b"X-Trailer:\r\n")),
     "several-trailer-lines": _chunked(chunks(GOOD, trailer=b"X-Trailer: 1\r\nX-Other: 2\r\nX-Third: 3\r\n")),
-    "trailer-line-with-any-bytes": _chunked(chunks(GOOD, trailer=b"X-Trailer: \xc3\xa9\0\x01\r\n")),
+    "trailer-line-with-bytes-above-0x7f": _chunked(chunks(GOOD, trailer=b"X-Trailer: \xc3\xa9\r\n")),
     "trailer-and-extension-and-chunks": _chunked(b"19;x=1\r\n" + GOOD[:25] + b"\r\n37\r\n" + GOOD[25:] + b"\r\n0;y=2\r\nX-Trailer: 1\r\n\r\n"),
     "coding-in-mixed-case": framed("Transfer-Encoding: Chunked", body=WHOLE), "coding-in-upper-case": framed("TRANSFER-ENCODING: CHUNKED", body=WHOLE),
     "coding-field-in-lower-case": framed("transfer-encoding: chunked", body=WHOLE),
     "coding-with-leading-blanks": framed("Transfer-Encoding: \t chunked", body=WHOLE),
+    # the standard parser compares the coding with its blanks and so does not see these as chunked; the value after trimming is
+    "coding-with-a-trailing-blank-that-the-standard-parser-does-not-see": framed("Transfer-Encoding: chunked \t", body=WHOLE),
+    "coding-with-trailing-spaces": framed("Transfer-Encoding: chunked   ", body=WHOLE), "coding-with-a-trailing-tab": framed("Transfer-Encoding: chunked\t", body=WHOLE),
+    "coding-with-blanks-on-both-sides": framed("Transfer-Encoding: \t chunked \t", body=WHOLE),
+    "coding-in-mixed-case-with-trailing-blanks": framed("Transfer-Encoding: ChUnKeD \t", body=WHOLE),
+    "coding-with-trailing-blanks-and-connection-close": framed("Transfer-Encoding: chunked \t", "Connection: close", body=WHOLE),
+    "coding-with-trailing-blanks-and-several-chunks": framed("Transfer-Encoding: chunked \t", body=chunks(GOOD[:7], GOOD[7:33], GOOD[33:])),
+    "length-over-http-1-0": framed(f"Content-Length: {LENGTH}", version="HTTP/1.0"),
+    "length-and-connection-close-over-http-1-0": framed(f"Content-Length: {LENGTH}", "Connection: close", version="HTTP/1.0"),
+    "length-and-keep-alive-over-http-1-0": framed(f"Content-Length: {LENGTH}", "Connection: keep-alive", version="HTTP/1.0"),
     "largest-body-with-a-length": framed(f"Content-Length: {CAP}", body=padded(CAP)),
     "largest-body-with-a-length-and-connection-close": framed(f"Content-Length: {CAP}", "Connection: close", body=padded(CAP)),
     "largest-body-in-one-chunk": _chunked(chunks(padded(CAP))),
@@ -1482,7 +1505,6 @@ def test_a_body_that_ends_before_the_cap_is_passed_and_before_its_framing_is_com
 EMPTY = {
     "chunked": _chunked(chunks()), "chunked-with-a-trailer": _chunked(chunks(trailer=b"X-Trailer: 1\r\n")),
     "chunked-with-an-extension": _chunked(chunks(last=b"0;x=1\r\n")), "chunked-zero-padded": _chunked(b"000\r\n\r\n"),
-    "chunked-and-the-marker-as-a-trailer-line": _chunked(b"0\r\n" + GOOD + b"\r\n\r\n"),
     "chunked-and-the-marker-after-the-last-chunk": _chunked(b"0\r\n\r\n" + GOOD),
     "length-of-zero": framed("Content-Length: 0", body=b""), "length-of-zero-and-the-marker-after-it": framed("Content-Length: 0"),
     "length-of-zero-with-connection-close": framed("Content-Length: 0", "Connection: close", body=b""),
@@ -1494,9 +1516,263 @@ def test_a_completely_framed_empty_body_is_an_invalid_marker_in_either_sample(en
     _unusable(env, raw, "served_invalid_marker")
 
 
+# Findings 2 and 3: a reply counts only when its whole framing is sound (a clean header section, one framing decision that its
+# version allows, a chunked body made of valid lines to its end), and every reply that is sound in this way counts.
+LENGTH_FIELD, TYPE_FIELD = f"Content-Length: {LENGTH}", "Content-Type: application/json"
+FRAMINGS = {"length": ((LENGTH_FIELD,), GOOD), "chunked": ((CHUNKED,), WHOLE)}
+LOST = ("Content-Length: 5", "Transfer-Encoding: gzip")  # fields that the parser loses behind a line without a colon
+DEFECT_LINES = {  # the header fields of a reply whose section has one line that the standard parser marks as a defect
+    "no-colon-after-the-framing-field-and-the-type": lambda framing: (*framing, TYPE_FIELD, "no colon here"),
+    "no-colon-after-the-framing-field": lambda framing: (*framing, "no colon here"),
+    "no-colon-after-the-type-and-the-framing-field": lambda framing: (TYPE_FIELD, *framing, "no colon here"),
+    "no-colon-between-the-framing-field-and-the-type": lambda framing: (*framing, "no colon here", TYPE_FIELD),
+    "no-colon-and-framing-fields-behind-it-that-the-parser-loses": lambda framing: (*framing, TYPE_FIELD, "no colon here", *LOST),
+    "no-colon-and-a-nul": lambda framing: (*framing, TYPE_FIELD, "no colon \0 here"),
+    "no-colon-and-multibyte-text": lambda framing: (*framing, TYPE_FIELD, "no colon \xe9\xe8 here"),
+    "first-line-starting-with-a-space": lambda framing: (" folded", *framing, TYPE_FIELD),
+    "first-line-starting-with-a-tab": lambda framing: ("\tfolded", *framing, TYPE_FIELD),
+    "first-line-of-blanks": lambda framing: (" \t ", *framing, TYPE_FIELD),
+    "first-line-starting-with-a-colon": lambda framing: (": value", *framing, TYPE_FIELD),
+    "line-starting-with-a-colon-between-the-fields": lambda framing: (*framing, ": value", TYPE_FIELD),
+    "line-starting-with-a-colon-after-the-fields": lambda framing: (*framing, TYPE_FIELD, ": value"),
+    "line-of-a-colon-alone": lambda framing: (*framing, TYPE_FIELD, ":"),
+    "blank-before-the-colon": lambda framing: (*framing, TYPE_FIELD, "X-Other : 1"),
+    "blank-before-the-colon-and-framing-fields-behind-it-that-the-parser-loses": lambda framing: (*framing, TYPE_FIELD, "X-Other : 1", *LOST),
+    "envelope-line-between-the-fields": lambda framing: (*framing, "From nobody Mon Jan  1 00:00:00 2024", TYPE_FIELD),
+    "bare-cr-before-the-colon": lambda framing: (*framing, TYPE_FIELD, "X-Other\r: 1"),
+    "bare-cr-in-a-line-without-a-colon": lambda framing: (*framing, TYPE_FIELD, "no colon\rhere"),
+}
+DEFECTIVE = {f"{form}-with-{name}": framed(*place(fields), body=body, ctype=None)
+             for form, place in DEFECT_LINES.items() for name, (fields, body) in FRAMINGS.items()}
+
+
+def _parsed(raw):
+    """What the standard parser makes of the header block of a reply."""
+    response = http.client.HTTPResponse(_Socket(raw))
+    response.begin()
+    return response
+
+
+@pytest.mark.parametrize("raw", DEFECTIVE.values(), ids=list(DEFECTIVE))
+def test_a_header_section_that_the_parser_marks_defective_is_unavailable_although_its_framing_fields_look_sound(env, raw):
+    parsed = _parsed(raw)
+    assert parsed.headers.defects and (parsed.length == LENGTH or parsed.chunked)  # the parser still reads a sound framing field from it
+    _refused(env, raw)
+
+
+OTHER_FRAMING = {"length": "Transfer-Encoding: chunked", "chunked": f"Content-Length: {len(WHOLE)}"}  # the field of the other framing
+HIDDEN = {  # the parser ends the header section at a line that starts with a bare CR, marks no defect and drops the lines after it
+    "bare-cr-line-and-a-hidden-framing-field": lambda framing, other: (*framing, TYPE_FIELD, "\r" + other),
+    "bare-cr-line-alone": lambda framing, other: (*framing, TYPE_FIELD, "\r"),
+    "bare-cr-line-and-a-hidden-framing-field-before-the-type": lambda framing, other: (*framing, "\r" + other, TYPE_FIELD),
+    "two-bare-crs-and-a-hidden-framing-field": lambda framing, other: (*framing, TYPE_FIELD, "\r\r" + other),
+    "bare-cr-line-and-hidden-nul-text": lambda framing, other: (*framing, TYPE_FIELD, "\rX-Hidden: \0"),
+    "bare-cr-line-and-hidden-multibyte-text": lambda framing, other: (*framing, TYPE_FIELD, "\rX-Hidden: \xe9\xe8"),
+}
+HIDDEN_SECTIONS = {f"{form}-with-{name}": framed(*place(fields, OTHER_FRAMING[name]), body=body, ctype=None)
+                   for form, place in HIDDEN.items() for name, (fields, body) in FRAMINGS.items()}
+
+
+@pytest.mark.parametrize("raw", HIDDEN_SECTIONS.values(), ids=list(HIDDEN_SECTIONS))
+def test_a_header_section_that_the_parser_ends_early_without_a_defect_is_unavailable_although_its_framing_field_looks_sound(env, raw):
+    parsed = _parsed(raw)
+    assert not parsed.headers.defects and parsed.headers.get_payload() and (parsed.length == LENGTH or parsed.chunked)
+    _refused(env, raw)
+
+
+HTTP_1_0 = {  # a transfer coding on a reply of a version that has none
+    "chunked": framed(CHUNKED, body=WHOLE, version="HTTP/1.0"),
+    "chunked-and-connection-close": framed(CHUNKED, "Connection: close", body=WHOLE, version="HTTP/1.0"),
+    "chunked-and-keep-alive": framed(CHUNKED, "Connection: keep-alive", body=WHOLE, version="HTTP/1.0"),
+    "chunked-in-mixed-case": framed("Transfer-Encoding: Chunked", body=WHOLE, version="HTTP/1.0"),
+    "chunked-with-trailing-blanks": framed("Transfer-Encoding: chunked \t", body=WHOLE, version="HTTP/1.0"),
+    "chunked-in-several-chunks": framed(CHUNKED, body=chunks(GOOD[:7], GOOD[7:33], GOOD[33:]), version="HTTP/1.0"),
+    "chunked-with-extensions-and-a-trailer": framed(
+        CHUNKED, body=b"19;x=1\r\n" + GOOD[:25] + b"\r\n37\r\n" + GOOD[25:] + b"\r\n0;y=2\r\nX-Trailer: 1\r\n\r\n", version="HTTP/1.0"),
+    "chunked-and-a-length": framed(CHUNKED, f"Content-Length: {len(WHOLE)}", body=WHOLE, version="HTTP/1.0"),
+    "chunked-and-the-body-not-chunked": framed(CHUNKED, body=GOOD, version="HTTP/1.0"),
+    "gzip": framed("Transfer-Encoding: gzip", body=GOOD, version="HTTP/1.0"),
+    "identity-and-a-length": framed("Transfer-Encoding: identity", LENGTH_FIELD, version="HTTP/1.0"),
+}
+
+
+@pytest.mark.parametrize("raw", HTTP_1_0.values(), ids=list(HTTP_1_0))
+def test_a_transfer_coding_on_an_http_1_0_reply_is_unavailable_in_either_sample(env, raw):
+    assert _parsed(raw).version == 10
+    _refused(env, raw)
+
+
+def _on_a_chunk(extension):
+    return _chunked(HEX + extension + b"\r\n" + GOOD + b"\r\n0\r\n\r\n")
+
+
+def _on_the_last_chunk(extension):
+    return _chunked(chunks(GOOD, last=b"0" + extension + b"\r\n"))
+
+
+PLACES = {"data-chunk": _on_a_chunk, "last-chunk": _on_the_last_chunk}
+DELIMITERS = '"(),/:<>?@[\\]{}'  # neither token characters nor, but for the quote and the backslash, anything a quoted string allows bare
+BAD_EXTENSIONS = {  # the extension is parsed whole: each of these breaks one part of its syntax
+    "semicolon-alone": b";", "semicolon-and-a-blank": b"; ", "two-semicolons": b";;", "semicolons-around-a-name": b";x;;y", "semicolon-at-the-end": b";x;",
+    "value-without-a-name": b";=v", "equals-sign-without-a-value": b";x=", "equals-sign-and-a-blank-without-a-value": b";x= ", "two-equals-signs": b";x=a=b",
+    "equals-sign-and-a-semicolon": b";x=;y", "name-without-a-semicolon": b" x=1", "name-and-a-blank-without-a-semicolon": b"x",
+    "unterminated-quote": b';x="abc', "quote-alone": b';x="', "quote-closed-by-an-escape": b';x="abc\\"', "text-after-the-closing-quote": b';x="a"b',
+    "two-quoted-strings": b';x="a""b"', "quoted-name": b';"x"=1', "quote-in-a-token-value": b';x=a"b', "backslash-in-a-token-value": b";x=a\\b",
+    "blank-inside-a-name": b";na me=1", "blank-inside-a-value": b";x=a b", "tab-inside-a-value": b";x=a\tb",
+    "blank-after-the-name": b";x ", "blank-after-the-value": b";x=a ", "tab-after-the-value": b";x=a\t", "blank-after-a-quoted-value": b';x="a" ',
+    "blank-after-a-second-extension": b";x=1;y ",
+    "nul-in-a-name": b";x\0y", "nul-in-a-value": b";x=a\0b", "control-in-a-name": b";x\x01", "control-in-a-value": b";x=\x01",
+    "delete-in-a-name": b";x\x7fy", "delete-in-a-value": b";x=\x7f", "bare-cr-in-a-value": b";x=a\rb", "bare-cr-before-the-line-end": b";x=a\r",
+    "nul-in-a-quoted-value": b';x="a\0b"', "control-in-a-quoted-value": b';x="a\x01b"', "delete-in-a-quoted-value": b';x="\x7f"',
+    "bare-cr-in-a-quoted-value": b';x="a\rb"',
+    "quoted-pair-of-a-control": b';x="\\\x01"', "quoted-pair-of-a-nul": b';x="\\\0"', "quoted-pair-of-a-delete": b';x="\\\x7f"',
+    "quoted-pair-of-a-cr": b';x="\\\r"',
+    "multibyte-letter-in-a-name": b";\xc3\xa9", "latin-1-letter-in-a-name": b";\xe9", "multibyte-letter-in-a-value": b";x=\xc3\xa9",
+    "latin-1-letter-in-a-value": b";x=\xe9", "highest-byte-in-a-value": b";x=\xff",
+    **{f"delimiter-0x{ord(c):02x}-in-a-name": f";x{c}y".encode() for c in DELIMITERS},
+    **{f"delimiter-0x{ord(c):02x}-in-a-value": f";x=a{c}b".encode() for c in DELIMITERS + "="},
+}
+GOOD_EXTENSIONS = {  # the extension is parsed whole and then ignored: the reply is served
+    "name": b";x", "name-and-token-value": b";x=y", "name-and-quoted-value": b';x="y"', "empty-quoted-value": b';x=""',
+    "name-in-capitals": b";NAME=VALUE", "digits-for-name-and-value": b";0=1", "token-value-with-single-quotes": b";x='a'",
+    "quoted-value-with-blanks-and-a-semicolon": b';x="a b; c\t"', "quoted-value-with-an-escaped-quote": b';x="a\\"b"',
+    "quoted-value-with-an-escaped-backslash": b';x="a\\\\b"', "quoted-value-of-an-escaped-quote": b';x="\\""',
+    "quoted-pair-of-a-space": b';x="\\ "', "quoted-pair-of-a-tab": b';x="\\\t"', "quoted-pair-of-a-byte-above-0x7f": b';x="\\\xe9"',
+    "quoted-value-with-bytes-above-0x7f": b';x="\xc3\xa9"', "quoted-value-with-an-equals-sign-and-a-colon": b';x="a=b:c"',
+    "blank-before-the-semicolon": b" ;x", "blank-after-the-semicolon": b"; x", "blanks-around-the-semicolon": b" ; x",
+    "tabs-around-the-semicolon": b"\t;\tx", "blanks-around-the-equals-sign": b";x = y", "tabs-around-the-equals-sign": b";x\t=\ty",
+    "blanks-around-the-equals-sign-and-a-quoted-value": b';x = "y z"', "blanks-and-tabs-everywhere": b" \t; \tx \t= \ty",
+    "blank-before-a-second-extension": b";x=1 ;y=2", "blank-before-a-second-extension-after-a-name": b";x ;y",
+    "several": b';a=1;b;c="d";e=f', "several-with-blanks": b' ; a = 1 ; b ; c = "d"', "empty-quoted-values-in-a-row": b';x="";y=""',
+    "every-token-character": b";!#$%&'*+-.^_`|~09azAZ=!#$%&'*+-.^_`|~09azAZ", "long-extension-within-the-line-limit": b";x=" + b"y" * 900,
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("extension", BAD_EXTENSIONS.values(), ids=list(BAD_EXTENSIONS))
+def test_a_chunk_extension_that_breaks_the_standard_syntax_is_unavailable_in_either_sample(env, place, extension):
+    _refused(env, PLACES[place](extension))
+
+
+@pytest.mark.parametrize("place", PLACES)
+@pytest.mark.parametrize("extension", GOOD_EXTENSIONS.values(), ids=list(GOOD_EXTENSIONS))
+def test_a_chunk_extension_in_the_standard_syntax_is_ignored_and_the_reply_is_served(env, place, extension):
+    _accepted(env, PLACES[place](extension))
+
+
+SIZES = {  # the size 171 in every spelling of its digits, and the last chunk with its zeros
+    **{f"size-{label}": _chunked(digits + b"\r\n" + padded(171) + b"\r\n0\r\n\r\n") for label, digits in {
+        "lower-case": b"ab", "upper-case": b"AB", "mixed-case": b"aB", "mixed-case-the-other-way": b"Ab", "leading-zeros": b"00ab",
+        "leading-zeros-and-mixed-case": b"000aB", "many-leading-zeros": b"0" * 500 + b"ab"}.items()},
+    **{f"last-chunk-of-{label}": _chunked(chunks(GOOD, last=zeros + b"\r\n")) for label, zeros in {
+        "one-zero": b"0", "three-zeros": b"000", "many-zeros": b"0" * 500}.items()},
+    "last-chunk-of-zeros-with-an-extension": _chunked(chunks(GOOD, last=b"000 ; x = 1\r\n")),
+}
+
+
+@pytest.mark.parametrize("raw", SIZES.values(), ids=list(SIZES))
+def test_a_size_in_either_case_with_leading_zeros_is_served(env, raw):
+    _accepted(env, raw)
+
+
+BAD_TRAILERS = {  # the trailer lines are parsed whole and then ignored: each of these is no field line
+    "nul-in-the-value": b"X-Trailer: a\0b\r\n", "control-in-the-value": b"X-Trailer: a\x01b\r\n", "escape-in-the-value": b"X-Trailer: \x1b[0m\r\n",
+    "form-feed-in-the-value": b"X-Trailer: a\x0cb\r\n", "vertical-tab-in-the-value": b"X-Trailer: a\x0bb\r\n", "delete-in-the-value": b"X-Trailer: a\x7fb\r\n",
+    "multibyte-text-and-controls-in-the-value": b"X-Trailer: \xc3\xa9\0\x01\r\n", "nul-alone-as-the-value": b"X-Trailer: \0\r\n",
+    "bare-cr-in-the-value": b"X-Trailer: a\rb\r\n", "bare-cr-before-the-line-end": b"X-Trailer: a\r\r\n", "bare-cr-alone-before-the-line-end": b"\r\r\n",
+    "line-without-a-colon": b"X-Trailer\r\n", "text-without-a-colon": b"not a field line\r\n", "empty-name": b": value\r\n", "colon-alone": b":\r\n",
+    "blank-before-the-colon": b"X-Trailer : 1\r\n", "tab-before-the-colon": b"X-Trailer\t: 1\r\n", "blank-inside-the-name": b"X Trailer: 1\r\n",
+    "folded-line": b" folded\r\n", "tab-folded-line": b"\tfolded\r\n", "folded-line-after-a-field": b"X-Trailer: 1\r\n continued\r\n",
+    "folded-field-line": b" X-Trailer: 1\r\n", "line-of-a-blank": b" \r\n", "line-of-a-tab": b"\t\r\n",
+    "nul-in-the-name": b"X\0Trailer: 1\r\n", "multibyte-letter-in-the-name": b"X-\xc3\xa9: 1\r\n", "latin-1-letter-in-the-name": b"X-\xe9: 1\r\n",
+    "the-marker-as-a-line": GOOD + b"\r\n",
+    "bad-line-after-valid-ones": b"X-Trailer: 1\r\nX-Other: 2\r\nnot a field line\r\n", "bad-line-before-valid-ones": b"not a field line\r\nX-Trailer: 1\r\n",
+    **{f"delimiter-0x{ord(c):02x}-in-the-name": f"X{c}Trailer: 1\r\n".encode() for c in DELIMITERS.replace(":", "") + ";="},
+}
+GOOD_TRAILERS = {  # the trailer lines are parsed whole and then ignored: the reply is served
+    "one-field": b"X-Trailer: 1\r\n", "empty-value": b"X-Trailer:\r\n", "blank-value": b"X-Trailer: \t \r\n", "value-right-after-the-colon": b"X-Trailer:1\r\n",
+    "bytes-above-0x7f-in-the-value": b"X-Trailer: \xc3\xa9\r\n", "every-byte-from-0x80-in-the-value": b"X-Trailer: " + bytes(range(0x80, 0x100)) + b"\r\n",
+    "every-visible-ascii-byte-in-the-value": b"X-Trailer: " + bytes(range(0x21, 0x7F)) + b"\r\n",
+    "blanks-and-a-tab-inside-the-value": b"X-Trailer: a \t b\r\n", "colon-inside-the-value": b"X-Trailer: a:b\r\n",
+    "blanks-around-the-value": b"X-Trailer: \t a \t \r\n", "every-token-character-in-the-name": b"!#$%&'*+-.^_`|~09azAZ: 1\r\n",
+    "name-in-capitals": b"X-TRAILER: 1\r\n", "several-fields": b"X-Trailer: 1\r\nX-Other: 2\r\nX-Third:\r\n", "the-same-name-twice": b"X-Trailer: 1\r\nX-Trailer: 2\r\n",
+    "fields-named-like-the-framing-fields": b"Content-Length: 5\r\nTransfer-Encoding: gzip\r\n", "field-that-looks-like-the-marker": b'X-Marker: {"commit": 1}\r\n',
+}
+
+
+@pytest.mark.parametrize("trailer", BAD_TRAILERS.values(), ids=list(BAD_TRAILERS))
+def test_a_trailer_line_that_is_no_field_line_is_unavailable_in_either_sample(env, trailer):
+    _refused(env, _chunked(chunks(GOOD, trailer=trailer)))
+
+
+@pytest.mark.parametrize("trailer", GOOD_TRAILERS.values(), ids=list(GOOD_TRAILERS))
+def test_trailer_field_lines_are_ignored_and_the_reply_is_served(env, trailer):
+    _accepted(env, _chunked(chunks(GOOD, trailer=trailer)))
+
+
+@pytest.mark.parametrize("over", [False, True], ids=["at-the-limit", "one-over-the-limit"])
+@pytest.mark.parametrize("what", ["size-line", "size-line-with-an-extension", "trailer-line", "trailer-lines"])
+def test_a_line_and_a_trailer_at_their_limit_are_served_and_one_step_over_it_is_unavailable(env, what, over):
+    line, lines = env.reader._MAX_LINE, env.reader._MAX_TRAILER
+    if what == "size-line":
+        body = b"0" * (line - 2 - len(HEX) + over) + HEX + b"\r\n" + GOOD + b"\r\n0\r\n\r\n"
+    elif what == "size-line-with-an-extension":
+        body = HEX + b";x=" + b"y" * (line - 2 - len(HEX) - 3 + over) + b"\r\n" + GOOD + b"\r\n0\r\n\r\n"
+    elif what == "trailer-line":
+        body = chunks(GOOD, trailer=b"X-Trailer: " + b"x" * (line - 2 - len(b"X-Trailer: ") + over) + b"\r\n")
+    else:
+        body = chunks(GOOD, trailer=b"X-Trailer: 1\r\n" * (lines + over))
+    (_refused if over else _accepted)(env, _chunked(body))
+
+
+MULTIPART = {"without-a-boundary": "multipart/mixed", "with-a-boundary": "multipart/mixed; boundary=x",
+             "with-a-quoted-boundary": 'multipart/form-data; boundary="a b"', "byteranges": "multipart/byteranges; boundary=THIS_STRING_SEPARATES"}
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+@pytest.mark.parametrize("ctype", MULTIPART.values(), ids=list(MULTIPART))
+def test_a_multipart_media_type_is_a_wrong_media_type_and_no_defect_of_the_header_section(env, ctype, framing):
+    fields, body = FRAMINGS[framing]
+    _unusable(env, framed(*fields, body=body, ctype=ctype), "served_invalid_marker")
+    _unusable(env, framed(*fields, "Content-Transfer-Encoding: base64", body=body, ctype=ctype), "served_invalid_marker")
+
+
+@pytest.mark.parametrize("framing", FRAMINGS)
+@pytest.mark.parametrize("ctype", MULTIPART.values(), ids=list(MULTIPART))
+def test_a_multipart_media_type_does_not_hide_a_defective_header_line(env, ctype, framing):
+    fields, body = FRAMINGS[framing]
+    _refused(env, framed(f"Content-Type: {ctype}", *fields, "no colon here", body=body, ctype=None))
+
+
+@pytest.mark.parametrize("read", ["defects", "payload", "version"])
+@pytest.mark.parametrize("failure", [OSError, ValueError, http.client.HTTPException], ids=["os-error", "value-error", "http-error"])
+@pytest.mark.parametrize("sample", [1, 2])
+def test_a_header_field_that_cannot_be_read_is_unavailable_and_leaks_nothing(env, monkeypatch, capfd, caplog, sample, failure, read):
+    caplog.set_level(0)
+    escaped = _watch_threads(monkeypatch)
+    original, seen = _Connection.getresponse, []
+
+    def getresponse(self):
+        response = original(self)
+        seen.append(response)
+        if len(seen) == sample:
+            if read == "defects":
+                response.headers.__class__ = type("Unreadable", (http.client.HTTPMessage,), {"defects": property(_raiser(failure(LEAK)))})
+            elif read == "payload":
+                response.headers.__class__ = type("Unreadable", (http.client.HTTPMessage,), {"get_payload": _raiser(failure(LEAK))})
+            else:
+                response.__class__ = type("Unreadable", (http.client.HTTPResponse,), {"version": property(_raiser(failure(LEAK)))})
+        return response
+
+    monkeypatch.setattr(_Connection, "getresponse", getresponse)
+    closed(_served_failure(env, [_chunked(WHOLE), _chunked(WHOLE)], "served_unavailable", requests=sample))
+    assert (capfd.readouterr(), escaped) == (("", ""), []) and LEAK not in caplog.text
+
+
 @pytest.mark.parametrize("status", ["404 Not Found", "301 Moved Permanently", "500 Internal Server Error", "204 No Content", "304 Not Modified"])
-@pytest.mark.parametrize("fields", [(), (f"Content-Length: {LENGTH}", CHUNKED), (CHUNKED,), (CHUNKED, CHUNKED), ("Content-Length: x",)],
-                         ids=["no-framing", "both-framings", "chunked", "two-codings", "bad-length"])
+@pytest.mark.parametrize("fields", [(), (f"Content-Length: {LENGTH}", CHUNKED), (CHUNKED,), (CHUNKED, CHUNKED), ("Content-Length: x",),
+                                    (f"Content-Length: {LENGTH}", "no colon here")],
+                         ids=["no-framing", "both-framings", "chunked", "two-codings", "bad-length", "defective-section"])
 def test_the_status_is_judged_before_the_framing(env, status, fields):
     _unusable(env, framed(*fields, status=status, body=WHOLE), "served_http_status")
 
@@ -1557,7 +1833,9 @@ def _spy_bodies(monkeypatch, fail=None, sample=None):
 
 
 REFUSED = {**{label: framed(*fields, body=body) for label, (fields, body) in FIELDS.items()},
-           **{f"length-{label}": framed(f"Content-Length: {value}") for label, value in LENGTH_FORMS.items()}}
+           **{f"length-{label}": framed(f"Content-Length: {value}") for label, value in LENGTH_FORMS.items()},
+           **{f"defective-{label}": raw for label, raw in DEFECTIVE.items()},
+           **{f"http-1-0-{label}": raw for label, raw in HTTP_1_0.items()}}
 
 
 @pytest.mark.parametrize("raw", REFUSED.values(), ids=list(REFUSED))
@@ -1620,6 +1898,9 @@ REAL_CHUNKED = {  # complete chunked replies, as a real exchange sends them
     "keep-alive": framed(CHUNKED, f"X-Leak: {LEAK}", body=b"19;ext=1\r\n" + GOOD[:25] + b"\r\n37\r\n" + GOOD[25:] + b"\r\n0\r\nX-Trailer: 1\r\n\r\n"),
     "closing": framed(CHUNKED, "Connection: close", f"X-Leak: {LEAK}", body=chunks(GOOD[:25], GOOD[25:])),
     "one-byte-chunks": framed(CHUNKED, f"X-Leak: {LEAK}", body=chunks(*_spread(GOOD, 1))),
+    "coding-with-trailing-blanks-spaced-extensions-and-a-trailer-above-0x7f": framed(
+        "Transfer-Encoding: chunked \t", f"X-Leak: {LEAK}",
+        body=b"19 ; ext = 1\r\n" + GOOD[:25] + b'\r\n37;q="a b"\r\n' + GOOD[25:] + b"\r\n0 ;z\r\nX-Trailer: \xc3\xa9\r\n\r\n"),
 }
 
 
@@ -1649,6 +1930,12 @@ REAL_REFUSED = {  # replies that no framing proves complete, as a real exchange 
     "plus-length": framed(f"Content-Length: +{LENGTH}", f"X-Leak: {LEAK}"),
     **{f"chunked-{label}": framed(CHUNKED, f"X-Leak: {LEAK}", body=body) for label, body in TRUNCATED.items()},
     **{f"chunked-closing-{label}": framed(CHUNKED, "Connection: close", f"X-Leak: {LEAK}", body=body) for label, body in TRUNCATED.items()},
+    "defective-header-section": framed(LENGTH_FIELD, TYPE_FIELD, f"X-Leak: {LEAK}", f"no colon {LEAK}", ctype=None),
+    "defective-header-section-with-chunked": framed(CHUNKED, TYPE_FIELD, f"X-Leak: {LEAK}", f"no colon {LEAK}", ctype=None, body=WHOLE),
+    "http-1-0-chunked": framed(CHUNKED, f"X-Leak: {LEAK}", body=WHOLE, version="HTTP/1.0"),
+    "extension-with-a-control-byte": framed(CHUNKED, f"X-Leak: {LEAK}", body=chunks(GOOD, last=b"0;x=\x01" + LEAK.encode() + b"\r\n")),
+    "trailer-line-with-a-nul": framed(CHUNKED, f"X-Leak: {LEAK}", body=chunks(GOOD, trailer=b"X-Trailer: \0" + LEAK.encode() + b"\r\n")),
+    "folded-trailer-line": framed(CHUNKED, f"X-Leak: {LEAK}", body=chunks(GOOD, trailer=b"X-Trailer: 1\r\n " + LEAK.encode() + b"\r\n")),
 }
 
 
@@ -1775,6 +2062,63 @@ def _without(row, *keys):
 BAD_NAMES = {"none": None, "number": 7, "list": ["quality"], "long": "q" * 257, "token": f"quality {TOKEN}",
              "token-shaped": "ghp_" + "a" * 36}
 
+# What the transport hands over unchanged although no check can be named so: nothing, only blanks, a control or format
+# character, a lone surrogate; and what is not text at all (the transport turns that into None) or is not there.
+_MISSING = object()
+UNREADABLE_NAMES = {
+    "empty": "",
+    "space": " ",
+    "tab": "\t",
+    "no-break-space": "\u00a0",
+    "nul-inside": "qual\0ity",
+    "newline-after": "quality\n",
+    "zero-width-space": "\u200b",
+    "lone-surrogate": "\ud800",
+    "none": None,
+    "number": 7,
+    "missing": _MISSING,
+    "zero": 0,
+    "negative": -1,
+    "ideographic-space": "\u3000",
+    "blanks": " \t ",
+    "delete": "\x7f",
+    "line-separator": "\u2028",
+    "carriage-return": "quality\r",
+    "escape": "\x1b[0mquality",
+    "next-line": "\x85",
+    "text-then-nul": "lint\0",
+    "multibyte-then-nul": "qualité\0",
+}
+# Names a check can have, unrelated to the one required: they must not disturb the page.
+READABLE_NAMES = {
+    "ascii": "lint",
+    "accented": "qualité",
+    "emoji": "\U0001f680",
+    "words": "unit tests",
+    "padded": "quality ",
+    "other-case": "Quality",
+    "longest": "x" * 256,
+}
+
+
+def _named(name, **fields):
+    row = run(**fields)
+    return _without(row, "name") if name is _MISSING else {**row, "name": name}
+
+
+# One row with the given name among the rows of a page whose only quality run is the one with id 1 (suite 10).
+LAYOUTS = {
+    "newest-suite": lambda row: page(run(id=1), row(id=2, check_suite={"id": 20})),
+    "older-suite": lambda row: page(row(id=1, check_suite={"id": 5}), run(id=2, check_suite={"id": 10})),
+    "quality-suite": lambda row: page(run(id=1), row(id=2)),
+    "first-row": lambda row: page(row(id=2, check_suite={"id": 20}), run(id=1)),
+    "row-100": lambda row: page(
+        *[run(id=n, name="lint", check_suite={"id": 100 + n}) for n in range(2, 100)],
+        run(id=1),
+        row(id=100, check_suite={"id": 300}),
+    ),
+}
+
 UNUSABLE = {
     "no-runs": page(), "other-name": page(run(name="lint")), "name-case": page(run(name="Quality")),
     "name-padded": page(run(name="quality ")), "name-multibyte": page(run(name="qualité")), "name-nul": page(run(name="quality\0")),
@@ -1844,6 +2188,37 @@ def test_a_false_quality_target_is_no_quality(env, head):
     _no_quality(env, page(run(head_sha=head)))
 
 
+@pytest.mark.parametrize("layout", LAYOUTS.values(), ids=list(LAYOUTS))
+@pytest.mark.parametrize("name", UNREADABLE_NAMES.values(), ids=list(UNREADABLE_NAMES))
+def test_one_unreadable_check_name_anywhere_makes_the_whole_page_no_quality(env, name, layout):
+    _no_quality(env, layout(lambda **fields: _named(name, **fields)))
+
+
+@pytest.mark.parametrize("layout", LAYOUTS.values(), ids=list(LAYOUTS))
+@pytest.mark.parametrize("name", READABLE_NAMES.values(), ids=list(READABLE_NAMES))
+def test_a_readable_unrelated_check_name_leaves_the_page_and_its_quality_run_alone(env, name, layout):
+    env.hub.runs = layout(lambda **fields: _named(name, **fields))
+    assert env.observe() == {
+        "main": main_rec(quality="success"),
+        "live": live_rec(),
+        "served": served_rec(),
+        "operation": None,
+        "reasons": {"operation": NO_OP},
+        "incomplete": True,
+    }
+
+
+def test_an_unreadable_name_is_judged_on_the_page_the_real_transport_reads_from_the_exchange(env):
+    _no_quality(env, page(run(id=1), run(id=2, name="\u200b", check_suite={"id": 20})))
+    assert env.made == [(("read_checks", REAL), {})]
+    assert [(method, target) for method, target, *_ in env.hub.calls] == [
+        ("POST", f"/app/installations/{gh.INSTALLATION_ID}/access_tokens"),
+        ("GET", f"/repos/{REAL}/git/ref/heads/main"),
+        ("GET", f"/repos/{REAL}/git/ref/heads/live"),
+        ("GET", f"/repos/{REAL}/commits/{MERGE}/check-runs?filter=latest&check_name=quality&per_page=100"),
+    ]
+
+
 @pytest.mark.parametrize("answer, conclusion", [
     (page(run()), "success"), (page(run(check_suite={"id": None})), "success"), (page(run(check_suite={"id": 0})), "success"),
     (page(run(id=1, conclusion="failure"), run(id=2, check_suite={"id": 20})), "success"),
@@ -1856,12 +2231,12 @@ def test_a_false_quality_target_is_no_quality(env, head):
     (page(run(id=1), run(id=2, name="lint", check_suite={"id": 11}, conclusion="failure"),
           run(id=3, name="test", check_suite={"id": 12}, conclusion="cancelled"),
           run(id=4, name="build", check_suite={"id": 13}, status="in_progress", conclusion=None)), "success"),
-    (page(run(id=1), run(id=2, name="qualité", check_suite={"id": 11}), run(id=3, name="lint\0", check_suite={"id": 12})), "success"),
+    (page(run(id=1), run(id=2, name="qualité", check_suite={"id": 11}), run(id=3, name="\U0001f680 lint", check_suite={"id": 12})), "success"),
     (page(run(id=1), run(id=2, name="x" * 256, check_suite={"id": 11})), "success"),
     (page(run(id=1), run(id=2, name="quality ", check_suite={"id": 11}), run(id=3, name="Quality", check_suite={"id": 12})), "success"),
 ], ids=["single", "single-no-suite-id", "single-zero-suite-id", "newest-suite", "newest-suite-last", "newest-suite-failure",
         "newest-of-three", "other-names-ignored", "exactly-100", "other-checks-valid-and-failing",
-        "multibyte-and-nul-names-of-other-checks", "other-name-of-256-characters", "look-alike-names-are-other-checks"])
+        "multibyte-and-emoji-names-of-other-checks", "other-name-of-256-characters", "look-alike-names-are-other-checks"])
 def test_the_run_is_selected_before_its_conclusion_is_judged(env, answer, conclusion):
     env.hub.runs = answer
     assert env.observe()["main"] == main_rec(quality=conclusion)
