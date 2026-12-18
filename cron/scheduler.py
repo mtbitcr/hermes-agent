@@ -2942,7 +2942,8 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None, *, resend
                     # from metadata, deriving the routing from target.thread_id
                     # or the explicit direct_messages_topic_id above.
                     future = safe_schedule_threadsafe(
-                        router._deliver_to_platform(
+                        recorder.first_live_send(  # only the report's first native send carries its check
+                            router._deliver_to_platform, runtime_adapter,
                             route_target,
                             text_to_send,
                             route_metadata,
@@ -6632,7 +6633,7 @@ def _run_one_job_body(
 
         # The attempt is claimed durably before executor/provider dispatch and
         # becomes running only immediately before the actual run.
-        mark_execution_running(execution_id)
+        running = mark_execution_running(execution_id)
 
         # Run the job under the profile's secret scope. get_secret() fails
         # closed outside a scope once profile isolation is in play (multiple
@@ -6820,7 +6821,7 @@ def _run_one_job_body(
                         delivery_attempted = True
                         # Only the report itself is recorded, never a failure notice.
                         with (
-                            delivery_record.recording(execution_id, job["id"])
+                            delivery_record.recording(execution_id, job["id"], running if fire_owner else None)
                             if success else contextlib.nullcontext()
                         ):
                             delivery_error = _deliver_result(
@@ -7372,6 +7373,7 @@ def tick(
                 execution = create_execution(job_id, source="builtin", scheduled_instant=job.get("next_run_at"))
                 dispatched_job = dict(job, execution_id=execution["id"])
                 _ctx = contextvars.copy_context()
+                _ctx.run(delivery_record.scheduled_by_tick, execution)  # the tick's own occurrence, this job only
             except Exception as execution_err:
                 # Init/creation failure between the claim and the submit —
                 # release the in-flight claim immediately so the next tick can

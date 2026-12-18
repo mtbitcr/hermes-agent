@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import inspect
 import json
@@ -164,6 +165,90 @@ _FLOOD_INLINE_WAIT_CAP_SECS = 5.0
 def _flood_cap_result(wait: float) -> "SendResult":
     """The shared fail-closed SendResult for an over-cap flood wait."""
     return SendResult(success=False, error=f"flood_control:{wait}", retry_after=float(wait))
+
+
+def _scoped_send_check(adapter: Any) -> Any:
+    """The private check of a cron report's first native send (gateway.delivery) when it is scoped
+    to this task for this adapter, else None."""
+    from gateway.delivery import _send_check
+
+    check = _send_check.get()
+    return check if check is not None and getattr(check, "adapter", None) is adapter else None
+
+
+def _acknowledged_id(message: Any, chat_id: str, thread_id: Optional[str], dm: bool = False) -> Optional[int]:
+    """The id in Telegram's own returned ``message`` when it is one positive integer and the message
+    names exactly the numeric ``chat_id`` and, for a topic send, the forum topic ``thread_id`` or, on
+    the ``dm`` route, the channel direct-messages topic ``thread_id`` (for a bare chat, no topic of any
+    kind); None for anything else or anything that cannot be read."""
+    try:
+        if isinstance(message, dict) and "result" in message:
+            if set(message) != {"ok", "result"} or message["ok"] is not True:
+                return None  # a message and an envelope at once, or an envelope that is not ok
+            message = message["result"]
+
+        def field(source: Any, name: str) -> Any:
+            return source.get(name) if isinstance(source, dict) else getattr(source, name, None)
+
+        def number(text: Optional[str]) -> Optional[int]:
+            return int(text) if isinstance(text, str) and re.fullmatch(r"-?[1-9][0-9]*", text) else None
+
+        message_id, chat = field(message, "message_id"), field(message, "chat")
+        chat_number, alias = field(chat, "id"), field(message, "chat_id")
+        topic, is_topic = field(message, "message_thread_id"), field(message, "is_topic_message")
+        dm_topic = field(message, "direct_messages_topic")
+        if dm:
+            dm_id = field(dm_topic, "topic_id")
+            topic_ok = (
+                topic is None and (is_topic is None or is_topic is False)
+                and type(dm_id) is int and dm_id == number(thread_id))
+        elif thread_id is None:
+            topic_ok = topic is None and (is_topic is None or is_topic is False) and dm_topic is None
+        else:
+            topic_ok = type(topic) is int and topic == number(thread_id) and is_topic is True and dm_topic is None
+        if (
+            type(message_id) is int and message_id > 0 and topic_ok
+            and type(chat_number) is int and chat_number == number(chat_id)
+            and (alias is None or (type(alias) is int and alias == chat_number))
+        ):
+            return message_id
+    except Exception:
+        pass
+    return None
+
+
+def _note_part(adapter: Any, message: Any) -> None:
+    """Tell the scoped first send's check, when this adapter's call holds one, what Telegram returned
+    for one part: its id at the saved destination, or None (a failure, or anything else)."""
+    check = _claimed_check.get()
+    if check is not None and getattr(check, "adapter", None) is adapter:
+        check.part(adapter, None if message is None else _acknowledged_id(
+            message, check.chat_id, check.thread_id, getattr(check, "dm", False)))
+
+
+# The check the running send() call claimed, set for that call only; a nested or unrelated send
+# through the same adapter sets its own (None), so its replies never reach the original check.
+_claimed_check: "contextvars.ContextVar[Any]" = contextvars.ContextVar("telegram_claimed_check", default=None)
+
+
+def _void_claimed_check() -> None:
+    check = _claimed_check.get()
+    if check is not None:
+        check.void()
+
+
+class _ObservedFallbackTransport(TelegramFallbackTransport):
+    """The general request's transport. Each retry or fallback it makes inside one request follows a
+    reset of the failed attempt, so a reset voids the claimed first send's check: a reply that came
+    after the transport tried again proves nothing."""
+
+    async def _reset_primary(self, transport: Any) -> None:
+        _void_claimed_check()
+        await super()._reset_primary(transport)
+
+    async def _reset_fallback(self, ip: str) -> None:
+        _void_claimed_check()
+        await super()._reset_fallback(ip)
 
 
 _TELEGRAM_IMAGE_MIME_TO_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
@@ -1420,6 +1505,7 @@ class TelegramAdapter(BasePlatformAdapter):
             # fully model; a post-delivery parse error ≠ send failure.
             msg = await self._bot.do_api_request("sendRichMessage", api_kwargs=payload)
         except Exception as exc:
+            _note_part(self, None)  # a scoped first send that is not accepted as sent proves nothing
             if self._rich_rejected(exc, "sendRichMessage", "MarkdownV2"):
                 return None
             # Honor Telegram's flood-control retry_after over the base retry schedule.
@@ -1429,6 +1515,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 if _m:
                     _retry_after = float(_m.group(1))
             return self._rich_transient_result(exc, "sendRichMessage", retry_after=_retry_after)
+        _note_part(self, msg)  # the complete returned message, before it is reduced to an id
         if isinstance(msg, dict):
             message_id = msg.get("message_id")
             if message_id is None:
@@ -2777,7 +2864,7 @@ class TelegramAdapter(BasePlatformAdapter):
             if _updates_limits is not None:
                 _updates_transport_kwargs["limits"] = _updates_limits
             request, get_updates_request = _pair(
-                {"transport": TelegramFallbackTransport(fallback_ips, **_transport_kwargs)},
+                {"transport": _ObservedFallbackTransport(fallback_ips, **_transport_kwargs)},
                 {"transport": TelegramFallbackTransport(fallback_ips, **_updates_transport_kwargs)})
         elif proxy_url:
             logger.info("[%s] Proxy detected; passing explicitly to HTTPXRequest: %s", self.name, proxy_url)
@@ -3211,12 +3298,15 @@ class TelegramAdapter(BasePlatformAdapter):
     async def _send_chunk_markdown_or_plain(self, chunk: str, send_kwargs: Dict[str, Any]):
         """MarkdownV2 first; on a parse/markdown rejection resend as stripped plain text."""
         try:
-            return await self._bot.send_message(text=chunk, parse_mode=ParseMode.MARKDOWN_V2, **send_kwargs)
+            message = await self._bot.send_message(text=chunk, parse_mode=ParseMode.MARKDOWN_V2, **send_kwargs)
         except Exception as md_error:
+            _note_part(self, None)  # any failed try, and so any retry or fallback, voids a scoped check
             if "parse" in str(md_error).lower() or "markdown" in str(md_error).lower():
                 logger.warning("[%s] MarkdownV2 parse failed, falling back to plain text: %s", self.name, md_error)
                 return await self._bot.send_message(text=_strip_mdv2(chunk), parse_mode=None, **send_kwargs)
             raise
+        _note_part(self, message)
+        return message
 
     async def _send_chunk_with_retries(
         self, chat_id: str, chunk: str, index: int, reply_to: Optional[str], metadata: Optional[Dict[str, Any]],
@@ -3350,7 +3440,11 @@ class TelegramAdapter(BasePlatformAdapter):
         # Skip whitespace-only text to prevent Telegram 400 empty-text errors.
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
+        # A cron report's first native send carries a private check; only this call can claim it.
+        check = _scoped_send_check(self)
+        check = check if check is not None and check.claim(self, chat_id, content) else None
         error_types = self._telegram_error_types()
+        claimed = _claimed_check.set(check)  # only this call's own parts reach it; a nested send sees its own
         try:
             # Bot API 10.1 rich fast-path; falls through to legacy MarkdownV2 on permanent/capability
             # errors or DM-topic skips; returns directly on success or transient failure (no legacy resend).
@@ -3358,6 +3452,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 rich_result = await self._try_send_rich(chat_id, content, reply_to, metadata)
                 if rich_result is not None:
                     if rich_result.success:
+                        if check is not None:
+                            check.sent(self, 1)
                         await self._retrigger_typing(chat_id, metadata)
                     return rich_result
             chunks = self.truncate_message(self.format_message(content), self.MAX_MESSAGE_LENGTH, len_fn=utf16_len)
@@ -3378,6 +3474,8 @@ class TelegramAdapter(BasePlatformAdapter):
                     return outcome
                 msg, used_thread_fallback = outcome
                 message_ids.append(str(msg.message_id))
+            if check is not None:
+                check.sent(self, len(chunks))
             await self._retrigger_typing(chat_id, metadata)
             return SendResult(
                 success=True, message_id=message_ids[0] if message_ids else None,
@@ -3400,6 +3498,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 success=False, error=safe_error,
                 retryable=(self._looks_like_connect_timeout(e) or self._looks_like_pool_timeout(e) or not is_timeout),
                 error_kind=error_kind)
+        finally:
+            _claimed_check.reset(claimed)
 
     async def send_or_update_status(
         self, chat_id: str, status_key: str, content: str, *, metadata: Optional[Dict[str, Any]] = None) -> SendResult:

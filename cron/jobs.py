@@ -6,6 +6,7 @@ Output is saved to ~/.hermes/cron/output/{job_id}/{timestamp}.md
 """
 
 import contextlib
+import contextvars
 import copy
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -1588,6 +1589,13 @@ _fire_writes: Dict[tuple, tuple] = {}
 # this dispatch wrote, the value it replaced)}). Retried before a due scan of
 # that same store only.
 _pending_undos: Dict[tuple, tuple] = {}
+# trigger_job's mark of a hand start: the next_run_at it set, until a fire claim takes it.
+_HAND_MARK = "hand_run_at"
+# The due scan's kind of each due occurrence, keyed (job store, job id): (its next_run_at,
+# "hand" or "scheduled"), read by one fire claim only; that claim's kind of the occurrence it
+# took, (job store, job id, next_run_at, kind), is set in its caller's context.
+_due_kinds: Dict[tuple, tuple] = {}
+claimed_occurrence = contextvars.ContextVar("cron_claimed_occurrence", default=None)
 
 
 def _undo_unstarted_fire(job: Dict[str, Any], outcome: Any) -> None:
@@ -2672,16 +2680,21 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
     with _jobs_lock(require_file=True):
         if job["id"] in active_owner_manual_jobs():
             return None
-        return update_job(
+        now = _hermes_now().isoformat()
+        job = update_job(
             job["id"],
             {
                 "enabled": True,
                 "state": "scheduled",
                 "paused_at": None,
                 "paused_reason": None,
-                "next_run_at": _hermes_now().isoformat(),
+                "next_run_at": now,
+                _HAND_MARK: now,
             },
         )
+    if job:
+        job.pop(_HAND_MARK, None)  # the store keeps the mark; callers see the job as before
+    return job
 
 
 def remove_job(job_id: str) -> bool:
@@ -3450,6 +3463,8 @@ def _claim_job_for_fire_locked(
     with _jobs_lock():
         key = (_current_cron_store(), job_id)  # this store's dispatch writes
         advanced = _advanced.pop(key, None)  # the tick's advance: read by one claim only
+        due_kind = _due_kinds.pop(key, None)
+        claimed_occurrence.set(None)
         if job_id in active_owner_manual_jobs():
             return False
         jobs = load_jobs()
@@ -3488,6 +3503,7 @@ def _claim_job_for_fire_locked(
             # claim merely because hostname + PID are unchanged.
             owner = f"{_machine_id()}:{uuid.uuid4().hex}"
             job["fire_claim"] = {"at": now.isoformat(), "by": owner}
+            hand = job.pop(_HAND_MARK, None)  # a hand start's mark is taken by its own claim
             before = job.get("next_run_at")
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
@@ -3501,6 +3517,8 @@ def _claim_job_for_fire_locked(
                     _advanced[key] = advanced  # for the undo of this tick's advance
                 return _CLAIM_DEFERRED  # not claimed (#60703): the next tick decides again
             origin = advanced[0] if advanced and advanced[1] == before else before
+            scheduled = hand is None and due_kind == (origin, "scheduled")
+            claimed_occurrence.set((key[0], job_id, origin, "scheduled" if scheduled else "hand"))
             _fire_writes[key] = (
                 owner, copy.deepcopy(job["fire_claim"]), origin, job.get("next_run_at"), copy.deepcopy(job.get("run_claim")),
             )
@@ -4078,6 +4096,8 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                             needs_save = True
                             break
 
+                _due_kinds[(_current_cron_store(), job["id"])] = (
+                    job.get("next_run_at"), "hand" if job.get(_HAND_MARK) is not None else "scheduled")
                 due.append(job)
         except Exception:
             logger.exception(

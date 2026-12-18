@@ -4,6 +4,7 @@ platform home channel ("telegram"), origin (back to where the job was created), 
 import logging
 import os
 import re
+from contextvars import ContextVar
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass
@@ -29,6 +30,23 @@ _SILENCE_NARRATION = re.compile(
     re.IGNORECASE,
 )
 _THREAD_ROUTING_KEYS = ("thread_id", "message_thread_id", "direct_messages_topic_id", "telegram_direct_messages_topic_id")
+# The private check of a cron report's first native send (cron.delivery_record), set only inside the
+# task that awaits that send: the router binds it to the transport it resolves and the native adapter
+# to its own call. It never reaches metadata, content or a result.
+_send_check: ContextVar = ContextVar("gateway_delivery_send_check", default=None)
+
+
+async def _carrying_check(check: Any, deliver: Any, *args: Any) -> Any:
+    """``await deliver(*args)`` with ``check`` scoped to this task; the check closes however it ends."""
+    token = _send_check.set(check)
+    completed = False
+    try:
+        result = await deliver(*args)
+        completed = True
+        return result
+    finally:
+        _send_check.reset(token)
+        check.close(completed)
 
 
 def _is_silence_narration(content: Optional[str]) -> bool:
@@ -302,7 +320,10 @@ class DeliveryRouter:
                 else:
                     send_metadata["telegram_dm_topic_reply_fallback"] = True
 
+        check = _send_check.get()
         for retry in (False, True):
+            if check is not None:  # only this call's first send, natively and as resolved, is checked
+                check.bind(transport, target, content, send_metadata, retry)
             result = await transport.send(target.platform, target.chat_id, content, metadata=send_metadata or None)
             error = _send_result_error(result)
             if retry or error is None or not named_topic or "thread not found" not in error.lower():

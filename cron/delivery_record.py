@@ -79,6 +79,30 @@ _UNREADABLE_TARGET = {
 }
 _lock = threading.RLock()
 _active = contextvars.ContextVar("cron_delivery_recorder", default=None)
+# The execution the built-in tick created, set only in the context it runs that execution in: no job
+# field, reply or other caller can supply it, and the first recording in that context takes it.
+_tick = contextvars.ContextVar("cron_tick_execution", default=None)
+# Each execution's current recording in this process, so a settlement tells its own recording from a
+# later one of the same execution, even with the same text, target and time.
+_current: Dict[tuple, Any] = {}
+# The routing a first native send may carry: the job and the saved topic, nothing else.
+_PLAIN_ROUTE = frozenset({"job_id", "thread_id"})
+_DM_ROUTE = frozenset({"job_id", "direct_messages_topic_id"})
+
+
+def _route(target: Any, metadata: Any, thread_id: Optional[str]) -> Optional[bool]:
+    """False for the plain route to the saved chat and forum topic, True for the scheduler's route
+    to the saved channel direct-messages topic (no forum thread), None for any other route."""
+    if not isinstance(metadata, dict):
+        return None
+    if target.thread_id == thread_id and set(metadata) <= _PLAIN_ROUTE and metadata.get("thread_id") == thread_id:
+        return False
+    if (
+        thread_id is not None and target.thread_id is None and set(metadata) <= _DM_ROUTE
+        and metadata.get("direct_messages_topic_id") == thread_id
+    ):
+        return True
+    return None
 
 
 def _clock() -> float:
@@ -139,9 +163,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "ON attempts(execution_id) WHERE state='in_progress'"
     )
     # A run's delivered target that Telegram's own acknowledgement proved accepted at its saved chat
-    # and topic, a distinct id per part. No send this recorder sees carries that acknowledgement, so it
-    # never adds a row; a new recording of a run drops that run's rows. Its own table, so a store
-    # written before it keeps what it holds.
+    # and topic, a distinct id per part. Only the first native send of a scheduled occurrence's one
+    # original target can prove it, in the transaction that settles that target (_Recorder._accepted);
+    # a new recording of a run drops that run's rows. Its own table, so a store written before it
+    # keeps what it holds.
     conn.execute(
         """CREATE TABLE IF NOT EXISTS acceptance_verified (
              execution_id TEXT NOT NULL,
@@ -239,6 +264,119 @@ def _standalone_limit(platform: Any) -> Any:
     return _platform_max_length(platform)
 
 
+def scheduled_by_tick(execution: Dict[str, Any]) -> None:
+    """The built-in tick's call, inside the context it runs ``execution`` in: the one source of a
+    scheduled occurrence whose report can prove Telegram's acceptance. Never raises."""
+    try:
+        _tick.set((
+            execution["id"], execution["job_id"], execution["source"], execution["scheduled_instant"],
+            str(get_hermes_home().resolve()),
+        ))
+    except Exception:
+        _tick.set(None)
+
+
+def _scheduled_basis(execution_id: Any, job_id: Any, running: Any) -> Optional[tuple]:
+    """The scheduled occurrence a recording runs under, when the built-in tick created this execution
+    of this job in this profile for a canonical scheduled instant and ``running`` is the caller's own
+    running transition of it, under a live fire claim; None otherwise. The tick's record is taken
+    once, so no later recording in its context reuses it."""
+    try:
+        from cron.jobs import _current_cron_store, claimed_occurrence
+        from cron.occurrences import scheduled_instant
+
+        tick, occurrence = _tick.get(), claimed_occurrence.get()
+        _tick.set(None)
+        claimed_occurrence.set(None)
+        if tick is None or not isinstance(running, dict):
+            return None
+        tick_id, tick_job, source, instant, home = tick
+        proven = (
+            occurrence == (_current_cron_store(), job_id, instant, "scheduled")  # its fire claim's kind
+            and
+            isinstance(execution_id, str) and execution_id == tick_id == running.get("id")
+            and isinstance(job_id, str) and job_id == tick_job == running.get("job_id")
+            and source == running.get("source") == "builtin" and running.get("status") == "running"
+            and isinstance(instant, str) and scheduled_instant(instant) == instant == running.get("scheduled_instant")
+            and home == str(get_hermes_home().resolve())
+        )
+        return (execution_id, job_id, instant) if proven else None
+    except Exception:
+        return None
+
+
+class _SendCheck:
+    """A private, single-use check of one recording's first native send. The router binds it to the
+    transport it resolves for that send and the native adapter to its own call; only Telegram's own
+    reply for every part, read by the adapter, proves it, and only a normal return closes it proven.
+    Anything else voids it, and a closed check ignores whatever comes later."""
+
+    def __init__(self, adapter: Any, chat_id: str, thread_id: Optional[str], text: str, dm: bool = False) -> None:
+        self.adapter, self.chat_id, self.thread_id, self.text, self.dm = adapter, chat_id, thread_id, text, dm
+        self._state = "open"
+        self._ids: List[int] = []
+        self._guard = threading.Lock()
+
+    def _move(self, expected: str, state: str) -> bool:
+        """Step from ``expected`` to ``state``; a step out of turn voids the check."""
+        with self._guard:
+            moved = self._state == expected
+            self._state = state if moved else "void"
+            if not moved:
+                self._ids = []
+            return moved
+
+    def bind(self, transport: Any, target: Any, text: Any, metadata: Any, retry: bool) -> None:
+        """The router's call before it sends: its first send, natively, through the adapter the
+        scheduler resolved, to the saved chat and topic, with the complete text."""
+        matches = (
+            not retry and not getattr(transport, "is_relay", True)
+            and getattr(transport, "adapter", None) is self.adapter
+            and str(target.chat_id) == self.chat_id
+            and _route(target, metadata, self.thread_id) is self.dm and text == self.text
+        )
+        if not (matches and self._move("open", "bound")):
+            self.void()
+
+    def claim(self, adapter: Any, chat_id: Any, text: Any) -> bool:
+        """The native adapter's call as its send starts: True only for the one call bound above."""
+        if adapter is not self.adapter or str(chat_id) != self.chat_id or text != self.text:
+            return False
+        return self._move("bound", "claimed")
+
+    def part(self, adapter: Any, message_id: Optional[int]) -> None:
+        """The id Telegram's own reply gave one part at the saved destination; None voids the check."""
+        with self._guard:
+            if self._state == "claimed" and adapter is self.adapter:
+                if type(message_id) is int and message_id > 0:
+                    self._ids.append(message_id)
+                else:
+                    self._state, self._ids = "void", []
+
+    def sent(self, adapter: Any, parts: int) -> None:
+        """The claimed call returned success for ``parts`` parts: each needs its own distinct id."""
+        with self._guard:
+            ids, self._ids = self._ids, []
+            if self._state == "claimed" and adapter is self.adapter:
+                every = type(parts) is int and parts > 0 and len(ids) == parts == len(set(ids))
+                self._state = "sent" if every else "void"
+
+    def close(self, completed: bool) -> None:
+        """The awaited send ended: proven only when it returned normally after every part was proven."""
+        with self._guard:
+            self._ids = []
+            self._state = "proven" if completed and self._state == "sent" else "void"
+
+    def void(self) -> None:
+        """A failure, timeout, fallback or end of the recording: nothing can prove this send now."""
+        with self._guard:
+            self._ids, self._state = [], "void"
+
+    @property
+    def proven(self) -> bool:
+        return self._state == "proven"
+
+
 def _guarded(step):
     """Run a recording step only while the recording is live; an error ends the recording with a
     warning and never reaches the delivery."""
@@ -275,6 +413,10 @@ class _Recorder:
         self._outcome: Optional[tuple] = None
         self._written: Optional[tuple] = None
         self._sent_text: Optional[str] = None
+        self._basis: Optional[tuple] = None  # the scheduled occurrence, from recording()
+        self._proof: Optional[tuple] = None  # what settlement must find again: rows, time, chat, topic
+        self._check: Optional[_SendCheck] = None
+        self._handed = False
 
     def _write(self, sql: str, params: tuple) -> None:
         if self._path is None:
@@ -288,13 +430,56 @@ class _Recorder:
         state, reason = self._outcome
         if self._path is not None:
             with _transaction(self._path) as conn:
-                conn.execute(
-                    "UPDATE targets SET state=?, reason=?, updated_at=? WHERE execution_id=? AND position=?",
-                    (state, reason, _clock(), self.execution_id, self._index),
-                )
+                if not self._accepted(conn):
+                    conn.execute(
+                        "UPDATE targets SET state=?, reason=?, updated_at=? WHERE execution_id=? AND position=?",
+                        (state, reason, _clock(), self.execution_id, self._index),
+                    )
         self._written = self._outcome
 
+    def _accepted(self, conn: sqlite3.Connection) -> bool:
+        """In the caller's transaction, settle this recording's one original target ``delivered``
+        with its marker, when its first native send was proven and the stored rows are still
+        exactly this recording's; False with nothing written otherwise. The check is used once."""
+        check, self._check = self._check, None
+        if not (
+            check is not None and check.proven and self._proof is not None and self._index == 0
+            and self._outcome == ("delivered", None)
+            and _current.get((str(self._path), self.execution_id)) is self
+        ):
+            return False
+        record_row, target_row, created_at, chat_id, thread_id = self._proof
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        records = conn.execute(
+            "SELECT rowid, job_id, created_at FROM records WHERE execution_id=?", (self.execution_id,),
+        ).fetchall()
+        targets = conn.execute(
+            "SELECT rowid, position, platform, chat_id, thread_id, state FROM targets WHERE execution_id=?",
+            (self.execution_id,),
+        ).fetchall()
+        markers = conn.execute(
+            "SELECT COUNT(*) FROM acceptance_verified WHERE execution_id=?", (self.execution_id,),
+        ).fetchone()[0]
+        if (
+            [tuple(row) for row in records] != [(record_row, self.job_id, created_at)]
+            or [tuple(row) for row in targets] != [(target_row, 0, "telegram", chat_id, thread_id, "pending")]
+            or markers != 0
+        ):
+            return False
+        updated = conn.execute(
+            "UPDATE targets SET state='delivered', reason=NULL, updated_at=? "
+            "WHERE execution_id=? AND position=0 AND rowid=? AND state='pending'",
+            (_clock(), self.execution_id, target_row),
+        )
+        if updated.rowcount != 1:
+            return False
+        conn.execute("INSERT INTO acceptance_verified (execution_id, position) VALUES (?, 0)", (self.execution_id,))
+        return True
+
     def _note(self, state: str, reason: Optional[str]) -> None:
+        if (state, reason) != ("delivered", None) and self._check is not None:
+            self._check.void()  # a failure, timeout or fallback: a later success proves nothing
         current = self._outcome
         if current is None or _RANK[state] > _RANK[current[0]] or state == current[0] == "failed":
             self._outcome = (state, reason)
@@ -328,6 +513,18 @@ class _Recorder:
                 rows,
             )
             _prune_unlocked(conn, now)
+            # Only a scheduled occurrence's nonempty text, without attachments, for exactly one
+            # Telegram target can prove its acceptance; settlement must find these rows again.
+            if self._basis is not None and not attachments and (text or "").strip() and [
+                row[2] for row in rows
+            ] == ["telegram"]:
+                # Fresh random rowids: a row another writer deletes and inserts again never gets one back.
+                record_row, target_row = ((uuid.uuid4().int >> 67) + (1 << 60) for _ in range(2))
+                conn.execute("UPDATE records SET rowid=? WHERE execution_id=?", (record_row, self.execution_id))
+                conn.execute("UPDATE targets SET rowid=? WHERE execution_id=? AND position=0",
+                             (target_row, self.execution_id))
+                self._proof = (record_row, target_row, now, rows[0][3], rows[0][4])
+            _current[(str(self._path), self.execution_id)] = self
 
     @_guarded
     def settings_not_loaded(self) -> None:
@@ -367,10 +564,43 @@ class _Recorder:
         self._note("unknown", reason)
         self._settle()
 
+    def first_live_send(self, deliver: Any, adapter: Any, target: Any, text: str, metadata: Any) -> Any:
+        """The coroutine ``deliver(target, text, metadata)`` for a live hand-over. For this recording's
+        first one, natively to its one target exactly as saved, the coroutine carries a private check
+        of that send across to the gateway loop; any other send, or an error here, goes as it is."""
+        first = self._live and not self._handed
+        try:
+            self._handed = self._handed or self._live
+            if first and self._proof is not None and self._index == 0 and self._check is None:
+                chat_id, thread_id = self._proof[3], self._proof[4]
+                dm = _route(target, metadata, thread_id)
+                if (
+                    getattr(target, "platform", None) is not None and target.platform.value == "telegram"
+                    and str(target.chat_id) == chat_id and dm is not None
+                    and isinstance(text, str) and text.strip()
+                ):
+                    from gateway.delivery import _carrying_check
+
+                    self._check = _SendCheck(adapter, chat_id, thread_id, text, dm)
+                    return _carrying_check(self._check, deliver, target, text, metadata)
+        except Exception:
+            self._check = None
+        return deliver(target, text, metadata)
+
+    def _release(self) -> None:
+        """Void this recording's check and forget it as its execution's current recording."""
+        check, self._check = self._check, None
+        if check is not None:
+            check.void()
+        with _lock:
+            key = (str(self._path), self.execution_id)
+            if _current.get(key) is self:
+                del _current[key]
+
     @_guarded
     def note_sent(self, complete: bool) -> None:
-        """The live adapter took the target's text, and every attachment when ``complete``.
-        No reply marks acceptance."""
+        """The live adapter took the target's text, and every attachment when ``complete``. No reply
+        marks acceptance: only the private check of the first native send can (``_accepted``)."""
         if complete:
             self._note("delivered", None)
         else:
@@ -432,15 +662,19 @@ _INERT = _Recorder(None, None)
 
 
 @contextmanager
-def recording(execution_id: Optional[str], job_id: Optional[str]) -> Iterator[None]:
-    """Record the one report delivery made inside this block under ``execution_id``."""
+def recording(execution_id: Optional[str], job_id: Optional[str], running: Any = None) -> Iterator[None]:
+    """Record the one report delivery made inside this block under ``execution_id``. ``running``,
+    the caller's own running transition of a scheduled execution under a live fire claim, lets its
+    first native Telegram send prove acceptance; without it the recording is as it always was."""
     recorder = _Recorder(execution_id, job_id)
+    recorder._basis = _scheduled_basis(execution_id, job_id, running)
     token = _active.set(recorder)
     try:
         yield
         recorder.finish()
     finally:
         _active.reset(token)
+        recorder._release()
 
 
 def active_recorder() -> _Recorder:

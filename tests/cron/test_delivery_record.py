@@ -1471,8 +1471,9 @@ def test_claimed_fire_over_a_telegram_relay_is_delivered_but_never_verified(
 ], ids=["one-part-queued", "every-part-accepted"])
 def test_claimed_fire_over_direct_telegram_is_never_verified_even_when_every_part_is_accepted(
         tmp_path, monkeypatch, live_loop, ids, verified):
-    """The native live sender lists every part it sent by its id, but not the chat and topic Telegram
-    acknowledged for it, so the same two-part report is delivered and never verified."""
+    """A claimed fire run straight through the run body, not by the tick for a scheduled occurrence:
+    the native live sender lists every part it sent by its id, and the same two-part report is
+    delivered and never verified."""
     fire = _claimed_fire(monkeypatch, tmp_path, REPORT)
     bot = _LiveBot(*ids)
 
@@ -1671,11 +1672,12 @@ def _saved_at(saved):
 def test_claimed_fire_sent_natively_is_never_verified_whatever_telegram_acknowledges(
         tmp_path, monkeypatch, live_loop, saved, acks):
     """The real live adapter sends the two-part report to the saved chat and topic, and Telegram
-    acknowledges each part with a Message naming a chat, topic and id. The adapter's reply keeps only
-    the ids and the topic asked for, and nothing scoped to this one send can read those Messages:
-    another chat, another topic, a topic instead of the bare chat, or one id for two parts goes
-    unmarked, and so does each control acknowledged at the saved destination with distinct ids. The
-    report is sent once as before and reads delivered."""
+    acknowledges each part with a Message naming a chat, topic and id. The fire is run straight
+    through the run body, not by the tick for a scheduled occurrence, so no send of it carries a
+    check: another chat, another topic, a topic instead of the bare chat, or one id for two parts goes
+    unmarked, and so does each control acknowledged at the saved destination with distinct ids (the
+    tick's own occurrence is test_telegram_acceptance.py). The report is sent once as before and reads
+    delivered."""
     fire = _claimed_fire(monkeypatch, tmp_path, REPORT, **_saved_at(saved))
     bot = _AcknowledgingBot(*acks)
 
