@@ -5,6 +5,7 @@ the review's regressions. A local stand-in plays GitHub (the pattern of
 test_kanban_pr_acceptance.py) and every key is a throwaway generated here.
 """
 import base64
+import gzip
 import http.client
 import importlib
 import io
@@ -2078,7 +2079,7 @@ def test_a_merges_head_is_judged_like_any_other_head(monkeypatch, status):
     head = b"HTTP/1.1 %d X\r\n" % status
     assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY, "PUT", MERGE) == (status, None, None)
     assert _over(monkeypatch, head.replace(b"%d" % status, b"+%d" % status) + SIZED + b"\r\n", "PUT", MERGE) == "bad_response"
-    assert _over(monkeypatch, head + b"\r\n" + BODY, "PUT", MERGE) == "bad_response"
+    assert _over(monkeypatch, head + b"\r\n" + BODY, "PUT", MERGE) == (status, None, None)  # no length ends it, and its head is whole
     assert _over(monkeypatch, head + SIZED + SIZED + b"\r\n" + BODY, "PUT", MERGE) == "bad_response"
     assert _over(monkeypatch, head + b"Content-Length: -1\r\n\r\n" + BODY, "PUT", MERGE) == "bad_response"
     assert _over(monkeypatch, head + b"Content Length: %d\r\n\r\n" % SIZE + BODY, "PUT", MERGE) == "bad_response"
@@ -2388,3 +2389,390 @@ def test_a_ref_and_a_kind_are_facts_of_the_ref_answer_alone_no_other_endpoint_pr
     mod, sent = _answering(monkeypatch, {target: (200, answer, False)})
     shown = mod.GitHubTransport("read_checks", REPO).request("GET", path, query=query, facts=True)["data"]
     assert shown == projected and sent == [("GET", target)]
+
+
+# ---- A reply that no length ends: a merge keeps its status, and every call whose body is read still refuses it ----
+# Only the close of the connection would end such a body (RFC 9112 6.3), and a close proves nothing about the body being whole. A merge's
+# answer is its head alone, so the head is all that is judged: one that is not intact, or whose framing fields are invalid or contradict
+# each other, is refused as before. Any other call reads a body, and so needs one length or one chunked coding.
+
+UNFRAMED = {  # (version, fields) of an intact head that names no framing the reader can prove complete
+    "no-field": (b"HTTP/1.1", b""), "connection-close": (b"HTTP/1.1", b"Connection: close\r\n"),
+    "other-fields-only": (b"HTTP/1.1", b"Server: x\r\nX-Empty:\r\n"), "http-1-0": (b"HTTP/1.0", b""),
+    "http-1-0-connection-close": (b"HTTP/1.0", b"Connection: close\r\n"), "http-1-0-other-fields-only": (b"HTTP/1.0", b"Server: x\r\n"),
+    "two-codings-in-two-fields": (b"HTTP/1.1", b"Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n"),
+    **{f"coding-{name}": (b"HTTP/1.1", fields) for name, fields in CODINGS.items() if name != "chunked-and-a-length"}}
+INVALID_FRAMING = {  # intact lines whose framing fields are invalid or contradict each other: the head is refused
+    **{f"length-{name}": b"Content-Length: " + value + b"\r\n" for name, value in LENGTHS.items()},
+    **{f"two-lengths-{name}": first + second for name, (first, second) in REPEATED_LENGTHS.items()},
+    "length-and-chunked": SIZED + CHUNKED, "chunked-and-a-length": CHUNKED + SIZED, "length-and-another-coding": SIZED + b"Transfer-Encoding: gzip\r\n",
+    "length-and-an-empty-coding": SIZED + b"Transfer-Encoding:\r\n", "length-and-two-codings": SIZED + CHUNKED + CHUNKED,
+    "zero-length-and-chunked": b"Content-Length: 0\r\n" + CHUNKED}
+READING_CALLS = {  # the calls whose answer's body is read: the merge rule is a PUT to a path that ends in /merge, and nothing else
+    "get": ("GET", f"/repos/{REPO}/pulls/7"), "token": ("POST", f"/app/installations/{INSTALLATION}/access_tokens"),
+    "close": ("PATCH", f"/repos/{REPO}/pulls/7"), "get-of-the-merge-path": ("GET", MERGE), "post-to-the-merge-path": ("POST", MERGE),
+    "put-elsewhere": ("PUT", f"/repos/{REPO}/pulls/7"), "delete": ("DELETE", f"/repos/{REPO}/pulls/7")}
+HEAD_DEFECTS = {  # a head that is not intact, and that no length follows either
+    **{f"status-line-{name}": line + b"\r\n" + BODY for name, line in STATUS_LINES.items()},
+    **{f"field-line-{name}": OK + line + b"\r\n" + BODY for name, line in FIELD_LINES.items()}, **LINE_ENDS}
+CUT_HEADS = {"nothing": b"", "inside-the-status-line": b"HTTP/1.1 20", "after-the-status-line": OK, "inside-a-field": OK + b"X-A: ",
+             "after-a-field": OK + b"Server: x\r\n", "before-the-empty-line": OK + b"Server: x\r\nConnection: close\r\n"}
+TEXT_BODY = "café ☃".encode() + b"\x00"  # multibyte text and a NUL: a body that nothing reads
+TEXT_HEADS = {  # an intact head that no length ends, with text above ASCII in its reason or in a field value (%d is the status)
+    "multibyte-reason": b"HTTP/1.1 %d caf\xc3\xa9\r\n", "latin-1-reason": b"HTTP/1.1 %d caf\xe9\r\n", "reason-with-a-tab": b"HTTP/1.1 %d O\tK\r\n",
+    "multibyte-field-value": b"HTTP/1.1 %d X\r\nX-Note: caf\xc3\xa9\r\n", "latin-1-field-value": b"HTTP/1.1 %d X\r\nX-Note: caf\xe9\r\n"}
+
+
+@pytest.mark.parametrize("version,fields", UNFRAMED.values(), ids=UNFRAMED)
+def test_a_merge_reply_that_no_length_ends_is_its_status_alone_and_no_byte_of_its_body_is_read(monkeypatch, version, fields):
+    mod = _module()
+    for status in (200, 201, 405, 409, 422, 500):
+        head = version + b" %d X\r\n" % status + fields + b"\r\n"
+        for body in (b"", BODY, b"not json", NESTED, TEXT_BODY):
+            opened = _wire(monkeypatch, head + body)
+
+            answer = mod._exchange("PUT", MERGE, f"Bearer {TOKEN}", {"sha": HEAD, "merge_method": "merge"})
+
+            (merge,) = opened  # one connection, and the request made once on it
+            assert answer == (status, None, None), (status, body[:9])
+            assert merge.reading.read_to == len(head) and merge.reading.closed  # not a byte past the head was read
+            assert merge.sent.startswith(b"PUT " + MERGE.encode() + b" HTTP/1.1\r\n") and merge.sent.count(b" HTTP/1.1\r\n") == 1
+            assert _over(monkeypatch, head + body, "PUT", MERGE, stream=_Dying) == (status, None, None)  # a read of the body would raise
+
+
+def test_a_merge_reply_that_follows_an_interim_reply_and_no_length_ends_is_its_status_alone(monkeypatch):
+    interim = b"HTTP/1.1 100 Continue\r\n\r\n"
+    assert _over(monkeypatch, interim + CONFLICT + b"\r\n" + BODY, "PUT", MERGE, stream=_Dying) == (409, None, None)
+    assert _over(monkeypatch, interim + OK + b"\r\n" + BODY) == "bad_response"  # and a call that reads the body still refuses it
+
+
+@pytest.mark.parametrize("status,reason", [(204, b"No Content"), (304, b"Not Modified")])
+def test_a_merge_reply_with_no_body_by_its_status_is_its_status_alone_with_or_without_a_length(monkeypatch, status, reason):
+    head = b"HTTP/1.1 %d %s\r\n" % (status, reason)
+    for fields in (b"", SIZED, b"Content-Length: 5\r\n", CHUNKED):
+        assert _over(monkeypatch, head + fields + b"\r\n", "PUT", MERGE) == (status, None, None)
+
+
+@pytest.mark.parametrize("fields", INVALID_FRAMING.values(), ids=INVALID_FRAMING)
+def test_a_head_whose_framing_fields_are_invalid_or_contradict_each_other_is_refused_for_a_merge_too(monkeypatch, fields):
+    for status in (200, 409):
+        head = b"HTTP/1.1 %d X\r\n" % status + fields + b"\r\n"
+        for body in (b"", BODY, _chunks(BODY)):
+            assert _over(monkeypatch, head + body, "PUT", MERGE) == "bad_response", (status, body[:9])
+            assert _over(monkeypatch, head + body) == "bad_response", (status, body[:9])
+
+
+@pytest.mark.parametrize("coding", [CHUNKED, b"TRANSFER-ENCODING: Chunked\r\n", b"Transfer-Encoding: gzip\r\n", b"Transfer-Encoding:\r\n",
+                                    CHUNKED + CHUNKED], ids=["chunked", "chunked-upper-case", "gzip", "empty", "chunked-twice"])
+def test_a_transfer_encoding_on_an_http_1_0_reply_is_refused_for_a_merge_too(monkeypatch, coding):
+    for status in (200, 409):
+        head = b"HTTP/1.0 %d X\r\n" % status + coding + b"\r\n"
+        for body in (b"", BODY, _chunks(BODY)):
+            assert _over(monkeypatch, head + body, "PUT", MERGE) == "bad_response", (status, body[:9])
+            assert _over(monkeypatch, head + body) == "bad_response", (status, body[:9])
+
+
+@pytest.mark.parametrize("answer", HEAD_DEFECTS.values(), ids=HEAD_DEFECTS)
+def test_a_head_that_is_not_intact_is_refused_for_a_merge_whether_or_not_a_length_follows(monkeypatch, answer):
+    assert _over(monkeypatch, answer, "PUT", MERGE) == "bad_response"
+
+
+@pytest.mark.parametrize("head", TEXT_HEADS.values(), ids=TEXT_HEADS)
+def test_an_intact_head_with_text_above_ascii_that_no_length_ends_is_a_merges_status_alone_and_a_reading_calls_refusal(monkeypatch, head):
+    for status in (200, 409):
+        sent = head % status + b"\r\n" + TEXT_BODY
+        assert _over(monkeypatch, sent, "PUT", MERGE) == (status, None, None), status
+        assert _over(monkeypatch, sent) == "bad_response", status
+
+
+@pytest.mark.parametrize("sent", CUT_HEADS.values(), ids=CUT_HEADS)
+def test_a_merge_reply_cut_inside_its_head_is_a_dropped_connection_whatever_framing_it_would_have_had(monkeypatch, sent):
+    assert _over(monkeypatch, sent, "PUT", MERGE) == "network_error"
+    assert _over(monkeypatch, sent, "PUT", MERGE, stream=_Dying) == "network_error"
+
+
+def test_a_merge_whose_request_cannot_be_written_is_a_dropped_connection_and_is_not_sent_again(monkeypatch):
+    def broken(self, data):
+        raise BrokenPipeError("broken")
+
+    monkeypatch.setattr(_WireSocket, "sendall", broken)
+    assert _over(monkeypatch, OK + b"\r\n" + BODY, "PUT", MERGE) == "network_error"  # _over: one connection, and the one answer used
+
+
+@pytest.mark.parametrize("method,target", READING_CALLS.values(), ids=READING_CALLS)
+@pytest.mark.parametrize("version,fields", UNFRAMED.values(), ids=UNFRAMED)
+def test_every_call_whose_body_is_read_still_refuses_a_reply_that_no_length_ends(monkeypatch, method, target, version, fields):
+    for status in (200, 201, 404, 409, 500):
+        head = version + b" %d X\r\n" % status + fields + b"\r\n"
+        for body in (b"", BODY, b"not json", TEXT_BODY):
+            assert _over(monkeypatch, head + body, method, target) == "bad_response", (status, body[:9])
+
+
+@pytest.mark.parametrize("method,target", READING_CALLS.values(), ids=READING_CALLS)
+@pytest.mark.parametrize("status,reason", [(204, b"No Content"), (304, b"Not Modified")])
+def test_a_reply_with_no_body_by_its_status_needs_no_framing_for_any_call(monkeypatch, method, target, status, reason):
+    assert _over(monkeypatch, b"HTTP/1.1 %d %s\r\n\r\n" % (status, reason) + BODY, method, target) == (status, None, False)
+
+
+@pytest.mark.parametrize("method,target", READING_CALLS.values(), ids=READING_CALLS)
+def test_one_length_or_one_chunked_coding_still_frames_the_body_of_every_call_that_reads_it(monkeypatch, method, target):
+    assert _over(monkeypatch, OK + SIZED + b"\r\n" + BODY, method, target) == READ
+    assert _over(monkeypatch, OK + CHUNKED + b"\r\n" + _chunks(BODY), method, target) == READ
+    assert _over(monkeypatch, b"HTTP/1.0 200 OK\r\n" + SIZED + b"\r\n" + BODY, method, target) == READ
+    assert _over(monkeypatch, b"HTTP/1.1 404 X\r\n" + SIZED + b"\r\n" + BODY, method, target) == (404, None, False)
+
+
+def _begun(sent):
+    response = _module()._Response(_WireSocket(sent, _Stream))
+    response.begin()
+    return response
+
+
+def test_a_head_is_recorded_as_unframed_exactly_when_it_names_no_framing_the_reader_can_prove_complete(monkeypatch):
+    for name, (version, fields) in UNFRAMED.items():
+        assert _begun(version + b" 200 X\r\n" + fields + b"\r\n" + BODY).unframed is True, name
+    framed = {"length": OK + SIZED + b"\r\n", "zero-length": OK + b"Content-Length: 0\r\n\r\n", "leading-zeros": OK + b"Content-Length: 0%d\r\n\r\n" % SIZE,
+              "length-upper-case-name": OK + b"CONTENT-LENGTH: %d\r\n\r\n" % SIZE, "chunked": OK + CHUNKED + b"\r\n",
+              "chunked-upper-case": OK + b"TRANSFER-ENCODING: CHUNKED\r\n\r\n", "http-1-0-length": b"HTTP/1.0 200 X\r\n" + SIZED + b"\r\n",
+              "error-status": b"HTTP/1.1 404 X\r\n" + SIZED + b"\r\n", "no-body-204": b"HTTP/1.1 204 X\r\n\r\n", "no-body-304": b"HTTP/1.1 304 X\r\n\r\n",
+              "no-body-101": b"HTTP/1.1 101 X\r\n\r\n", "interim-reply-first": b"HTTP/1.1 100 Continue\r\n\r\n" + OK + SIZED + b"\r\n"}
+    for name, sent in framed.items():
+        assert _begun(sent + BODY).unframed is False, name
+
+
+def test_a_head_with_invalid_or_contradictory_framing_fields_is_refused_by_begin_and_not_recorded_as_unframed(monkeypatch):
+    mod = _module()
+    for name, fields in INVALID_FRAMING.items():
+        with pytest.raises(mod._Malformed):
+            _begun(OK + fields + b"\r\n" + BODY)
+    for coding in (CHUNKED, b"Transfer-Encoding: gzip\r\n", b"Transfer-Encoding:\r\n"):
+        with pytest.raises(mod._Malformed):
+            _begun(b"HTTP/1.0 200 X\r\n" + coding + b"\r\n" + BODY)
+    with pytest.raises(mod._Malformed):
+        _begun(b"HTTP/1.1 +200 X\r\n\r\n" + BODY)  # an unframed reply whose head is not intact is refused at the head
+
+
+def test_the_body_of_an_unframed_reply_is_refused_by_its_read_before_a_byte_of_it_is_read(monkeypatch):
+    mod, head = _module(), OK + b"\r\n"
+    response = _begun(head + BODY)
+    for amount in (None, -1, 0, 5, SIZE, 10**6):
+        with pytest.raises(mod._Malformed):
+            response.read(amount)
+    assert response.fp.tell() == len(head)
+
+
+@pytest.mark.parametrize("status,reason", [(200, b"OK"), (405, b"Method Not Allowed"), (409, b"Conflict"), (422, b"Unprocessable Entity")])
+@pytest.mark.parametrize("fields", [b"", b"Connection: close\r\n", b"Transfer-Encoding: gzip\r\n"], ids=["no-field", "connection-close", "other-coding"])
+def test_the_merge_a_transport_sends_keeps_the_status_of_a_reply_the_close_ends_and_is_sent_once(monkeypatch, wire_key, status, reason, fields):
+    mod, merge = _module(), {"sha": HEAD, "merge_method": "merge"}
+    opened = _wire(monkeypatch, _minted, b"HTTP/1.1 %d %s\r\n" % (status, reason) + fields + b"\r\n" + b'{"merged": true, "message": "done"}')
+
+    answer = mod.GitHubTransport("merge", REPO, key_path=wire_key).request("PUT", MERGE, body=merge)
+
+    assert answer == {"status": status, "data": None} and len(opened) == 2  # the token's connection, and the merge's
+    sent = opened[1].sent
+    assert sent.startswith(b"PUT " + MERGE.encode() + b" HTTP/1.1\r\n") and sent.count(b" HTTP/1.1\r\n") == 1
+    assert json.loads(sent.partition(b"\r\n\r\n")[2]) == merge and opened[1].reading.closed
+
+
+@pytest.mark.parametrize("status,reason", [(200, b"OK"), (409, b"Conflict")])
+def test_a_merge_reply_that_the_close_of_a_real_connection_ends_is_its_status_alone_and_a_read_of_it_is_refused(monkeypatch, status, reason):
+    mod, requests, reads = _module(), [], []
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(2)
+    listener.settimeout(3)
+
+    def serve():
+        for _ in range(2):  # the merge and then a read; each answer is ended by the close of its connection
+            try:
+                connection, _ = listener.accept()
+            except OSError:
+                return
+            with connection:
+                asked = b""
+                while b"\r\n\r\n" not in asked:
+                    more = connection.recv(4096)
+                    if not more:
+                        return
+                    asked += more
+                head, _, body = asked.partition(b"\r\n\r\n")
+                length = re.search(rb"(?i)content-length: *([0-9]+)", head)
+                while length and len(body) < int(length[1]):
+                    body += connection.recv(4096)
+                requests.append((head.split(b"\r\n")[0], body))
+                connection.sendall(b"HTTP/1.1 %d %s\r\nConnection: close\r\n\r\n" % (status, reason) + b'{"merged": true, "message": "done"}')
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    read = http.client.HTTPResponse.read
+    monkeypatch.setattr(http.client.HTTPResponse, "read", lambda self, *a: reads.append(self.status) or read(self, *a))
+    monkeypatch.setattr(mod, "_connect", lambda: http.client.HTTPConnection("127.0.0.1", listener.getsockname()[1], timeout=5))
+    try:
+        merged = mod._exchange("PUT", MERGE, f"Bearer {TOKEN}", {"sha": HEAD, "merge_method": "merge"})
+        reads_of_the_merge = list(reads)
+        with pytest.raises(mod.GitHubTransportError) as refused:
+            mod._exchange("GET", f"/repos/{REPO}/pulls/7", f"Bearer {TOKEN}")
+    finally:
+        thread.join(10)
+        listener.close()
+
+    assert merged == (status, None, None) and reads_of_the_merge == [] and refused.value.reason == "bad_response"
+    assert [line for line, _ in requests] == [b"PUT %s HTTP/1.1" % MERGE.encode(), b"GET /repos/%s/pulls/7 HTTP/1.1" % REPO.encode()]
+    assert json.loads(requests[0][1]) == {"sha": HEAD, "merge_method": "merge"}
+
+
+# ---- The declared representation of a 2xx body: no Content-Encoding, or exactly one identity; any other is refused before the decode ----
+# The reader of the public marker judges the same declaration before it decodes the marker. The GitHub reads are projected as evidence,
+# and they share this one receiver: a body in a coding that was never asked for (every request says Accept-Encoding: identity) is no
+# evidence, even when it happens to be JSON. A non-2xx answer, a merge's answer and a 2xx answer with no body are not decoded, so not judged.
+
+GZIPPED = gzip.compress(BODY)
+CODED = {  # a Content-Encoding declaration that is not "no field" and not exactly one field whose whole value is identity
+    "gzip": b"Content-Encoding: gzip\r\n", "br": b"Content-Encoding: br\r\n", "deflate": b"Content-Encoding: deflate\r\n",
+    "compress": b"Content-Encoding: compress\r\n", "zstd": b"Content-Encoding: zstd\r\n", "x-gzip": b"Content-Encoding: x-gzip\r\n",
+    "upper-case-coding": b"Content-Encoding: GZIP\r\n", "lower-case-name": b"content-encoding: gzip\r\n",
+    "upper-case-name": b"CONTENT-ENCODING: br\r\n", "among-other-fields": b"Server: x\r\nContent-Encoding: gzip\r\nX-A: 1\r\n",
+    "identity-then-gzip": b"Content-Encoding: identity, gzip\r\n", "gzip-then-identity": b"Content-Encoding: gzip, identity\r\n",
+    "identity-twice-in-a-field": b"Content-Encoding: identity, identity\r\n", "identity-with-a-parameter": b"Content-Encoding: identity;q=1\r\n",
+    "identity-and-a-word": b"Content-Encoding: identity x\r\n", "a-longer-word": b"Content-Encoding: identityx\r\n",
+    "a-shorter-word": b"Content-Encoding: identit\r\n", "quoted": b'Content-Encoding: "identity"\r\n', "empty": b"Content-Encoding:\r\n",
+    "blanks-only": b"Content-Encoding: \t \r\n", "comma": b"Content-Encoding: ,\r\n", "identity-and-a-comma": b"Content-Encoding: identity,\r\n",
+    "identity-in-two-fields": b"Content-Encoding: identity\r\nContent-Encoding: identity\r\n",
+    "identity-in-two-fields-of-two-cases": b"Content-Encoding: identity\r\ncontent-encoding: IDENTITY\r\n",
+    "identity-and-gzip-in-two-fields": b"Content-Encoding: identity\r\nContent-Encoding: gzip\r\n",
+    "gzip-and-identity-in-two-fields": b"Content-Encoding: gzip\r\nContent-Encoding: identity\r\n",
+    "gzip-in-two-fields": b"Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n",
+    "empty-and-identity-in-two-fields": b"Content-Encoding:\r\nContent-Encoding: identity\r\n",
+    "non-ascii-letter": "Content-Encoding: idéntity\r\n".encode(), "full-width-letters": "Content-Encoding: ｉｄｅｎｔｉｔｙ\r\n".encode(),
+    "dotless-i": "Content-Encoding: ıdentity\r\n".encode(), "latin-1-byte": b"Content-Encoding: identit\xe9\r\n",
+    "multibyte-alone": "Content-Encoding: é\r\n".encode(), "wildcard": b"Content-Encoding: *\r\n", "leading-comma": b"Content-Encoding: ,identity\r\n",
+    "two-identities-without-blanks": b"Content-Encoding: identity,identity\r\n", "a-longer-word-before": b"Content-Encoding: xidentity\r\n",
+    "split-token": b"Content-Encoding: ide ntity\r\n", "with-a-colon": b"Content-Encoding: identity:\r\n",
+    "identity-in-three-fields": b"Content-Encoding: identity\r\n" * 3, "identity-then-empty-in-two-fields": b"Content-Encoding: identity\r\nContent-Encoding:\r\n",
+    "empty-in-two-fields": b"Content-Encoding:\r\nContent-Encoding:\r\n"}
+NUL_CODINGS = {  # a Content-Encoding value with a NUL or another control character: the line is no field line, so the head is not intact
+    "identity-and-a-nul": b"identity\x00", "a-nul-alone": b"\x00", "a-nul-inside-the-token": b"ident\x00ity", "gzip-and-a-nul": b"gzip\x00",
+    "multibyte-text-and-a-nul": "identité".encode() + b"\x00", "identity-and-a-control": b"identity\x01", "identity-and-a-delete": b"identity\x7f"}
+UNCODED = {  # each is accepted: no Content-Encoding field, or exactly one whose whole value is the token identity, in any letter case
+    "no-field": b"", "identity": b"Content-Encoding: identity\r\n", "upper-case": b"Content-Encoding: IDENTITY\r\n",
+    "title-case": b"Content-Encoding: Identity\r\n", "mixed-case": b"Content-Encoding: iDeNtItY\r\n",
+    "lower-case-name": b"content-encoding: identity\r\n", "upper-case-name": b"CONTENT-ENCODING: identity\r\n",
+    "blanks-around-the-value": b"Content-Encoding: \t identity \t\r\n", "no-blank-after-the-colon": b"Content-Encoding:identity\r\n",
+    "among-other-fields": b"Server: x\r\nContent-Encoding: identity\r\nX-A: 1\r\n",
+    "other-fields-that-name-a-coding": b"Vary: Accept-Encoding\r\nX-Content-Encoding: gzip\r\nAccept-Encoding: gzip\r\nContent-Language: en\r\n"}
+SOME_CODED = {name: CODED[name] for name in ("gzip", "identity-and-gzip-in-two-fields", "empty", "upper-case-name", "identity-in-two-fields")}
+CODED_READS = {  # the reads whose answer is projected as evidence: path, the request's options, GitHub's body
+    "pull": (f"/repos/{REPO}/pulls/7", {}, PULL), "pull-facts": (f"/repos/{REPO}/pulls/7", {"facts": True}, PULL),
+    "ref": (REF, {}, json.dumps(WHOLE_REF).encode()), "ref-facts": (REF, {"facts": True}, json.dumps(WHOLE_REF).encode()),
+    "check-runs-facts": (f"/repos/{REPO}/commits/{HEAD}/check-runs",
+                         {"facts": True, "query": {"filter": "latest", "check_name": "quality", "per_page": 100}}, CHECKS)}
+
+
+@pytest.mark.parametrize("fields", CODED.values(), ids=CODED)
+def test_a_2xx_body_declared_in_any_coding_but_identity_is_refused_before_it_is_decoded(monkeypatch, fields):
+    decoded, decode = [], json.loads
+    monkeypatch.setattr(json, "loads", lambda *a, **k: decoded.append(a) or decode(*a, **k))
+    for status in (200, 201):
+        head = b"HTTP/1.1 %d X\r\n" % status + fields
+        assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY) == "bad_response", status
+        assert _over(monkeypatch, head + CHUNKED + b"\r\n" + _chunks(BODY)) == "bad_response", status
+        assert _over(monkeypatch, head + b"Content-Length: %d\r\n\r\n" % len(GZIPPED) + GZIPPED) == "bad_response", status
+    assert decoded == []
+
+
+@pytest.mark.parametrize("value", NUL_CODINGS.values(), ids=NUL_CODINGS)
+def test_a_content_encoding_line_with_a_nul_or_a_control_character_is_no_field_line_so_the_head_is_refused_whatever_the_status_or_call(monkeypatch, value):
+    for status in (200, 201, 204, 404, 409):
+        head = b"HTTP/1.1 %d X\r\nContent-Encoding: " % status + value + b"\r\n"
+        assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY) == "bad_response", status
+        assert _over(monkeypatch, head + CHUNKED + b"\r\n" + _chunks(BODY)) == "bad_response", status
+        assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY, "PUT", MERGE) == "bad_response", status
+
+
+@pytest.mark.parametrize("values", [(b"identity", b"identity"), (b"identity", b"gzip"), (b"gzip", b"identity"), (b"", b"identity"), (b"gzip", b"gzip")],
+                         ids=["identity-twice", "identity-then-gzip", "gzip-then-identity", "empty-then-identity", "gzip-twice"])
+def test_two_content_encoding_fields_are_a_list_and_not_one_field_wherever_they_stand_among_the_fields(monkeypatch, values):
+    first, second = (b"Content-Encoding: " + value + b"\r\n" for value in values)
+    other = b"Server: x\r\n"
+    for fields in (first + second + SIZED, first + SIZED + second, SIZED + first + second, first + other + SIZED + other + second):
+        assert _over(monkeypatch, OK + fields + b"\r\n" + BODY) == "bad_response", fields
+    for fields in (first + second + CHUNKED, first + CHUNKED + second, CHUNKED + first + second):
+        assert _over(monkeypatch, OK + fields + b"\r\n" + _chunks(BODY)) == "bad_response", fields
+
+
+def test_only_the_fields_of_the_final_reply_after_an_interim_one_are_judged_for_their_coding(monkeypatch):
+    interim, coded, identity = b"HTTP/1.1 100 Continue\r\n", b"Content-Encoding: gzip\r\n", b"Content-Encoding: identity\r\n"
+    assert _over(monkeypatch, interim + coded + b"\r\n" + OK + SIZED + b"\r\n" + BODY) == READ  # the interim reply's fields are dropped
+    assert _over(monkeypatch, interim + identity + b"\r\n" + OK + identity + SIZED + b"\r\n" + BODY) == READ  # and are no second field of the final reply's
+    assert _over(monkeypatch, interim + b"Server: x\r\n\r\n" + OK + coded + SIZED + b"\r\n" + BODY) == "bad_response"
+    assert _over(monkeypatch, interim + identity + b"\r\n" + OK + coded + CHUNKED + b"\r\n" + _chunks(BODY)) == "bad_response"
+
+
+@pytest.mark.parametrize("stream", [_Stream, _Dying], ids=["ends", "resets"])
+def test_a_coded_2xx_answer_whose_body_cannot_be_read_whole_is_a_network_error_like_any_cut_answer(monkeypatch, stream):
+    coded = OK + b"Content-Encoding: gzip\r\n"
+    assert _over(monkeypatch, coded + SIZED + b"\r\n" + BODY[:10], stream=stream) == "network_error"
+    assert _over(monkeypatch, coded + CHUNKED + b"\r\n" + _chunks(BODY)[:12], stream=stream) == "network_error"
+    assert _over(monkeypatch, coded + CHUNKED + b"\r\n" + _chunks(BODY, last=b"0\r\n"), stream=stream) == "network_error"
+
+
+@pytest.mark.parametrize("fields", UNCODED.values(), ids=UNCODED)
+def test_a_2xx_body_with_no_coding_or_exactly_one_identity_is_decoded_whole(monkeypatch, fields):
+    for status in (200, 201):
+        head = b"HTTP/1.1 %d X\r\n" % status + fields
+        assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY) == (status, VALUE, False)
+        assert _over(monkeypatch, head + CHUNKED + b"\r\n" + _chunks(BODY)) == (status, VALUE, False)
+
+
+@pytest.mark.parametrize("status", [301, 302, 400, 401, 404, 409, 422, 500, 502])
+def test_a_non_2xx_answer_is_not_judged_for_its_coding_but_its_head_still_is(monkeypatch, status):
+    head = b"HTTP/1.1 %d X\r\n" % status
+    for name, fields in SOME_CODED.items():
+        for body in (BODY, GZIPPED, b""):
+            assert _over(monkeypatch, _sized(body, head + fields)) == (status, None, False), (name, body[:4])
+            if body:
+                assert _over(monkeypatch, head + fields + CHUNKED + b"\r\n" + _chunks(body)) == (status, None, False), (name, body[:4])
+    assert _over(monkeypatch, _sized(BODY, head + b"Content-Encoding: gzip\x00\r\n")) == "bad_response"
+
+
+@pytest.mark.parametrize("fields", SOME_CODED.values(), ids=SOME_CODED)
+def test_a_merge_reply_is_not_judged_for_its_coding(monkeypatch, fields):
+    for status in (200, 409):
+        head = b"HTTP/1.1 %d X\r\n" % status + fields
+        assert _over(monkeypatch, head + SIZED + b"\r\n" + BODY, "PUT", MERGE) == (status, None, None)
+        assert _over(monkeypatch, head + CHUNKED + b"\r\n" + _chunks(BODY), "PUT", MERGE) == (status, None, None)
+        assert _over(monkeypatch, head + b"\r\n" + BODY, "PUT", MERGE, stream=_Dying) == (status, None, None)
+
+
+@pytest.mark.parametrize("fields", SOME_CODED.values(), ids=SOME_CODED)
+def test_a_2xx_answer_with_no_body_is_not_judged_for_its_coding(monkeypatch, fields):
+    for status in (200, 201, 202):
+        head = b"HTTP/1.1 %d X\r\n" % status + fields
+        assert _over(monkeypatch, head + b"Content-Length: 0\r\n\r\n") == (status, None, False)
+        assert _over(monkeypatch, head + CHUNKED + b"\r\n" + b"0\r\n\r\n") == (status, None, False)
+    assert _over(monkeypatch, b"HTTP/1.1 204 X\r\n" + fields + b"\r\n") == (204, None, False)
+
+
+@pytest.mark.parametrize("fields", [CODED["gzip"], CODED["identity-and-gzip-in-two-fields"], CODED["empty"]], ids=["gzip", "identity-and-gzip", "empty"])
+@pytest.mark.parametrize("path,options,body", CODED_READS.values(), ids=CODED_READS)
+def test_a_coded_2xx_answer_of_an_endpoint_is_a_bad_response_and_is_projected_to_nothing(monkeypatch, wire_key, path, options, body, fields):
+    def answered(coding):
+        return OK + coding + b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+    outcome, opened = _ask(monkeypatch, wire_key, _minted, answered(fields), path, **options)
+    assert outcome == "bad_response" and len(opened) == 2
+    outcome, opened = _ask(monkeypatch, wire_key, _minted, answered(UNCODED["upper-case"]), path, **options)  # the same read, declared identity
+    assert isinstance(outcome, dict) and outcome["status"] == 200 and len(opened) == 2
+
+
+@pytest.mark.parametrize("fields", [CODED["gzip"], CODED["identity-and-gzip-in-two-fields"], CODED["empty"], CODED["identity-in-two-fields"]],
+                         ids=["gzip", "identity-and-gzip", "empty", "identity-in-two-fields"])
+def test_a_coded_token_answer_mints_nothing_and_no_endpoint_is_asked(monkeypatch, wire_key, fields):
+    def declared(coding):
+        return lambda sent: _minted(sent).replace(b"Content-Length: ", coding + b"Content-Length: ", 1)
+
+    outcome, opened = _ask(monkeypatch, wire_key, declared(fields), _sized(PULL))
+    assert outcome == "bad_response" and len(opened) == 1
+    outcome, opened = _ask(monkeypatch, wire_key, declared(UNCODED["identity"]), _sized(PULL))  # the same answer, declared identity
+    assert outcome["status"] == 200 and len(opened) == 2

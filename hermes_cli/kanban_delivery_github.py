@@ -216,9 +216,11 @@ def _names_next_page(link: str | None) -> bool | None:
     return any("next" in rel[1].lower().split() for rel in rels)
 
 
-# An answer is read as raw bytes (RFC 9112 2.2, 4, 5, 6.3, 7.1.1; RFC 9110 5.6, 8.6) and matched whole, line by line: http.client's parser
+# An answer is read as raw bytes (RFC 9112 2.2, 4, 5, 6.3, 7.1.1; RFC 9110 5.6, 8.4, 8.6) and matched whole, line by line: http.client's parser
 # and the email package normalize what they read (a sign or underscore in the status code or the length, a bare LF as a line end, a
-# name with a space, a body no framing ends, a lax chunk decoder) and so hide a malformed message. Comparisons are on bytes, ASCII only.
+# name with a space, a body no framing ends, a lax chunk decoder) and so hide a malformed message. The head is judged whole when it is
+# read, and so are framing fields that are invalid or contradict each other; whether the framing proves a body complete is judged where the
+# body is read (a merge's never is), and the coding it declares where it would be decoded. Comparisons are on bytes, ASCII only.
 _WIRE_TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 _WIRE_QUOTED = rb'"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
 _WIRE_TEXT = rb"[\t\x20-\x7e\x80-\xff]*"
@@ -275,6 +277,12 @@ def _refuse_constant(name):
     raise ValueError(name)  # NaN and the infinities are no JSON
 
 
+def _uncoded(fields) -> bool:
+    """True when the reply has no Content-Encoding field, or exactly one whose whole value is the token identity (any letter case)."""
+    codings = [value for name, value in fields if name == b"content-encoding"]
+    return not codings or (len(codings) == 1 and codings[0].lower() == b"identity")
+
+
 class _Response(http.client.HTTPResponse):
     """An answer that this module reads: http.client's own parsing of the status line, the fields and the framing is not used."""
 
@@ -288,15 +296,22 @@ class _Response(http.client.HTTPResponse):
         lengths = [value for name, value in fields if name == b"content-length"]  # a repeated field is not one length
         codings = [value for name, value in fields if name == b"transfer-encoding"]
         self.version, self.status, self.reason, self.fields = version, status, "", fields
-        self.chunked, self.length, self.will_close = False, None, True  # one request per connection
+        self.chunked, self.length, self.will_close, self.unframed = False, None, True, False  # one request per connection
         if status < 200 or status in (204, 304):
             self.length = 0  # no body, whatever the fields say
-        elif len(lengths) == 1 and not codings and _LENGTH_DIGITS.fullmatch(lengths[0]):
+        elif len(lengths) > 1 or (lengths and codings) or (codings and version == 10) or (lengths and not _LENGTH_DIGITS.fullmatch(lengths[0])):
+            raise _Malformed  # framing fields that are invalid or contradict each other: no head to trust, whatever call it answers
+        elif lengths:
             self.length = int(lengths[0].lstrip(b"0")[:19] or b"0")  # 19 digits are past any body; int() refuses thousands
-        elif len(codings) == 1 and not lengths and version == 11 and _CHUNKED_CODING.fullmatch(codings[0]):
+        elif len(codings) == 1 and _CHUNKED_CODING.fullmatch(codings[0]):
             self.chunked = True
         else:
-            raise _Malformed  # nothing but the end of the connection, or two framings, or none that can be trusted
+            self.unframed = True  # only the end of the connection, or a coding that does not end in chunked, ends the body
+
+    def read(self, amt=None):
+        if self.unframed:  # a cut body would look whole; a call that never reads its body (a merge's) does not come here
+            raise _Malformed
+        return super().read(amt)
 
     def getheader(self, name, default=None):
         values = [value.decode("latin-1") for field, value in self.fields if field == name.lower().encode("latin-1")]
@@ -339,7 +354,11 @@ def _exchange(method: str, target: str, authorization: str, payload=None) -> tup
     its Link header names a next page (:func:`_names_next_page`). No header is passed on. The whole
     message is judged before any of it is used: a status line, field lines, framing, body or JSON
     that is not intact and unambiguous is a "bad_response", a dropped or short one a "network_error".
-    A merge's answer is its head alone: its body is never read."""
+    So is a 2xx body that declares a content coding (:func:`_uncoded`): every request asks for
+    identity, and a body in another coding is no evidence even when it parses. A body is read only
+    when a length or chunks end it. A merge's answer is its head alone: its body is never read, so
+    nothing need end it (the close of the connection may), but its head and its framing fields must
+    be intact."""
     body = None if payload is None else json.dumps(payload).encode()
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
                "User-Agent": "hermes-kanban-delivery", "Authorization": authorization}
@@ -371,6 +390,8 @@ def _exchange(method: str, target: str, authorization: str, payload=None) -> tup
         raise GitHubTransportError(failure)
     if not 200 <= status < 300 or not raw:
         return status, None, more  # GitHub's error text and redirect targets are never passed on
+    if not _uncoded(response.fields):  # only a body that is about to be decoded is judged for its coding
+        raise GitHubTransportError("bad_response")
     try:
         value = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys, parse_constant=_refuse_constant)
     except (ValueError, RecursionError):

@@ -2922,3 +2922,96 @@ def test_a_bound_ref_answer_over_the_real_receiver_is_read_in_any_spelling_with_
     raw_hub.answers[slot] = _message(made if isinstance(made, bytes) else json.dumps(made).encode())
     assert env.observe() == FULL
     assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE] and (env.made, env.touched) == ([(("read_checks", REAL), {})], [])
+
+
+# ---- The declared representation of a GitHub answer is judged before its JSON is read: a body in a coding nobody asked for is no evidence ----
+# Every request says Accept-Encoding: identity. The shared receiver refuses a 2xx answer that declares another coding, or says it in a way
+# that is not one identity token, as the reader refuses a coded marker: its bytes may well be JSON, and that is not enough. Only the record
+# that the read carried is gone, with its fixed reason; the other reads, the requests and the token's permissions are those of an intact answer.
+
+GITHUB_FRAMINGS = {
+    "length": lambda body, code, fields: _message(body, code, fields=fields + b"Content-Length: %d\r\n" % len(body)),
+    "chunked": lambda body, code, fields: _in_chunks(body, code=code, fields=fields + b"Transfer-Encoding: chunked\r\n")}
+DECLARED = {  # the Content-Encoding fields of an answer that is not read
+    "gzip": b"Content-Encoding: gzip\r\n", "brotli": b"Content-Encoding: br\r\n", "deflate": b"Content-Encoding: deflate\r\n",
+    "upper-case-gzip": b"Content-Encoding: GZIP\r\n", "lower-case-name": b"content-encoding: gzip\r\n", "wildcard": b"Content-Encoding: *\r\n",
+    "empty": b"Content-Encoding:\r\n", "blanks-only": b"Content-Encoding: \t \r\n", "identity-then-gzip": b"Content-Encoding: identity, gzip\r\n",
+    "two-identities": b"Content-Encoding: identity, identity\r\n", "with-a-parameter": b"Content-Encoding: identity;q=1\r\n",
+    "longer-token": b"Content-Encoding: identityx\r\n", "multibyte-text": "Content-Encoding: identité\r\n".encode(),
+    "latin-1-letter": b"Content-Encoding: identit\xe9\r\n", "identity-in-two-fields": b"Content-Encoding: identity\r\nContent-Encoding: identity\r\n",
+    "identity-and-gzip-in-two-fields": b"Content-Encoding: identity\r\nContent-Encoding: gzip\r\n",
+    "gzip-in-two-fields": b"Content-Encoding: gzip\r\nContent-Encoding: gzip\r\n", "a-nul-in-the-value": b"Content-Encoding: identity\x00\r\n"}
+READ_AS_IDENTITY = {  # the Content-Encoding fields of an answer that is read like any other
+    "no-field": b"", "identity": b"Content-Encoding: identity\r\n", "upper-case": b"Content-Encoding: IDENTITY\r\n",
+    "capitalized": b"Content-Encoding: Identity\r\n", "mixed-case": b"Content-Encoding: iDeNtItY\r\n",
+    "blanks-around": b"Content-Encoding:   identity \t \r\n", "tabs-around": b"Content-Encoding:\tidentity\t\r\n",
+    "no-blank-after-the-colon": b"Content-Encoding:identity\r\n", "lower-case-name": b"content-encoding: identity\r\n",
+    "upper-case-name": b"CONTENT-ENCODING: identity\r\n",
+    "among-other-fields": b"Server: GitHub.com\r\nContent-Encoding: identity\r\nX-Request-Id: 8A1B:2C3D\r\n",
+    "other-fields-that-name-a-coding": b"Vary: Accept-Encoding\r\nX-Content-Encoding: gzip\r\nContent-Language: en\r\n"}
+
+
+def _declared_in(framing, fields):
+    """The answer of an endpoint carrying `fields` among its head, framed as the case says."""
+    return lambda body, code: GITHUB_FRAMINGS[framing](body, code, fields)
+
+
+@pytest.mark.parametrize("slot", SLOTS)
+@pytest.mark.parametrize("framing", GITHUB_FRAMINGS)
+@pytest.mark.parametrize("fields", DECLARED.values(), ids=list(DECLARED))
+def test_an_answer_in_a_coding_that_was_not_asked_for_is_refused_whole_and_costs_the_receipt_only_what_that_read_carried(env, raw_hub, slot, framing, fields):
+    _shape(raw_hub, [slot], _declared_in(framing, fields))
+    assert env.observe() == _left(slot)
+    assert _routes(raw_hub) == ROUTES[slot] and raw_hub.sockets == len(ROUTES[slot])
+    assert (env.made, env.touched, env.hub.calls) == ([(("read_checks", REAL), {})], [], [])
+
+
+@pytest.mark.parametrize("framing", GITHUB_FRAMINGS)
+def test_a_coded_main_ref_read_leaves_main_none_with_its_reason_and_the_live_ref_and_the_marker_as_they_were(env, raw_hub, framing):
+    _shape(raw_hub, ["main"], _declared_in(framing, DECLARED["gzip"]))
+    result = closed(env.observe())
+    assert result["main"] is None and result["reasons"] == {"main": "main_unavailable", "operation": NO_OP}
+    assert result["live"] == live_rec(n=80) and result["served"] == served_rec(n=81)
+    assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE] and env.made == [(("read_checks", REAL), {})]
+
+
+@pytest.mark.parametrize("framing", GITHUB_FRAMINGS)
+def test_a_coded_live_ref_read_leaves_live_none_with_its_reason_and_the_main_ref_and_the_marker_as_they_were(env, raw_hub, framing):
+    _shape(raw_hub, ["live"], _declared_in(framing, DECLARED["gzip"]))
+    result = closed(env.observe())
+    assert result["live"] is None and result["reasons"] == {"live": "live_unavailable", "operation": NO_OP}
+    assert result["main"] == main_rec() and result["served"] == served_rec(n=81)
+    assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE] and env.made == [(("read_checks", REAL), {})]
+
+
+@pytest.mark.parametrize("framing", GITHUB_FRAMINGS)
+def test_a_coded_check_runs_read_keeps_the_main_ref_with_no_quality_and_its_reason(env, raw_hub, framing):
+    _shape(raw_hub, ["checks"], _declared_in(framing, DECLARED["gzip"]))
+    result = closed(env.observe())
+    assert result["main"] == main_rec(quality=None) and result["reasons"] == {"quality": "quality_unavailable", "operation": NO_OP}
+    assert result["live"] == live_rec() and result["served"] == served_rec()
+    assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE] and env.made == [(("read_checks", REAL), {})]
+
+
+def test_a_coded_token_answer_is_asked_again_for_the_second_ref_and_leaves_no_quality_read(env, raw_hub):
+    _shape(raw_hub, SLOTS, _declared_in("length", DECLARED["gzip"]))
+    result = closed(env.observe())
+    assert (result["main"], result["live"], result["served"]) == (None, None, served_rec(n=80))
+    assert result["reasons"] == {"main": "main_unavailable", "live": "live_unavailable", "operation": NO_OP}
+    assert _routes(raw_hub) == ROUTES["mint"]
+
+
+@pytest.mark.parametrize("slot", SLOTS)
+@pytest.mark.parametrize("framing", GITHUB_FRAMINGS)
+@pytest.mark.parametrize("fields", READ_AS_IDENTITY.values(), ids=list(READ_AS_IDENTITY))
+def test_an_answer_that_declares_no_coding_or_exactly_one_identity_is_read_like_any_other_on_each_of_the_four_reads(env, raw_hub, slot, framing, fields):
+    _shape(raw_hub, [slot], _declared_in(framing, fields))
+    assert env.observe() == FULL
+    assert _routes(raw_hub) == [MINT_LINE, MAIN_LINE, LIVE_LINE, CHECKS_LINE] and raw_hub.sockets == 4
+    assert (env.made, env.touched, env.hub.calls) == ([(("read_checks", REAL), {})], [], [])
+
+
+@pytest.mark.parametrize("slot", SLOTS)
+def test_a_coded_answer_that_the_connection_cuts_inside_its_body_refuses_the_read_and_leaks_nothing(env, raw_hub, slot):
+    _shape(raw_hub, [slot], lambda body, code: Dies(_declared_in("length", DECLARED["gzip"])(body, code)[:-7]))
+    assert env.observe() == _left(slot) and _routes(raw_hub) == ROUTES[slot]
