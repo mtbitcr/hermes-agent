@@ -914,3 +914,55 @@ def format_report(report: Report) -> list[str]:
     if report.unreadable:
         lines.append(f"# unreadable: {len(report.unreadable)}")
     return lines
+
+
+_EDIT_PHRASES = (
+    ("1 saved example", "{n} saved examples"),
+    ("1 test that compares the whole answer", "{n} tests that compare the whole answer"),
+    ("1 skip-listed test", "{n} skip-listed tests"),
+)
+_OTHER_PHRASE = ("1 other test", "{n} other tests")
+
+
+def _phrase(forms: tuple[str, str], n: int) -> str:
+    return forms[0] if n == 1 else forms[1].format(n=n)
+
+
+def _join_phrases(phrases: list[str]) -> str:
+    return phrases[0] if len(phrases) == 1 else " and ".join(phrases) if len(phrases) == 2 else ", ".join(phrases[:-1]) + ", and " + phrases[-1]
+
+
+def plan_scope(report: Report) -> dict[str, object]:
+    """Sort the rows of *report* into the paths to own, the tests that must pass with no edit and the
+    paths that stop the card, plus the owner sentence. Pure: *report* is only read."""
+    saved, whole, skipped, must, stop = set(), set(), set(), set(), set()
+    for hint in report.hints:
+        if 1 in hint.rules or hint.imports_pinning_test or (7 in hint.rules and hint.path.startswith("tests/") and hint.path.endswith(".py")):
+            must.add(hint.path)
+        if 5 in hint.rules and not hint.unresolved_line:
+            saved.add(hint.path)
+        if 6 in hint.rules:
+            whole.add(hint.path)
+        if 8 in hint.rules and SKIP_LIST in hint.lists:
+            skipped.add(hint.path)
+        if (8 in hint.rules and MODULE_LIST in hint.lists) or (9 in hint.rules and hint.ceiling - hint.line_count == 0):
+            stop.add(hint.path)
+    own = saved | whole | skipped
+    must -= own
+    counts = (len(saved), len(whole - saved), len(skipped - saved - whole))
+    edits = [_phrase(forms, n) for forms, n in zip(_EDIT_PHRASES, counts) if n]
+    other = _phrase(_OTHER_PHRASE, len(must)) if must else ""
+    if edits and other:
+        sentence = f"This change updates {_join_phrases(edits)}, and {other} must pass unchanged."
+    elif edits:
+        sentence = f"This change updates {_join_phrases(edits)}."
+    elif other:
+        sentence = f"{other} must pass unchanged."
+    else:
+        sentence = "The scope report adds no edits or test checks."
+    return {
+        "own": sorted(own),
+        "must_pass_with_no_edit": sorted(must),
+        "stop_before_the_card": sorted(stop),
+        "owner_sentence": sentence,
+    }
