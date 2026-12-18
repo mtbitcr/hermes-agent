@@ -334,12 +334,126 @@ FACT_15_OWN = [f"tests/contracts/owner_payloads/owner_decisions/{n}.json" for n 
 ]
 
 
+def _phrase(n: int, one: str, many: str) -> str:
+    return one if n == 1 else many.format(n=n)
+
+
+def _expected_sentence(saved: int, whole: int, skipped: int, other: int) -> str:
+    edits = [
+        _phrase(n, one, many)
+        for n, one, many in (
+            (saved, "1 saved example", "{n} saved examples"),
+            (whole, "1 test that compares the whole answer", "{n} tests that compare the whole answer"),
+            (skipped, "1 skip-listed test", "{n} skip-listed tests"),
+        )
+        if n
+    ]
+    rest = _phrase(other, "1 other test", "{n} other tests") if other else ""
+    joined = ""
+    if edits:
+        joined = edits[0] if len(edits) == 1 else " and ".join(edits) if len(edits) == 2 else ", ".join(edits[:-1]) + ", and " + edits[-1]
+    if edits and rest:
+        return f"This change updates {joined}, and {rest} must pass unchanged."
+    if edits:
+        return f"This change updates {joined}."
+    if rest:
+        return f"{rest} must pass unchanged."
+    return "The scope report adds no edits or test checks."
+
+
+def _check_plan_against_rows(plan: dict, hints, owned: str) -> None:
+    """Relations between the rows of a report and its plan, from the closed mapping (fact 5)."""
+    saved = {h.path for h in hints if 5 in h.rules and not h.unresolved_line}
+    whole = {h.path for h in hints if 6 in h.rules}
+    skipped = {h.path for h in hints if 8 in h.rules and SKIPS in h.lists}
+    stops = {h.path for h in hints if (8 in h.rules and MODULES in h.lists) or (9 in h.rules and h.ceiling == h.line_count)}
+    must_rows = {
+        h.path for h in hints
+        if 1 in h.rules or h.imports_pinning_test or (7 in h.rules and h.path.startswith("tests/") and h.path.endswith(".py"))
+    }
+    own, must, stop = _lists(plan)
+    for part in (own, must, stop):
+        assert part == sorted(set(part))
+    assert set(own) <= saved | whole | skipped
+    assert set(own) >= saved | whole | skipped
+    assert not set(own) & set(must)
+    assert set(must) <= must_rows
+    assert set(must) == must_rows - set(own)
+    assert set(stop) == stops
+    assert bool(stop) == bool(stops)
+    assert owned not in own and owned not in must
+    assert (owned in stop) == (owned in stops)
+    assert plan["owner_sentence"] == _expected_sentence(
+        len(saved), len(whole - saved), len(skipped - saved - whole), len(must)
+    )
+
+
 @pytest.mark.skipif(not (REPO / OWNED_RELEASE).is_file(), reason="release module is not in this checkout")
-def test_real_release_report_matches_fact_15():
-    plan = plan_scope(find_hints(REPO, [OWNED_RELEASE]))
-    assert plan == {
+def test_live_release_report_rows_map_to_the_plan():
+    report = find_hints(REPO, [OWNED_RELEASE])
+    _check_plan_against_rows(plan_scope(report), report.hints, OWNED_RELEASE)
+
+
+def _fact_15_report() -> Report:
+    gateway = FACT_15_OWN[-3:]
+    contracts = FACT_15_OWN[-4]
+    json_rows = [Hint(p, (5,), ("closure",)) for p in FACT_15_OWN[:24]]
+    json_rows += [Hint(FACT_15_OWN[0], (5,), every_example=True), Hint(FACT_15_OWN[1], (3, 5))]
+    json_rows += [Hint(p, (5,)) for p in reversed(FACT_15_OWN[:24])]
+    rows = json_rows + [
+        Hint(contracts, (), imports_pinning_test=True),
+        Hint(contracts, (5,), unresolved_line=40),
+        Hint("tests/contracts/test_other_release.py", (5,), unresolved_line=9),
+        Hint("gateway/platforms/api_server_release_helpers.py", (2, 3)),
+    ]
+    rows += [Hint(contracts, (6,), unresolved_line=162 + i) for i in range(8)]
+    for path in gateway:
+        rows.append(Hint(path, (1,)))
+        rows += [Hint(path, (6,), unresolved_line=10 + i) for i in range(7)]
+        rows.append(Hint(path, (7,), symbol="release_helper", unresolved_line=3))
+        rows.append(Hint(path, (10,), lanes=("Linux test slices",)))
+    return Report(tuple(rows), {n: 0 for n in range(1, 11)})
+
+
+def test_fact_15_plan_from_fixed_report_rows():
+    report = _fact_15_report()
+    expected = {
         "own": FACT_15_OWN,
         "must_pass_with_no_edit": [],
         "stop_before_the_card": [],
         "owner_sentence": "This change updates 24 saved examples and 4 tests that compare the whole answer.",
     }
+    assert plan_scope(report) == expected
+    assert plan_scope(Report(tuple(reversed(report.hints)), report.counts)) == expected
+    _check_plan_against_rows(expected, report.hints, OWNED_RELEASE)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p.update(own=p["own"][1:]),
+        lambda p: p.update(own=p["own"] + ["tests/extra.py"]),
+        lambda p: p.update(own=p["own"] + [OWNED_RELEASE]),
+        lambda p: p.update(own=sorted(p["own"] + p["own"][:1])),
+        lambda p: p.update(must_pass_with_no_edit=[p["own"][0]]),
+        lambda p: p.update(stop_before_the_card=[OWNED_RELEASE]),
+        lambda p: p.update(owner_sentence="This change updates 24 saved examples and 5 tests that compare the whole answer."),
+    ],
+    ids=["missing", "extra", "owned-input", "duplicate", "overlap", "stop", "sentence"],
+)
+def test_row_relations_reject_a_wrong_plan(mutate):
+    report = _fact_15_report()
+    plan = copy.deepcopy(plan_scope(report))
+    mutate(plan)
+    with pytest.raises(AssertionError):
+        _check_plan_against_rows(plan, report.hints, OWNED_RELEASE)
+
+
+def test_row_relations_on_a_report_with_a_stop_row():
+    hints = [Hint(OWNED_RELEASE, (8,), lists=(MODULES,)), Hint(T, (1,))]
+    plan = plan_scope(_report(*hints))
+    assert plan["stop_before_the_card"] == [OWNED_RELEASE]
+    _check_plan_against_rows(plan, hints, OWNED_RELEASE)
+    plan["stop_before_the_card"] = []
+    with pytest.raises(AssertionError):
+        _check_plan_against_rows(plan, hints, OWNED_RELEASE)
