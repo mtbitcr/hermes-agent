@@ -206,11 +206,17 @@ def _record() -> list[str]:
 
 def _released(monkeypatch, root, *kinds, host=None, **app) -> tuple[int, int, PlatformHost, App]:
     """test_release_owner_app_run's _app_run, with release_cmd's own _check_pages in place of App's
-    fake: the check of this card runs in the release."""
+    fake: the check of this card runs in the release. Unless the test set a clock of its own, the
+    check runs on the real clock: the supervisor holds the check's absolute deadline against the
+    system's clock, which _run's test clock is not."""
     batch_id = _accepted_parts(*kinds)
     host = host or PlatformHost()
     stub = App(root.parent, host.note, **app).install(monkeypatch)
     monkeypatch.setattr(release_cmd, "_check_pages", REAL_CHECK_PAGES)
+    real = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep)  # taken before _run's clock
+    for module in (release_owner_app_after, owner_write_watch):
+        if module.time is time:
+            monkeypatch.setattr(module, "time", real)
     return batch_id, _run(monkeypatch, host), host, stub
 
 
@@ -388,8 +394,11 @@ def test_f2_a_launch_error_never_shows_its_text(root, monkeypatch, capsys):
 def _clock_moves_when_read(monkeypatch, start: float, moves: dict) -> list:
     """time.monotonic of the check and of its runner: ``start``, then the value of ``moves`` (the runner's read size:
     64 for the supervisor's status pipe, 65536 for the script's output) as soon as the runner has read a chunk of that
-    size whose start is the key's text. The reads themselves are real."""
+    size whose start is the key's text. The reads themselves are real. The check and its runner see these values moved
+    by a whole number of seconds onto the system's clock, so that ``start`` is about now there: the supervisor holds
+    the check's absolute deadline against that clock."""
     now = [start]
+    shift = round(time.monotonic() - start)  # whole seconds: the sums stay exact (1600.0 is still the deadline)
 
     def read(fd, size):
         chunk = os.read(fd, size)
@@ -400,7 +409,7 @@ def _clock_moves_when_read(monkeypatch, start: float, moves: dict) -> list:
 
     monkeypatch.setattr(owner_write_watch, "os", SimpleNamespace(**{**vars(os), "read": read}))
     for module in (release_owner_app_after, owner_write_watch):
-        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=time.sleep))
+        monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0] + shift, sleep=time.sleep))
     return now
 
 
@@ -1329,3 +1338,92 @@ def _running_pid(pid: int) -> bool:
         return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
     except psutil.NoSuchProcess:
         return False
+
+
+# --- round 4: a supervisor started late, and a supervisor killed -------------------------------------------------
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize("launch", ["output-pipe", "no-pipe-fallback"])
+def test_fix_1_a_supervisor_started_past_the_deadline_gives_the_ten_minute_line_and_starts_no_script(
+    root, monkeypatch, capsys, launch
+):
+    """Fix 1 (finding 2): the supervisor's startup is delayed past the check's absolute deadline (made short here).
+    It holds that same deadline and the stop request right before its one launch: the script never starts (no
+    marker), no status is reported, the end is still confirmed, and the line is the ten-minute line, on both launch
+    paths."""
+    marker = root / "started"
+    _script(root, text=f"#!/bin/sh\n: > '{marker}'\nexit 0\n")
+    monkeypatch.setattr(owner_write_watch, "_PAGE_CHECK_SUPERVISOR",
+                        "import time\ntime.sleep(1.5)\n" + owner_write_watch._PAGE_CHECK_SUPERVISOR)
+    monkeypatch.setattr(release_owner_app_after, "_DEADLINE_SECONDS", 0.5)
+    statuses = []
+
+    def read(fd, size):  # the runner's reads of the status pipe (64 bytes at a time) are noted; the reads are real
+        chunk = os.read(fd, size)
+        if size == 64:
+            statuses.append(chunk)
+        return chunk
+
+    monkeypatch.setattr(owner_write_watch, "os", SimpleNamespace(**{**vars(os), "read": read}))
+    real = subprocess.Popen
+
+    def popen(argv, **options):
+        if launch == "no-pipe-fallback" and options["stdout"] == subprocess.PIPE:
+            raise OSError(24, "Too many open files")
+        return real(argv, **options)
+
+    made = _launches(monkeypatch, popen)
+
+    assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, TOO_LONG)
+    assert made[-1]["options"]["stdout"] == (subprocess.PIPE if launch == "output-pipe" else subprocess.DEVNULL)
+    assert made[-1]["process"].returncode == 0 and b"".join(statuses) == b"" and not marker.exists()
+    assert _free(root) and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.live_system_guard_bypass  # the test's own cleanup signals the detached descendant
+@pytest.mark.linux_only
+def test_fix_2_c_a_killed_supervisor_raises_and_the_release_process_keeps_the_lock(root, tmp_path, monkeypatch, capsys):
+    """Fix 2 (finding 1) (c): the supervisor is killed (SIGKILL: no cleanup of its own can run) while a detached
+    descendant of the script (double fork, own session) and the release process live. The runner raises
+    PageCheckTreeRunning, check_pages gives its line for that case (the type: the deadline had not passed), and the
+    journeys run lock stays held by the release process: a non-blocking flock on a fresh open of run.lock fails.
+    Not held here: that the tree is empty once both have exited (the owner's accepted known limit)."""
+    pids = tmp_path / "pids"
+    helper = tmp_path / "launcher.py"
+    helper.write_text(
+        "import os, sys, time\n"
+        "if os.fork() == 0:\n"
+        "    os.setsid()\n"
+        "    if os.fork() == 0:\n"
+        "        open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+        "        time.sleep(1000)\n"
+        "    os._exit(0)\n"
+        "os._exit(0)\n"
+    )
+    _script(root, text=f"#!/bin/sh\n'{sys.executable}' '{helper}' '{pids}'\n"
+                       f"while [ ! -s '{pids}' ]; do sleep 0.01; done\nkill -KILL $PPID\nexit 0\n")
+    raised = []
+    run = owner_write_watch._run_page_check
+
+    def runner(*args, **kwargs):
+        try:
+            return run(*args, **kwargs)
+        except BaseException as error:
+            raised.append(error)
+            raise
+
+    monkeypatch.setattr(owner_write_watch, "_run_page_check", runner)
+    made = _launches(monkeypatch, subprocess.Popen)
+    try:
+        assert release_owner_app_after.check_pages(7) == NOT_FINISHED.format(7, ERROR.format("PageCheckTreeRunning"))
+        [error] = raised
+        assert type(error) is owner_write_watch.PageCheckTreeRunning and not error.deadline_passed
+        [launch] = made
+        assert launch["process"].returncode == -signal.SIGKILL and _running_pid(int(pids.read_text()))
+        assert len(release_owner_app_after._LOCKS_KEPT_TO_THE_END) == 1 and not _free(root)
+        assert capsys.readouterr() == ("", "")
+    finally:  # the test's own cleanup, by identity: the listed descendant, while it still runs
+        with contextlib.suppress(psutil.Error, OSError, ValueError):
+            if "launcher.py" in " ".join((process := psutil.Process(int(pids.read_text()))).cmdline()):
+                process.kill()

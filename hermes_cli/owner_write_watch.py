@@ -865,19 +865,22 @@ class PageCheckTreeRunning(RuntimeError):
         self.deadline_passed = deadline_passed
 
 
-# Whole-tree mode: the supervisor, run as ``python -I -S -c _PAGE_CHECK_SUPERVISOR seconds status_fd path names...`` in
-# a new session, with the standard library only. A child subreaper, it gets every orphan of the script's tree however
-# it detached (setsid, double fork, an ended launcher). It starts the script with no standard input, its own standard
-# output (the data pipe or /dev/null), no standard error, no other descriptor and only the named variables of its own
-# environment (never one its interpreter added, such as the LC_CTYPE of PEP 538). It reports the script's status on
-# status_fd ("S <code>", or "N" when the script did not start) as soon as it sees it, then kills its children layer by
-# layer (an unreaped child's pid is its own) and reaps until waitpid raises ChildProcessError: no descendant is left.
-# It stops the same way on EOF on its standard input, at its own copy of the deadline and on SIGTERM or SIGINT. It
-# exits 0 only after that proof, and what it inherited (the journeys run lock) is held until then.
+# Whole-tree mode: the supervisor, run as ``python -I -S -c _PAGE_CHECK_SUPERVISOR deadline status_fd path names...``
+# in a new session, with the standard library only. ``deadline`` is the caller's own absolute time.monotonic() limit
+# (CLOCK_MONOTONIC is system-wide), held as it is for the whole run. A child subreaper, it gets every orphan of the
+# script's tree however it detached (setsid, double fork, an ended launcher). Right before its one launch it checks the
+# deadline and the stop request (EOF on its standard input): when either holds, it starts nothing and reports nothing.
+# It starts the script with no standard input, its own standard output (the data pipe or /dev/null), no standard
+# error, no other descriptor and only the named variables of its own environment (never one its interpreter added,
+# such as the LC_CTYPE of PEP 538). It reports the script's status on status_fd ("S <code>", or "N" when the script
+# could not start) as soon as it sees it, then kills its children layer by layer (an unreaped child's pid is its own)
+# and reaps until waitpid raises ChildProcessError: no descendant is left. A listing of /proc that fails gives up
+# nothing: that round reaps, waits briefly and lists again. It stops the same way on EOF on its standard input, at the
+# deadline and on SIGTERM or SIGINT. It exits 0 only after that proof, and what it inherited (the journeys run lock)
+# is held until then.
 _PAGE_CHECK_SUPERVISOR = r"""
 import os, select, signal, subprocess, sys, time
-seconds, status_fd, path, names = float(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:]
-end = time.monotonic() + seconds
+end, status_fd, path, names = float(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:]
 asked = []
 signal.signal(signal.SIGTERM, lambda signum, frame: asked.append(signum))
 signal.signal(signal.SIGINT, lambda signum, frame: asked.append(signum))
@@ -901,7 +904,7 @@ def children():
                 continue
     return found
 
-script = status = None
+script = status = stop = None
 try:
     try:
         import ctypes
@@ -910,11 +913,13 @@ try:
         reaper = False
     if reaper:
         environ = {os.fsencode(name): os.environb[os.fsencode(name)] for name in names if os.fsencode(name) in os.environb}
-        try:
-            script = subprocess.Popen([path], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environ)
-        except OSError:
-            pass
-    if script is None:
+        stop = not time.monotonic() < end or select.select([0], [], [], 0)[0] and not os.read(0, 512)
+        if not stop:
+            try:
+                script = subprocess.Popen([path], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environ)
+            except OSError:
+                pass
+    if script is None and not stop:
         report("N\n")
     devnull = os.open(os.devnull, os.O_WRONLY)
     os.dup2(devnull, 1)
@@ -930,7 +935,11 @@ try:
                 break
 finally:
     while True:
-        for pid in children():
+        try:
+            listed = children()
+        except OSError:  # no listing of /proc this round: it still reaps, waits briefly and lists again
+            listed = []
+        for pid in listed:
             try:
                 os.kill(pid, signal.SIGKILL)
             except OSError:
@@ -963,7 +972,7 @@ def _run_page_check_tree(path: str, deadline: float, options: Dict[str, Any], ho
                     return UNKNOWN, None
                 try:
                     proc = subprocess.Popen(
-                        [sys.executable, "-I", "-S", "-c", _PAGE_CHECK_SUPERVISOR, repr(left), str(status_w), path,
+                        [sys.executable, "-I", "-S", "-c", _PAGE_CHECK_SUPERVISOR, repr(deadline), str(status_w), path,
                          *names], stdin=subprocess.PIPE, stdout=stdout, stderr=subprocess.DEVNULL,
                         start_new_session=True, pass_fds=(status_w,) if hold_fd is None else (status_w, hold_fd),
                         **options)
