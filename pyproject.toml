@@ -360,6 +360,12 @@ web = ["fastapi==0.133.1", "uvicorn[standard]==0.41.0", "starlette==1.3.1", "pyt
 # 2026-12-18: the server install must carry it, and ddgs has no LAZY_DEPS entry.
 # Termux installs (termux, termux-all and the base install) never include [all],
 # so phones never request it; the Android marker stays as a second guard.
+# lxml 6.2.1, which ddgs pulls in, bundles files under other notices:
+# lxml/isoschematron/resources/rng/iso-schematron.rng (ISO/IEC notice), libiconv
+# (LGPL 2.1) and two unlicensed XSL stylesheets. By owner decision of 2026-12-18,
+# every bundled file and notice of the locked lxml 6.2.1 wheels and sdist is accepted
+# for this private install, which runs only on the owner's own servers. This covers
+# lxml 6.2.1 only: any other lxml version or package gets the normal licence check.
 ddgs = ["ddgs==9.16.1; sys_platform != 'android' and 'android' not in platform_release"]
 all = [
   # Policy (2026-05-12): `[all]` includes only extras that genuinely
