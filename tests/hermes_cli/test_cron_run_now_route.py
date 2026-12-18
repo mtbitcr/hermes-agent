@@ -559,12 +559,11 @@ AMBIGUOUS_CRON = [
 
 
 @pytest.mark.parametrize("cron_yaml", AMBIGUOUS_CRON)
-def test_an_ambiguous_binding_on_disk_forwards_nothing_and_gives_no_hint(dashboard, stubs, monkeypatch, cron_yaml):
+def test_an_ambiguous_binding_on_disk_forwards_nothing(dashboard, stubs, monkeypatch, cron_yaml):
     from gateway.platforms.api_server_cron_run_now import binding_from_config
 
     stub = stubs()
     _configure(dashboard.homes, monkeypatch, stub.port)
-    assert [job.get("run_now") for job in _jobs(dashboard, OPT_IN)] == [HINT]  # the valid binding's hint
     text = (
         f"platforms:\n  api_server:\n    extra:\n      port: {stub.port}\n"
         + cron_yaml
@@ -578,9 +577,6 @@ def test_an_ambiguous_binding_on_disk_forwards_nothing_and_gives_no_hint(dashboa
         assert response.json() == NOT_FOUND
     assert stub.requests == []
     assert _run_now_audits() == []
-    legacy = _jobs(dashboard)
-    assert not any("run_now" in job for job in legacy)
-    assert _jobs(dashboard, OPT_IN) == legacy
 
 
 def test_unknown_profile_is_404_before_anything_is_audited_or_sent(dashboard, stubs, monkeypatch):
@@ -883,7 +879,6 @@ def test_gate_refusal_before_submission_is_503_and_starts_nothing(dashboard, liv
 
 
 OPT_IN = "automation_run_now_v1"
-HINT = {"available": True}
 
 
 def _read(dashboard, path, capabilities=None, *, who="automations", profile="default"):
@@ -904,11 +899,6 @@ def _history(dashboard, capabilities=None, **kwargs):
     return _read(dashboard, "/api/cron/executions", capabilities, **kwargs)
 
 
-def _hinted(jobs, *targets):
-    """``jobs`` with the hint on each (profile, job id) in ``targets``, as new objects."""
-    return [dict(job, run_now=HINT) if (job["profile"], job["id"]) in targets else job for job in jobs]
-
-
 def _store_more_jobs(homes):
     """A second job in the default store, and a job with the configured ID in worker_alpha's store."""
     store = homes.default / "cron" / "jobs.json"
@@ -920,7 +910,7 @@ def _store_more_jobs(homes):
 
 
 @pytest.mark.linux_only
-def test_list_and_history_change_only_by_the_opt_in_hint_and_never_show_a_manual_receipt(
+def test_list_and_history_are_the_same_with_or_without_the_opt_in_and_never_show_a_manual_receipt(
     dashboard, live, monkeypatch
 ):
     def reads(who, capabilities=None):
@@ -930,15 +920,14 @@ def test_list_and_history_change_only_by_the_opt_in_hint_and_never_show_a_manual
     legacy = reads("owner")
     for who in ("owner", "automations"):
         assert reads(who) == legacy and reads(who, OPT_IN) == legacy
-    jobs, history = legacy
+    jobs, _ = legacy
     assert [job["id"] for job in jobs] == [JOB_ID]
-    hinted = (_hinted(jobs, ("default", JOB_ID)), history)
 
     _configure(dashboard.homes, monkeypatch, _free_port())
     for who in ("owner", "automations"):
         assert reads(who) == legacy
     assert reads("owner", OPT_IN) == legacy
-    assert reads("automations", OPT_IN) == hinted
+    assert reads("automations", OPT_IN) == legacy
 
     _configure(dashboard.homes, monkeypatch, live.port)
     response = _post(dashboard)
@@ -947,38 +936,32 @@ def test_list_and_history_change_only_by_the_opt_in_hint_and_never_show_a_manual
     for who in ("owner", "automations"):
         assert reads(who) == legacy
     assert reads("owner", OPT_IN) == legacy
-    # Opted in, the history is unchanged and an unproved manual receipt never shows.
+    # Opted in, the list and history are unchanged and an unproved manual receipt never shows.
     opted_in = reads("automations", OPT_IN)
-    assert opted_in == hinted
+    assert opted_in == legacy
     assert receipt_id not in json.dumps(opted_in)
 
 
-def test_opt_in_jobs_read_adds_the_hint_only_to_the_one_exact_configured_job(dashboard, monkeypatch):
+def test_opt_in_jobs_read_is_the_legacy_reply_even_with_an_enabled_binding(dashboard, monkeypatch):
     _store_more_jobs(dashboard.homes)
     _configure(dashboard.homes, monkeypatch, _free_port())
-    legacy = _jobs(dashboard, profile="all")
-    assert sorted((job["profile"], job["id"]) for job in legacy) == [
-        ("default", OTHER_JOB_ID), ("default", JOB_ID), ("worker_alpha", JOB_ID)
-    ]
-    assert not any("run_now" in job for job in legacy)
-    target = ("default", JOB_ID)
-    assert _jobs(dashboard, OPT_IN, profile="all") == _hinted(legacy, target)
-    assert _jobs(dashboard, OPT_IN) == _hinted(_jobs(dashboard), target)
-    assert _jobs(dashboard, OPT_IN, profile="worker_alpha") == _jobs(dashboard, profile="worker_alpha")
-    # Named next to the project capability, padded with spaces, or at exactly 256 characters.
-    both = _jobs(dashboard, "automation_project, automation_run_now_v1", profile="all")
-    assert both == _hinted(_jobs(dashboard, "automation_project", profile="all"), target)
-    padded = f" {OPT_IN} ".ljust(256, ",")
-    assert _jobs(dashboard, padded, profile="all") == _hinted(legacy, target)
-    # The history read is the same with or without the capability.
-    assert _history(dashboard, OPT_IN, profile="all") == _history(dashboard, profile="all")
-
-    # worker_alpha's own binding names its own job; the default binding still names only its own.
+    # worker_alpha's own enabled binding names its own job, as the default binding names its own.
     config = {"model": "test-model", "cron": {"owner_run_now": {**BINDING, "profile": "worker_alpha"}}}
     (dashboard.homes.worker / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    legacy = _jobs(dashboard, profile="all")
-    both_profiles = _hinted(legacy, target, ("worker_alpha", JOB_ID))
-    assert _jobs(dashboard, OPT_IN, profile="all") == both_profiles
+    assert sorted((job["profile"], job["id"]) for job in _jobs(dashboard, profile="all")) == [
+        ("default", OTHER_JOB_ID), ("default", JOB_ID), ("worker_alpha", JOB_ID)
+    ]
+    for profile in ("all", "default", "worker_alpha"):
+        legacy = _jobs(dashboard, profile=profile)
+        project = _jobs(dashboard, "automation_project", profile=profile)
+        assert legacy and not any("run_now" in job for job in legacy + project)
+        # Alone, padded with spaces, or at exactly 256 characters: the legacy reply.
+        for capabilities in (OPT_IN, f" {OPT_IN} ", f" {OPT_IN} ".ljust(256, ",")):
+            assert _jobs(dashboard, capabilities, profile=profile) == legacy
+        # Named next to the project capability: the project reply.
+        assert _jobs(dashboard, "automation_project, automation_run_now_v1", profile=profile) == project
+    # The history read is the same with or without the capability.
+    assert _history(dashboard, OPT_IN, profile="all") == _history(dashboard, profile="all")
 
 
 @pytest.mark.parametrize(
@@ -1067,15 +1050,3 @@ def test_opt_in_jobs_read_with_an_unreadable_binding_still_answers_the_legacy_re
     legacy = _jobs(dashboard, profile="all")
     assert legacy and not any("run_now" in job for job in legacy)
     assert _jobs(dashboard, OPT_IN, profile="all") == legacy
-
-
-def test_hint_is_built_on_new_job_objects_and_never_changes_the_listed_ones(dashboard, monkeypatch):
-    from hermes_cli.web_routers import cron as cron_routes
-
-    _configure(dashboard.homes, monkeypatch, _free_port())
-    jobs = dashboard.web_server._list_cron_jobs_sync("default")
-    before = json.loads(json.dumps(jobs))
-    hinted = cron_routes._with_run_now_hint_sync(jobs)
-    assert jobs == before
-    assert hinted == _hinted(before, ("default", JOB_ID))
-    assert hinted is not jobs and hinted[0] is not jobs[0]

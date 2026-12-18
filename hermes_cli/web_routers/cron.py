@@ -161,60 +161,17 @@ async def list_cron_jobs(profile: str = "all", include_project: bool = False):
     return await _run_cron_dashboard_io(_list_cron_jobs_sync, profile)
 
 
-def _capability_requested(request: Request, capability: str) -> bool:
-    """True only when ``?capabilities=`` is given exactly once and names ``capability``."""
+def _automation_project_requested(request: Request) -> bool:
+    """True only when ``?capabilities=`` is given exactly once and names it."""
     raw_values = request.query_params.getlist("capabilities")
     if len(raw_values) != 1 or len(raw_values[0]) > 256:
         return False
-    return capability in {t.strip() for t in raw_values[0].split(",")}
-
-
-def _automation_project_requested(request: Request) -> bool:
-    return _capability_requested(request, "automation_project")
-
-
-def _with_run_now_hint_sync(jobs):
-    """``jobs`` with ``run_now: {"available": true}`` on each profile's one configured job.
-
-    Only a job listed under a profile whose own valid ``cron.owner_run_now`` binding names that
-    profile and that job, with ``enabled: true``, gets the hint, on a new job object. The hint
-    is not admission: holds, drains and eligibility stay the gateway's. A binding that is
-    missing, invalid or unreadable gives no hint, and the read still answers.
-    """
-    bindings = {}
-    for job in jobs:
-        profile = job.get("profile") if isinstance(job, dict) else None
-        if not isinstance(profile, str) or profile in bindings:
-            continue
-        try:
-            name, home = _cron_profile_home(profile)
-            bindings[profile] = _read_cron_run_now_binding(home) if name == profile else None
-        except Exception as exc:
-            _log.warning("cron run-now binding could not be read (%s)", type(exc).__name__)
-            bindings[profile] = None
-    hinted = []
-    for job in jobs:
-        profile = job.get("profile") if isinstance(job, dict) else None
-        binding = bindings.get(profile) if isinstance(profile, str) else None
-        if (
-            binding is not None
-            and binding["enabled"] is True
-            and binding["profile"] == job["profile"]
-            and binding["job_id"] == job.get("id")
-        ):
-            job = {**job, "run_now": {"available": True}}
-        hinted.append(job)
-    return hinted
+    return "automation_project" in {t.strip() for t in raw_values[0].split(",")}
 
 
 @router.get("/api/cron/jobs")
 async def list_cron_jobs_route(request: Request, profile: str = "all"):
     result = await list_cron_jobs(profile, _automation_project_requested(request))
-    # Run now hint (opt-in): only for a caller admitted by the strict Automations machine credential.
-    if getattr(request.state, "token_authenticated", False) and _capability_requested(
-        request, "automation_run_now_v1"
-    ):
-        result = await _run_cron_dashboard_io(_with_run_now_hint_sync, result)
     _audit_automations_machine_success(request, action="list")
     return result
 
