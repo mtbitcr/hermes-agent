@@ -1,6 +1,5 @@
 """Read-only reader of the website's main and live refs, the quality check on main and the served version marker (release card 2)."""
 import contextlib
-import email.errors
 import http.client
 import json
 import re
@@ -22,24 +21,24 @@ _HOST, _PATH, _MAX_BODY = "raphael.agentsbridge.net", "/version.json", 1024
 _TIMEOUT, _GRACE = 10, 0.5
 _HEADERS = {"Accept": "application/json", "Cache-Control": "no-cache", "User-Agent": "hermes-release-website-reader"}
 _SHA, _DEPLOYMENT = re.compile(r"[0-9a-f]{40}"), re.compile(r"[0-9a-f]{8}")
-# The one UTF-8 charset, bare or quoted, and nothing else; ASCII-only so that no other letter folds into these. The email
-# package's parameter parser would accept escapes, repeats and odd spacing.
-_MEDIA_TYPE = re.compile(r'application/json(?:[ \t]*;[ \t]*charset=(?:utf-8|"utf-8"))?', re.ASCII | re.IGNORECASE)
-# Framing: the standard parser takes the first of several Content-Length fields, a number with a sign or underscores, and a body
-# without any framing field to the end of the stream, so a cut reply passes as complete. Digits and the coding are matched as ASCII.
-_DIGITS = re.compile(r"[0-9]+")
-_CHUNKED = re.compile(r"chunked", re.ASCII | re.IGNORECASE)
-# RFC 9112 7.1.1 and 5.1: a chunk line is the hex size and then extensions (blanks only around ";" and "="; a value is a token or a
-# quoted string); a trailer line is a field line. Both are matched whole, byte by byte, and then dropped.
+# The reply is read as raw bytes (RFC 9112 4, 5, 7.1.1; RFC 9110 5.6, 8.3.1) and matched whole, line by line: http.client's parser and
+# the email package normalize what they read (a sign or underscore in the status code, a bare CR or LF as a line end, an envelope
+# line, folding, any name or control character in a field) and so hide a malformed reply. Comparisons are on bytes, ASCII only.
 _TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
 _QUOTED = rb'"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
+_VALUE = rb"[\t\x20-\x7e\x80-\xff]*"
+_STATUS = re.compile(rb"HTTP/1\.([0-9]) ([1-9][0-9]{2}) " + _VALUE + rb"\r\n")  # the reason may be empty, the blank after the code may not
+_FIELD = re.compile(rb"(" + _TOKEN + rb"):(" + _VALUE + rb")\r\n")  # also each trailer line
+_DIGITS = re.compile(rb"[0-9]+")
+_CHUNKED = re.compile(rb"chunked", re.IGNORECASE)
+# A chunk line is the hex size and then extensions (blanks only around ";" and "="; a value is a token or a quoted string).
 _EXTENSION = rb"(?:[ \t]*;[ \t]*" + _TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED + rb"))?)*"
 _CHUNK_SIZE = re.compile(rb"([0-9A-Fa-f]+)" + _EXTENSION + rb"\r\n")
-_TRAILER = re.compile(_TOKEN + rb":[\t\x20-\x7e\x80-\xff]*\r\n")
-# A multipart media type makes the parser add these defects whatever the header lines are; it is judged after the framing.
-_MULTIPART_ARTEFACTS = (email.errors.NoBoundaryInMultipartDefect, email.errors.StartBoundaryNotFoundDefect,
-                        email.errors.MultipartInvariantViolationDefect, email.errors.InvalidMultipartContentTransferEncodingDefect)
+_ASSIGNMENT = rb"(" + _TOKEN + rb")=(" + _TOKEN + rb"|" + _QUOTED + rb")"
+_PARAMETER = re.compile(_ASSIGNMENT)
+_MEDIA_TYPE = re.compile(rb"application/json((?:[ \t]*;(?:[ \t]*" + _ASSIGNMENT + rb")?)*)", re.IGNORECASE)  # a lone semicolon is an empty parameter
 _MAX_LINE, _MAX_TRAILER = 1024, 64  # one size or trailer line with its CR LF; trailer lines
+_MAX_HEAD_LINE, _MAX_HEAD_LINES, _MAX_INTERIM = 65536, 100, 8  # as http.client: a status or field line; the section's lines, the empty one too; 100 replies
 
 
 class _Stop(Exception):
@@ -95,28 +94,77 @@ def _body(response):
     return body
 
 
+def _line(fp, limit=_MAX_LINE):
+    line = fp.readline(limit + 1)
+    if len(line) > limit or not line.endswith(b"\n"):  # a line that stops short, or is too long, is no line; the callers match its CR LF
+        raise _Stop("served_unavailable")
+    return line
+
+
+def _head(fp):
+    """One reply's status line and header section, read as raw bytes: (version 10 or 11, status, fields), the fields as a list of
+    (lower-case name, value without its outer blanks), or None when a line of the section is no field line or the section is too long.
+    A status line that is no status line, and a line that is cut off or too long, are _Stop."""
+    status = _STATUS.fullmatch(_line(fp, _MAX_HEAD_LINE))
+    if status is None:
+        raise _Stop("served_unavailable")
+    version, code, fields = (10 if status[1] == b"0" else 11), int(status[2]), []
+    for _ in range(_MAX_HEAD_LINES):
+        line = _line(fp, _MAX_HEAD_LINE)
+        if line == b"\r\n":
+            return version, code, fields
+        field = _FIELD.fullmatch(line)
+        if field is None:
+            break
+        fields.append((field[1].lower(), field[2].strip(b" \t")))
+    return version, code, None
+
+
+class _Response(http.client.HTTPResponse):
+    """A reply that this module has read: http.client's own reading of the status line and the header section is not used."""
+
+    def begin(self):
+        for _ in range(_MAX_INTERIM + 1):
+            version, status, fields = _head(self.fp)
+            if status != 100:  # the interim reply that http.client skips too, with a section of its own
+                self.version, self.status, self.fields = version, status, fields
+                self.chunked, self.length, self.will_close = False, None, True  # the body is read here; one GET, so never kept alive
+                return
+            if fields is None:
+                break
+        raise _Stop("served_unavailable")
+
+
 def _framing(response):
-    """How the header fields frame the body: "length" or "chunked" when exactly one of the two proves it complete, else _Stop.
-    Judged before any body byte is read, from a header section that the parser found sound, and never on HTTP/1.0 for a coding."""
-    rest = response.headers.get_payload()  # what the parser kept after its end of the section: a line that starts with a bare CR ends it
-    if (isinstance(rest, str) and rest) or any(not isinstance(defect, _MULTIPART_ARTEFACTS) for defect in response.headers.defects):
-        raise _Stop("served_unavailable")  # the fields behind a defective or an early-ending line are lost, the ones before it not to be trusted
-    lengths = response.headers.get_all("Content-Length") or []  # getheader would join repeated fields and hide the repetition
-    codings = response.headers.get_all("Transfer-Encoding") or []
-    if len(lengths) == 1 and not codings:
-        value = lengths[0].strip(" \t")
-        if _DIGITS.fullmatch(value) and response.length is not None and int(value) == response.length:
-            return "length"
-    elif len(codings) == 1 and not lengths and response.version == 11 and _CHUNKED.fullmatch(codings[0].strip(" \t")):
+    """How the header fields frame the body: "length" (response.length is then the number) or "chunked" when exactly one of the two
+    proves it complete, else _Stop. Judged before any body byte is read, and never on HTTP/1.0 for a coding."""
+    if response.fields is None:
+        raise _Stop("served_unavailable")
+    lengths = [value for name, value in response.fields if name == b"content-length"]  # a repeated field is not one length
+    codings = [value for name, value in response.fields if name == b"transfer-encoding"]
+    if len(lengths) == 1 and not codings and _DIGITS.fullmatch(lengths[0]):
+        response.length = int(lengths[0].lstrip(b"0")[:19] or b"0")  # 19 digits are far past _MAX_BODY; int() refuses thousands
+        return "length"
+    if len(codings) == 1 and not lengths and response.version == 11 and _CHUNKED.fullmatch(codings[0]):
         return "chunked"
     raise _Stop("served_unavailable")
 
 
-def _line(fp):
-    line = fp.readline(_MAX_LINE + 1)
-    if len(line) > _MAX_LINE or not line.endswith(b"\r\n"):
-        raise _Stop("served_unavailable")
-    return line
+def _utf8_json(value):
+    """Whether a Content-Type value is application/json with no parameter but, at most, one charset of utf-8: bare or quoted, a
+    quoted-pair standing for the character after its backslash (RFC 9110 sections 5.6.4, 5.6.6, 8.3.1)."""
+    media = _MEDIA_TYPE.fullmatch(value)
+    if media is None:
+        return False
+    parameters = _PARAMETER.findall(media[1])
+    if not parameters:
+        return True
+    if len(parameters) > 1:
+        return False
+    name, text = parameters[0]
+    if text.startswith(b'"'):
+        text = re.sub(rb"\\(.)", rb"\1", text[1:-1])
+    return name.lower() == b"charset" and text.lower() == b"utf-8"
 
 
 def _chunked(fp):
@@ -145,7 +193,7 @@ def _chunked(fp):
         line = _line(fp)
         if line == b"\r\n":
             return body
-        if _TRAILER.fullmatch(line) is None:
+        if _FIELD.fullmatch(line) is None:
             raise _Stop("served_unavailable")
     raise _Stop("served_unavailable")
 
@@ -170,9 +218,10 @@ def _stopped(state, cancelled):
 def _get(state, cancelled):
     """The whole GET on the worker thread; its marker or fixed reason goes into state. Nothing escapes or prints: the default
     thread hook would print the exception text."""
-    connection = None
+    connection = response = None
     try:
         connection = state["connection"] = _open_marker()
+        connection.response_class = _Response
         if connection.sock is None:
             connection.connect()  # request() would connect on its own and send at once, however late the connect ended
         state["sock"] = connection.sock  # a closing reply hands the socket over to the response
@@ -184,11 +233,13 @@ def _get(state, cancelled):
         response = connection.getresponse()
         if _stopped(state, cancelled):
             return
+        if not isinstance(response, _Response):
+            raise _Stop("served_unavailable")
         if response.status != 200:
             raise _Stop("served_http_status")
         framing = _framing(response)
-        types = response.headers.get_all("Content-Type")  # getheader would join repeated fields and hide the repetition
-        if types is None or len(types) != 1 or not _MEDIA_TYPE.fullmatch(types[0].strip(" \t")):
+        types = [value for name, value in response.fields if name == b"content-type"]  # one field, not several joined
+        if len(types) != 1 or not _utf8_json(types[0]):
             raise _Stop("served_invalid_marker")
         state["marker"] = _identity(_body(response) if framing == "length" else _chunked(response.fp))
     except _Stop as stop:
@@ -198,9 +249,10 @@ def _get(state, cancelled):
     except Exception:
         state["reason"] = "served_unavailable"
     finally:
-        if connection is not None:
-            with contextlib.suppress(Exception):
-                connection.close()
+        for closing in (response, connection):  # a closing reply leaves the socket to the response
+            if closing is not None:
+                with contextlib.suppress(Exception):
+                    closing.close()
         state["finished"] = _monotonic()  # the very last thing the worker does
 
 
