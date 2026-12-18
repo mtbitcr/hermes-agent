@@ -415,6 +415,47 @@ def declare_owner_question(
     )
 
 
+def stop_at_review_limit(conn: sqlite3.Connection, task_id: str, reason: Any) -> None:
+    """Hold *task_id* for the owner at its third review return since the owner's last answer.
+
+    For ``kanban_db._request_changes_within_txn``, inside the write transaction
+    that records the return (owner decision of 2026-12-16). The returns are the
+    card's ``changes_requested`` events after its newest :data:`ANSWERED_EVENT`,
+    or since it was created. From the third on, the card the return gave back
+    to its builder, ``ready`` or ``todo`` while its parents are not done, is
+    held as a reviewer at its review limit holds it: one :data:`DECLARED_EVENT`
+    of the stop ``review_limit`` with :data:`REVIEW_LIMIT_CHOICES`, then the
+    block ``needs_input`` with its question as the reason, and no run is made.
+    The question is *reason* when S2 takes it, else the fixed stop sentence of
+    the owner text policy. A card in any other state, as one that waits on its
+    question already, is left as it is. Nothing fires after the commit; a read
+    or a write that fails raises, and the caller's transaction rolls back with
+    the return.
+    """
+    from hermes_cli import kanban_db
+
+    row = conn.execute(
+        "SELECT status, (SELECT COUNT(*) FROM task_events WHERE task_id = tasks.id AND kind = 'changes_requested' "
+        "AND id > COALESCE((SELECT MAX(id) FROM task_events WHERE task_id = tasks.id AND kind = ?), 0)) "
+        "FROM tasks WHERE id = ? AND task_kind = 'work'",
+        (ANSWERED_EVENT, task_id),
+    ).fetchone()
+    if row is None or row[0] not in ("ready", "todo") or row[1] < 3:
+        return
+    try:
+        payload = _declaration("review_limit", reason, None, None)
+    except ValueError:
+        payload = _declaration("review_limit", check_owner_text(None, "stop_reason_decision"), None, None)
+    # The block holds only a ready or running card. The card passes through
+    # ready inside this same transaction, so no other connection sees it there.
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (task_id,))
+    kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
+    kanban_db._block_task_within_txn(
+        conn, task_id, reason=payload["question"], kind="needs_input",
+        expected_run_id=None, synthesize_run=False,
+    )
+
+
 def current_questions(
     conn: sqlite3.Connection, task_ids: list[str],
 ) -> dict[str, tuple[int, dict]]:
