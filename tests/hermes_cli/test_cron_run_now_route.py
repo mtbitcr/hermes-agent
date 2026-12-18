@@ -14,6 +14,8 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -227,7 +229,18 @@ def gateway_run_imported(homes):
 
 
 @pytest.fixture()
-def dashboard(homes, tmp_path, gateway_run_imported):
+def listener_proof_stub(request, monkeypatch):
+    """Stub gateways are not the live gateway process, so the Run now listener proof passes for them here,
+    patched at the name production reads; tests that take ``real_listener_proof`` keep the real proof."""
+    if "real_listener_proof" in request.fixturenames:
+        return
+    from hermes_cli import web_server
+
+    monkeypatch.setattr(web_server, "_run_now_listener_verified", lambda _profile, _port: True, raising=False)
+
+
+@pytest.fixture()
+def dashboard(homes, tmp_path, gateway_run_imported, listener_proof_stub):
     """The real dashboard app with an owner session and an automations machine token."""
     from fastapi.testclient import TestClient
 
@@ -1050,3 +1063,231 @@ def test_opt_in_jobs_read_with_an_unreadable_binding_still_answers_the_legacy_re
     legacy = _jobs(dashboard, profile="all")
     assert legacy and not any("run_now" in job for job in legacy)
     assert _jobs(dashboard, OPT_IN, profile="all") == legacy
+
+
+# Security review round 6: Run now forwards only to a verified live listener of the exact profile.
+
+WORKER_KEY = "placeholder-key-worker-0123456789abcdef"
+FOREIGN_LISTENER = (
+    "import socket, sys\n"
+    "server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+    "server.bind(('127.0.0.1', 0))\n"
+    "server.listen(8)\n"
+    "print(server.getsockname()[1], flush=True)\n"
+    "while True:\n"
+    "    conn, _ = server.accept()\n"
+    "    with conn, open(sys.argv[1], 'ab') as out:\n"
+    "        out.write(b'<connected>')\n"
+    "        out.flush()\n"
+    "        conn.settimeout(2)\n"
+    "        try:\n"
+    "            out.write(conn.recv(65536))\n"
+    "        except OSError:\n"
+    "            pass\n"
+)
+
+
+@pytest.fixture()
+def real_listener_proof():
+    """Marks a test that takes the real listener proof (see ``listener_proof_stub``)."""
+
+
+@pytest.fixture()
+def gateway_records(dashboard, real_listener_proof, monkeypatch):
+    """This test process as the live default gateway: its pid and runtime lock records in the disposable
+    default home, with the runtime lock held. Only the gateway command-line check is patched (a test
+    runner's command line is not a gateway's); identity, served record and socket ownership stay real."""
+    import fcntl
+
+    from gateway import status
+
+    home = dashboard.homes.default
+    record = status._build_pid_record()
+    for name in ("gateway.pid", "gateway.lock"):
+        (home / name).write_text(json.dumps(record), encoding="utf-8")
+    fd = os.open(home / "gateway.lock", os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    monkeypatch.setattr(status, "looks_like_gateway_runtime_command_line", lambda _command: True)
+    try:
+        yield SimpleNamespace(home=home, record=record)
+    finally:
+        os.close(fd)
+
+
+@pytest.fixture()
+def foreign_listener(tmp_path):
+    """Another real local listener, in its own process, that records every connection and byte it gets."""
+    received = tmp_path / "foreign-received"
+    received.write_bytes(b"")
+    proc = subprocess.Popen([sys.executable, "-c", FOREIGN_LISTENER, str(received)], stdout=subprocess.PIPE, text=True)
+    try:
+        yield SimpleNamespace(port=int(proc.stdout.readline()), received=received)
+    finally:
+        proc.kill()
+        proc.wait(10)
+        proc.stdout.close()
+
+
+def _spy_sends(monkeypatch):
+    import httpx
+
+    sent = []
+    original = httpx.AsyncClient.send
+
+    async def spy(self, request, **kwargs):
+        sent.append(request.url.path)
+        return await original(self, request, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", spy)
+    return sent
+
+
+def _serve_worker(dashboard, **record):
+    """worker_alpha with its own binding and key, and a runtime record of the default gateway."""
+    worker = dashboard.homes.worker
+    config = {"model": "test-model", "cron": {"owner_run_now": {**BINDING, "profile": "worker_alpha"}}}
+    (worker / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    (worker / ".env").write_text(f"API_SERVER_KEY={WORKER_KEY}\n", encoding="utf-8")
+    path = dashboard.homes.default / "gateway_state.json"
+    if record:
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+
+@pytest.mark.linux_only
+def test_a_verified_live_listener_still_starts_once(dashboard, live, gateway_records, monkeypatch):
+    sent = _spy_sends(monkeypatch)
+    response = _post(dashboard, body=_body())
+    assert response.status_code == 202
+    receipt = response.json()
+    assert set(receipt) == set(RECEIPT) and receipt["status"] == "completed"
+    assert sent == [PATH]
+    assert _effects(live.home) == ["started", "finished"]
+    assert _manual_rows(live.home) == [(receipt["id"], "completed")]
+
+
+@pytest.mark.linux_only
+def test_a_port_held_by_another_local_listener_gets_503_and_not_one_byte(
+    dashboard, gateway_records, foreign_listener, monkeypatch
+):
+    _configure(dashboard.homes, monkeypatch, foreign_listener.port)
+    for mode in ("start", "status"):
+        response = _post(dashboard, body=_body(mode=mode))
+        assert (response.status_code, response.json()) == (503, GATEWAY_UNAVAILABLE)
+    time.sleep(0.3)
+    assert foreign_listener.received.read_bytes() == b""
+
+
+@pytest.mark.linux_only
+def test_no_live_gateway_identity_sends_nothing(dashboard, live, real_listener_proof, monkeypatch):
+    sent = _spy_sends(monkeypatch)
+    for mode in ("start", "status"):
+        response = _post(dashboard, body=_body(mode=mode))
+        assert (response.status_code, response.json()) == (503, GATEWAY_UNAVAILABLE)
+    assert sent == []
+    assert _effects(live.home) == [] and _manual_rows(live.home) == []
+
+
+@pytest.mark.linux_only
+def test_a_live_gateway_that_does_not_listen_on_the_configured_port_gets_nothing(
+    dashboard, live, gateway_records, monkeypatch
+):
+    _configure(dashboard.homes, monkeypatch, _free_port())
+    sent = _spy_sends(monkeypatch)
+    for mode in ("start", "status"):
+        response = _post(dashboard, body=_body(mode=mode))
+        assert (response.status_code, response.json()) == (503, GATEWAY_UNAVAILABLE)
+    assert sent == []
+
+
+@pytest.mark.linux_only
+def test_an_identity_check_that_raises_sends_nothing(dashboard, live, gateway_records, monkeypatch):
+    lock = dict(gateway_records.record, pid=os.getppid())
+    (gateway_records.home / "gateway.lock").write_text(json.dumps(lock), encoding="utf-8")
+    sent = _spy_sends(monkeypatch)
+    for mode in ("start", "status"):
+        response = _post(dashboard, body=_body(mode=mode))
+        assert (response.status_code, response.json()) == (503, GATEWAY_UNAVAILABLE)
+    assert sent == []
+    assert _effects(live.home) == [] and _manual_rows(live.home) == []
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    "served,pid,start",
+    [
+        pytest.param(["default"], "self", "self", id="not-in-the-served-list"),
+        pytest.param(["default", "worker_alpha"], "parent", "self", id="record-of-another-pid"),
+        pytest.param(["default", "worker_alpha"], "self", "earlier", id="record-of-an-earlier-process"),
+    ],
+)
+def test_a_named_profile_needs_the_served_record_of_the_live_gateway(
+    dashboard, live, gateway_records, monkeypatch, served, pid, start
+):
+    real_start = gateway_records.record["start_time"]
+    _serve_worker(
+        dashboard,
+        pid=os.getpid() if pid == "self" else os.getppid(),
+        start_time=real_start if start == "self" else real_start - 100,
+        served_profiles=served,
+    )
+    sent = _spy_sends(monkeypatch)
+    for mode in ("start", "status"):
+        response = _post(dashboard, body=_body(mode=mode), query=[("profile", "worker_alpha")])
+        assert (response.status_code, response.json()) == (503, GATEWAY_UNAVAILABLE)
+    assert sent == []
+
+
+@pytest.mark.linux_only
+@pytest.mark.parametrize(
+    "record,expected",
+    [
+        pytest.param({"pid": "PID", "start_time": "START", "served_profiles": ["default", "worker_alpha"]}, True,
+                     id="current-record"),
+        pytest.param({"pid": "PID", "served_profiles": ["worker_alpha"]}, True, id="previous-version-without-start"),
+        pytest.param({"pid": "PID", "start_time": "START"}, False, id="previous-version-without-served-list"),
+        pytest.param(None, False, id="missing-record"),
+        pytest.param("not json", False, id="unreadable-record"),
+        pytest.param({"pid": "PID", "served_profiles": []}, False, id="empty-served-list"),
+        pytest.param({"pid": "PID", "served_profiles": "worker_alpha"}, False, id="served-list-not-a-list"),
+        pytest.param({"pid": "PID", "served_profiles": ["worker_alpha\x00"]}, False, id="nul-in-a-served-name"),
+        pytest.param({"pid": "PID", "served_profiles": ["wörker_alpha"]}, False, id="multibyte-served-name"),
+        pytest.param({"served_profiles": ["worker_alpha"]}, False, id="no-pid"),
+        pytest.param({"pid": 0, "served_profiles": ["worker_alpha"]}, False, id="zero-pid"),
+        pytest.param({"pid": -1, "served_profiles": ["worker_alpha"]}, False, id="negative-pid"),
+        pytest.param({"pid": "PID-TEXT", "served_profiles": ["worker_alpha"]}, False, id="pid-as-text"),
+        pytest.param({"pid": True, "served_profiles": ["worker_alpha"]}, False, id="pid-as-boolean"),
+        pytest.param({"pid": "PID", "start_time": 0, "served_profiles": ["worker_alpha"]}, False, id="zero-start"),
+        pytest.param({"pid": "PID", "start_time": "junk", "served_profiles": ["worker_alpha"]}, None, id="junk-start"),
+    ],
+)
+def test_the_served_record_check_for_a_named_profile(dashboard, live, gateway_records, record, expected):
+    path = dashboard.homes.default / "gateway_state.json"
+    if isinstance(record, dict):
+        value = {"PID": os.getpid(), "PID-TEXT": str(os.getpid()), "START": gateway_records.record["start_time"]}
+        record = {k: value.get(v, v) if isinstance(v, str) else v for k, v in record.items()}
+        path.write_text(json.dumps(record), encoding="utf-8")
+    elif record is not None:
+        path.write_text(record, encoding="utf-8")
+    check = dashboard.web_server._run_now_listener_verified
+    if expected is None:
+        with pytest.raises(Exception):
+            check("worker_alpha", live.port)
+    else:
+        assert check("worker_alpha", live.port) is expected
+    assert check("default", live.port) is True
+    assert check("default", _free_port()) is False
+
+
+@pytest.mark.linux_only
+def test_only_a_listener_that_127_0_0_1_reaches_counts(dashboard, gateway_records):
+    """The gateway process listening on the port, but only on another loopback address, is not the
+    listener a connection to 127.0.0.1 reaches."""
+    check = dashboard.web_server._run_now_listener_verified
+    for host, reached in (("127.0.0.1", True), ("127.0.0.2", False)):
+        server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            server.bind((host, 0))
+            server.listen(1)
+            assert check("default", server.getsockname()[1]) is reached
+        finally:
+            server.close()

@@ -255,20 +255,135 @@ def _loopback_peer(request: Any) -> bool:
     return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
+def _other_profile_key() -> Optional[str]:
+    """None when the URL selects no profile or the one this listener was launched for, whose key
+    the shared check uses; else that profile's own scoped ``API_SERVER_KEY`` ('' when it has none)."""
+    from gateway.platforms.api_server import _api_request_profile
+    from gateway.status import _get_process_hermes_home
+    from hermes_cli.profiles import get_profile_dir, profile_name_for_home
+
+    selected = _api_request_profile.get()
+    if not selected or selected == profile_name_for_home(_get_process_hermes_home()):
+        return None
+    from gateway.run import _load_profile_secret_scope
+
+    key = _load_profile_secret_scope(get_profile_dir(selected)).get("API_SERVER_KEY")
+    return key if isinstance(key, str) else ""
+
+
+def _presents_key(request: Any, key: str) -> bool:
+    """Whether the request's bearer token is exactly ``key``, a usable key; constant time on bytes."""
+    from hermes_cli.auth import has_usable_secret
+
+    header = request.headers.get("Authorization", "")
+    if not has_usable_secret(key, min_length=16) or not header.startswith("Bearer "):
+        return False
+    try:
+        presented = header[7:].strip().encode("utf-8", "surrogateescape")
+        return hmac.compare_digest(presented, key.strip().encode("utf-8", "surrogateescape"))
+    except Exception:
+        return False
+
+
 def _fence_may_be_held(job_id: str) -> bool:
-    """False only when the native fence is proven free; unreadable counts as held."""
+    """False only when the inode the fence path names now is proven free, or the path names none.
+
+    Unreadable counts as held. A missing path proves nothing about an inode admission already locked
+    (a child's inherited lock outlives an unlink): :class:`_FenceInodes` decides those.
+    """
     from cron import executions
 
     try:
         os.lstat(executions._owner_manual_lock_path(job_id))
     except FileNotFoundError:
-        return False  # never created, so no worker or child can hold it
+        return False  # no inode at the path now; the inodes bound for the start still decide
     except Exception:
         return True  # a metadata error proves nothing: check again
     try:
         return executions._owner_manual_worker_is_live(job_id)
     except Exception:
         return True
+
+
+class _FenceInodes:
+    """Non-locking descriptors bound to each native fence inode one start may have locked.
+
+    The core locks the fence by path and a surviving script child keeps that lock through an inherited
+    descriptor, also after the path is unlinked or replaced; a descriptor bound to the inode still sees
+    it. Nothing here takes or tests a lock while the core call runs, so the core's own non-blocking
+    lock is never disturbed.
+    """
+
+    def __init__(self, job_id: str) -> None:
+        self.job_id = job_id
+        self.fds: dict = {}  # (st_dev, st_ino) -> descriptor, until that inode is proven free
+        self.bound = False  # whether any inode was ever bound
+        try:
+            from cron import executions
+
+            # Resolved once: a later home or a recreated directory never redirects this start's proof.
+            self.path: Optional[str] = os.fspath(executions._owner_manual_lock_path(job_id))
+        except Exception:
+            self.path = None  # nothing can be bound, so teardown is never proved
+
+    def bind(self) -> None:
+        """Bind the inode the path names now, once per inode; a missing or unreadable path binds nothing."""
+        if self.path is None:
+            return
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except Exception:
+            return
+        try:
+            info = os.fstat(fd)
+            key = (info.st_dev, info.st_ino)
+        except Exception:
+            os.close(fd)
+            return
+        if key in self.fds:
+            os.close(fd)
+        else:
+            self.fds[key] = fd
+            self.bound = True
+
+    def watch(self, done: threading.Event) -> None:
+        """Bind the fence as soon as it appears while the core call runs, until ``done``."""
+        while not done.wait(FENCE_POLL_SECONDS):
+            self.bind()
+
+    def teardown_proved(self) -> bool:
+        """True only when every bound inode and the inode the path names now are proven free.
+
+        Without a bound inode nothing is proved: admission may have locked one this start never saw,
+        so a missing path is no proof. Any error counts as held.
+        """
+        if not self.bound:
+            return False
+        try:
+            import fcntl
+
+            for key, fd in list(self.fds.items()):
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return False
+                # Free, and this start can never lock it again: unlock and close at once.
+                del self.fds[key]
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+        except Exception:
+            return False
+        return not _fence_may_be_held(self.job_id)
+
+    def close(self) -> None:
+        for fd in self.fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.fds.clear()
 
 
 def _hold_active() -> bool:
@@ -305,17 +420,34 @@ def _start_worker(adapter: Any, reservation: dict, loop: Any, settled: Any, gran
     from gateway.platforms.api_server import _release_pending_api_work
 
     outcome: tuple = ("error", None)
+    fence = _FenceInodes(call["job_id"])
+    fence.bind()  # the fence persists between runs: bind it before the core can lock it
+    done = threading.Event()
+    watcher: Optional[threading.Thread] = threading.Thread(
+        target=fence.watch, args=(done,), name="cron-run-now-fence", daemon=True
+    )
     try:
+        try:
+            watcher.start()
+        except Exception:
+            watcher = None  # unwatched: the binds before and after the call remain
         outcome = ("result", _call_core(grant, call, "start"))
     except OwnerRunNowRefused as exc:
         outcome = ("refused", str(exc.args[0]) if exc.args else "")
     except BaseException as exc:  # an unproved failure: the same key decides later
         outcome = ("error", type(exc).__name__)
     finally:
+        done.set()
+        if watcher is not None:
+            watcher.join()
+        fence.bind()  # before anyone learns the outcome
         _call_soon(loop, _settle, settled, outcome)
-        if outcome[0] != "refused" or outcome[1] not in _PROVEN_REFUSALS:
-            while _fence_may_be_held(call["job_id"]):
-                time.sleep(FENCE_POLL_SECONDS)
+        try:
+            if outcome[0] != "refused" or outcome[1] not in _PROVEN_REFUSALS:
+                while not fence.teardown_proved():
+                    time.sleep(FENCE_POLL_SECONDS)
+        finally:
+            fence.close()
         # Released only once teardown is proved: a failed inspection never reaches this line.
         _call_soon(loop, _release_pending_api_work, adapter, reservation)
 
@@ -345,11 +477,21 @@ def route(adapter: Any) -> Any:
 
         if not _loopback_peer(request):
             return route_not_allowed()
-        auth_err = adapter._check_auth(request)
-        if auth_err:
-            return auth_err
-        if not has_usable_secret(adapter._expected_api_key(), min_length=16):
-            # _check_auth admits a keyless default listener for local wiring; this route never does.
+        try:
+            scoped = await asyncio.to_thread(_other_profile_key)
+        except Exception as exc:
+            logger.warning("cron run-now profile key did not resolve: %s", type(exc).__name__)
+            return web.json_response(GATEWAY_REFUSALS[401], status=401)
+        if scoped is None:
+            auth_err = adapter._check_auth(request)
+            if auth_err:
+                return auth_err
+            if not has_usable_secret(adapter._expected_api_key(), min_length=16):
+                # _check_auth admits a keyless default listener for local wiring; this route never does.
+                return web.json_response(GATEWAY_REFUSALS[401], status=401)
+        elif not _presents_key(request, scoped):
+            # Another profile than the listener's own: only its own key, never the listener's.
+            logger.warning("cron run-now refused a key that is not the selected profile's own")
             return web.json_response(GATEWAY_REFUSALS[401], status=401)
         try:
             from hermes_cli.config import get_config_path

@@ -12,6 +12,7 @@ import errno
 import fcntl
 import json
 import os
+import shutil
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -1278,3 +1279,227 @@ def test_route_is_registered_once_with_an_empty_role_list(world):
 )
 def test_receipt_projection_carries_only_the_known_fields(value, expected):
     assert (run_now.receipt_projection(value) is not None) is expected
+
+
+# Security review round 6: the listener's key only for its own profile, and fence teardown proof that
+# survives a vanished or replaced fence path.
+
+NAMED_PRIMARY = "primary_beta"
+DEFAULT_SCOPED_KEY = "3f9a1c7e5b2d4a6c8e0f1b3d5a7c9e2f"
+WORKER_SCOPED_KEY = "9b8a7c6d5e4f3a2b1c0d9e8f7a6b5c4d"
+
+
+@pytest.fixture
+def named_primary(world, monkeypatch):
+    """The gateway launched for a named primary (HERMES_HOME), multiplexing on, serving it and default."""
+    from hermes_cli import profiles
+
+    named = world.home / "profiles" / NAMED_PRIMARY
+    named.mkdir()
+    (named / "config.yaml").write_text("model: test-model\n", encoding="utf-8")
+    (world.home / ".env").write_text(f"API_SERVER_KEY={DEFAULT_SCOPED_KEY}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(named))
+    world.runner.config.multiplex_profiles = True
+    monkeypatch.setattr(
+        profiles, "profiles_to_serve", lambda **_kwargs: [(NAMED_PRIMARY, named), (PROFILE, world.home)]
+    )
+    return named
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param(KEY, id="named-listener-key"),
+        pytest.param(DEFAULT_SCOPED_KEY[:15], id="short-prefix-of-the-scoped-key"),
+        pytest.param("é" * 32, id="multibyte"),
+    ],
+)
+async def test_named_primary_refuses_default_with_a_key_that_is_not_defaults_own(
+    world, named_primary, monkeypatch, key
+):
+    from gateway.status import _get_process_hermes_home
+    from hermes_cli.profiles import profile_name_for_home
+
+    assert profile_name_for_home(_get_process_hermes_home()) == NAMED_PRIMARY
+    calls = []
+    monkeypatch.setattr(owner_manual, "owner_run_now", lambda *args, **kwargs: calls.append(kwargs))
+    before = world.store.read_bytes()
+    mirror = f"/p/{PROFILE}{PATH}"
+    async with _client(world.adapter) as cli:
+        for mode in ("start", "status"):
+            response = await _post(cli, _body(str(uuid4()), mode), key=key, path=mirror)
+            assert response.status == 401
+            assert await response.json() == run_now.GATEWAY_REFUSALS[401]
+    assert calls == []
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_named_primary_serves_default_with_defaults_own_scoped_key(world, named_primary):
+    mirror = f"/p/{PROFILE}{PATH}"
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(request_id, "status"), key=DEFAULT_SCOPED_KEY, path=mirror)
+        assert response.status == 404
+        assert await response.json() == {"detail": {"code": "no_run_recorded"}}
+        response = await _post(cli, _body(request_id), key=DEFAULT_SCOPED_KEY, path=mirror)
+        assert response.status == 202
+        receipt = await response.json()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+        replay = await _post(cli, _body(request_id, "status"), key=DEFAULT_SCOPED_KEY, path=mirror)
+        assert (replay.status, (await replay.json())["id"]) == (200, receipt["id"])
+    assert _effects(world.home) == ["started", "finished"]
+    assert [row[0] for row in _manual_rows(world.home)] == [receipt["id"]]
+
+
+@pytest.mark.asyncio
+async def test_a_named_profiles_own_scoped_key_still_works_on_its_prefix(world, monkeypatch):
+    """Default-launched and multiplexed: worker_alpha's prefix takes worker_alpha's own key, never the listener's."""
+    from hermes_cli import profiles
+
+    worker = world.home / "profiles" / "worker_alpha"
+    (worker / "cron").mkdir(parents=True)
+    (worker / "scripts").mkdir()
+    (worker / "scripts" / "job.py").write_text(SCRIPT, encoding="utf-8")
+    shutil.copy(world.store, worker / "cron" / "jobs.json")
+    _write_config(worker, binding={**BINDING, "profile": "worker_alpha"})
+    (worker / ".env").write_text(f"API_SERVER_KEY={WORKER_SCOPED_KEY}\n", encoding="utf-8")
+    world.runner.config.multiplex_profiles = True
+    monkeypatch.setattr(
+        profiles, "profiles_to_serve", lambda **_kwargs: [(PROFILE, world.home), ("worker_alpha", worker)]
+    )
+    path = f"/p/worker_alpha{PATH}"
+    query = [("profile", "worker_alpha")]
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        refused = await _post(cli, _body(request_id), key=KEY, path=path, query=query)
+        assert refused.status == 401
+        assert await refused.json() == run_now.GATEWAY_REFUSALS[401]
+        response = await _post(cli, _body(request_id), key=WORKER_SCOPED_KEY, path=path, query=query)
+        assert response.status == 202
+        receipt = await response.json()
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+    assert _effects(worker) == ["started", "finished"]
+    assert [row[0] for row in _manual_rows(worker)] == [receipt["id"]]
+    assert _effects(world.home) == [] and _manual_rows(world.home) == []
+
+
+def _inode_free(fd):
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unlink-fence", "remove-owner-manual-directory", "replace-fence"])
+async def test_a_vanished_or_replaced_fence_path_is_no_proof_of_teardown(world, change):
+    (world.home / "survive").touch()
+    fence = executions._owner_manual_lock_path(JOB_ID)
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 202
+        assert (await response.json())["status"] == "running"
+        original = os.open(fence, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            assert not _inode_free(original)  # the surviving child holds the inode admission locked
+            if change == "remove-owner-manual-directory":
+                shutil.rmtree(fence.parent)
+            else:
+                fence.unlink()
+            if change == "replace-fence":
+                fence.write_bytes(b"")  # a new, free inode at the same path
+                assert os.stat(fence).st_ino != os.fstat(original).st_ino
+            await asyncio.sleep(1.0)
+            assert world.adapter._pending_agent_requests == 1
+            assert not _inode_free(original)
+
+            (world.home / "release-child").touch()
+            await _until(lambda: _inode_free(original), "child exited")
+            await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+        finally:
+            os.close(original)
+
+
+@pytest.mark.asyncio
+async def test_a_first_start_that_fails_before_any_fence_exists_keeps_its_reservation(world, monkeypatch):
+    """Fail-closed: an unproved failure may have locked a fence this start never saw, so a missing path
+    releases nothing; the reservation stays until the process ends."""
+
+    def failing(grant, *, mode="start", **kwargs):
+        if mode == "start":
+            raise RuntimeError("synthetic unproved failure")
+        return None
+
+    monkeypatch.setattr(owner_manual, "owner_run_now", failing)
+    fence = executions._owner_manual_lock_path(JOB_ID)
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 502
+        await asyncio.sleep(1.0)
+    assert not fence.exists()
+    assert world.adapter._pending_agent_requests == 1
+    # A proven pre-admission refusal still releases at once.
+    monkeypatch.setattr(owner_manual, "owner_run_now", lambda grant, *, mode="start", **kwargs: (
+        (_ for _ in ()).throw(OwnerRunNowRefused("busy")) if mode == "start" else None
+    ))
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": KEY}))
+    adapter.gateway_runner = world.runner
+    async with _client(adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 409
+        await _until(lambda: adapter._pending_agent_requests == 0, "refusal released")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", ["missing", "short", "raises"])
+async def test_named_primary_without_a_usable_default_key_refuses_every_key(world, named_primary, monkeypatch, scoped):
+    """Default's own key missing, too short, or a key read that raises: no key reaches default, and the
+    listener's key never stands in for it."""
+    env = world.home / ".env"
+    if scoped == "missing":
+        env.unlink()
+    elif scoped == "short":
+        env.write_text("API_SERVER_KEY=short-key\n", encoding="utf-8")
+    else:
+        def raises():
+            raise OSError(errno.EIO, "synthetic key read error")
+
+        monkeypatch.setattr(run_now, "_other_profile_key", raises)
+    calls = []
+    monkeypatch.setattr(owner_manual, "owner_run_now", lambda *args, **kwargs: calls.append(kwargs))
+    before = world.store.read_bytes()
+    async with _client(world.adapter) as cli:
+        for key in (KEY, "short-key", DEFAULT_SCOPED_KEY, ""):
+            response = await _post(cli, _body(str(uuid4()), "status"), key=key, path=f"/p/{PROFILE}{PATH}")
+            assert response.status == 401
+            assert await response.json() == run_now.GATEWAY_REFUSALS[401]
+    assert calls == []
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_a_fence_path_replaced_by_a_symlink_never_proves_teardown(world, tmp_path):
+    (world.home / "survive").touch()
+    fence = executions._owner_manual_lock_path(JOB_ID)
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 202
+        original = os.open(fence, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fence.unlink()
+            target = tmp_path / "elsewhere.lock"
+            target.write_bytes(b"")
+            fence.symlink_to(target)
+            (world.home / "release-child").touch()
+            await _until(lambda: _inode_free(original), "child exited")
+            await asyncio.sleep(0.5)
+            # The original inode is free, but a symlink at the path proves nothing about the path.
+            assert world.adapter._pending_agent_requests == 1
+            fence.unlink()
+            await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+        finally:
+            os.close(original)
