@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [options]
-exclude-newer = "2026-12-03T21:54:09.998290472Z"
+exclude-newer = "2026-12-04T07:57:14.555438964Z"
 exclude-newer-span = "P14D"
 
 [options.exclude-newer-package]
@@ -91,6 +91,7 @@ nemo-relay = false
 requests = false
 httplib2 = false
 httpx = false
+opensandbox = false
 pyasn1 = false
 snowballstemmer = false
 concurrent-log-handler = false
@@ -1698,7 +1699,6 @@ dependencies = [
     { name = "concurrent-log-handler", marker = "sys_platform == 'win32'" },
     { name = "croniter" },
     { name = "cryptography" },
-    { name = "ddgs", marker = "'android' not in platform_release and sys_platform != 'android'" },
     { name = "fastapi" },
     { name = "fire" },
     { name = "firecrawl-anydoc" },
@@ -1739,6 +1739,7 @@ acp = [
 all = [
     { name = "agent-client-protocol" },
     { name = "aiohttp" },
+    { name = "ddgs", marker = "'android' not in platform_release and sys_platform != 'android'" },
     { name = "fastapi" },
     { name = "google-api-python-client" },
     { name = "google-auth" },
@@ -1769,6 +1770,9 @@ computer-use = [
 ]
 daytona = [
     { name = "daytona" },
+]
+ddgs = [
+    { name = "ddgs", marker = "'android' not in platform_release and sys_platform != 'android'" },
 ]
 dev = [
     { name = "debugpy" },
@@ -1967,7 +1971,7 @@ requires-dist = [
     { name = "croniter", specifier = "==6.0.0" },
     { name = "cryptography", specifier = "==50.0.0" },
     { name = "daytona", marker = "extra == 'daytona'", specifier = "==0.155.0" },
-    { name = "ddgs", marker = "'android' not in platform_release and sys_platform != 'android'", specifier = "==9.16.1" },
+    { name = "ddgs", marker = "'android' not in platform_release and sys_platform != 'android' and extra == 'ddgs'", specifier = "==9.16.1" },
     { name = "debugpy", marker = "extra == 'dev'", specifier = "==1.8.20" },
     { name = "defusedxml", marker = "extra == 'wecom'", specifier = "==0.7.1" },
     { name = "dingtalk-stream", marker = "extra == 'dingtalk'", specifier = "==0.24.3" },
@@ -1991,6 +1995,7 @@ requires-dist = [
     { name = "hermes-agent", extras = ["acp"], marker = "extra == 'termux'" },
     { name = "hermes-agent", extras = ["cron"], marker = "extra == 'all'" },
     { name = "hermes-agent", extras = ["cron"], marker = "extra == 'termux'" },
+    { name = "hermes-agent", extras = ["ddgs"], marker = "extra == 'all'" },
     { name = "hermes-agent", extras = ["google"], marker = "extra == 'all'" },
     { name = "hermes-agent", extras = ["google"], marker = "extra == 'termux-all'" },
     { name = "hermes-agent", extras = ["homeassistant"], marker = "extra == 'all'" },
@@ -2088,7 +2093,7 @@ requires-dist = [
     { name = "websockets", specifier = "==15.0.1" },
     { name = "youtube-transcript-api", marker = "extra == 'youtube'", specifier = "==1.2.4" },
 ]
-provides-extras = ["anthropic", "exa", "firecrawl", "parallel-web", "fal", "edge-tts", "modal", "daytona", "vercel", "hindsight", "dev", "messaging", "opensandbox", "cron", "slack", "matrix", "wecom", "tts-premium", "voice", "wake", "honcho", "supermemory", "mem0", "vision", "pty", "mcp", "nemo-relay", "homeassistant", "sms", "teams", "computer-use", "acp", "mistral", "otlp", "bedrock", "vertex", "azure-identity", "termux", "termux-all", "dingtalk", "feishu", "google", "youtube", "web", "all"]
+provides-extras = ["anthropic", "exa", "firecrawl", "parallel-web", "fal", "edge-tts", "modal", "daytona", "vercel", "hindsight", "dev", "messaging", "opensandbox", "cron", "slack", "matrix", "wecom", "tts-premium", "voice", "wake", "honcho", "supermemory", "mem0", "vision", "pty", "mcp", "nemo-relay", "homeassistant", "sms", "teams", "computer-use", "acp", "mistral", "otlp", "bedrock", "vertex", "azure-identity", "termux", "termux-all", "dingtalk", "feishu", "google", "youtube", "web", "ddgs", "all"]
 
 [package.metadata.requires-dev]
 build = [
