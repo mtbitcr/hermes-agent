@@ -216,10 +216,149 @@ def _names_next_page(link: str | None) -> bool | None:
     return any("next" in rel[1].lower().split() for rel in rels)
 
 
+# An answer is read as raw bytes (RFC 9112 2.2, 4, 5, 6.3, 7.1.1; RFC 9110 5.6, 8.4, 8.6) and matched whole, line by line: http.client's parser
+# and the email package normalize what they read (a sign or underscore in the status code or the length, a bare LF as a line end, a
+# name with a space, a body no framing ends, a lax chunk decoder) and so hide a malformed message. The head is judged whole when it is
+# read, and so are framing fields that are invalid or contradict each other; whether the framing proves a body complete is judged where the
+# body is read (a merge's never is), and the coding it declares where it would be decoded. Comparisons are on bytes, ASCII only.
+_WIRE_TOKEN = rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_WIRE_QUOTED = rb'"(?:[\t\x20\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
+_WIRE_TEXT = rb"[\t\x20-\x7e\x80-\xff]*"
+_STATUS_LINE = re.compile(rb"HTTP/1\.([0-9]) ([1-9][0-9]{2}) " + _WIRE_TEXT + rb"\r\n")  # the reason may be empty, the blank after the code may not
+_FIELD_LINE = re.compile(rb"(" + _WIRE_TOKEN + rb"):(" + _WIRE_TEXT + rb")\r\n")  # also each trailer line
+_LENGTH_DIGITS = re.compile(rb"[0-9]+")
+_CHUNKED_CODING = re.compile(rb"chunked", re.IGNORECASE)
+# A chunk line is the hex size and then extensions (blanks only around ";" and "="; a value is a token or a quoted string).
+_CHUNK_LINE = re.compile(rb"([0-9A-Fa-f]+)(?:[ \t]*;[ \t]*" + _WIRE_TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + _WIRE_TOKEN + rb"|" + _WIRE_QUOTED
+                         + rb"))?)*\r\n")
+_MAX_LINE, _MAX_TRAILER = 1024, 64  # a chunk-size or trailer line with its CR LF; trailer lines
+_MAX_HEAD_LINE, _MAX_HEAD_LINES, _MAX_INTERIM = 65536, 100, 8  # as http.client: a status or field line; the lines of a section; interim replies
+
+
+class _Malformed(Exception):
+    """A complete answer line, head or body that is not intact. Neither an OSError nor an HTTPException: a dropped or short
+    connection is another failure."""
+
+
+def _wire_line(fp, limit: int) -> bytes:
+    line = fp.readline(limit + 1)
+    if len(line) > limit:
+        raise _Malformed
+    if not line.endswith(b"\n"):  # the stream ended inside the line; a line that holds a bare CR or LF is judged by its caller
+        raise http.client.IncompleteRead(b"")
+    return line
+
+
+def _head(fp):
+    """One reply's status line and header section: (version 10 or 11, status, fields), the fields as a list of (lower-case name,
+    value without its outer blanks). A line that is no status line or no field line, or a section of too many lines, is malformed."""
+    status = _STATUS_LINE.fullmatch(_wire_line(fp, _MAX_HEAD_LINE))
+    if status is None:
+        raise _Malformed
+    fields = []
+    for _ in range(_MAX_HEAD_LINES):
+        line = _wire_line(fp, _MAX_HEAD_LINE)
+        if line == b"\r\n":
+            return (10 if status[1] == b"0" else 11), int(status[2]), fields
+        field = _FIELD_LINE.fullmatch(line)
+        if field is None:
+            raise _Malformed
+        fields.append((field[1].lower(), field[2].strip(b" \t")))
+    raise _Malformed
+
+
+def _no_duplicate_keys(pairs):
+    if len({key for key, _ in pairs}) != len(pairs):  # keys are compared after decoding
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _refuse_constant(name):
+    raise ValueError(name)  # NaN and the infinities are no JSON
+
+
+def _uncoded(fields) -> bool:
+    """True when the reply has no Content-Encoding field, or exactly one whose whole value is the token identity (any letter case)."""
+    codings = [value for name, value in fields if name == b"content-encoding"]
+    return not codings or (len(codings) == 1 and codings[0].lower() == b"identity")
+
+
+class _Response(http.client.HTTPResponse):
+    """An answer that this module reads: http.client's own parsing of the status line, the fields and the framing is not used."""
+
+    def begin(self):
+        for _ in range(_MAX_INTERIM + 1):
+            version, status, fields = _head(self.fp)
+            if status != 100:  # the interim reply that http.client skips too, with a section of its own
+                break
+        else:
+            raise _Malformed
+        lengths = [value for name, value in fields if name == b"content-length"]  # a repeated field is not one length
+        codings = [value for name, value in fields if name == b"transfer-encoding"]
+        self.version, self.status, self.reason, self.fields = version, status, "", fields
+        self.chunked, self.length, self.will_close, self.unframed = False, None, True, False  # one request per connection
+        if status < 200 or status in (204, 304):
+            self.length = 0  # no body, whatever the fields say
+        elif len(lengths) > 1 or (lengths and codings) or (codings and version == 10) or (lengths and not _LENGTH_DIGITS.fullmatch(lengths[0])):
+            raise _Malformed  # framing fields that are invalid or contradict each other: no head to trust, whatever call it answers
+        elif lengths:
+            self.length = int(lengths[0].lstrip(b"0")[:19] or b"0")  # 19 digits are past any body; int() refuses thousands
+        elif len(codings) == 1 and _CHUNKED_CODING.fullmatch(codings[0]):
+            self.chunked = True
+        else:
+            self.unframed = True  # only the end of the connection, or a coding that does not end in chunked, ends the body
+
+    def read(self, amt=None):
+        if self.unframed:  # a cut body would look whole; a call that never reads its body (a merge's) does not come here
+            raise _Malformed
+        return super().read(amt)
+
+    def getheader(self, name, default=None):
+        values = [value.decode("latin-1") for field, value in self.fields if field == name.lower().encode("latin-1")]
+        return ", ".join(values) if values else default
+
+    def _safe_read(self, amt):
+        data = []
+        while amt > 0:  # in pieces: a length is a claim, not an allocation
+            piece = self.fp.read(min(amt, 65536))
+            if not piece:
+                raise http.client.IncompleteRead(b"")
+            data.append(piece)
+            amt -= len(piece)
+        return b"".join(data)
+
+    def _read_chunked(self, amt=None):
+        data = []
+        while True:
+            size = _CHUNK_LINE.fullmatch(_wire_line(self.fp, _MAX_LINE))
+            if size is None:
+                raise _Malformed
+            left = int(size[1], 16)
+            if not left:
+                break
+            data.append(self._safe_read(left))
+            if self._safe_read(2) != b"\r\n":
+                raise _Malformed
+        for _ in range(_MAX_TRAILER + 1):  # trailer lines are dropped; the empty line ends the body
+            line = _wire_line(self.fp, _MAX_LINE)
+            if line == b"\r\n":
+                self._close_conn()
+                return b"".join(data)
+            if _FIELD_LINE.fullmatch(line) is None:
+                raise _Malformed
+        raise _Malformed
+
+
 def _exchange(method: str, target: str, authorization: str, payload=None) -> tuple[int, object, bool | None]:
     """One request to GitHub: the status, the decoded body of a 2xx answer (else None), and whether
-    its Link header names a next page (:func:`_names_next_page`). No header is passed on. A merge's
-    answer is its status line alone: its body is never read."""
+    its Link header names a next page (:func:`_names_next_page`). No header is passed on. The whole
+    message is judged before any of it is used: a status line, field lines, framing, body or JSON
+    that is not intact and unambiguous is a "bad_response", a dropped or short one a "network_error".
+    So is a 2xx body that declares a content coding (:func:`_uncoded`): every request asks for
+    identity, and a body in another coding is no evidence even when it parses. A body is read only
+    when a length or chunks end it. A merge's answer is its head alone: its body is never read, so
+    nothing need end it (the close of the connection may), but its head and its framing fields must
+    be intact."""
     body = None if payload is None else json.dumps(payload).encode()
     headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28",
                "User-Agent": "hermes-kanban-delivery", "Authorization": authorization}
@@ -229,25 +368,33 @@ def _exchange(method: str, target: str, authorization: str, payload=None) -> tup
     # Any level above 0, which a host process may set as the class default, prints every header,
     # Authorization included; the response takes its level from the connection.
     connection.set_debuglevel(0)
+    connection.response_class = _Response
+    response = failure = status = raw = more = None
     try:
         connection.request(method, target, body=body, headers=headers)
         response = connection.getresponse()
-        status, raw, more = response.status, None, None  # kept before any body is read
+        status = response.status  # kept before any body is read
         if not (method == "PUT" and target.endswith("/merge")):
             raw, more = response.read(), _names_next_page(response.getheader("Link"))
+    except _Malformed:
+        failure = "bad_response"
     except (OSError, http.client.HTTPException):
-        status = raw = more = None
+        failure = "network_error"
     finally:
+        if response is not None:
+            response.close()
         connection.close()
     # Raised after the handler, not inside it: a chained IncompleteRead or JSONDecodeError would
     # carry the body, which for the token call holds the token.
-    if status is None:
-        raise GitHubTransportError("network_error")
+    if failure is not None:
+        raise GitHubTransportError(failure)
     if not 200 <= status < 300 or not raw:
         return status, None, more  # GitHub's error text and redirect targets are never passed on
+    if not _uncoded(response.fields):  # only a body that is about to be decoded is judged for its coding
+        raise GitHubTransportError("bad_response")
     try:
-        value = json.loads(raw)
-    except ValueError:
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys, parse_constant=_refuse_constant)
+    except (ValueError, RecursionError):
         value = None
     if not isinstance(value, (dict, list)):
         raise GitHubTransportError("bad_response")
@@ -375,7 +522,7 @@ class GitHubTransport:
         projected for the outside-cause classifier instead: only the fields it reads, each validated
         as it leaves, with None for a field that is absent, of the wrong type, or that the standard
         projection would change (a masked credential, a string past _MAX_TEXT), and "next_page" on
-        every answer."""
+        every answer. A branch ref's answer carries its "ref" and its object's "sha" and "type"."""
         endpoint = next((e for e, pattern in self._routes if e.method == method
                          and isinstance(path, str) and pattern.fullmatch(path)), None)
         if endpoint is None:
@@ -751,7 +898,11 @@ class GitHubTransport:
                     "head": {"sha": self._text(self._nested(value, "head").get("sha"))},
                     "base": {"sha": self._text(self._nested(value, "base").get("sha"))}}
         if template.endswith("/git/ref/heads/{branch}"):
-            return {"object": {"sha": self._text(self._nested(value, "object").get("sha"))}} if isinstance(value, dict) else None
+            if not isinstance(value, dict):
+                return None
+            target = self._nested(value, "object")
+            return {"ref": self._text(value.get("ref")),
+                    "object": {"sha": self._text(target.get("sha")), "type": self._text(target.get("type"))}}
         key, row = _FACT_ROWS[template]
         rows = value if key is None else value.get(key) if isinstance(value, dict) else None
         if not isinstance(rows, list):
