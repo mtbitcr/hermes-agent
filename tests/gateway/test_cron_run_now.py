@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1233,6 +1234,8 @@ async def test_unproved_core_failure_without_a_receipt_is_outcome_unconfirmed(wo
         status = await _post(cli, _body(request_id, "status"))
         assert status.status == 404
     assert _effects(world.home) == []
+    # No fence inode was bound and the worker's same-key read finds no receipt: nothing of it can run.
+    await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
 
 
 @pytest.mark.asyncio
@@ -1424,34 +1427,145 @@ async def test_a_vanished_or_replaced_fence_path_is_no_proof_of_teardown(world, 
             os.close(original)
 
 
+def _legacy_store(world):
+    """Rewrite the store in its legacy bare-list form and return its bytes.
+
+    ``jobs.load_jobs(repair=False)`` refuses that form, so the core's ``_eligible_job`` raises
+    ``OwnerRunNowRefused("unavailable")`` before the core creates the fence, a ledger row or a launch.
+    """
+    stored = json.loads(world.store.read_text(encoding="utf-8"))["jobs"]
+    world.store.write_text(json.dumps(stored, indent=4) + "\n", encoding="utf-8")
+    return world.store.read_bytes()
+
+
+def _run_now_workers():
+    return {thread for thread in threading.enumerate() if thread.name == "cron-run-now"}
+
+
 @pytest.mark.asyncio
-async def test_a_first_start_that_fails_before_any_fence_exists_keeps_its_reservation(world, monkeypatch):
-    """Fail-closed: an unproved failure may have locked a fence this start never saw, so a missing path
-    releases nothing; the reservation stays until the process ends."""
-
-    def failing(grant, *, mode="start", **kwargs):
-        if mode == "start":
-            raise RuntimeError("synthetic unproved failure")
-        return None
-
-    monkeypatch.setattr(owner_manual, "owner_run_now", failing)
+async def test_a_first_start_refused_before_any_fence_exists_releases_its_reservation(world):
+    """The real core refuses a store that needs repair before it creates the fence, so no fence inode is
+    ever bound. The worker's same-key read then finds no receipt: no fence lock, row or launch of the start
+    can exist, so each reservation is released and no worker stays behind."""
+    before = _legacy_store(world)
     fence = executions._owner_manual_lock_path(JOB_ID)
-    async with _client(world.adapter) as cli:
-        response = await _post(cli, _body(str(uuid4())))
-        assert response.status == 502
-        await asyncio.sleep(1.0)
+    with pytest.raises(OwnerRunNowRefused, match="unavailable"):
+        owner_manual._eligible_job(JOB_ID, 35)  # where the core refuses this store: before the fence
     assert not fence.exists()
-    assert world.adapter._pending_agent_requests == 1
-    # A proven pre-admission refusal still releases at once.
+    work = world.adapter.active_agent_work_count()
+    workers = _run_now_workers()
+    async with _client(world.adapter) as cli:
+        for _ in range(3):
+            response = await _post(cli, _body(str(uuid4())))
+            assert response.status == 502
+            assert await response.json() == {"detail": {"code": "outcome_unconfirmed"}}
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservations released")
+    assert world.adapter.active_agent_work_count() == work
+    await _until(lambda: not _run_now_workers() - workers, "workers ended")
+    assert not fence.exists()
+    _nothing_started(world, before)
+
+
+@pytest.mark.asyncio
+async def test_a_proven_refusal_releases_its_reservation_at_once(world, monkeypatch):
     monkeypatch.setattr(owner_manual, "owner_run_now", lambda grant, *, mode="start", **kwargs: (
         (_ for _ in ()).throw(OwnerRunNowRefused("busy")) if mode == "start" else None
     ))
-    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": KEY}))
-    adapter.gateway_runner = world.runner
-    async with _client(adapter) as cli:
+    async with _client(world.adapter) as cli:
         response = await _post(cli, _body(str(uuid4())))
         assert response.status == 409
-        await _until(lambda: adapter._pending_agent_requests == 0, "refusal released")
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "refusal released")
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_without_a_bound_fence_inode_keeps_its_reservation_and_ends_its_worker(
+    world, monkeypatch, caplog
+):
+    """Only this start's binder fails: the error is injected at the os level for the fence path and the
+    binder's read-only flags, so the core's own read-write opens still work. A receipt whose fence this
+    start never saw proves no teardown: the reservation stays, and no thread is left polling."""
+    fence = os.fspath(executions._owner_manual_lock_path(JOB_ID))
+    binder_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    real_open, refused = os.open, []
+
+    def injected(path, flags, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and os.fspath(path) == fence and flags == binder_flags:
+            refused.append(threading.current_thread().name)
+            raise OSError(errno.EIO, "synthetic binder open error", fence)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", injected)
+    work = world.adapter.active_agent_work_count()
+    workers = _run_now_workers()
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(request_id))
+        assert response.status == 202
+        receipt = await response.json()
+    await _until(lambda: _effects(world.home) == ["started", "finished"], "script finished")
+    fd = real_open(fence, os.O_RDWR | os.O_NOFOLLOW)
+    try:
+        assert _inode_free(fd)  # the script is gone and nothing holds the fence inode
+    finally:
+        os.close(fd)
+    await asyncio.sleep(1.0)
+    await _until(lambda: not _run_now_workers() - workers, "worker ended")
+    assert "cron-run-now" in refused  # the binder tried before and after the call
+    assert world.adapter._pending_agent_requests == 1
+    assert world.adapter.active_agent_work_count() == work + 1
+    assert _manual_rows(world.home) == [(receipt["id"], "completed")]
+    warnings = [record for record in caplog.records if record.name == run_now.__name__]
+    assert len(warnings) == 1 and warnings[0].levelname == "WARNING"
+    text = warnings[0].getMessage()
+    assert not any(value in text for value in (KEY, OWNER, request_id, receipt["id"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(lambda: OSError(errno.EIO, "synthetic status read error"), id="os-error"),
+        pytest.param(lambda: sqlite3.OperationalError("synthetic status read error"), id="sqlite-operational-error"),
+        pytest.param(lambda: OwnerRunNowRefused("unavailable"), id="refused-unavailable"),
+    ],
+)
+async def test_a_status_read_that_raises_keeps_the_reservation_until_a_read_finds_no_receipt(
+    world, monkeypatch, error
+):
+    """A first-ever start fails unproved before the fence. While the flag is on, each same-key read raises,
+    which proves nothing; the flag goes on only after the handler's first same-key read. The first read
+    that succeeds and finds no receipt releases the reservation."""
+    before = _legacy_store(world)
+    real = owner_manual.owner_run_now
+    reads = {"count": 0, "failing": False, "worker_raised": 0}
+
+    def status_reads(grant, *, mode="start", **kwargs):
+        if mode != "status":
+            return real(grant, mode=mode, **kwargs)
+        reads["count"] += 1
+        if reads["failing"]:
+            reads["worker_raised"] += threading.current_thread().name == "cron-run-now"
+            raise error()
+        result = real(grant, mode=mode, **kwargs)
+        if reads["count"] == 1:
+            reads["failing"] = True  # after the handler's first same-key read
+        return result
+
+    monkeypatch.setattr(owner_manual, "owner_run_now", status_reads)
+    workers = _run_now_workers()
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert response.status == 502
+        assert await response.json() == {"detail": {"code": "outcome_unconfirmed"}}
+        await asyncio.sleep(1.0)
+        assert world.adapter._pending_agent_requests == 1
+        raised = reads["worker_raised"]
+        reads["failing"] = False
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+    assert raised >= 2  # the worker read again after each error
+    await _until(lambda: not _run_now_workers() - workers, "worker ended")
+    assert not executions._owner_manual_lock_path(JOB_ID).exists()
+    _nothing_started(world, before)
 
 
 @pytest.mark.asyncio

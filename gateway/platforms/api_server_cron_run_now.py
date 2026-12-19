@@ -4,8 +4,9 @@ The gateway that serves the job's profile starts one run, or reads one request's
 exact owner binding configured under ``cron.owner_run_now`` (null by default). It requires a real
 loopback peer, a usable profile key and the exact route rule in ``gateway.api_server.allowed_routes``;
 an unrestricted or prefix policy gives no authority. A start goes through the merged core
-(:func:`cron.owner_manual.owner_run_now`) on a worker the drain can see from admission until the
-native fence proves teardown. Answers carry fixed codes and the receipt projection only.
+(:func:`cron.owner_manual.owner_run_now`) on a worker the drain can see from admission until its own
+work is proved absent: a bound native fence inode proven free or, when none was ever bound, no receipt
+for the same key. Answers carry fixed codes and the receipt projection only.
 
 The parsers and the reply projection are pure and stdlib-only so the dashboard forwarder can share
 them; aiohttp and the adapter internals are imported inside :func:`route`.
@@ -311,7 +312,8 @@ class _FenceInodes:
     The core locks the fence by path and a surviving script child keeps that lock through an inherited
     descriptor, also after the path is unlinked or replaced; a descriptor bound to the inode still sees
     it. Nothing here takes or tests a lock while the core call runs, so the core's own non-blocking
-    lock is never disturbed.
+    lock is never disturbed. When no inode was ever bound these prove nothing, and the worker decides
+    from the same key's durable record instead.
     """
 
     def __init__(self, job_id: str) -> None:
@@ -354,8 +356,9 @@ class _FenceInodes:
     def teardown_proved(self) -> bool:
         """True only when every bound inode and the inode the path names now are proven free.
 
-        Without a bound inode nothing is proved: admission may have locked one this start never saw,
-        so a missing path is no proof. Any error counts as held.
+        Without a bound inode nothing is proved here: admission may have locked one this start never
+        saw, so a missing path is no proof; the worker reads the same key's receipt instead. Any error
+        counts as held.
         """
         if not self.bound:
             return False
@@ -415,7 +418,14 @@ def _settle(future: Any, outcome: tuple) -> None:
 
 
 def _start_worker(adapter: Any, reservation: dict, loop: Any, settled: Any, grant: Any, call: dict) -> None:
-    """Run one start, then hold the drain reservation until the fence proves teardown."""
+    """Run one start, then hold the drain reservation until this start's own work is proved absent.
+
+    A proven refusal started nothing. A bound fence inode proves teardown once it and the path are free.
+    Without one, the same key decides: the core creates the ledger row only after it has locked the
+    fence, and spawns the script only after the row exists, so a read with no receipt proves that no
+    fence lock, row or launch of this start exists. A receipt whose fence this start never saw keeps
+    the reservation for the life of the process, with nothing polling; a read that raises is read again.
+    """
     from cron.owner_manual import OwnerRunNowRefused
     from gateway.platforms.api_server import _release_pending_api_work
 
@@ -442,14 +452,33 @@ def _start_worker(adapter: Any, reservation: dict, loop: Any, settled: Any, gran
             watcher.join()
         fence.bind()  # before anyone learns the outcome
         _call_soon(loop, _settle, settled, outcome)
+        absent: Optional[bool] = None  # whether this start's own work is proved absent
         try:
-            if outcome[0] != "refused" or outcome[1] not in _PROVEN_REFUSALS:
+            if outcome[0] == "refused" and outcome[1] in _PROVEN_REFUSALS:
+                absent = True  # a proven refusal started nothing
+            elif fence.bound:
                 while not fence.teardown_proved():
                     time.sleep(FENCE_POLL_SECONDS)
+                absent = True
+            else:
+                # No inode was ever bound and none is bound from here on: the same key's durable record
+                # decides, read in this thread and context. The core answers status before any start gate.
+                while absent is None:
+                    try:
+                        absent = _call_core(grant, call, "status") is None
+                    except Exception:  # an error never proves absence: read again
+                        time.sleep(FENCE_POLL_SECONDS)
         finally:
             fence.close()
-        # Released only once teardown is proved: a failed inspection never reaches this line.
-        _call_soon(loop, _release_pending_api_work, adapter, reservation)
+        if absent:
+            # Released only once absence is proved: a failed inspection never reaches this line.
+            _call_soon(loop, _release_pending_api_work, adapter, reservation)
+        else:
+            # A receipt whose fence this start never saw: nothing can prove its teardown, so the
+            # reservation stays for the life of the process and this thread ends without polling.
+            logger.warning(
+                "cron run-now keeps its drain reservation: a receipt exists but no fence inode was bound"
+            )
 
 
 def route(adapter: Any) -> Any:
