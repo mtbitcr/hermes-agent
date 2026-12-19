@@ -592,15 +592,6 @@ import os  # noqa: E402
 import sqlite3  # noqa: E402
 
 
-@pytest.fixture(autouse=True)
-def _progress_policy(monkeypatch):
-    """The progress deadline is an owner decision the module leaves unset (no slot is granted without it); each test
-    stands in for that decision with one hour. With the setting off it changes nothing."""
-    from hermes_cli import kanban_delivery_admission as admission
-
-    monkeypatch.setattr(admission, "PROGRESS_SECONDS", 3600)
-
-
 def _admission(home: Path, *repositories) -> None:
     """``kanban.delivery`` as a config file spells it, delivery and exact base on, ``admission`` on for
     ``repositories`` (no key at all for none)."""
@@ -1025,6 +1016,58 @@ def test_admission_is_off_by_default_and_changes_nothing(exact, host, monkeypatc
     assert admission.admission_repositories() == frozenset() and not admission.applies(REPO)
 
 
+@pytest.mark.parametrize("named, listed, expected", [
+    ("true", True, True),
+    ("true", False, False),
+    (None, True, False),
+    (None, False, False),
+    ("false", True, False),
+    ("'true'", True, False),
+], ids=["named_and_listed", "named_not_listed", "listed_not_named", "neither", "named_false", "named_as_text"])
+def test_admission_applies_only_where_the_setting_names_and_the_policy_lists_the_repository(
+        exact, monkeypatch, named, listed, expected):
+    """A1, under the module's own progress deadline (never patched here) with delivery and exact base on: admission
+    applies to a repository only when kanban.delivery.admission names it with the YAML boolean true and the delivery
+    policy lists it. A repository that is listed but not named (another one is), one that is named but not listed,
+    and one named with false or with the text 'true' stay off."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    entry = f'"{REPO}": {named}' if named else '"other/named": true'
+    (root / "config.yaml").write_text(
+        f"kanban:\n  delivery:\n    enabled: true\n    exact_base: true\n    admission:\n      {entry}\n",
+        encoding="utf-8")
+    if not listed:
+        monkeypatch.setattr(kd, "_policy_repositories", lambda: frozenset({"other/listed"}))
+    assert (REPO.lower() in kd._policy_repositories()) is listed
+    assert admission.applies(REPO) is expected
+
+
+@pytest.mark.parametrize("spelled", ["", "    admission: {}\n", "    admission:\n", "    admission: []\n"],
+                         ids=["no_key", "empty_mapping", "null", "empty_list"])
+def test_admission_stays_off_when_the_setting_names_no_repository(exact, host, spelled):
+    """A2, under the module's own progress deadline (never patched here): the root configuration has no admission key,
+    or one with no repository under it, and the delivery policy lists the repository. The setting names none,
+    admission neither applies nor governs, the delivery publishes as it does today and no ledger file is made."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    (root / "config.yaml").write_text(
+        f"kanban:\n  delivery:\n    enabled: true\n    exact_base: true\n{spelled}", encoding="utf-8")
+    db = root / "kanban.db"
+    tid, head = _approved(kb, repo, "solo")
+    _registered(db, tid, repo)
+    assert REPO.lower() in kd._policy_repositories()
+    assert admission.admission_repositories() == frozenset()
+    assert not admission.applies(REPO) and not admission.governs(REPO)
+    _tick(kb, host, db, "default")
+    assert [pull["ref"] for pull in host.pulls.values()] == [f"delivery/{tid}"]
+    assert _pushes(host, f"delivery/{tid}") == [head]
+    assert not admission.governs(REPO) and not admission.ledger_path().is_file()
+
+
 def test_progress_deadline_parks_and_supplies_no_retry(exact, host, monkeypatch):
     """The bounded CI/review progress deadline: a holder past it may do nothing more (no review, no merge) and the
     next pass parks it with its typed reason, its generation advanced; the next queued entry gets the slot."""
@@ -1057,6 +1100,17 @@ def test_progress_deadline_parks_and_supplies_no_retry(exact, host, monkeypatch)
                                                                       entry["generation"] + 1)
     assert second["state"] == "active"
     assert kd  # the live module imports the admission module
+
+
+def test_a_granted_holder_has_its_progress_deadline_three_hours_after_its_grant(exact, host):
+    """A3, the owner's decision of 2026-12-18, under the module's own progress deadline (never patched here): the entry
+    the grant makes active has its progress deadline 10800 seconds (3 hours) after its grant time, read from the
+    ledger on an independent connection. The number is written out so that a changed value fails here."""
+    kb, root, repo, gh = exact
+    _solo(kb, host, root, repo)
+    [held] = _ledger(root)
+    assert (held["state"], held["reason"]) == ("active", "granted")
+    assert held["progress_until"] - held["granted_at"] == 10800
 
 
 def _slots_of(admission) -> list:
@@ -5866,7 +5920,7 @@ def test_4877_no_pause_in_the_gap_grants_as_before(exact, host, monkeypatch, tmp
     entries = _ledger(root)
     assert [(e["board"], e["state"], e["reason"], e["generation"]) for e in entries] == [
         ("alpha", "active", "granted", 1), ("beta", "queued", None, 0)]
-    assert entries[0]["progress_until"] - entries[0]["granted_at"] == 3600
+    assert entries[0]["progress_until"] - entries[0]["granted_at"] == 10800
     assert _pull_of(host, a_tid) is not None and _pull_of(host, b_tid) is None
     assert [e["head"] for e in host.of("ci_start")] == [a_head] and _pushes(host, f"delivery/{a_tid}") == [a_head]
     assert "grants no slot" not in caplog.text
