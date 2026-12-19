@@ -633,6 +633,7 @@ def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
     ensure consumers never crash while formatting or running those records.
     """
     normalized = _apply_skill_fields(job)
+    normalized.pop(_HAND_MARK, None)  # internal: the due scan and the fire claim read it from storage
     job_id = _coerce_job_text(normalized.get("id"), "unknown")
     prompt = _coerce_job_text(normalized.get("prompt"))
     normalized["id"] = job_id
@@ -1589,13 +1590,25 @@ _fire_writes: Dict[tuple, tuple] = {}
 # this dispatch wrote, the value it replaced)}). Retried before a due scan of
 # that same store only.
 _pending_undos: Dict[tuple, tuple] = {}
-# trigger_job's mark of a hand start: the next_run_at it set, until a fire claim takes it.
+# trigger_job's mark of a hand start: the next_run_at it set, until a fire claim takes it. Only the
+# occurrence due at that same instant is a hand start; a mark left behind by a rewrite is stale.
 _HAND_MARK = "hand_run_at"
-# The due scan's kind of each due occurrence, keyed (job store, job id): (its next_run_at,
-# "hand" or "scheduled"), read by one fire claim only; that claim's kind of the occurrence it
-# took, (job store, job id, next_run_at, kind), is set in its caller's context.
+# The due scan's view of each due occurrence, keyed (job store, job id): (the next_run_at it leaves
+# stored, the occurrence's canonical instant as the tick's ledger row records it, "hand" or
+# "scheduled"), read by one fire claim only; that claim's kind of the occurrence it took,
+# (job store, job id, canonical instant, kind), is set in its caller's context.
 _due_kinds: Dict[tuple, tuple] = {}
 claimed_occurrence = contextvars.ContextVar("cron_claimed_occurrence", default=None)
+
+
+def _hand_instant(mark):
+    """The canonical instant a stored mark names; one whose UTC conversion overflows names none."""
+    from cron.occurrences import scheduled_instant
+
+    try:
+        return scheduled_instant(mark)
+    except OverflowError:
+        return None
 
 
 def _undo_unstarted_fire(job: Dict[str, Any], outcome: Any) -> None:
@@ -2681,7 +2694,7 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
         if job["id"] in active_owner_manual_jobs():
             return None
         now = _hermes_now().isoformat()
-        job = update_job(
+        return update_job(
             job["id"],
             {
                 "enabled": True,
@@ -2689,12 +2702,9 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
                 "paused_at": None,
                 "paused_reason": None,
                 "next_run_at": now,
-                _HAND_MARK: now,
+                _HAND_MARK: now,  # the store keeps it; _normalize_job_record drops it for readers
             },
         )
-    if job:
-        job.pop(_HAND_MARK, None)  # the store keeps the mark; callers see the job as before
-    return job
 
 
 def remove_job(job_id: str) -> bool:
@@ -3459,6 +3469,7 @@ def _claim_job_for_fire_locked(
     reclaim it.
     """
     from cron.executions import active_owner_manual_jobs
+    from cron.occurrences import scheduled_instant
 
     with _jobs_lock():
         key = (_current_cron_store(), job_id)  # this store's dispatch writes
@@ -3503,7 +3514,7 @@ def _claim_job_for_fire_locked(
             # claim merely because hostname + PID are unchanged.
             owner = f"{_machine_id()}:{uuid.uuid4().hex}"
             job["fire_claim"] = {"at": now.isoformat(), "by": owner}
-            hand = job.pop(_HAND_MARK, None)  # a hand start's mark is taken by its own claim
+            hand = job.pop(_HAND_MARK, None)  # taken by any claim; a hand start only at its own instant
             before = job.get("next_run_at")
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
@@ -3517,8 +3528,9 @@ def _claim_job_for_fire_locked(
                     _advanced[key] = advanced  # for the undo of this tick's advance
                 return _CLAIM_DEFERRED  # not claimed (#60703): the next tick decides again
             origin = advanced[0] if advanced and advanced[1] == before else before
-            scheduled = hand is None and due_kind == (origin, "scheduled")
-            claimed_occurrence.set((key[0], job_id, origin, "scheduled" if scheduled else "hand"))
+            stored, instant, due = due_kind or (None, None, "hand")
+            scheduled = due == "scheduled" and stored == origin and _hand_instant(hand) != scheduled_instant(origin)
+            claimed_occurrence.set((key[0], job_id, instant, "scheduled" if scheduled else "hand"))
             _fire_writes[key] = (
                 owner, copy.deepcopy(job["fire_claim"]), origin, job.get("next_run_at"), copy.deepcopy(job.get("run_claim")),
             )
@@ -3669,6 +3681,7 @@ def get_due_jobs() -> List[Dict[str, Any]]:
 def _get_due_jobs_locked() -> List[Dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     from cron.executions import _owed_job_ids, active_owner_manual_jobs
+    from cron.occurrences import scheduled_instant
 
     now = _hermes_now()
     raw_jobs = load_jobs()
@@ -4096,8 +4109,11 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                             needs_save = True
                             break
 
-                _due_kinds[(_current_cron_store(), job["id"])] = (
-                    job.get("next_run_at"), "hand" if job.get(_HAND_MARK) is not None else "scheduled")
+                # A catch-up leaves the fast-forwarded slot stored; the tick records this occurrence.
+                stored = next((rj.get("next_run_at") for rj in raw_jobs if rj["id"] == job["id"]), None)
+                instant = scheduled_instant(job.get("next_run_at"))
+                hand = _hand_instant(job.get(_HAND_MARK)) == instant  # a mark at this very instant
+                _due_kinds[(_current_cron_store(), job["id"])] = (stored, instant, "hand" if hand else "scheduled")
                 due.append(job)
         except Exception:
             logger.exception(
