@@ -13593,6 +13593,73 @@ async def _forward_cron_resend_to_gateway(
     return resp.status_code, resp.content, resp.headers.get("content-type")
 
 
+def _read_cron_run_now_binding(home: Path) -> Optional[Dict[str, Any]]:
+    """The profile's own ``cron.owner_run_now`` binding, or None when absent, ambiguous or not exactly valid.
+
+    Raises when the profile's config.yaml exists but cannot be read or parsed; the caller
+    grants nothing then.
+    """
+    from gateway.platforms.api_server_cron_run_now import read_binding
+
+    return read_binding(Path(home) / "config.yaml")
+
+
+async def _forward_cron_run_now_to_gateway(
+    profile: str, home: Path, job_id: str, body: Dict[str, str]
+) -> Tuple[int, Dict[str, Any]]:
+    """Forward one owner Run now request to the gateway serving the profile, on loopback.
+
+    Same listener and key as a re-send (``_gateway_resend_target``), no redirect, proxy or
+    fallback. Returns the fixed answer for the caller: 503 ``gateway_unavailable`` when nothing
+    can have been sent, 502 ``outcome_unconfirmed`` when a sent request got no usable reply,
+    else the projection of the gateway's reply, never the reply itself.
+    """
+    from gateway.platforms.api_server_cron_run_now import UNAVAILABLE, UNCONFIRMED, reply_answer
+
+    try:
+        base, key = await asyncio.to_thread(_gateway_resend_target, profile, home)
+    except Exception as exc:
+        base = key = None
+        _log.debug("cron run-now gateway settings failed to load (%s)", type(exc).__name__)
+    if base is None or key is None:
+        _log.warning("cron run-now refused: no supported gateway listener with a resolved port and key")
+        return UNAVAILABLE
+    import httpx
+
+    # Log lines carry the exception class only: never the URL, the body, the key or the reply.
+    async with httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=False,
+        timeout=httpx.Timeout(45.0, connect=5.0),
+    ) as client:
+        try:
+            request = client.build_request(
+                "POST",
+                base + f"/api/cron/jobs/{job_id}/run-now",
+                params={"profile": profile},
+                json=body,
+                headers={"Authorization": f"Bearer {key}"},
+            )
+        except Exception as exc:
+            _log.warning("cron run-now forward could not reach the gateway (%s)", type(exc).__name__)
+            return UNAVAILABLE
+        try:
+            resp = await client.send(request)
+        except (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.UnsupportedProtocol,
+        ) as exc:
+            _log.warning("cron run-now forward could not reach the gateway (%s)", type(exc).__name__)
+            return UNAVAILABLE
+        except Exception as exc:
+            # Sent, so the gateway may have started it: only the same key can tell.
+            _log.warning("cron run-now forward got no answer from the gateway (%s)", type(exc).__name__)
+            return UNCONFIRMED
+    return reply_answer(body["mode"], resp.status_code, resp.content, resp.headers.get("content-type"))
+
+
 def _gateway_intentionally_stopped(profile: Optional[str]) -> bool:
     """True when the profile's gateway is stopped BY OPERATOR INTENT.
 

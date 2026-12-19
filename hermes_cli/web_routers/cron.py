@@ -9,6 +9,8 @@ late-binding seam in :mod:`hermes_cli.web_deps` so
 
 import asyncio  # noqa: F401 — used by handlers
 import functools  # noqa: F401
+import hashlib
+import json
 import logging
 from datetime import datetime
 from typing import Optional  # noqa: F401
@@ -53,6 +55,7 @@ _AUTOMATIONS_TEMPLATE_ROUTES = (
     ("POST", "/api/cron/jobs/{job_id}/resume"),
     ("POST", "/api/cron/executions/{execution_id}/resend"),
 )
+_RUN_NOW_ROUTE = "/api/cron/jobs/{job_id}/run-now"
 
 def _register_automations_machine_routes() -> None:
     register_machine_token_family(AUTOMATIONS_TOKEN_PREFIX, strict_audit=True)
@@ -72,6 +75,14 @@ def _register_automations_machine_routes() -> None:
             optional=True,
             strict_audit=True,
         )
+    # Run now takes the strict machine credential only: no optional policy, so an
+    # interactive session alone never reaches it.
+    register_token_route_template(
+        _RUN_NOW_ROUTE,
+        method="POST",
+        required_scope=AUTOMATIONS_SCOPE,
+        strict_audit=True,
+    )
 
 
 _register_automations_machine_routes()
@@ -125,6 +136,8 @@ _find_cron_job_profile = late("_find_cron_job_profile")
 _fire_cron_job_for_profile = late("_fire_cron_job_for_profile")
 _forward_cron_fire_to_gateway = late("_forward_cron_fire_to_gateway")
 _forward_cron_resend_to_gateway = late("_forward_cron_resend_to_gateway")
+_forward_cron_run_now_to_gateway = late("_forward_cron_run_now_to_gateway")
+_read_cron_run_now_binding = late("_read_cron_run_now_binding")
 _cron_profile_home = late("_cron_profile_home")
 _gateway_intentionally_stopped = late("_gateway_intentionally_stopped")
 _notify_cron_provider_for_profile = late("_notify_cron_provider_for_profile")
@@ -338,6 +351,96 @@ async def resend_cron_execution_route(
         status_code=status_code,
         headers={"content-type": content_type} if content_type else None,
     )
+
+
+@router.post(_RUN_NOW_ROUTE)
+async def run_now_cron_job_route(request: Request, job_id: str):
+    """Owner Run now of the one configured automation, decided and run by its gateway.
+
+    Machine credential only. The explicit canonical profile, the strict body and the profile's
+    ``cron.owner_run_now`` binding are checked first; then the admission is audited, and only
+    then is the request forwarded. Answers are fixed codes or the receipt projection, never the
+    gateway's reply.
+    """
+    from gateway.platforms.api_server_cron_run_now import (
+        INVALID,
+        MAX_BODY_BYTES,
+        NOT_FOUND,
+        binding_admits,
+        canonical_profile,
+        job_id_ok,
+        media_type_ok,
+        parse_request_body,
+    )
+
+    def fixed(answer):
+        return JSONResponse(status_code=answer[0], content=answer[1])
+
+    if not getattr(request.state, "token_authenticated", False):
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    query = request.query_params.multi_items()
+    length = request.headers.get("content-length") or ""
+    if (
+        not job_id_ok(job_id)
+        or len(query) != 1
+        or query[0][0] != "profile"
+        or not canonical_profile(query[0][1])
+        or not media_type_ok(request.headers.get("content-type"))
+        or not length.isdigit()
+        or not 0 < int(length) <= MAX_BODY_BYTES
+    ):
+        return fixed(INVALID)
+    raw = b""
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > MAX_BODY_BYTES:
+            return fixed(INVALID)
+    body = parse_request_body(raw)
+    if body is None:
+        return fixed(INVALID)
+    try:
+        profile, home = await _run_cron_dashboard_io(_cron_profile_home, query[0][1])
+    except HTTPException:
+        return fixed(NOT_FOUND)
+    try:
+        binding = await _run_cron_dashboard_io(_read_cron_run_now_binding, home)
+    except Exception as exc:
+        _log.warning("cron run-now binding could not be read (%s)", type(exc).__name__)
+        binding = None
+    if profile != query[0][1] or not binding_admits(
+        binding, owner_key=body["owner_key"], profile=profile, job_id=job_id
+    ):
+        return fixed(NOT_FOUND)
+
+    # Audited before forwarding: an audit failure must stop the request. The record carries
+    # identifiers and a one-way correlation value only: never the body, a key or the binding.
+    principal = request.state.token_principal
+    correlation = hashlib.sha256(
+        json.dumps(["run-now", profile, job_id, body["request_id"]]).encode("utf-8")
+    ).hexdigest()[:16]
+    try:
+        audit_log(
+            AuditEvent.TOKEN_AUTH_SUCCESS,
+            strict=True,
+            provider=principal.provider,
+            principal=principal.principal,
+            credential_id=principal.credential_id,
+            grant=AUTOMATIONS_GRANT,
+            source="raphael-automations",
+            method=request.method,
+            route_template=getattr(request.state, "token_route_template", _RUN_NOW_ROUTE),
+            action="run_now_start" if body["mode"] == "start" else "run_now_status",
+            scope=AUTOMATIONS_SCOPE,
+            decision="allow",
+            profile=profile,
+            job_id=job_id,
+            correlation=correlation,
+            ip=transport_peer_ip(request),
+        )
+        request.state.token_route_audited = True
+    except AuditWriteError as exc:
+        raise HTTPException(status_code=503, detail="Service Unavailable") from exc
+    return fixed(await _forward_cron_run_now_to_gateway(profile, home, job_id, body))
 
 
 @router.post("/api/cron/jobs/{job_id}/trigger")
