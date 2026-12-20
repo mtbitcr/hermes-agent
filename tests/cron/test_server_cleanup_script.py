@@ -5971,3 +5971,1425 @@ def test_a_lock_of_the_verified_checkout_that_cannot_be_opened_gives_the_unknown
     assert UNKNOWN_SERVER1 in output and "Worktrees: removed" not in output
     assert lock.is_dir()
     assert outside(tmp_path, home) == elsewhere
+
+
+# --- the weekly step of the role profiles' session stores (card of 2026-12-18) ---
+# At most once per 7 days for each role profile, inside the hourly run: prune its sessions older than 30 days (never a
+# pinned one), then optimize its store, with one report line for it. The two session commands are reached only through
+# the fake runner `Sessions`, which takes the place of `server_cleanup._hermes_sessions`; the clock is the `now` of
+# `main`. The `World` makes any other command a failure, so the real commands cannot run here. The step acts only in the
+# owner's quiet hours, 01:00 to 03:59 UTC, so the tests that need it to act run at QUIET. There is no hold of a profile's
+# runs (the owner's decision of 2026-12-18 on finding 3): its open runs are checked again right before each command.
+
+QUIET = NOW.replace(hour=2)  # 2026-12-09 02:00 UTC, inside the owner's quiet hours
+DAY = timedelta(days=1)
+WEEK = timedelta(days=7)
+ROLES = ("raphael-builder", "raphael-verifier")
+CUTOFF = "2026-11-09T02:00:00+00:00"  # QUIET less 30 days, in UTC
+CUTOFF_TS = (QUIET - 30 * DAY).timestamp()
+PRUNE_ARGS = ["prune", "--older-than", CUTOFF, "--yes"]
+OPTIMIZE_ARGS = ["optimize"]
+RECORD_UNREAD = "the record of the weekly step could not be read"
+NOT_CONFIRMED = "Sessions of {}: not pruned, the prune could not be confirmed to keep pinned sessions."
+SAVE_LINE = "Sessions of the role profiles: the record of the weekly step could not be saved."
+STEP_FAILED_LINE = "Sessions of the role profiles: the weekly step failed."
+NO_TIME_LEFT = "the weekly step has no time left in this run"
+NO_STORE = "it has no session store"
+NO_ALLOWANCE = "the time the scheduler allows this run could not be read"
+RELEASE_RUNNING = "a release is running"
+KEPT_CHILD = "Sessions of {}: not pruned, the prune would rewrite a kept session that is the child of a session it removes."
+CHILDREN_UNREAD = "Sessions of {}: not pruned, its sessions could not be checked for kept child sessions."
+
+
+def session_store(path, size=None):
+    """A session store at `path` with the platform's own schema, in the rollback journal mode (SQLite reads no side file
+    of it), the file then padded with zero bytes to `size`: the logical size stays that of the schema."""
+    from hermes_state_common import SCHEMA_SQL
+
+    with contextlib.closing(sqlite3.connect(path)) as database:
+        database.executescript(SCHEMA_SQL)
+        database.commit()
+    if size is not None:
+        assert size >= path.stat().st_size
+        with open(path, "ab") as handle:
+            handle.write(b"\0" * (size - path.stat().st_size))
+
+
+def empty_store_bytes():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        session_store(Path(folder) / "state.db")
+        return (Path(folder) / "state.db").stat().st_size
+
+
+SHRUNK = empty_store_bytes()  # bytes of the store after the fake optimize: its padding and side files are gone
+STORE = (SHRUNK + 5000, 300, 32)  # bytes of state.db, state.db-wal and state.db-shm
+
+
+def role_profile(home, name, store=STORE):
+    """A profile `name` of `home` with a session store of `store` bytes (None: that file is not there; a state.db of 0
+    bytes is an empty file, which SQLite reads as a store with no table)."""
+    profile = home / "profiles" / name
+    profile.mkdir(parents=True, exist_ok=True)
+    database, *sides = store
+    if database == 0:
+        (profile / "state.db").write_bytes(b"")
+    elif database is not None:
+        session_store(profile / "state.db", database)
+    for suffix, size in zip(("-wal", "-shm"), sides):
+        if size is not None:
+            (profile / f"state.db{suffix}").write_bytes(b"\0" * size)
+    return profile
+
+
+def optimized(store):
+    """What the fake optimize leaves: the store without its padding (a fresh one for a store with no page yet)."""
+    if store.stat().st_size < 100:
+        store.unlink()
+        session_store(store)
+        return
+    header = store.read_bytes()[:100]
+    page_size = int.from_bytes(header[16:18], "big")
+    os.truncate(store, (65536 if page_size == 1 else page_size) * int.from_bytes(header[28:32], "big"))
+
+
+class Sessions:
+    """The fake runner of `hermes sessions`: it records (profile, arguments) and the time each command is given, and
+    answers "done" unless `answers` names another answer for "<profile> <command>"; an optimize that is done leaves the
+    store without its padding and side files. It is also the step's fake clock: each command moves it on by `spends`
+    seconds, and a command that needs its whole time or more (every command of a profile in `stuck`) moves it on by that
+    time and answers "timeout", as the real runner does."""
+
+    def __init__(self, monkeypatch, answers=None):
+        self.calls, self.answers, self.timeouts = [], dict(answers or {}), []
+        self.clock, self.spends, self.stuck = 0.0, 0, set()
+        monkeypatch.setattr(server_cleanup, "_hermes_sessions", self)
+        monkeypatch.setattr(server_cleanup, "_monotonic", lambda: self.clock)
+
+    def __call__(self, profile_home, arguments, timeout=None):
+        profile_home = Path(profile_home)
+        self.calls.append((profile_home.name, list(arguments)))
+        self.timeouts.append(timeout)
+        if profile_home.name in self.stuck or self.spends >= timeout:
+            self.clock += timeout
+            return "timeout"
+        self.clock += self.spends
+        answer = self.answers.get(f"{profile_home.name} {arguments[0]}", "done")
+        if answer == "done" and arguments[0] == "optimize":
+            optimized(profile_home / "state.db")
+            for side in ("state.db-wal", "state.db-shm"):
+                (profile_home / side).unlink(missing_ok=True)
+        return answer
+
+    def of(self, name):
+        return [arguments for profile, arguments in self.calls if profile == name]
+
+
+@pytest.fixture
+def roles(world, monkeypatch):
+    for name in ROLES:
+        role_profile(world.home, name)
+    return Sessions(monkeypatch)
+
+
+def both_commands(*names, cutoff=CUTOFF):
+    return [(name, arguments) for name in names for arguments in (["prune", "--older-than", cutoff, "--yes"], OPTIMIZE_ARGS)]
+
+
+def done_line(name, before=sum(STORE), after=SHRUNK):
+    return f"Sessions of {name}: {before} bytes before, {after} bytes after the weekly prune and optimize."
+
+
+def skip_line(name, reason):
+    return f"Sessions of {name}: skipped, {reason}."
+
+
+def session_lines(run):
+    return [line for line in run.out.splitlines() if line.startswith("Sessions of ")]
+
+
+def record_path(world):
+    return world.home / "cron" / "server_cleanup_sessions.json"
+
+
+def record_of(world):
+    """The weekly step's record as saved, None when there is none."""
+    path = record_path(world)
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def board_store(home, board):
+    return home / "kanban.db" if board == "default" else home / "kanban" / "boards" / board / "kanban.db"
+
+
+def add_runs(home, board, *runs):
+    """Runs on `board` of `home`, each (profile, ended_at), in a store with the platform's own schema."""
+    store = board_store(home, board)
+    store.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(store)) as database:
+        database.executescript(kanban_db.SCHEMA_SQL)
+        first = database.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0]
+        database.executemany(
+            "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at) VALUES (?, ?, ?, ?, ?)",
+            [
+                (f"t_{board[:2]}{first + index:06x}", profile, "running" if ended is None else "done", 1, ended)
+                for index, (profile, ended) in enumerate(runs)
+            ],
+        )
+        database.commit()
+
+
+def end_runs(home, board):
+    with contextlib.closing(sqlite3.connect(board_store(home, board))) as database:
+        database.execute("UPDATE task_runs SET ended_at = 100 WHERE ended_at IS NULL")
+        database.commit()
+
+
+def test_the_weekly_step_runs_on_the_first_eligible_hour_and_not_again_until_seven_days_have_passed(world, roles, capsys):
+    first = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    assert session_lines(first) == [done_line(name) for name in ROLES]
+    assert world.events == FULL_ORDER
+    assert record_of(world) == {name: ts(QUIET) for name in ROLES}
+    roles.calls.clear()
+    for later in (QUIET + HOUR, QUIET + 3 * DAY, QUIET + WEEK - timedelta(seconds=1)):
+        assert_silent(at(world, capsys, later))
+        assert roles.calls == []
+    again = at(world, capsys, QUIET + WEEK)
+    assert roles.calls == both_commands(*ROLES, cutoff="2026-11-16T02:00:00+00:00")
+    assert session_lines(again) == [done_line(name, SHRUNK, SHRUNK) for name in ROLES]
+    assert record_of(world) == {name: ts(QUIET + WEEK) for name in ROLES}
+
+
+def test_a_profile_with_an_open_run_is_skipped_and_retried_next_hour_while_the_others_run(world, roles, capsys):
+    add_runs(world.home, "ops", ("raphael-builder", None), ("raphael-verifier", 99))
+    first = at(world, capsys, QUIET)
+    assert roles.calls == both_commands("raphael-verifier")
+    assert session_lines(first) == [skip_line("raphael-builder", "it has an open run"), done_line("raphael-verifier")]
+    assert record_of(world) == {"raphael-verifier": ts(QUIET)}
+    end_runs(world.home, "ops")
+    roles.calls.clear()
+    later = at(world, capsys, QUIET + HOUR)
+    assert roles.calls == both_commands("raphael-builder", cutoff="2026-11-09T03:00:00+00:00")
+    assert session_lines(later) == [done_line("raphael-builder")]
+    assert record_of(world) == {"raphael-verifier": ts(QUIET), "raphael-builder": ts(QUIET + HOUR)}
+
+
+def test_open_runs_that_cannot_be_read_skip_the_profile(world, roles, capsys):
+    board_store(world.home, "ops").parent.mkdir(parents=True)
+    board_store(world.home, "ops").write_bytes(b"this is not a database\n" * 10)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == []
+    assert session_lines(run) == [skip_line(name, "its open runs could not be read") for name in ROLES]
+    assert not world.state.exists() and record_of(world) is None
+
+
+PAUSES = {  # the platform's pause sentinel (ESTOP) -> the reason in the report
+    "a release": (lambda path: path.write_text(json.dumps({"reason": "release", "release_token": "hunter2"})), "a release is draining"),
+    "the owner": (lambda path: path.write_text(json.dumps({"engaged_at": None, "reason": "owner"})), "the platform is paused"),
+    "an empty sentinel": (lambda path: path.write_bytes(b""), "the platform is paused"),
+    "a sentinel of NUL, multibyte and broken bytes": (
+        lambda path: path.write_bytes("\x00ключ-日本語 ".encode() + b"\xff\xfe"),
+        "the platform is paused",
+    ),
+    "a release token in multibyte text": (
+        lambda path: path.write_text(json.dumps({"reason": "ключ\x00日本語", "release_token": "ключ"}), encoding="utf-8"),
+        "a release is draining",
+    ),
+    "a sentinel that cannot be read": (lambda path: path.mkdir(), "the pause state could not be read"),
+}
+
+
+@pytest.mark.parametrize("place", ["root", "profile"])
+@pytest.mark.parametrize("pause", sorted(PAUSES))
+def test_a_pause_or_a_draining_release_stops_the_whole_step_and_each_profile_shows_the_reason(
+    world, roles, capsys, place, pause
+):
+    make, reason = PAUSES[pause]
+    make((world.home if place == "root" else world.home / "profiles" / ROLES[0]) / "ESTOP")
+    run = at(world, capsys, QUIET)
+    assert roles.calls == []
+    assert session_lines(run) == [skip_line(name, reason) for name in ROLES]
+    assert "hunter2" not in run.out and world.events == FULL_ORDER
+    assert not world.state.exists() and record_of(world) is None
+
+
+@pytest.mark.parametrize("after", ["prune", "optimize"])
+def test_a_release_that_starts_draining_during_the_step_stops_it_before_the_next_action(world, monkeypatch, capsys, after):
+    for name in ROLES:
+        role_profile(world.home, name)
+
+    class Draining(Sessions):
+        def __call__(self, profile_home, arguments, *timeout):
+            answer = super().__call__(profile_home, arguments, *timeout)
+            if arguments[0] == after:
+                PAUSES["a release"][0](world.home / "ESTOP")
+            return answer
+
+    roles = Draining(monkeypatch)
+    run = at(world, capsys, QUIET)
+    draining = skip_line(ROLES[1], "a release is draining")
+    if after == "prune":
+        assert roles.calls == [(ROLES[0], PRUNE_ARGS)]
+        first = f"Sessions of {ROLES[0]}: pruned, but not optimized, a release is draining."
+        assert session_lines(run) == [first, draining]
+        assert record_of(world) is None
+    else:
+        assert roles.calls == both_commands(ROLES[0])
+        assert session_lines(run) == [done_line(ROLES[0]), draining]
+        assert record_of(world) == {ROLES[0]: ts(QUIET)}
+
+
+@pytest.mark.parametrize("zone", [timezone.utc, timezone(timedelta(hours=5, minutes=30)), timezone(-timedelta(hours=8))])
+def test_prune_gets_only_the_age_filter_of_30_days_in_utc_and_no_opt_in_to_pinned_or_archived(world, roles, capsys, zone):
+    at(world, capsys, QUIET.astimezone(zone))
+    for name in ROLES:
+        assert roles.of(name) == [PRUNE_ARGS, OPTIMIZE_ARGS]
+    assert not any("--include" in argument for _, arguments in roles.calls for argument in arguments)
+
+
+def test_the_arguments_given_to_prune_select_only_unpinned_sessions_older_than_30_days(world, roles, capsys):
+    """The platform's own parser and filters read the exact arguments the fake runner got; the filter is then run on a
+    small table, so the boundary and the pinned rows are proved without the command."""
+    import argparse
+
+    from hermes_cli.session_filters import build_prune_filters
+    from hermes_cli.subcommands.sessions import build_sessions_parser
+    from hermes_state_maintenance import SessionMaintenanceMixin
+
+    at(world, capsys, QUIET)
+    parser = argparse.ArgumentParser()
+    build_sessions_parser(parser.add_subparsers(dest="command"), cmd_sessions=lambda args: 0)
+    args = parser.parse_args(["sessions", *roles.of(ROLES[0])[0]])
+    assert (args.include_pinned, args.include_archived, args.yes) == (False, False, True)
+    cutoff = (QUIET - 30 * DAY).timestamp()
+    filters = build_prune_filters(args)
+    assert {key: value for key, value in filters.items() if value is not None and value is not False} == {
+        "last_active_before": cutoff
+    }
+    where, params = SessionMaintenanceMixin._prune_filter_where(
+        last_active_before=cutoff, archived=False, include_pinned=args.include_pinned
+    )
+    sessions = {  # id -> (last activity, pinned)
+        "older by one second": (cutoff - 1, 0),
+        "exactly 30 days old": (cutoff, 0),
+        "younger": (cutoff + 1, 0),
+        "pinned and a year old": (cutoff - 365 * 86400, 1),
+    }
+    from hermes_state_common import SCHEMA_SQL
+
+    with contextlib.closing(sqlite3.connect(":memory:")) as database:
+        database.executescript(SCHEMA_SQL)  # the platform's own session store schema
+        for name, (active, pinned) in sessions.items():
+            database.execute(
+                "INSERT INTO sessions (id, source, started_at, ended_at, pinned) VALUES (?, 'cli', ?, ?, ?)",
+                (name, active - 10, active, pinned),
+            )
+            database.execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?, 'user', 'hi', ?)", (name, active)
+            )
+        chosen = {row[0] for row in database.execute(f"SELECT s.id FROM sessions s WHERE {where}", params)}
+    assert chosen == {"older by one second"}
+
+
+@pytest.mark.parametrize("how", ["leaves pinned rows in", "raises"])
+def test_a_prune_that_cannot_be_confirmed_to_keep_pinned_sessions_is_not_run_and_the_step_stops(
+    world, roles, capsys, monkeypatch, how
+):
+    import hermes_state_maintenance
+
+    def where(**filters):
+        if how == "raises":
+            raise RuntimeError("no filter")
+        return "s.ended_at IS NOT NULL", []
+
+    monkeypatch.setattr(hermes_state_maintenance.SessionMaintenanceMixin, "_prune_filter_where", staticmethod(where))
+    run = at(world, capsys, QUIET)
+    assert roles.calls == []
+    assert session_lines(run) == [NOT_CONFIRMED.format(name) for name in ROLES]
+    assert not world.state.exists() and record_of(world) is None
+
+
+SESSION_FAILURES = {  # the answer of the fake runner -> (calls of the builder, its report line)
+    "raphael-builder prune failed": (["prune"], "Sessions of raphael-builder: prune failed, so it was not optimized."),
+    "raphael-builder prune timeout": (["prune"], "Sessions of raphael-builder: prune timed out, so it was not optimized."),
+    "raphael-builder optimize failed": (["prune", "optimize"], "Sessions of raphael-builder: pruned, but optimize failed."),
+    "raphael-builder optimize timeout": (["prune", "optimize"], "Sessions of raphael-builder: pruned, but optimize timed out."),
+}
+
+
+@pytest.mark.parametrize("failure", sorted(SESSION_FAILURES))
+def test_optimize_only_after_a_successful_prune_and_a_failure_goes_on_to_the_next_profile(world, roles, capsys, failure):
+    key, answer = failure.rsplit(" ", 1)
+    roles.answers[key] = answer
+    commands, line = SESSION_FAILURES[failure]
+    run = at(world, capsys, QUIET)
+    assert [arguments[0] for arguments in roles.of("raphael-builder")] == commands
+    assert roles.calls[len(commands):] == both_commands("raphael-verifier")
+    assert session_lines(run) == [line, done_line("raphael-verifier")]
+    assert record_of(world) == {"raphael-verifier": ts(QUIET)}
+    roles.answers.clear()
+    roles.calls.clear()
+    at(world, capsys, QUIET + HOUR)
+    assert [name for name, _ in roles.calls] == ["raphael-builder", "raphael-builder"]
+
+
+# --- finding 1: the prune takes the parent off every child of a session it removes, a kept child included ---
+
+
+def add_sessions(profile, *sessions):
+    """Ended sessions in the profile's store, each (id, last activity, pinned, parent id): no message, so the platform takes
+    the start as the last activity."""
+    with contextlib.closing(sqlite3.connect(profile / "state.db")) as database:
+        database.executemany(
+            "INSERT INTO sessions (id, source, started_at, ended_at, pinned, parent_session_id) VALUES (?, 'cli', ?, ?, ?, ?)",
+            [(name, active, active + 10, pinned, parent) for name, active, pinned, parent in sessions],
+        )
+        database.commit()
+
+
+OLD_PARENT = ("ключ-日本語\x00 old parent", CUTOFF_TS - 2 * 86400, 0, None)  # one the prune removes
+KEPT_CHILDREN = {  # a child of OLD_PARENT that the prune keeps: (last activity, pinned)
+    "a pinned child a year old": (CUTOFF_TS - 365 * 86400, 1),
+    "a child exactly 30 days old": (CUTOFF_TS, 0),
+    "a younger child": (CUTOFF_TS + 1, 0),
+}
+
+
+@pytest.mark.parametrize("child", sorted(KEPT_CHILDREN))
+def test_a_prune_that_would_rewrite_a_kept_child_of_an_old_session_is_not_run_and_the_profile_stays_due(
+    world, roles, capsys, child
+):
+    active, pinned = KEPT_CHILDREN[child]
+    profile = world.home / "profiles" / ROLES[0]
+    add_sessions(profile, OLD_PARENT, ("ключ child\x00", active, pinned, OLD_PARENT[0]))
+    store = (profile / "state.db").read_bytes()
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[1])
+    assert session_lines(run) == [KEPT_CHILD.format(ROLES[0]), done_line(ROLES[1])]
+    assert (profile / "state.db").read_bytes() == store
+    assert record_of(world) == {ROLES[1]: ts(QUIET)}
+    roles.calls.clear()
+    # the next run, at the same moment: an hour later the child of 30 days would be older and go with its parent
+    assert session_lines(at(world, capsys, QUIET)) == [KEPT_CHILD.format(ROLES[0])]
+    assert roles.calls == []
+
+
+def test_a_child_that_the_prune_removes_with_its_old_parent_does_not_stop_it(world, roles, capsys):
+    add_sessions(world.home / "profiles" / ROLES[0], OLD_PARENT, ("old child", CUTOFF_TS - 1, 0, OLD_PARENT[0]))
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    assert session_lines(run)[1:] == [done_line(ROLES[1])]
+
+
+def test_a_store_whose_sessions_cannot_be_read_is_not_pruned(world, roles, capsys):
+    store = world.home / "profiles" / ROLES[0] / "state.db"
+    store.write_bytes(b"this is not a database\n" * 400)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[1])
+    assert session_lines(run) == [CHILDREN_UNREAD.format(ROLES[0]), done_line(ROLES[1])]
+
+
+# --- finding 2: the release's own host lock keeps a release out of its drain while the step checks and acts ---
+
+
+def test_a_release_that_holds_its_lock_stops_the_whole_step_and_every_profile_stays_due(world, roles, capsys):
+    lock = world.home / ".release.lock"
+    with hold(lock):
+        run = at(world, capsys, QUIET)
+    assert roles.calls == []
+    assert session_lines(run) == [skip_line(name, RELEASE_RUNNING) for name in ROLES]
+    assert record_of(world) is None and lock.exists()  # the release's lock file is the release's
+    lock.unlink()
+    at(world, capsys, QUIET + HOUR)
+    assert roles.calls == both_commands(*ROLES, cutoff="2026-11-09T03:00:00+00:00")
+    assert not lock.exists()
+
+
+def test_a_release_lock_that_cannot_be_opened_stops_the_whole_step(world, roles, capsys):
+    (world.home / ".release.lock").mkdir()  # a folder where the lock file should be: opening it fails, as root too
+    run = at(world, capsys, QUIET)
+    assert roles.calls == []
+    assert session_lines(run) == [skip_line(name, "the release lock could not be taken") for name in ROLES]
+
+
+def test_a_release_lock_that_fails_after_its_open_stops_the_whole_step_and_is_left_in_place(
+    world, roles, capsys, monkeypatch
+):
+    lock = world.home / ".release.lock"
+
+    def failing(fd, operation):
+        if lock.exists() and os.path.samestat(os.fstat(fd), os.stat(lock)):
+            raise OSError(errno.ENOLCK, "no locks available")
+        return _FLOCK(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", failing)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == []
+    assert session_lines(run) == [skip_line(name, "the release lock could not be taken") for name in ROLES]
+    assert lock.exists()  # a lock the step did not get is not its own to remove
+
+
+def test_a_release_lock_file_that_an_ended_release_left_behind_is_taken_and_removed(world, roles, capsys):
+    lock = world.home / ".release.lock"
+    lock.write_bytes("\x00ключ-日本語".encode() + b"\xff")  # no one holds it; its bytes are never read
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    assert session_lines(run) == [done_line(name) for name in ROLES]
+    assert not lock.exists()
+
+
+def test_a_release_that_publishes_its_drain_during_the_board_scan_is_seen_by_the_last_check_before_the_prune(
+    world, roles, capsys, monkeypatch
+):
+    scan = server_cleanup._open_runs
+
+    def scan_while_a_release_starts(home, profile):
+        found = scan(home, profile)
+        PAUSES["a release"][0](world.home / "ESTOP")
+        return found
+
+    monkeypatch.setattr(server_cleanup, "_open_runs", scan_while_a_release_starts)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == []
+    assert session_lines(run) == [skip_line(name, "a release is draining") for name in ROLES]
+
+
+@pytest.mark.parametrize("command", ["prune", "optimize"])
+def test_a_release_that_starts_during_a_session_command_is_refused_before_its_drain(world, monkeypatch, capsys, command):
+    for name in ROLES:
+        role_profile(world.home, name)
+    tries = []
+
+    class Release(Sessions):
+        def __call__(self, profile_home, arguments, *timeout):
+            if arguments[0] == command:
+                ran = []
+                code = release_cmd._locked(lambda batch: ran.append(batch) or 0, 7)  # the release's own run lock
+                tries.append((code, ran))
+            return super().__call__(profile_home, arguments, *timeout)
+
+    roles = Release(monkeypatch)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    assert len(tries) == 2 and all(code != 0 and ran == [] for code, ran in tries)
+    assert session_lines(run) == [done_line(name) for name in ROLES]
+    assert release_cmd._locked(lambda batch: 0, 7) == 0  # and after the step the release runs
+    assert not (world.home / ".release.lock").exists()
+
+
+# --- finding 3: no hold of a profile's runs (the owner's decision of 2026-12-18, a brief overlap accepted); its open
+# runs are checked again right before the prune and right before the optimize, and the step acts only in quiet hours ---
+
+
+def test_a_run_admitted_after_the_board_scan_is_seen_before_the_prune(world, roles, capsys, monkeypatch):
+    scan = server_cleanup._open_runs
+    scans = []
+
+    def scan_then_admit(home, profile):
+        found = scan(home, profile)
+        scans.append(profile)
+        if scans == [ROLES[0]]:
+            add_runs(world.home, "ops", (ROLES[0], None))  # the dispatcher admits a run right after the first scan
+        return found
+
+    monkeypatch.setattr(server_cleanup, "_open_runs", scan_then_admit)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[1])
+    assert session_lines(run) == [skip_line(ROLES[0], "it has an open run"), done_line(ROLES[1])]
+    assert record_of(world) == {ROLES[1]: ts(QUIET)}
+    end_runs(world.home, "ops")
+    roles.calls.clear()
+    # its files as they are now: the read-only check of its sessions before the last check of its runs grew a side file
+    before = sum(path.stat().st_size for path in (world.home / "profiles" / ROLES[0]).glob("state.db*"))
+    later = at(world, capsys, QUIET + HOUR)  # 03:00 UTC, the next hourly run inside the quiet hours
+    assert roles.calls == both_commands(ROLES[0], cutoff="2026-11-09T03:00:00+00:00")
+    assert session_lines(later) == [done_line(ROLES[0], before)]
+    assert record_of(world) == {ROLES[1]: ts(QUIET), ROLES[0]: ts(QUIET + HOUR)}
+
+
+def test_a_run_that_opens_between_the_prune_and_the_optimize_stops_the_optimize_and_the_profile_stays_due(
+    world, monkeypatch, capsys
+):
+    for name in ROLES:
+        role_profile(world.home, name)
+    opened = []
+
+    class Admitting(Sessions):
+        def __call__(self, profile_home, arguments, *timeout):
+            answer = super().__call__(profile_home, arguments, *timeout)
+            if arguments[0] == "prune" and Path(profile_home).name == ROLES[0] and not opened:
+                add_runs(world.home, "ops", (ROLES[0], None))  # once, right after the first prune
+                opened.append(ROLES[0])
+            return answer
+
+    roles = Admitting(monkeypatch)
+    first = QUIET - HOUR  # 01:00 UTC: this test's three hourly runs stay inside the quiet hours
+    run = at(world, capsys, first)
+    cutoff = "2026-11-09T01:00:00+00:00"
+    assert roles.calls == [(ROLES[0], PRUNE_ARGS[:2] + [cutoff, "--yes"]), *both_commands(ROLES[1], cutoff=cutoff)]
+    assert session_lines(run) == [
+        f"Sessions of {ROLES[0]}: pruned, but not optimized, it has an open run.",
+        done_line(ROLES[1]),
+    ]
+    assert record_of(world) == {ROLES[1]: ts(first)}
+    roles.calls.clear()
+    assert session_lines(at(world, capsys, first + HOUR)) == [skip_line(ROLES[0], "it has an open run")]
+    assert roles.calls == []
+    end_runs(world.home, "ops")
+    before = sum(path.stat().st_size for path in (world.home / "profiles" / ROLES[0]).glob("state.db*"))
+    again = at(world, capsys, first + 2 * HOUR)  # 03:00 UTC
+    assert roles.calls == both_commands(ROLES[0], cutoff="2026-11-09T03:00:00+00:00")
+    assert session_lines(again) == [done_line(ROLES[0], before)]
+    assert record_of(world) == {ROLES[1]: ts(first), ROLES[0]: ts(first + 2 * HOUR)}
+
+
+def test_with_no_hold_of_any_kind_a_due_role_with_no_open_run_is_pruned_and_then_optimized(world, roles, capsys):
+    assert not hasattr(server_cleanup, "_runs_held_off") and not hasattr(server_cleanup, "_NO_RUN_HOLD")
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    assert session_lines(run) == [done_line(name) for name in ROLES]
+    assert record_of(world) == {name: ts(QUIET) for name in ROLES}
+
+
+def test_the_open_run_check_is_the_last_call_before_each_command(world, roles, capsys, monkeypatch):
+    order = []
+    for name, step in (("_pause_reason", "pause"), ("_kept_children", "children"), ("_open_runs", "runs")):
+        real = getattr(server_cleanup, name)
+        monkeypatch.setattr(server_cleanup, name, lambda *args, _real=real, _step=step: order.append(_step) or _real(*args))
+    clock, locked = server_cleanup._monotonic, server_cleanup._release_locked
+
+    @contextlib.contextmanager
+    def release_locked(home):
+        with locked(home) as refused:
+            order.append("lock")
+            yield refused
+
+    monkeypatch.setattr(server_cleanup, "_monotonic", lambda: order.append("clock") or clock())
+    monkeypatch.setattr(server_cleanup, "_release_locked", release_locked)
+    monkeypatch.setattr(server_cleanup, "_hermes_sessions", lambda *args: order.append(args[1][0]) or roles(*args))
+    at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    for _ in ROLES:  # from the release lock of each profile to its optimize
+        lock = order.index("lock")
+        prune = order.index("prune", lock)
+        optimize = order.index("optimize", prune)
+        assert order[lock + 1 : prune] == ["pause", "children", "clock", "runs"]
+        assert order[prune + 1 : optimize] == ["pause", "clock", "runs"]
+        del order[: optimize + 1]
+
+
+# --- the owner's quiet hours of 2026-12-18: the step acts only in a run whose time in UTC is 01:00 to 03:59 ---
+
+QUIET_EDGES = {  # the run's time in UTC -> whether the weekly step acts
+    "00:59": (datetime(2026, 12, 9, 0, 59, tzinfo=timezone.utc), False),
+    "01:00": (datetime(2026, 12, 9, 1, 0, tzinfo=timezone.utc), True),
+    "03:59": (datetime(2026, 12, 9, 3, 59, tzinfo=timezone.utc), True),
+    "04:00": (datetime(2026, 12, 9, 4, 0, tzinfo=timezone.utc), False),
+    "14:00": (NOW, False),
+}
+TOUCHED = (  # what the step reads or takes: the profiles, its record, the boards, the stores, the release lock
+    "_role_profiles",
+    "_read_record",
+    "_open_runs",
+    "_store_bytes",
+    "_pause_reason",
+    "_kept_children",
+    "_release_locked",
+    "_scheduler_allowance",
+)
+
+
+@pytest.mark.parametrize("case", sorted(QUIET_EDGES))
+def test_outside_the_quiet_hours_the_step_reads_nothing_and_does_nothing_whatever_is_due(
+    world, roles, capsys, monkeypatch, case
+):
+    moment, acts = QUIET_EDGES[case]
+    touched = []
+    for name in TOUCHED:
+        real = getattr(server_cleanup, name)
+        monkeypatch.setattr(server_cleanup, name, lambda *args, _real=real, _name=name: touched.append(_name) or _real(*args))
+    before = tree(world.home / "profiles")
+    run = at(world, capsys, moment)
+    assert world.events == FULL_ORDER
+    if acts:
+        assert roles.calls == both_commands(*ROLES, cutoff=(moment - 30 * DAY).isoformat())
+        assert session_lines(run) == [done_line(name) for name in ROLES]
+        assert record_of(world) == {name: ts(moment) for name in ROLES}
+        assert set(touched) == set(TOUCHED)
+    else:
+        assert_silent(run)
+        assert roles.calls == [] and touched == []
+        assert record_of(world) is None and not (world.home / ".release.lock").exists()
+        assert tree(world.home / "profiles") == before
+
+
+ZONED = {  # a run's time in another zone -> (its time in UTC, whether the step acts)
+    "Europe/Vienna 03:30 in winter": (("Europe/Vienna", 2026, 12, 9, 3, 30), "2026-12-09T02:30:00+00:00", True),
+    "Europe/Vienna 05:00 in winter": (("Europe/Vienna", 2026, 12, 9, 5, 0), "2026-12-09T04:00:00+00:00", False),
+    "America/New_York 21:30 the evening before": (("America/New_York", 2026, 12, 8, 21, 30), "2026-12-09T02:30:00+00:00", True),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ZONED))
+def test_a_time_in_another_zone_is_judged_by_its_hour_in_utc(world, roles, capsys, case):
+    from zoneinfo import ZoneInfo
+
+    (zone, *fields), utc, acts = ZONED[case]
+    moment = datetime(*fields, tzinfo=ZoneInfo(zone))
+    assert moment.astimezone(timezone.utc).isoformat() == utc
+    run = at(world, capsys, moment)
+    if acts:
+        assert roles.calls == both_commands(*ROLES, cutoff="2026-11-09T02:30:00+00:00")
+        assert session_lines(run) == [done_line(name) for name in ROLES]
+    else:
+        assert_silent(run)
+        assert roles.calls == [] and record_of(world) is None
+
+
+@pytest.mark.parametrize("acts", [True, False])
+def test_without_a_time_given_the_step_judges_the_clock_of_the_run(world, roles, capsys, monkeypatch, acts):
+    moment = QUIET if acts else NOW
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz)
+
+    monkeypatch.setattr(server_cleanup, "datetime", Clock)
+    world.fresh()
+    run = go(capsys, now=None)
+    assert roles.calls == (both_commands(*ROLES) if acts else [])
+    assert session_lines(run) == ([done_line(name) for name in ROLES] if acts else [])
+
+
+def test_the_weekly_gate_counts_seven_days_from_completion_over_the_quiet_hours_of_each_night(world, roles, capsys):
+    roles.spends = 60  # each command takes a minute on the step's clock
+    first = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    assert session_lines(first) == [done_line(name) for name in ROLES]
+    assert record_of(world) == {ROLES[0]: ts(QUIET) + 120, ROLES[1]: ts(QUIET) + 240}
+    roles.calls.clear()
+    nights = [QUIET + HOUR] + [QUIET.replace(hour=hour) + night * DAY for night in range(1, 8) for hour in (1, 2, 3)]
+    for moment in nights[: nights.index(QUIET + WEEK + HOUR)]:  # up to 02:00 seven days on, before 02:02 and 02:04
+        assert_silent(at(world, capsys, moment))
+    assert roles.calls == []
+    again = at(world, capsys, QUIET + WEEK + HOUR)  # 03:00 UTC, the first quiet-hour run once 7 days have passed
+    assert roles.calls == both_commands(*ROLES, cutoff="2026-11-16T03:00:00+00:00")
+    assert session_lines(again) == [done_line(name, SHRUNK, SHRUNK) for name in ROLES]
+    assert record_of(world) == {ROLES[0]: ts(QUIET + WEEK + HOUR) + 120, ROLES[1]: ts(QUIET + WEEK + HOUR) + 240}
+
+
+def test_a_record_the_previous_version_wrote_outside_the_quiet_hours_counts_seven_days_from_its_time(
+    world, roles, capsys
+):
+    done = NOW - WEEK  # 2026-12-02 14:00 UTC: the previous version acted at any hour
+    record_path(world).write_text(json.dumps({name: ts(done) for name in ROLES}))
+    assert_silent(at(world, capsys, QUIET))  # 6.5 days after it
+    assert_silent(at(world, capsys, NOW))  # 7 days after it, outside the quiet hours
+    assert roles.calls == []
+    run = at(world, capsys, QUIET + 23 * HOUR)  # 2026-12-10 01:00 UTC
+    assert roles.calls == both_commands(*ROLES, cutoff="2026-11-10T01:00:00+00:00")
+    assert session_lines(run) == [done_line(name) for name in ROLES]
+    assert record_of(world) == {name: ts(QUIET + 23 * HOUR) for name in ROLES}
+
+
+# --- finding 4: only the profiles of the platform's role inventory ---
+
+
+def test_only_profiles_of_the_platforms_role_inventory_get_the_step(world, monkeypatch, capsys):
+    role_profile(world.home, "raphael-designer")  # a role of the inventory beside the two usual ones
+    role_profile(world.home, "work")  # an ordinary named profile with a store of its own
+    role_profile(world.home, "raphael-tester")  # named like a role, but no role of the inventory
+    others = {name: tree(world.home / "profiles" / name) for name in ("work", "raphael-tester")}
+    roles = Sessions(monkeypatch)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands("raphael-designer")
+    assert session_lines(run) == [done_line("raphael-designer")]
+    assert {name: tree(world.home / "profiles" / name) for name in others} == others
+    assert record_of(world) == {"raphael-designer": ts(QUIET)}
+
+
+@pytest.mark.parametrize("inventory", ["not a mapping", "missing"])
+def test_a_role_inventory_that_cannot_be_read_gives_one_line_and_no_command(world, roles, capsys, monkeypatch, inventory):
+    if inventory == "missing":
+        monkeypatch.delattr(release_cmd, "_ROLE_NAMES")
+    else:
+        monkeypatch.setattr(release_cmd, "_ROLE_NAMES", list(ROLES))
+    run = at(world, capsys, QUIET)
+    assert roles.calls == [] and world.events == FULL_ORDER
+    assert session_lines(run) == ["Sessions of the role profiles: skipped, the role profiles could not be listed."]
+
+
+def test_an_empty_role_inventory_leaves_every_profile_alone_and_the_run_silent(world, roles, capsys, monkeypatch):
+    monkeypatch.setattr(release_cmd, "_ROLE_NAMES", {})
+    assert_silent(at(world, capsys, QUIET))
+    assert roles.calls == []
+
+
+# --- finding 5: the record is the time each profile's optimize completed ---
+
+
+def test_the_record_holds_when_each_optimize_completed_and_the_next_run_waits_seven_days_from_it(world, roles, capsys):
+    roles.spends = 60  # each command takes a minute on the step's clock
+    at(world, capsys, QUIET)
+    assert record_of(world) == {ROLES[0]: ts(QUIET) + 120, ROLES[1]: ts(QUIET) + 240}
+    roles.calls.clear()
+    assert_silent(at(world, capsys, QUIET + WEEK))
+    assert_silent(at(world, capsys, QUIET + WEEK + timedelta(seconds=119)))
+    assert roles.calls == []
+    at(world, capsys, QUIET + WEEK + timedelta(seconds=120))
+    assert roles.calls == both_commands(ROLES[0], cutoff="2026-11-16T02:02:00+00:00")
+    roles.calls.clear()
+    at(world, capsys, QUIET + WEEK + timedelta(seconds=240))
+    assert roles.calls == both_commands(ROLES[1], cutoff="2026-11-16T02:04:00+00:00")
+
+
+# --- findings 6 and 7: each profile's share of the time, inside what the scheduler allows the run ---
+
+
+def test_a_profile_whose_commands_run_out_their_time_every_hour_never_starves_the_others(world, roles, capsys):
+    role_profile(world.home, "raphael-planner")
+    roles.stuck.add("raphael-builder")  # each of its commands runs until it is stopped
+    roles.answers["raphael-planner prune"] = "failed"  # so that it is due again in the next hour
+    first = at(world, capsys, QUIET - HOUR)  # 01:00 UTC: the three hourly runs stay inside the quiet hours
+    assert roles.timeouts == [600, 600, 1200, 1200]
+    assert session_lines(first) == [
+        "Sessions of raphael-builder: prune timed out, so it was not optimized.",
+        "Sessions of raphael-planner: prune failed, so it was not optimized.",
+        done_line("raphael-verifier"),
+    ]
+    roles.answers.clear()
+    roles.calls.clear()
+    roles.timeouts.clear()
+    # its files as they are now: the read-only check of its sessions in the first hour has its side file grown
+    planner = sum(path.stat().st_size for path in (world.home / "profiles" / "raphael-planner").glob("state.db*"))
+    second = at(world, capsys, QUIET)
+    assert roles.calls == [
+        ("raphael-builder", PRUNE_ARGS[:2] + ["2026-11-09T02:00:00+00:00", "--yes"]),
+        *both_commands("raphael-planner", cutoff="2026-11-09T02:00:00+00:00"),
+    ]
+    assert roles.timeouts == [900, 900, 900]
+    assert session_lines(second)[1] == done_line("raphael-planner", planner)
+    roles.timeouts.clear()
+    at(world, capsys, QUIET + HOUR)
+    assert roles.timeouts == [1800]
+
+
+ALLOWANCES = {  # the scheduler's allowance as set -> (variable, config value, the step's time in seconds)
+    "the default": (None, None, 1800),
+    "a variable of 8 seconds": ("8", None, 0),
+    "a variable of 15 seconds, the reserve alone": ("15", None, 0),
+    "a variable of 100 seconds": ("100", None, 85),
+    "a variable with a fraction": (" 100.9 ", None, 85),
+    "a variable in full-width digits": ("１００", None, 85),
+    "a variable of zero": ("0", 100, 85),
+    "a negative variable": ("-5", 100, 85),
+    "an empty variable": ("", 100, 85),
+    "a variable that is no number": ("ключ日", 100, 85),
+    "a config of 100 seconds": (None, 100, 85),
+    "a config of zero": (None, 0, 1800),
+    "a negative config": (None, -100, 1800),
+    "a config that is no number": (None, "x\\0ключ", 1800),
+    "a config of NUL and multibyte text": (None, "\x00ключ-日本語", 1800),
+    "an empty config value": (None, "", 1800),
+    "a config beyond the step's half hour": (None, 7200, 1800),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ALLOWANCES))
+def test_the_step_takes_no_more_time_than_the_scheduler_allows_the_run_less_its_reserve(
+    world, monkeypatch, capsys, case
+):
+    variable, configured, seconds = ALLOWANCES[case]
+    if variable is None:
+        monkeypatch.delenv("HERMES_CRON_SCRIPT_TIMEOUT", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_CRON_SCRIPT_TIMEOUT", variable)
+    if configured is not None:
+        (world.home / "config.yaml").write_text(f"cron:\n  script_timeout_seconds: {json.dumps(configured)}\n")
+    role_profile(world.home, ROLES[0])
+    roles = Sessions(monkeypatch)
+    run = at(world, capsys, QUIET)
+    if seconds:
+        assert roles.timeouts == [seconds, seconds]
+        assert session_lines(run) == [done_line(ROLES[0])]
+    else:
+        assert roles.calls == []
+        assert session_lines(run) == [skip_line(ROLES[0], NO_TIME_LEFT)]
+
+
+def test_the_time_the_run_spent_before_the_step_counts_against_the_allowance(world, monkeypatch, capsys):
+    monkeypatch.setenv("HERMES_CRON_SCRIPT_TIMEOUT", "2000")
+    role_profile(world.home, ROLES[0])
+    roles = Sessions(monkeypatch)
+    world.fresh()
+    world.hooks[("worktrees", 1)] = lambda: setattr(roles, "clock", roles.clock + 1000)  # a slow worktree cleanup
+    go(capsys, now=QUIET)
+    assert roles.timeouts == [985, 985]
+
+
+def test_an_allowance_that_cannot_be_read_skips_every_due_profile(world, roles, capsys, monkeypatch):
+    from hermes_cli import config
+
+    def broken():
+        raise OSError(errno.EIO, "/secret/dir token=hunter2")
+
+    monkeypatch.delenv("HERMES_CRON_SCRIPT_TIMEOUT", raising=False)
+    monkeypatch.setattr(config, "load_config", broken)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == [] and "hunter2" not in run.out
+    assert session_lines(run) == [skip_line(name, NO_ALLOWANCE) for name in ROLES]
+
+
+LAUNCHED_WITH_A_FAKE_COMMAND = '''"""Test-only: the job as the wrapper starts it, at 02:00 UTC inside the owner's quiet hours, with a fake session
+command that runs until it is stopped; each command it is given goes to the log as (profile, arguments, time-out)."""
+import json
+import sys
+import time
+from datetime import datetime, timezone
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, {repo!r})
+from cron.scripts import server_cleanup as job  # noqa: E402
+
+
+def command(profile_home, arguments, timeout):
+    with open({log!r}, "a", encoding="utf-8") as log:
+        log.write(json.dumps([profile_home.name, arguments, timeout]) + "\\n")
+    time.sleep(timeout)
+    return "timeout"
+
+
+job._hermes_sessions = command
+sys.exit(job.main([], now=datetime(2026, 12, 9, 2, 0, tzinfo=timezone.utc)))
+'''
+
+
+@pytest.mark.parametrize("allowance", [8, 21])
+def test_in_the_real_scheduler_a_slow_session_command_never_costs_the_report(monkeypatch, tmp_path, pycache, allowance):
+    """The scheduler's own launcher with a short allowance of the script: the fake command would run for half an hour if
+    it were let, the scheduler would stop the job and its report would be lost."""
+    home, log = account_in_the_scheduler(monkeypatch, tmp_path, pycache, "real", "account")
+    role_profile(home, ROLES[0])
+    monkeypatch.setenv("HERMES_CRON_SCRIPT_TIMEOUT", str(allowance))
+    commands = tmp_path / "commands.log"
+    launcher = tmp_path / "launched_with_a_fake_command.py"
+    launcher.write_text(LAUNCHED_WITH_A_FAKE_COMMAND.format(repo=str(REPO), log=str(commands)), encoding="utf-8")
+    wrapper = home / "scripts" / "server-cleanup.sh"
+    wrapper.write_text(wrapper.read_text().replace(SCRIPT_ARGUMENT, shlex.quote(str(launcher))), encoding="utf-8")
+    output, _ = run_the_cleanup_in_the_scheduler(tmp_path, pycache, home, log)
+    assert "Server 2 (runner)" in output
+    given = [json.loads(line) for line in commands.read_text().splitlines()] if commands.exists() else []
+    assert all(timeout <= allowance - 15 for _, _, timeout in given)
+    if not given:
+        assert skip_line(ROLES[0], NO_TIME_LEFT) in output.splitlines()
+
+
+# --- finding 8: a session line alone neither repeats nor postpones the short-room warning ---
+
+
+def test_a_session_line_alone_neither_repeats_nor_postpones_the_short_room_warning(world, roles, capsys):
+    add_runs(world.home, "ops", (ROLES[0], None))  # the builder stays skipped, hour after hour
+    short = {"g8": [g8(-GiB), g8(-GiB)]}
+    first = at(world, capsys, QUIET, **short)
+    assert SHORT_WARNING in first.out
+    assert session_lines(first) == [skip_line(ROLES[0], "it has an open run"), done_line(ROLES[1])]
+    recorded = world.state_json()
+    spoken = []
+    for hour in range(1, 24):
+        moment = QUIET + hour * HOUR
+        later = at(world, capsys, moment, **short)
+        if later.out:  # only inside the quiet hours, and then the skipped builder's line alone
+            spoken.append(moment)
+            assert later.out == (
+                f"Server cleanup report, {moment:%Y-%m-%d %H:%M} UTC\n\n"
+                f"Server 1 (platform host)\n{skip_line(ROLES[0], 'it has an open run')}\n"
+            )
+        else:
+            assert_silent(later)
+        assert world.state_json() == recorded
+    assert spoken == [QUIET + HOUR, QUIET + 23 * HOUR]  # 03:00 and the next night's 01:00 UTC
+    day = at(world, capsys, QUIET + 24 * HOUR, **short)
+    assert SHORT_WARNING in day.out and skip_line(ROLES[0], "it has an open run") in day.out.splitlines()
+    assert world.state_json() == {"g8": ts(QUIET + 24 * HOUR)}
+
+
+def test_without_the_weekly_step_the_short_room_warning_keeps_its_day(world, capsys):
+    short = {"g8": [g8(-GiB), g8(-GiB)]}
+    assert SHORT_WARNING in at(world, capsys, QUIET, **short).out
+    assert_silent(at(world, capsys, QUIET + HOUR, **short))
+    assert SHORT_WARNING in at(world, capsys, QUIET + 24 * HOUR, **short).out
+
+
+@pytest.mark.parametrize("case", ["recovered", "still_short"])
+def test_each_profile_gets_one_line_in_the_server_1_part_and_the_rest_of_the_report_is_unchanged(world, roles, capsys, case):
+    short = case == "still_short"
+    world.g8 = [g8(-1_234_567_890), g8(-1_500_000_000 if short else 0)]
+    world.df = [df(-3_145_728), df(-2_097_152 if short else 4_194_304)]
+    world.prune = [prune_ok(5_000_000, 11_000_000)]
+    world.cleanup = [
+        result(
+            removed=[Removed("t_aaaa1111", 1_500_000_000), Removed("t_bbbb2222", UNKNOWN)],
+            kept=[Kept("t_cccc3333", "unsaved changes"), Kept("t_dddd4444", "not finished")],
+            refused=[Refused("t_eeee5555", "is a symbolic link")],
+        )
+    ]
+    run = go(capsys, now=QUIET)
+    lines = "".join(done_line(name) + "\n" for name in ROLES)
+    title = "Server cleanup report, 2026-12-09 02:00 UTC\n"  # the quiet hour's, in place of the golden report's 14:00
+    golden = GOLDEN[case].replace("Server cleanup report, 2026-12-09 14:00 UTC\n", title, 1)
+    assert run.out == golden.replace(WORKTREE_LINES, WORKTREE_LINES + lines)
+    assert (run.code, run.err, world.events) == (0, "", FULL_ORDER)
+
+
+def test_store_sizes_are_measured_before_the_prune_and_after_the_optimize(world, monkeypatch, capsys):
+    """Before: the files as they were before the step read them (its read-only check of a store's sessions may add the
+    side file of SQLite). After: the files as the optimize left them."""
+    role_profile(world.home, "raphael-builder", (SHRUNK + 7000, None, None))
+    role_profile(world.home, "raphael-verifier", (SHRUNK + 4096, 8192, None))
+    seen = []
+
+    class Measuring(Sessions):
+        def __call__(self, profile_home, arguments, *timeout):
+            answer = super().__call__(profile_home, arguments, *timeout)
+            seen.append((arguments[0], sum(f.stat().st_size for f in Path(profile_home).glob("state.db*"))))
+            return answer
+
+    Measuring(monkeypatch)
+    run = at(world, capsys, QUIET)
+    builder, verifier = SHRUNK + 7000, SHRUNK + 4096 + 8192
+    assert [command for command, _ in seen] == ["prune", "optimize", "prune", "optimize"]
+    assert seen[1] == seen[3] == ("optimize", SHRUNK)
+    assert session_lines(run) == [done_line("raphael-builder", builder), done_line("raphael-verifier", verifier)]
+
+
+def test_an_empty_store_is_still_pruned_and_reported_with_zero_bytes_before(world, monkeypatch, capsys):
+    role_profile(world.home, ROLES[0], (0, None, None))
+    roles = Sessions(monkeypatch)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[0])
+    assert session_lines(run) == [done_line(ROLES[0], 0)]
+
+
+def test_role_profiles_that_cannot_be_listed_give_one_line_and_no_command(world, monkeypatch, capsys):
+    roles = Sessions(monkeypatch)
+    (world.home / "profiles").write_bytes(b"\0")  # a file where the profiles folder should be: listing it raises
+    run = at(world, capsys, QUIET)
+    assert roles.calls == [] and world.events == FULL_ORDER
+    assert session_lines(run) == ["Sessions of the role profiles: skipped, the role profiles could not be listed."]
+    assert not world.state.exists() and record_of(world) is None
+
+
+def test_a_store_size_that_cannot_be_read_skips_the_profile(world, roles, capsys):
+    wal = world.home / "profiles" / ROLES[0] / "state.db-wal"
+    wal.unlink()
+    wal.symlink_to(wal)  # a link to itself: reading its size fails, as root too
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[1])
+    assert session_lines(run) == [skip_line(ROLES[0], "its store size could not be read"), done_line(ROLES[1])]
+
+
+@pytest.mark.parametrize("layout", ["no profiles folder", "an empty profiles folder", "no role profile"])
+def test_with_nothing_for_the_weekly_step_the_run_stays_silent_and_calls_nothing(world, monkeypatch, capsys, layout):
+    from hermes_constants import mark_named_profile_deleted
+
+    roles = Sessions(monkeypatch)
+    profiles = world.home / "profiles"
+    if layout == "an empty profiles folder":
+        profiles.mkdir()
+    elif layout == "no role profile":
+        for name in ("default", "Upper", "ключ-日本語", ".hidden", "-dash", "a" * 65, "work", "raphael-planner"):
+            role_profile(world.home, name)
+        mark_named_profile_deleted(profiles / "raphael-planner")  # a role whose profile was deleted
+        (profiles / "raphael-designer").write_bytes(b"\0" * 10)  # a file named like a role
+    assert_silent(at(world, capsys, QUIET))
+    assert roles.calls == [] and not world.state.exists() and record_of(world) is None
+
+
+# --- finding 10: a due role without a store gets its line ---
+
+
+@pytest.mark.parametrize("left", ["nothing", "only the side files", "a dangling link"])
+def test_a_due_role_without_a_store_gets_one_line_no_command_and_stays_due(world, monkeypatch, capsys, left):
+    profile = role_profile(world.home, ROLES[0], (None, 300 if left == "only the side files" else None, 32))
+    if left == "a dangling link":
+        (profile / "state.db").symlink_to(profile / "gone.db")
+    role_profile(world.home, ROLES[1])
+    roles = Sessions(monkeypatch)
+    run = at(world, capsys, QUIET)
+    expected = CHILDREN_UNREAD.format(ROLES[0]) if left == "a dangling link" else skip_line(ROLES[0], NO_STORE)
+    assert roles.calls == both_commands(ROLES[1])
+    assert session_lines(run) == [expected, done_line(ROLES[1])]
+    assert record_of(world) == {ROLES[1]: ts(QUIET)}
+    assert session_lines(at(world, capsys, QUIET + HOUR)) == [expected]
+    assert roles.calls == both_commands(ROLES[1])
+
+
+def test_the_record_of_a_profile_that_is_gone_is_dropped(world, roles, capsys):
+    record_path(world).write_text(json.dumps({"raphael-gone": ts(QUIET - HOUR), ROLES[0]: ts(QUIET - HOUR)}))
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[1])
+    assert session_lines(run) == [done_line(ROLES[1])]
+    assert record_of(world) == {ROLES[0]: ts(QUIET - HOUR), ROLES[1]: ts(QUIET)}
+
+
+# --- finding 9: the record is a file of its own; the report state stays as the previous version reads it ---
+
+PREVIOUS_STATE = {"g8": ts(QUIET - HOUR)}  # what the previous version leaves: a short G8 room reported an hour ago
+STILL_SHORT = {"g8": [g8(-GiB), g8(-GiB)]}  # and the room is still short, so that state stays as it is
+RECORDS = {  # the record file as found (None: no file; bytes: as they are) -> whether the step may act this hour
+    "none, as the previous version leaves it": (None, True),
+    "an empty file": (b"", False),
+    "an empty record": ({}, True),
+    "a zero time": ({ROLES[0]: 0, ROLES[1]: 0}, True),
+    "a name with multibyte letters and a NUL": ({"ключ-日本語\x00": ts(QUIET - HOUR)}, True),
+    "bytes of NUL and multibyte text": ("\x00ключ-日本語".encode() + b"\xff", False),
+    "a negative time": ({ROLES[0]: -1}, False),
+    "a time after now": ({ROLES[0]: ts(QUIET) + 1}, False),
+    "a time that is no number": ({ROLES[0]: "2026-12-09"}, False),
+    "a time that is true": ({ROLES[0]: True}, False),
+    "a time that is not a number at all": (b'{"raphael-builder": NaN}', False),
+    "a record that is a list": ([ROLES[0]], False),
+    "a record longer than its limit": ({f"raphael-{index}": 1 for index in range(5000)}, False),
+}
+
+
+@pytest.mark.parametrize("case", sorted(RECORDS))
+def test_the_record_as_found_decides_whether_the_step_acts_and_never_the_short_room_state(world, roles, capsys, case):
+    found, acts = RECORDS[case]
+    world.state.write_text(json.dumps(PREVIOUS_STATE))
+    if isinstance(found, bytes):
+        record_path(world).write_bytes(found)
+    elif found is not None:
+        record_path(world).write_text(json.dumps(found, ensure_ascii=False), encoding="utf-8")
+    run = at(world, capsys, QUIET, **STILL_SHORT)
+    assert STATE_LINE not in run.out and SHORT_WARNING not in run.out and world.state_json() == PREVIOUS_STATE
+    if acts:
+        assert roles.calls == both_commands(*ROLES)
+        assert session_lines(run) == [done_line(name) for name in ROLES]
+        assert record_of(world) == {name: ts(QUIET) for name in ROLES}
+    else:
+        assert roles.calls == []
+        assert session_lines(run) == [skip_line(name, RECORD_UNREAD) for name in ROLES]
+        assert record_of(world) == {}  # put right, so that the next hour may act
+        at(world, capsys, QUIET + HOUR, **STILL_SHORT)
+        assert roles.calls == both_commands(*ROLES, cutoff="2026-11-09T03:00:00+00:00")
+        assert world.state_json() == PREVIOUS_STATE
+
+
+def test_a_report_state_whose_read_raises_gives_the_state_line_and_the_step_still_runs(world, roles, capsys):
+    world.state.mkdir(parents=True)  # a folder where the state file should be: reading it raises, as root too
+    run = at(world, capsys, QUIET)
+    assert STATE_LINE in run.out and SAVE_LINE not in run.out
+    assert roles.calls == both_commands(*ROLES)
+    assert session_lines(run) == [done_line(name) for name in ROLES]
+
+
+def test_a_record_whose_read_raises_skips_every_due_profile_and_leaves_the_report_state_alone(world, roles, capsys):
+    record_path(world).mkdir()  # a folder where the record should be: reading it raises, as root too
+    run = at(world, capsys, QUIET)
+    assert STATE_LINE not in run.out
+    assert roles.calls == []
+    assert session_lines(run) == [skip_line(name, RECORD_UNREAD) for name in ROLES] + [SAVE_LINE]
+    assert not world.state.exists() and list(world.state.parent.glob("*.tmp")) == []
+
+
+def test_a_record_that_cannot_be_written_after_its_open_gives_its_own_line_and_not_the_state_line(
+    world, roles, capsys, monkeypatch
+):
+    def fsync(fd):
+        raise OSError(errno.EIO, "no room")
+
+    monkeypatch.setattr(server_cleanup.os, "fsync", fsync)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(*ROLES)
+    assert session_lines(run)[-1] == SAVE_LINE and STATE_LINE not in run.out
+    assert record_of(world) is None and list(world.state.parent.glob("*.tmp")) == []
+
+
+PREVIOUS_READER = '''def _read_state(path: Path, now_ts: float) -> tuple[dict[str, float], bool]:
+    """The report time recorded for each short target, and whether the record could not be used."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_STATE_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return {}, False
+    except OSError:
+        return {}, True
+    try:
+        if len(raw) > _STATE_MAX_BYTES:
+            raise ValueError("too long")
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {}, True
+    if (
+        not isinstance(data, dict)
+        or not set(data) <= set(_TARGETS)
+        or any(type(stamp) not in (int, float) or not 0 <= stamp <= now_ts for stamp in data.values())
+    ):
+        return {}, True
+    return data, False
+'''  # the report-state reader of the version before the weekly step, as it was
+
+
+def test_after_a_weekly_run_the_previous_versions_reader_takes_the_state_and_keeps_its_cooldown(world, roles, capsys):
+    at(world, capsys, QUIET, g8=[g8(-GiB), g8(-GiB)])
+    assert record_of(world) == {name: ts(QUIET) for name in ROLES}
+    previous = dict(vars(server_cleanup))
+    exec(PREVIOUS_READER, previous)
+    assert previous["_read_state"](world.state, ts(QUIET + HOUR)) == ({"g8": ts(QUIET)}, False)
+    roles.calls.clear()
+    assert_silent(at(world, capsys, QUIET + HOUR, g8=[g8(-GiB), g8(-GiB)]))  # the cooldown holds
+    assert roles.calls == []
+
+
+def test_a_report_state_with_the_rejected_candidates_record_inside_is_read_as_the_previous_version_reads_it(
+    world, roles, capsys
+):
+    world.state.write_text(json.dumps({"docker": ts(QUIET - HOUR), "sessions": {ROLES[0]: ts(QUIET - HOUR)}}))
+    run = at(world, capsys, QUIET)
+    assert STATE_LINE in run.out
+    assert roles.calls == both_commands(*ROLES)
+    assert_silent(at(world, capsys, QUIET + HOUR))
+
+
+def test_a_failure_inside_the_step_changes_no_other_step(world, roles, capsys, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("/secret/dir token=hunter2")
+
+    monkeypatch.setattr(server_cleanup, "_store_bytes", broken)
+    world.cleanup = [result(removed=[Removed("t_aaaa1111", 1_500_000_000)])]
+    run = go(capsys, now=QUIET)
+    assert (run.code, run.err, world.events) == (0, "", FULL_ORDER)
+    assert session_lines(run) == [STEP_FAILED_LINE]
+    assert "hunter2" not in run.out and "Worktrees: removed 1" in run.out
+    assert roles.calls == []
+
+
+RUNNER_ANSWERS = {  # what subprocess.run gives -> the answer of the runner
+    "status 0": (lambda argv: subprocess.CompletedProcess(argv, 0, b"Optimized 1 FTS index(es).\n", b""), "done"),
+    "status 0 with an error line": (
+        lambda argv: subprocess.CompletedProcess(argv, 0, b"Optimizing\nError: optimization failed: x\n", b""),
+        "failed",
+    ),
+    "status 1": (lambda argv: subprocess.CompletedProcess(argv, 1, b"", b"Error: no store\n"), "failed"),
+    "a timeout": (lambda argv: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 1)), "timeout"),
+    "an error to start": (lambda argv: (_ for _ in ()).throw(OSError(errno.ENOENT, "no python")), "failed"),
+    "status 0 with output that is no text": (
+        lambda argv: subprocess.CompletedProcess(argv, 0, b"\xff\xfe\x00" + "ключ\n".encode(), "\x00日本語".encode()),
+        "done",
+    ),
+}
+
+
+@pytest.mark.parametrize("answer", sorted(RUNNER_ANSWERS))
+def test_the_runner_runs_the_platforms_sessions_command_for_that_profile_only(monkeypatch, tmp_path, answer):
+    make, expected = RUNNER_ANSWERS[answer]
+    seen = []
+
+    def run(argv, **kwargs):
+        seen.append((argv, kwargs))
+        return make(argv)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    profile = tmp_path / "account" / ".hermes" / "profiles" / "raphael-verifier"
+    assert server_cleanup._hermes_sessions(profile, OPTIMIZE_ARGS, 1234.5) == expected
+    ((argv, kwargs),) = seen
+    assert argv == [sys.executable, "-B", "-m", "hermes_cli.main", "sessions", "optimize"]
+    assert kwargs["env"] == {**os.environ, "HERMES_HOME": str(profile)}
+    assert (kwargs["stdin"], kwargs["capture_output"], kwargs["timeout"]) == (subprocess.DEVNULL, True, 1234.5)
+
+
+def test_in_a_workers_environment_the_step_reaches_every_board_and_the_root_registry(world, monkeypatch, tmp_path):
+    """The environment the dispatcher gives a worker: the kanban store and board pinned to the worker's own board, a task
+    set, HERMES_HOME on a profile home below the root. The step still reads the root's registry of profiles and every
+    board; what it does is held against a count made here from the runs written, not through the platform's paths."""
+    root = world.home
+    names = ("raphael-builder", "raphael-planner", "raphael-verifier")
+    for name in names:
+        role_profile(root, name)
+    runs = {  # board -> (profile, ended_at) of each run
+        "default": [("raphael-verifier", None), ("raphael-builder", 5)],
+        "worker": [("raphael-builder", None)],
+        "other": [("raphael-verifier", None), ("raphael-verifier", None), ("raphael-planner", 7)],
+    }
+    for board, board_runs in runs.items():
+        add_runs(root, board, *board_runs)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(board_store(root, "worker")))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "worker")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_0123abcd")
+    monkeypatch.setenv("HERMES_HOME", str(root / "profiles" / "raphael-builder"))
+    monkeypatch.delenv("HERMES_KANBAN_HOME", raising=False)
+    found = dict(os.environ)
+    independent = {
+        name: sum(profile == name and ended is None for board_runs in runs.values() for profile, ended in board_runs)
+        for name in names
+    }
+    assert independent == {"raphael-builder": 1, "raphael-planner": 0, "raphael-verifier": 3}
+    assert {name: server_cleanup._open_runs(root, name) for name in names} == independent
+    assert sorted(server_cleanup._role_profiles(root)) == sorted(entry.name for entry in (root / "profiles").iterdir())
+    roles = Sessions(monkeypatch)
+    lines = server_cleanup._sessions_step(root, QUIET, roles.clock)
+    assert roles.calls == both_commands("raphael-planner")
+    assert lines == [
+        skip_line("raphael-builder", "it has an open run"),
+        done_line("raphael-planner"),
+        skip_line("raphael-verifier", "it has an open run"),
+    ]
+    assert record_of(world) == {"raphael-planner": QUIET.timestamp()}
+    assert dict(os.environ) == found
+
+
+# --- the open runs as each board store is found: the cases of the board read that the tests above leave out ---
+# The default board keeps an open run of the builder in every case, so each count also shows that the other boards are
+# still read. The counts are written out here from the runs the case writes, not taken through the platform's paths.
+
+RUN_INSERT = "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at) VALUES (?, ?, 'running', 1, ?)"
+PREVIOUS_RUNS = (  # task_runs as a board store of the previous version holds it: no worker_pid and no worker_start_time
+    "CREATE TABLE task_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, profile TEXT, step_key TEXT,"
+    " status TEXT NOT NULL, claim_lock TEXT, claim_expires INTEGER, max_runtime_seconds INTEGER, last_heartbeat_at"
+    " INTEGER, started_at INTEGER NOT NULL, ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT, error TEXT)"
+)
+NO_RUNS_TABLE = "CREATE TABLE tasks (id TEXT PRIMARY KEY, assignee TEXT, status TEXT NOT NULL)"  # a minimal legacy store
+
+
+def ops_board(home, schema=None, *rows):
+    """The folder of the board `ops` of `home` with its board.json, and a store of `schema` alone (None: no store,
+    b"": an empty file) with `rows`, each an INSERT and its values."""
+    store = board_store(home, "ops")
+    store.parent.mkdir(parents=True)
+    (store.parent / "board.json").write_text(json.dumps({"name": "Ops"}))
+    if isinstance(schema, bytes):
+        store.write_bytes(schema)
+    elif schema is not None:
+        with contextlib.closing(sqlite3.connect(store)) as database:
+            database.execute(schema)
+            for statement, values in rows:
+                database.execute(statement, values)
+            database.commit()
+
+
+BOARD_STORES = {  # what the board `ops` holds -> the open runs of (builder, verifier) on all boards; None: not readable
+    "only its board.json, no store": (lambda home: ops_board(home), (1, 0)),
+    "an empty store file": (lambda home: ops_board(home, b""), None),
+    "runs ended at zero and at a negative time": (lambda home: add_runs(home, "ops", (ROLES[0], 0), (ROLES[1], -5)), (1, 0)),
+    "open runs of names with multibyte letters and a NUL": (
+        lambda home: add_runs(home, "ops", (f"{ROLES[1]}\x00", None), ("ключ-日本語", None), (f"{ROLES[1]}\x00ключ", None)),
+        (1, 0),
+    ),
+    "a store of the previous version": (
+        lambda home: ops_board(
+            home, PREVIOUS_RUNS, (RUN_INSERT, ("t_0000aaaa", ROLES[1], None)), (RUN_INSERT, ("t_0000bbbb", ROLES[0], 3))
+        ),
+        (1, 1),
+    ),
+    "a store from before the runs table": (
+        lambda home: ops_board(home, NO_RUNS_TABLE, ("INSERT INTO tasks VALUES (?, ?, 'running')", ("t_0000aaaa", ROLES[1]))),
+        None,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(BOARD_STORES))
+def test_each_board_store_as_found_counts_its_open_runs_or_skips_every_profile_and_is_left_as_it_was(
+    world, roles, capsys, case
+):
+    make, counts = BOARD_STORES[case]
+    add_runs(world.home, "default", (ROLES[0], None))
+    make(world.home)
+    stores = (tree(world.home / "kanban"), board_store(world.home, "default").read_bytes())
+    expected = dict(zip(ROLES, counts or (None, None)))
+    assert {name: server_cleanup._open_runs(world.home, name) for name in ROLES} == expected
+    run = at(world, capsys, QUIET)
+    pruned = [name for name in ROLES if expected[name] == 0]
+    reasons = {None: "its open runs could not be read", 1: "it has an open run"}
+    assert roles.calls == both_commands(*pruned)
+    assert session_lines(run) == [done_line(name) if name in pruned else skip_line(name, reasons[expected[name]]) for name in ROLES]
+    assert record_of(world) == ({name: ts(QUIET) for name in pruned} or None)
+    assert (tree(world.home / "kanban"), board_store(world.home, "default").read_bytes()) == stores
+
+
+def test_a_session_store_from_before_the_pinned_flag_is_not_pruned_and_the_profile_stays_due(world, roles, capsys):
+    """A store whose sessions have no pinned or archived column yet: the prune cannot be checked on it, so it is not
+    run, and the profile is due again in the next quiet hour."""
+    store = world.home / "profiles" / ROLES[0] / "state.db"
+    for name in ("state.db", "state.db-wal", "state.db-shm"):
+        (store.parent / name).unlink()
+    with contextlib.closing(sqlite3.connect(store)) as database:
+        database.executescript(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL,"
+            " parent_session_id TEXT);"
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, role TEXT, content TEXT,"
+            " timestamp REAL NOT NULL);"
+        )
+        database.execute("INSERT INTO sessions VALUES ('old', 'cli', ?, ?, NULL)", (CUTOFF_TS - 86400, CUTOFF_TS - 86390))
+        database.commit()
+    kept = store.read_bytes()
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[1])
+    assert session_lines(run) == [CHILDREN_UNREAD.format(ROLES[0]), done_line(ROLES[1])]
+    assert store.read_bytes() == kept and record_of(world) == {ROLES[1]: ts(QUIET)}
+    roles.calls.clear()
+    assert session_lines(at(world, capsys, QUIET + HOUR)) == [CHILDREN_UNREAD.format(ROLES[0])]
+    assert roles.calls == []
+
+
+# --- points 3 and 4 of the owner's decisions of 2026-12-18, held by what a run leaves and by the platform's own command ---
+
+
+def test_while_the_step_acts_no_role_is_paused_and_every_run_and_board_is_left_as_it_was(world, monkeypatch, capsys):
+    for name in ROLES:
+        role_profile(world.home, name)
+    add_runs(world.home, "ops", (ROLES[1], None), (ROLES[0], 50))  # the verifier is at work
+    boards = tree(world.home / "kanban")
+    pauses = []
+
+    class Watching(Sessions):
+        def __call__(self, profile_home, arguments, *timeout):
+            pauses.append(sorted(path.relative_to(world.home).as_posix() for path in world.home.rglob("ESTOP")))
+            return super().__call__(profile_home, arguments, *timeout)
+
+    roles = Watching(monkeypatch)
+    run = at(world, capsys, QUIET)
+    assert roles.calls == both_commands(ROLES[0])
+    assert session_lines(run) == [done_line(ROLES[0]), skip_line(ROLES[1], "it has an open run")]
+    assert pauses == [[], []] and list(world.home.rglob("ESTOP")) == []
+    assert tree(world.home / "kanban") == boards
+
+
+def test_the_platforms_own_prune_given_the_steps_arguments_keeps_pinned_sessions_and_removes_only_older_ones(
+    monkeypatch, account
+):
+    """The step's own runner, no fake: the platform's `hermes sessions` command prunes and optimizes a store of the
+    platform's schema with the arguments the step builds. Only the unpinned session older than 30 days goes."""
+    monkeypatch.chdir(REPO)  # the wrapper's `cd <released checkout>`, from where the runner starts the platform
+    home = account / ".hermes"
+    (home / "cron").mkdir(parents=True)
+    profile = home / "profiles" / ROLES[0]
+    profile.mkdir(parents=True)
+    session_store(profile / "state.db")
+    pinned = "pinned and a year old ключ\x00"
+    add_sessions(
+        profile,
+        (pinned, CUTOFF_TS - 365 * 86400, 1, None),
+        ("older by a day", CUTOFF_TS - 86400, 0, None),
+        ("exactly 30 days old", CUTOFF_TS, 0, None),
+        ("younger", CUTOFF_TS + 86400, 0, None),
+    )
+    before = sum(os.stat(profile / name).st_size for name in ("state.db", "state.db-wal", "state.db-shm") if (profile / name).exists())
+    runner, given = server_cleanup._hermes_sessions, []
+
+    def recording(profile_home, arguments, timeout):
+        given.append(list(arguments))
+        return runner(profile_home, arguments, timeout)
+
+    monkeypatch.setattr(server_cleanup, "_hermes_sessions", recording)
+    lines = server_cleanup._sessions_step(home, QUIET, server_cleanup._monotonic())
+    after = sum(os.stat(profile / name).st_size for name in ("state.db", "state.db-wal", "state.db-shm") if (profile / name).exists())
+    assert given == [PRUNE_ARGS, OPTIMIZE_ARGS]
+    assert lines == [done_line(ROLES[0], before, after)]
+    with contextlib.closing(sqlite3.connect(f"file:{profile / 'state.db'}?mode=ro", uri=True)) as database:
+        kept = {row[0] for row in database.execute("SELECT id FROM sessions")}
+    assert kept == {pinned, "exactly 30 days old", "younger"}

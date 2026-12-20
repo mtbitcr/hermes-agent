@@ -2488,7 +2488,7 @@ PARENT_LINK_FORMS = [
 def test_a_link_as_the_folder_of_the_module_list_makes_that_list_unreadable_and_the_skip_list_still_matches(dormant_repo, tmp_path, form):
     _link_parent(dormant_repo, tmp_path / "outside", "tests/fork_freeze", form)
     report = _rule_8(dormant_repo, *OWNED_UNIT)
-    assert _rows_8(report) == SURVIVORS[MODULES] and report.unreadable == (MODULES, RATCHET)
+    assert _rows_8(report) == SURVIVORS[MODULES] and report.unreadable == (FOLDER, MODULES, RATCHET)
 
 
 @LINUX
@@ -2496,7 +2496,7 @@ def test_a_link_as_the_folder_of_the_module_list_makes_that_list_unreadable_and_
 def test_a_link_as_the_tests_folder_makes_both_lists_unreadable_and_the_other_rules_are_unaffected(dormant_repo, tmp_path, form):
     _link_parent(dormant_repo, tmp_path / "outside", "tests", form)
     report = _rule_8(dormant_repo, "agent/dormant_mod.py", "agent/live.py")
-    assert _rows_8(report) == {} and report.unreadable == (SKIPS, MODULES, RATCHET) and report.counts[8] == 0
+    assert _rows_8(report) == {} and report.unreadable == (SKIPS, FOLDER, MODULES, RATCHET) and report.counts[8] == 0
 
 
 @LINUX
@@ -2752,22 +2752,22 @@ def test_cli_a_link_as_the_folder_of_the_module_list_is_unreadable_wherever_it_p
     skips_only = {"tests/test_both.py": (SKIPS,), "tests/test_skipped.py": (SKIPS,)}
     _move_folder_out_and_link(dormant_repo, "tests/fork_freeze", tmp_path / "away")
     assert (tmp_path / "away" / "dormant_modules.json").is_file()
-    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES, RATCHET))
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (FOLDER, MODULES, RATCHET))
     (dormant_repo / "tests" / "fork_freeze").unlink()
     shutil.move(str(tmp_path / "away"), str(dormant_repo / "kept_dir"))
     (dormant_repo / "tests" / "fork_freeze").symlink_to("../kept_dir", target_is_directory=True)
     assert (dormant_repo / MODULES).is_file()
-    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (MODULES, RATCHET))
+    _assert_cli_report(_run_cli(dormant_repo, *OWNED_8), skips_only, (FOLDER, MODULES, RATCHET))
 
 
 @LINUX
 def test_cli_a_link_as_the_tests_folder_makes_both_lists_unreadable(dormant_repo, tmp_path):
     _move_folder_out_and_link(dormant_repo, "tests", tmp_path / "away")
-    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES, RATCHET))
+    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, FOLDER, MODULES, RATCHET))
     (dormant_repo / "tests").unlink()
     shutil.move(str(tmp_path / "away"), str(dormant_repo / "kept_tests"))
     (dormant_repo / "tests").symlink_to("kept_tests", target_is_directory=True)
-    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, MODULES, RATCHET))
+    _assert_cli_report(_run_cli(dormant_repo, "agent/dormant_mod.py", "agent/live.py"), {}, (SKIPS, FOLDER, MODULES, RATCHET))
 
 
 @BROKEN_LIST
@@ -3892,3 +3892,213 @@ def test_a_written_dot_still_owns_everything_when_the_root_option_is_itself_a_li
                          env={"PATH": os.environ.get("PATH", "")}, capture_output=True, text=True, timeout=30)
     assert run.returncode == 0, run.stderr
     assert [line for line in run.stdout.splitlines() if "\t" in line] == []
+
+
+# ---------------------------------------------------------------------------
+# Rule 8 folder: tests/fork_freeze/dormant_modules.d, one JSON object per *.json file
+# ---------------------------------------------------------------------------
+
+FOLDER = "tests/fork_freeze/dormant_modules.d"
+FOLDER_ROW = f"{LABEL_8}{FOLDER})"
+
+
+def _folder_file(root: Path, name: str, text: str | bytes = None, **entries) -> Path:
+    path = root / FOLDER / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if text is None:
+        text = json.dumps(entries)
+    path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+    return path
+
+
+def test_rule_8_gives_a_row_for_a_module_recorded_only_in_the_folder(dormant_repo, capsys):
+    _folder_file(dormant_repo, "agent__only_here.py.json", **{"agent/only_here.py": "d" * 64})
+    report = _rule_8(dormant_repo, "agent/only_here.py", "agent/live.py")
+    assert _rows_8(report) == {"agent/only_here.py": (FOLDER,)} and report.unreadable == ()
+    assert report.counts[8] == 1
+    assert f"agent/only_here.py\t{FOLDER_ROW}" in hints.format_report(report)
+    script = _load_script()
+    assert script.main(["--root", str(dormant_repo), "--owned", "agent/only_here.py", "--owned", "agent/live.py"]) == 0
+    assert capsys.readouterr().out.splitlines() == hints.format_report(report)
+
+
+def test_a_module_recorded_in_the_main_list_and_the_folder_is_one_row_counted_once(dormant_repo):
+    _folder_file(dormant_repo, "agent__dormant_mod.py.json", **{"agent/dormant_mod.py": "d" * 64})
+    _folder_file(dormant_repo, "tests__test_both.py.json", **{"tests/test_both.py": "d" * 64})
+    _folder_file(dormant_repo, "tests__test_skipped.py.json", **{"tests/test_skipped.py": "d" * 64})
+    report = _rule_8(dormant_repo, "agent/dormant_mod.py", "tests/test_both.py", "tests/test_skipped.py", "agent/dormant_mod.py")
+    assert _rows_8(report) == {
+        "agent/dormant_mod.py": (MODULES, FOLDER),
+        "tests/test_both.py": (SKIPS, MODULES, FOLDER),
+        "tests/test_skipped.py": (SKIPS, FOLDER),
+    }
+    assert [h.path for h in report.hints if 8 in h.rules].count("agent/dormant_mod.py") == 1
+    assert report.counts[8] == 3 and len(_lines_8(report)) == 3
+
+
+def test_two_folder_files_recording_one_module_are_one_row(dormant_repo):
+    _folder_file(dormant_repo, "a.json", **{"agent/twice.py": "d"})
+    _folder_file(dormant_repo, "b.json", **{"agent/twice.py": "d"})
+    report = _rule_8(dormant_repo, "agent/twice.py")
+    assert _rows_8(report) == {"agent/twice.py": (FOLDER,)} and report.counts[8] == 1
+
+
+def test_other_names_in_the_folder_are_ignored_even_when_they_are_not_valid_json(dormant_repo):
+    _folder_file(dormant_repo, "README.md", "# not json {{{\n")
+    _folder_file(dormant_repo, "agent__readme_key.py.txt", **{"agent/readme_key.py": "d"})
+    _folder_file(dormant_repo, "notes.json.bak", "][")
+    _folder_file(dormant_repo, "UPPER.JSON", "][")
+    _folder_file(dormant_repo, "agent__real.py.json", **{"agent/real.py": "d"})
+    (dormant_repo / FOLDER / "sub.json").mkdir()
+    _folder_file(dormant_repo, "agent__in_readme.py.md", **{"agent/in_readme.py": "d"})
+    report = _rule_8(dormant_repo, "agent/readme_key.py", "agent/in_readme.py", "agent/real.py")
+    assert _rows_8(report) == {"agent/real.py": (FOLDER,)} and report.unreadable == ()
+
+
+def test_a_missing_folder_has_no_entries_and_is_not_an_error(dormant_repo):
+    assert not (dormant_repo / FOLDER).exists()
+    report = _rule_8(dormant_repo, "agent/dormant_mod.py", "agent/only_here.py")
+    assert _rows_8(report) == {"agent/dormant_mod.py": (MODULES,)} and report.unreadable == ()
+    assert FOLDER not in hints.format_report(report)[-1]
+
+
+def test_a_missing_folder_and_a_missing_main_list_have_no_entries_either(tmp_path):
+    root = tmp_path / "checkout"
+    _write(root / ".git" / "config", "")
+    report = _rule_8(root, "agent/only_here.py")
+    assert _rows_8(report) == {} and report.unreadable == () and report.counts[8] == 0
+
+
+def test_an_empty_folder_and_an_empty_object_have_no_entries(dormant_repo):
+    (dormant_repo / FOLDER).mkdir()
+    assert _rows_8(_rule_8(dormant_repo, "agent/only_here.py")) == {} and _rule_8(dormant_repo, "agent/only_here.py").unreadable == ()
+    _folder_file(dormant_repo, "empty.json", "{}")
+    report = _rule_8(dormant_repo, "agent/only_here.py")
+    assert _rows_8(report) == {} and report.unreadable == ()
+
+
+def test_a_folder_file_is_read_as_one_object_whatever_its_entry_count_or_values(dormant_repo):
+    _folder_file(dormant_repo, "many.json", '{"agent/a.py": null, "agent/b.py": [1], "agent/c.py": {"x": "agent/d.py"}}')
+    report = _rule_8(dormant_repo, "agent/a.py", "agent/b.py", "agent/c.py", "agent/d.py")
+    assert _rows_8(report) == {p: (FOLDER,) for p in ("agent/a.py", "agent/b.py", "agent/c.py")}
+
+
+@pytest.mark.parametrize("raw", BAD_MODULE_LISTS.values(), ids=BAD_MODULE_LISTS.keys())
+def test_a_folder_file_that_cannot_be_parsed_names_the_folder_as_unreadable(dormant_repo, raw):
+    _folder_file(dormant_repo, "bad.json", raw)
+    _folder_file(dormant_repo, "agent__good.py.json", **{"agent/good.py": "d"})
+    report = _rule_8(dormant_repo, "tests/test_both.py", "agent/dormant_mod.py", "agent/good.py")
+    assert _rows_8(report) == {
+        "tests/test_both.py": (SKIPS, MODULES), "agent/dormant_mod.py": (MODULES,), "agent/good.py": (FOLDER,)}
+    assert FOLDER in report.unreadable and set(report.unreadable) <= {FOLDER, f"{FOLDER}/bad.json"}
+    lines = hints.format_report(report)
+    assert f"unreadable\t{FOLDER}" in lines and lines[-1] == f"# unreadable: {len(report.unreadable)}" and lines[-4] == COUNT_8 + "3"
+
+
+def test_a_folder_file_with_a_nul_in_text_or_in_a_key(dormant_repo):
+    _folder_file(dormant_repo, "nul_key.json", '{"agent/a\\u0000b.py": "d", "agent/live.py": "d"}')
+    report = _rule_8(dormant_repo, "agent/live.py", "agent/dormant_mod.py")
+    assert _rows_8(report) == {"agent/live.py": (FOLDER,), "agent/dormant_mod.py": (MODULES,)} and report.unreadable == ()
+    _folder_file(dormant_repo, "nul_text.json", b'{"agent/x.py": "d"}\x00')
+    assert _rule_8(dormant_repo, "agent/live.py").unreadable == (FOLDER,)
+
+
+def test_multibyte_folder_file_names_and_keys_match(dormant_repo):
+    _write(dormant_repo / "agent" / "über.py", "x = 1\n")
+    _write(dormant_repo / "agent" / "\U0001f600.py", "x = 1\n")
+    _folder_file(dormant_repo, "agent__über.py.json", '{"agent/über.py": "d"}')
+    _folder_file(dormant_repo, "emoji.json", '{"agent/\\ud83d\\ude00.py": "d"}')
+    _folder_file(dormant_repo, "日本語.json", '{"agent/日本語.py": "d"}')
+    report = _rule_8(dormant_repo, "agent/über.py", "agent/\U0001f600.py", "agent/日本語.py")
+    assert _rows_8(report) == {"agent/über.py": (FOLDER,), "agent/\U0001f600.py": (FOLDER,), "agent/日本語.py": (FOLDER,)}
+    assert report.unreadable == ()
+
+
+@pytest.mark.parametrize("error", [PermissionError(13, "denied"), OSError(5, "input/output error")])
+@pytest.mark.parametrize("after_open", [False, True], ids=["open raises", "read raises after a successful open"])
+def test_a_folder_file_whose_read_raises_names_the_folder_as_unreadable(dormant_repo, monkeypatch, error, after_open):
+    _folder_file(dormant_repo, "agent__only_here.py.json", **{"agent/only_here.py": "d"})
+    _folder_file(dormant_repo, "agent__other.py.json", **{"agent/other.py": "d"})
+    _raise_on_list_access(monkeypatch, "agent__only_here.py.json", error, after_open)
+    report = _rule_8(dormant_repo, "agent/only_here.py", "agent/other.py", "agent/dormant_mod.py")
+    assert report.unreadable == (FOLDER,)
+    assert _rows_8(report) == {"agent/other.py": (FOLDER,), "agent/dormant_mod.py": (MODULES,)}
+
+
+def test_a_folder_that_cannot_be_listed_names_the_folder_as_unreadable(dormant_repo, monkeypatch):
+    _folder_file(dormant_repo, "agent__only_here.py.json", **{"agent/only_here.py": "d"})
+    real = os.listdir
+
+    def listing(path="."):
+        if Path(os.fspath(path)).name == "dormant_modules.d":
+            raise PermissionError(13, "denied")
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listing)
+    report = _rule_8(dormant_repo, "agent/only_here.py", "agent/dormant_mod.py")
+    assert report.unreadable == (FOLDER,) and _rows_8(report) == {"agent/dormant_mod.py": (MODULES,)}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need privileges on Windows")
+@pytest.mark.parametrize("form", ["to a file inside", "to a file outside", "dangling", "to a folder", "to the folder itself"])
+def test_a_link_named_like_a_json_file_in_the_folder_names_the_folder_as_unreadable(dormant_repo, tmp_path, form):
+    folder = dormant_repo / FOLDER
+    _folder_file(dormant_repo, "agent__good.py.json", **{"agent/good.py": "d"})
+    _write(dormant_repo / "kept" / "list", '{"agent/linked.py": "d"}')
+    _write(tmp_path / "outside" / "list", '{"agent/linked.py": "d"}')
+    target = {
+        "to a file inside": dormant_repo / "kept" / "list", "to a file outside": tmp_path / "outside" / "list",
+        "dangling": tmp_path / "nowhere", "to a folder": tmp_path / "outside", "to the folder itself": folder,
+    }[form]
+    (folder / "linked.json").symlink_to(target)
+    report = _rule_8(dormant_repo, "agent/linked.py", "agent/good.py")
+    assert report.unreadable == (FOLDER,) and _rows_8(report) == {"agent/good.py": (FOLDER,)}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need privileges on Windows")
+def test_a_link_with_another_name_in_the_folder_is_ignored(dormant_repo, tmp_path):
+    _write(tmp_path / "outside" / "list", '{"agent/linked.py": "d"}')
+    (dormant_repo / FOLDER).mkdir()
+    (dormant_repo / FOLDER / "README.md").symlink_to(tmp_path / "outside" / "list")
+    (dormant_repo / FOLDER / "dangling.txt").symlink_to(tmp_path / "nowhere")
+    report = _rule_8(dormant_repo, "agent/linked.py")
+    assert _rows_8(report) == {} and report.unreadable == ()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need privileges on Windows")
+@pytest.mark.parametrize("what", ["the folder", "its parent"])
+def test_a_link_as_the_folder_or_on_its_path_names_the_folder_as_unreadable(dormant_repo, tmp_path, what):
+    _write(tmp_path / "away" / "dormant_modules.d" / "agent__only_here.py.json", '{"agent/only_here.py": "d"}')
+    if what == "the folder":
+        (dormant_repo / FOLDER).symlink_to(tmp_path / "away" / "dormant_modules.d")
+    else:
+        (dormant_repo / "tests" / "fork_freeze" / "dormant_modules.json").rename(tmp_path / "away" / "dormant_modules.json")
+        shutil.rmtree(dormant_repo / "tests" / "fork_freeze")
+        (dormant_repo / "tests" / "fork_freeze").symlink_to(tmp_path / "away")
+    report = _rule_8(dormant_repo, "agent/only_here.py")
+    assert _rows_8(report) == {} and FOLDER in report.unreadable
+
+
+def test_a_file_in_place_of_the_folder_names_the_folder_as_unreadable(dormant_repo):
+    _write(dormant_repo / FOLDER, '{"agent/only_here.py": "d"}')
+    report = _rule_8(dormant_repo, "agent/only_here.py", "agent/dormant_mod.py")
+    assert _rows_8(report) == {"agent/dormant_mod.py": (MODULES,)} and report.unreadable == (FOLDER,)
+
+
+def test_the_folder_is_read_only_when_a_file_is_owned_by_name(dormant_repo, monkeypatch):
+    _folder_file(dormant_repo, "bad.json", "][")
+    assert _rule_8(dormant_repo, "agent").unreadable == ()
+    assert _rule_8(dormant_repo, ".").unreadable == ()
+    assert _rule_8(dormant_repo, "agent/live.py").unreadable == (FOLDER,)
+
+
+def test_the_script_help_names_the_folder(capsys):
+    script = _load_script()
+    with pytest.raises(SystemExit):
+        script.main(["--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert FOLDER in text and "tests/fork_freeze/dormant_modules.json" in text
+
+
+def test_the_module_docstring_names_the_folder():
+    assert FOLDER in " ".join(hints.__doc__.split())

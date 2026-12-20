@@ -32,9 +32,9 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 LEDGER_NAME = "delivery-admission.db"
 # The bounded CI and review progress deadline of a holder (facts point 13): from its grant, or from its clean update,
-# to its merge. Expiry parks it; it supplies no retry or waiver. Observable as the entry's progress_until. The owner
-# agrees its value before a pilot (facts point 24); until then it is None and admission activates for no repository.
-PROGRESS_SECONDS: Optional[int] = None
+# to its merge. Expiry parks it; it supplies no retry or waiver. Observable as the entry's progress_until.
+# The owner's decision of 2026-12-18 sets its value to 10800 seconds (3 hours).
+PROGRESS_SECONDS: Optional[int] = 10800
 OPERATION_LOCK_SECONDS = 5  # the repository operation guard is waited for this long, then the pass tries again
 # The last remote operation reference of an entry: kind, generation, candidate, checked main (or empty), and
 # whether the operation's answer was seen (``answered``) or it may have been issued with no answer seen (``sent``);

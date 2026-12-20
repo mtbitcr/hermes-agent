@@ -9,10 +9,12 @@ Prints one line per file (``path``, a tab, every rule that matched; files contai
 function named by ``--symbol NAME`` (repeatable): the plain name ``NAME(...)`` or an attribute that
 ends in NAME (``x.NAME(...)``), one row per call with the file, the symbol and the line; no name is
 resolved. With no symbol its count is 0. Rule 8 (dormant list) lists each owned file named by PATH or
-``--owned`` that is on ``tests/fork_dormant_skips.txt`` (a ``test_*.py`` file under ``tests/``) or is a key of
-``tests/fork_freeze/dormant_modules.json``, one row naming each list that matched; a folder, and ``.``,
-gives no row, and the file need not exist. A list that is missing has no entries; a list that cannot be
-read or parsed is named in an ``unreadable`` line. Rule 9 (line ceiling) gives, for each owned file named by PATH or
+``--owned`` that is on ``tests/fork_dormant_skips.txt`` (a ``test_*.py`` file under ``tests/``), is a key of
+``tests/fork_freeze/dormant_modules.json`` or is a key of a ``.json`` file in the folder
+``tests/fork_freeze/dormant_modules.d`` (each read as one JSON object; other names, such as README.md, are
+ignored), one row naming each list that matched; a folder, and ``.``, gives no row, and the file need not exist.
+A list or folder that is missing has no entries; a list, or a file of the folder, that cannot be read or parsed
+(or is a link) is named in an ``unreadable`` line, the folder as ``tests/fork_freeze/dormant_modules.d``. Rule 9 (line ceiling) gives, for each owned file named by PATH or
 ``--owned`` that is a key of ``tests/fork_freeze/line_ratchet.json``, one row with its ceiling, its lines and the
 headroom (ceiling minus lines); a folder, and ``.``, gives no row, and a ratchet or key file that cannot be read is named in an ``unreadable`` line.
 Rule 10 (check lanes) gives, for each existing regular ``test_*.py`` file below ``tests/`` that is owned (a file in an owned folder
