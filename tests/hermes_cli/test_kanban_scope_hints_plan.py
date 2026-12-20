@@ -457,3 +457,30 @@ def test_row_relations_on_a_report_with_a_stop_row():
     plan["stop_before_the_card"] = []
     with pytest.raises(AssertionError):
         _check_plan_against_rows(plan, hints, OWNED_RELEASE)
+
+
+FOLDER = "tests/fork_freeze/dormant_modules.d"
+
+
+def test_a_module_recorded_only_in_the_folder_stops_the_card(tmp_path):
+    root = tmp_path / "repo"
+    _write(root / "gateway" / "platforms" / "api_server_release.py", "a = 1\n")
+    _write(root / FOLDER / "gateway__platforms__api_server_release.py.json", json.dumps({OWNED_RELEASE: "why"}))
+    report = find_hints(root, [OWNED_RELEASE])
+    assert [(h.path, h.lists) for h in report.hints if 8 in h.rules] == [(OWNED_RELEASE, (FOLDER,))]
+    plan = plan_scope(report)
+    assert plan["stop_before_the_card"] == [OWNED_RELEASE] and plan["own"] == []
+    (root / FOLDER / "gateway__platforms__api_server_release.py.json").write_text("{}", encoding="utf-8")
+    assert plan_scope(find_hints(root, [OWNED_RELEASE]))["stop_before_the_card"] == []
+
+
+def test_a_module_in_the_main_list_and_the_folder_stops_the_card_once(tmp_path):
+    root = tmp_path / "repo"
+    _write(root / "tests" / "fork_freeze" / "dormant_modules.json", json.dumps({OWNED_RELEASE: "why"}))
+    _write(root / FOLDER / "one.json", json.dumps({OWNED_RELEASE: "why"}))
+    assert plan_scope(find_hints(root, [OWNED_RELEASE]))["stop_before_the_card"] == [OWNED_RELEASE]
+
+
+def test_a_skip_listed_test_also_recorded_in_the_folder_is_owned_and_stops_the_card():
+    plan = _plan(Hint(T, (8,), lists=(SKIPS, FOLDER)))
+    assert plan["own"] == [T] and plan["stop_before_the_card"] == [T]
