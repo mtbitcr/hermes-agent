@@ -12,7 +12,10 @@ import contextvars
 import importlib
 import json
 import logging
+import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -1098,5 +1101,264 @@ def test_a_transport_retry_or_fallback_proves_nothing(tmp_path, monkeypatch, liv
         tables = _tables(execution["id"])
     assert (standalone, execution["delivery_outcome"]) == ([], "delivered")
     assert _Connection.hosts == [ip, "api.telegram.org"][:refused + 1]
+    assert tables["targets"] == [(0, "telegram", CHAT, None, "delivered", None)]
+    assert tables["markers"] == [(execution["id"], 0)] * markers
+
+
+# --- round 3: only the scheduler's own stamp of the exact due instant proves an occurrence scheduled ---
+
+STAMP = "scheduled_run_at"  # jobs.json's stamp of the due instant the scheduler wrote beside next_run_at
+
+_LOCK_HOLDER = """
+import sys
+from cron import jobs
+with jobs._jobs_lock(require_file=True):
+    print("held", flush=True)
+    sys.stdin.readline()
+"""
+
+
+class _RealLockHolder:
+    """A second process holding the real ``.jobs.lock`` from construction until ``release`` (as
+    tests/cron/test_scheduler_completion_verification.py holds it)."""
+
+    def __init__(self, home):
+        self.child = subprocess.Popen(
+            [sys.executable, "-c", _LOCK_HOLDER], cwd=os.path.dirname(os.path.dirname(scheduler.__file__)),
+            env={**os.environ, "HERMES_HOME": str(home)}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+        assert self.child.stdout.readline().strip() == "held"
+
+    def release(self):
+        if self.child.poll() is None:
+            self.child.stdin.write("go\n")
+            self.child.stdin.flush()
+        assert self.child.wait(timeout=30) == 0
+
+
+def _hand_start(start, job):
+    """The public console's ``cron run``, or the API run route's same trigger, starts ``job`` by hand."""
+    from cron import jobs as cron_jobs
+
+    if start == "console-cron-run":
+        from hermes_cli.console_engine import _cron_run
+
+        assert "Triggered" in _cron_run(None, [job["id"]])
+    else:
+        from gateway.platforms import api_server
+
+        assert api_server._cron_trigger is cron_jobs.trigger_job  # the route's own trigger
+        assert api_server._cron_trigger(job["id"])["id"] == job["id"]
+
+
+def _rewrite(job_id, change):
+    """``change`` applied to the job's row in jobs.json, as another writer of the store applies it."""
+    from cron import jobs as cron_jobs
+
+    with cron_jobs._jobs_lock(require_file=True):
+        rows = cron_jobs.load_jobs()
+        change(next(row for row in rows if row["id"] == job_id))
+        cron_jobs.save_jobs(rows)
+
+
+def _deferred_dispatch(monkeypatch, root, boundary):
+    """Another job in the profile still owes a booking, and at ``boundary`` of the next dispatch a real
+    second process takes the jobs lock: that save is deferred and the dispatch undone (#60703).
+    Returns the release, after which the lock is free and nothing is owed."""
+    from cron import executions, jobs as cron_jobs
+
+    other = cron_jobs.create_job("Another report", "every 1h", name="Other report", deliver="local")
+    owed = (other["id"], "another-process")
+    monkeypatch.setitem(executions._owed_bookings, owed, ((True, None), {}, cron_jobs._current_cron_store()))
+    monkeypatch.setattr(cron_jobs, "_JOBS_LOCK_TIMEOUT_SECONDS", 0.3)  # the native wait, shortened
+    name = "heartbeat_fire_claim" if boundary == "first-claim-heartbeat" else "claim_dispatch"
+    real, settle, holders = getattr(scheduler, name), scheduler._settle_owed, []
+
+    def take_the_lock_first(*args, **kwargs):
+        if not holders:
+            holders.append(_RealLockHolder(root))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, name, take_the_lock_first)
+    monkeypatch.setattr(scheduler, "_settle_owed", lambda *_a, **_k: None)  # the booking stays owed
+
+    def release():
+        for holder in holders:
+            holder.release()
+        monkeypatch.delitem(executions._owed_bookings, owed)
+        monkeypatch.setattr(scheduler, name, real)
+        monkeypatch.setattr(scheduler, "_settle_owed", settle)
+        return len(holders)
+
+    return release
+
+
+BOUNDARIES = {"first-claim-heartbeat": "every 30m", "dispatch-claim": "30m"}  # boundary: the job it defers
+
+
+@pytest.mark.linux_only  # a real second process holds the real POSIX lock
+@pytest.mark.parametrize("boundary", list(BOUNDARIES))
+@pytest.mark.parametrize("start", ["console-cron-run", "api-run-route-trigger"])
+def test_an_undone_dispatch_of_a_hand_start_writes_no_marker(tmp_path, monkeypatch, live_loop, clock, start, boundary):
+    """At 09:05 the console's ``cron run`` (or the API run route's same trigger) starts the job by hand.
+    The tick claims it, but the save at the first claim heartbeat of the recurring job (or the dispatch
+    claim of the one-time job) is deferred: a real second process holds the jobs lock while another
+    job in the profile owes a booking, and the dispatch is undone. The next tick delivers the hand
+    occurrence as before, one native send at the saved chat, and writes no marker."""
+    with _profile(tmp_path / "profile") as root:
+        [job] = _save(monkeypatch, root, clock, ONE_PART, schedule=BOUNDARIES[boundary])
+        clock["now"] = TICK_AT + timedelta(minutes=5)
+        _hand_start(start, job)
+        release = _deferred_dispatch(monkeypatch, root, boundary)
+        bot = _Bot((CHAT, None, 101))
+        adapters = _telegram(bot, monkeypatch)
+        try:
+            _tick(adapters, live_loop, Platform.TELEGRAM)
+        finally:
+            assert release() == 1  # the boundary was reached, its save deferred
+        assert (_executions(job), bot.sent, _tables()["markers"]) == ([], [], [])
+        assert _tick(adapters, live_loop, Platform.TELEGRAM) == []
+        [hand] = _executions(job)
+        tables = _tables()
+    assert (hand["source"], hand["status"], hand["delivery_outcome"]) == ("builtin", "completed", "delivered")
+    assert hand["scheduled_instant"] == "2026-12-17T09:05:00+00:00"
+    assert (bot.sent, bot.acks) == ([None], [])
+    assert (tables["targets"], tables["markers"]) == ([(0, "telegram", CHAT, None, "delivered", None)], [])
+
+
+@pytest.mark.linux_only  # a real second process holds the real POSIX lock
+@pytest.mark.parametrize("boundary", list(BOUNDARIES))
+def test_an_undone_dispatch_of_a_scheduled_occurrence_keeps_its_one_marker(
+        tmp_path, monkeypatch, live_loop, clock, boundary):
+    """The genuine 09:30 occurrence, its first dispatch undone the same way: the next tick delivers it
+    and it earns exactly one marker at position 0."""
+    with _profile(tmp_path / "profile") as root:
+        [job] = _save(monkeypatch, root, clock, ONE_PART, schedule=BOUNDARIES[boundary])
+        release = _deferred_dispatch(monkeypatch, root, boundary)
+        bot = _Bot((CHAT, None, 101))
+        adapters = _telegram(bot, monkeypatch)
+        try:
+            _tick(adapters, live_loop, Platform.TELEGRAM)
+        finally:
+            assert release() == 1
+        assert (_executions(job), bot.sent, _tables()["markers"]) == ([], [], [])
+        assert _tick(adapters, live_loop, Platform.TELEGRAM) == []
+        execution = _one_marker(job, bot)
+    assert execution["scheduled_instant"] == "2026-12-17T09:30:00+00:00"
+
+
+def test_a_hand_start_the_previous_version_wrote_proves_nothing(tmp_path, monkeypatch, live_loop, clock):
+    """At 09:05 a process still on the previous version (``hermes console``, the dashboard or the API
+    server) starts the job by hand: its ``trigger_job`` sets the due time to now, enables the job and
+    clears its pause, and writes no hand mark. The real tick delivers that run as before, with no
+    marker; the schedule's next genuine occurrence earns exactly one."""
+    from cron import jobs as cron_jobs
+
+    with _profile(tmp_path / "profile") as root:
+        [job] = _save(monkeypatch, root, clock, ONE_PART, schedule="every 30m")
+        clock["now"] = TICK_AT + timedelta(minutes=5)
+        [before] = cron_jobs.load_jobs()
+        _rewrite(job["id"], lambda row: row.update(
+            enabled=True, state="scheduled", paused_at=None, paused_reason=None,
+            next_run_at=cron_jobs._hermes_now().isoformat(),
+        ))
+        [stored] = cron_jobs.load_jobs()
+        bot = _Bot((CHAT, None, 101), (CHAT, None, 102))
+        adapters = _telegram(bot, monkeypatch)
+        assert _tick(adapters, live_loop, Platform.TELEGRAM) == []
+        [hand] = _executions(job)
+        assert (hand["delivery_outcome"], bot.sent) == ("delivered", [None])
+        assert _tables()["markers"] == []
+        due = datetime.fromisoformat(cron_jobs.get_job(job["id"])["next_run_at"])
+        clock["now"] = due + timedelta(seconds=1)
+        assert _tick(adapters, live_loop, Platform.TELEGRAM) == []
+        [scheduled] = [execution for execution in _executions(job) if execution["id"] != hand["id"]]
+        tables = _tables()
+    assert {**before, "next_run_at": stored["next_run_at"]} == stored and "hand_run_at" not in stored
+    assert (hand["source"], hand["scheduled_instant"]) == ("builtin", "2026-12-17T09:05:00+00:00")
+    assert (bot.sent, bot.acks) == ([None, None], [])
+    assert tables["targets"] == [(0, "telegram", CHAT, None, "delivered", None)] * 2
+    assert tables["markers"] == [(scheduled["id"], 0)]
+
+
+def test_a_due_time_an_older_scheduler_wrote_without_its_stamp_proves_nothing(tmp_path, monkeypatch, live_loop, clock):
+    """The job's due time 09:30 as the previous version's scheduler wrote it, with no stamp: the tick
+    delivers it as before and it earns no marker. Its completion stamps the next occurrence, which
+    earns exactly one marker."""
+    from cron import jobs as cron_jobs
+
+    with _profile(tmp_path / "profile") as root:
+        [job] = _save(monkeypatch, root, clock, ONE_PART, schedule="every 30m")
+        _rewrite(job["id"], lambda row: row.pop(STAMP, None))
+        bot = _Bot((CHAT, None, 101), (CHAT, None, 102))
+        adapters = _telegram(bot, monkeypatch)
+        assert _tick(adapters, live_loop, Platform.TELEGRAM) == []
+        [older] = _executions(job)
+        assert (older["delivery_outcome"], bot.sent, _tables()["markers"]) == ("delivered", [None], [])
+        [stamped] = cron_jobs.load_jobs()
+        clock["now"] = datetime.fromisoformat(stamped["next_run_at"]) + timedelta(seconds=1)
+        assert _tick(adapters, live_loop, Platform.TELEGRAM) == []
+        [scheduled] = [execution for execution in _executions(job) if execution["id"] != older["id"]]
+        tables = _tables()
+    assert older["scheduled_instant"] == "2026-12-17T09:30:00+00:00"
+    assert stamped[STAMP] == stamped["next_run_at"]
+    assert (bot.sent, bot.acks) == ([None, None], [])
+    assert tables["targets"] == [(0, "telegram", CHAT, None, "delivered", None)] * 2
+    assert tables["markers"] == [(scheduled["id"], 0)]
+
+
+def test_the_schedule_stamp_stays_internal(tmp_path, monkeypatch, clock):
+    """jobs.json keeps the scheduler's stamp for the due scan and the claim only, through the job
+    store's save and its merge of a row another writer added: the job read, the job list and the
+    reference lookup (the API's read routes among them) return the job without it."""
+    from cron import jobs as cron_jobs
+    from gateway.platforms import api_server
+
+    with _profile(tmp_path / "profile") as root:
+        [job] = _save(monkeypatch, root, clock, ONE_PART, schedule="every 30m")
+        stale = cron_jobs.load_jobs()
+        other = cron_jobs.create_job("Another report", "every 1h", name="Other report", deliver="local")
+        cron_jobs.save_jobs(stale)  # a writer that never saw the other job: the store merges it back
+        assert cron_jobs.update_job(job["id"], {"name": "Renamed report"})
+        stored = {row["id"]: row for row in cron_jobs.load_jobs()}
+        assert (api_server._cron_get, api_server._cron_list) == (cron_jobs.get_job, cron_jobs.list_jobs)
+        reads = [cron_jobs.get_job(job["id"]), cron_jobs.resolve_job_ref(job["id"]), *cron_jobs.list_jobs()]
+    assert [(row[STAMP], row["name"]) for row in stored.values()] == [
+        (stored[job["id"]]["next_run_at"], "Renamed report"), (stored[other["id"]]["next_run_at"], "Other report")]
+    assert [read["next_run_at"] for read in reads[:3]] == [stored[job["id"]]["next_run_at"]] * 3
+    assert len(reads) == 4 and [read for read in reads if STAMP in read] == []
+
+
+STAMPS = {  # case: (the stamp jobs.json holds beside the scheduled due time 09:30 UTC, the markers the run earns)
+    "missing": (KeyError, 0), "none": (None, 0), "an-empty-string": ("", 0), "malformed-text": ("not a time", 0),
+    "zero": (0, 0), "negative": (-1, 0), "a-number-for-the-instant": (1797499800, 0),
+    "an-overflowing-utc-conversion": ("0001-01-01T00:00:00+01:00", 0),
+    "an-overflowing-conversion-at-the-top": ("9999-12-31T23:59:59-01:00", 0),
+    "multibyte-and-nul-text": ("2026-12-17T09:30:00+00:00é\x00", 0), "nul-text": ("\x00", 0),
+    "an-earlier-instant": ("2026-12-17T09:00:00+00:00", 0), "a-naive-instant": ("2026-12-17T09:30:00", 0),
+    "the-due-instant-in-another-offset": ("2026-12-17T10:30:00+01:00", 1),
+    "the-due-instant": ("2026-12-17T09:30:00+00:00", 1),
+}
+
+
+@pytest.mark.parametrize("stamp, markers", list(STAMPS.values()), ids=list(STAMPS))
+def test_only_a_stamp_naming_the_due_instant_proves_it_scheduled(tmp_path, monkeypatch, live_loop, clock, stamp, markers):
+    """The stamp beside the scheduled due time, as a hand edit, a damaged store or a previous version
+    may leave it: unless it names that same instant (in any offset), the run proves nothing. It is
+    never skipped or failed for it: delivered as before, one native send at the saved chat."""
+    from cron import jobs as cron_jobs
+
+    with _profile(tmp_path / "profile") as root:
+        [job] = _save(monkeypatch, root, clock, ONE_PART, schedule="every 30m")
+        _rewrite(job["id"], lambda row: row.pop(STAMP, None) if stamp is KeyError else row.update({STAMP: stamp}))
+        [stored] = cron_jobs.load_jobs()
+        bot = _Bot((CHAT, None, 101))
+        assert _tick(_telegram(bot, monkeypatch), live_loop, Platform.TELEGRAM) == []
+        [execution] = _executions(job)
+        tables = _tables()
+    assert stored.get(STAMP, KeyError) == stamp and stored["next_run_at"] == "2026-12-17T09:30:00+00:00"
+    assert (execution["source"], execution["scheduled_instant"]) == ("builtin", "2026-12-17T09:30:00+00:00")
+    assert (execution["status"], execution["delivery_outcome"], bot.sent, bot.acks) == (
+        "completed", "delivered", [None], [])
     assert tables["targets"] == [(0, "telegram", CHAT, None, "delivered", None)]
     assert tables["markers"] == [(execution["id"], 0)] * markers

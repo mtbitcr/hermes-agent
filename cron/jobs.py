@@ -634,6 +634,7 @@ def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
     """
     normalized = _apply_skill_fields(job)
     normalized.pop(_HAND_MARK, None)  # internal: the due scan and the fire claim read it from storage
+    normalized.pop(_SCHEDULE_STAMP, None)  # internal, the same way
     job_id = _coerce_job_text(normalized.get("id"), "unknown")
     prompt = _coerce_job_text(normalized.get("prompt"))
     normalized["id"] = job_id
@@ -1580,9 +1581,10 @@ _DEFERRED = _Deferral(0)  # advance_next_runs, claim_dispatch
 _CLAIM_DEFERRED = _Deferral(0)  # claim_job_for_fire
 # What this process's dispatches wrote, for the undo of one that never started
 # (_undo_unstarted_fire), one entry per job, keyed (its job store, job id): the
-# tick's committed advance (next_run_at before, after), and a committed fire claim
-# (owner, claim, the occurrence's next_run_at, the next_run_at it wrote, the due
-# scan's run claim).
+# tick's committed advance (next_run_at before, after, the stamp before), and a
+# committed fire claim (owner, claim, the occurrence's next_run_at, the next_run_at
+# it wrote, the due scan's run claim, the hand mark it took, the occurrence's stamp,
+# the stamp it wrote).
 _advanced: Dict[tuple, tuple] = {}
 _fire_writes: Dict[tuple, tuple] = {}
 # Undos not yet written for want of the cross-process lock, keyed (job store, job
@@ -1593,6 +1595,10 @@ _pending_undos: Dict[tuple, tuple] = {}
 # trigger_job's mark of a hand start: the next_run_at it set, until a fire claim takes it. Only the
 # occurrence due at that same instant is a hand start; a mark left behind by a rewrite is stale.
 _HAND_MARK = "hand_run_at"
+# The scheduler's own stamp: the due time each writer that computes next_run_at from the schedule
+# stores beside it. Only an occurrence whose row's stamp names its exact instant is schedule-generated;
+# any other due time (set by hand, restored, or written by an older version) is unproved.
+_SCHEDULE_STAMP = "scheduled_run_at"
 # The due scan's view of each due occurrence, keyed (job store, job id): (the next_run_at it leaves
 # stored, the occurrence's canonical instant as the tick's ledger row records it, "hand" or
 # "scheduled"), read by one fire claim only; that claim's kind of the occurrence it took,
@@ -1602,13 +1608,23 @@ claimed_occurrence = contextvars.ContextVar("cron_claimed_occurrence", default=N
 
 
 def _hand_instant(mark):
-    """The canonical instant a stored mark names; one whose UTC conversion overflows names none."""
+    """The canonical instant a stored mark or stamp names; one whose UTC conversion overflows names none."""
     from cron.occurrences import scheduled_instant
 
     try:
         return scheduled_instant(mark)
     except OverflowError:
         return None
+
+
+def _stamp_names(stamp, instant) -> bool:
+    """Whether a stored scheduler stamp names exactly this canonical instant (any other value names none)."""
+    return instant is not None and _hand_instant(stamp) == instant
+
+
+def _schedule_next_run(job: Dict[str, Any], next_run_at: Optional[str]) -> None:
+    """Store the due time the schedule gave, with the scheduler's stamp naming it."""
+    job["next_run_at"] = job[_SCHEDULE_STAMP] = next_run_at
 
 
 def _undo_unstarted_fire(job: Dict[str, Any], outcome: Any) -> None:
@@ -1627,15 +1643,20 @@ def _undo_unstarted_fire(job: Dict[str, Any], outcome: Any) -> None:
         advanced = _advanced.pop(key, None)
         if advanced and advanced[0] == job.get("next_run_at"):
             undo["next_run_at"] = (advanced[1], advanced[0])
+            undo[_SCHEDULE_STAMP] = (advanced[1], advanced[2])
     else:
         fire = _fire_writes.get(key)
         if not fire or not owner or fire[0] != owner:
             return  # no claim of this process's dispatch to undo
         _fire_writes.pop(key, None)
-        _owner, claim, origin, written, run_claim = fire
+        _owner, claim, origin, written, run_claim, hand, stamp, stamped = fire
         undo["fire_claim"] = (claim, None)  # this fire's claim, refreshed or not
         if written != origin:
             undo["next_run_at"] = (written, origin)
+        if stamped != stamp:
+            undo[_SCHEDULE_STAMP] = (stamped, stamp)
+        if hand is not None:
+            undo[_HAND_MARK] = (None, hand)  # the mark the claim took, back with its occurrence
     if isinstance(run_claim, dict) and run_claim.get("by") == _machine_id():
         undo["run_claim"] = (run_claim, None)
     if undo:
@@ -2440,7 +2461,7 @@ def create_job(
                         "idempotency_key was already used for a different cron job"
                     )
                 return _normalize_job_record(copy.deepcopy(existing))
-        jobs.append(job)
+        jobs.append({**job, _SCHEDULE_STAMP: next_run_at})  # stored only: the stamp stays internal
         save_jobs(jobs)
 
     return job
@@ -2613,7 +2634,7 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                             f"Requested one-shot time {run_at} is more than "
                             f"{ONESHOT_GRACE_SECONDS}s in the past and cannot be scheduled."
                         )
-                    updated["next_run_at"] = updated_next_run
+                    _schedule_next_run(updated, updated_next_run)
 
             if inference_fields_changed:
                 provider_snapshot, model_snapshot = _compute_provider_model_snapshots(
@@ -2633,7 +2654,7 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                         f"Requested one-shot time {run_at} is in the past "
                         f"(grace window: {ONESHOT_GRACE_SECONDS}s) and cannot be scheduled."
                     )
-                updated["next_run_at"] = next_run
+                _schedule_next_run(updated, next_run)
 
             jobs[i] = updated
             save_jobs(jobs)
@@ -2678,6 +2699,7 @@ def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
             "paused_at": None,
             "paused_reason": None,
             "next_run_at": next_run_at,
+            _SCHEDULE_STAMP: next_run_at,
         },
     )
 
@@ -2703,6 +2725,7 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
                 "paused_reason": None,
                 "next_run_at": now,
                 _HAND_MARK: now,  # the store keeps it; _normalize_job_record drops it for readers
+                _SCHEDULE_STAMP: None,  # no stamp names a due time set by hand
             },
         )
 
@@ -3108,7 +3131,7 @@ def _mark_job_run_locked(
                         return True
                 
                 # Compute next run
-                job["next_run_at"] = compute_next_run(job["schedule"], now)
+                _schedule_next_run(job, compute_next_run(job["schedule"], now))
 
                 # If no next run, decide whether this is terminal completion
                 # (one-shot) or a transient failure (recurring schedule couldn't
@@ -3371,8 +3394,8 @@ def advance_next_runs(job_ids) -> int:
                 continue
             new_next = compute_next_run(job["schedule"], now)
             if new_next and new_next != job.get("next_run_at"):
-                moved[job["id"]] = (job.get("next_run_at"), new_next)
-                job["next_run_at"] = new_next
+                moved[job["id"]] = (job.get("next_run_at"), new_next, job.get(_SCHEDULE_STAMP))
+                _schedule_next_run(job, new_next)
                 advanced += 1
         store = _current_cron_store()
         for job_id in ids:
@@ -3515,24 +3538,26 @@ def _claim_job_for_fire_locked(
             owner = f"{_machine_id()}:{uuid.uuid4().hex}"
             job["fire_claim"] = {"at": now.isoformat(), "by": owner}
             hand = job.pop(_HAND_MARK, None)  # taken by any claim; a hand start only at its own instant
-            before = job.get("next_run_at")
+            before, stamp = job.get("next_run_at"), job.get(_SCHEDULE_STAMP)
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
                 nxt = compute_next_run(job["schedule"], now.isoformat())
                 if nxt:
-                    job["next_run_at"] = nxt
+                    _schedule_next_run(job, nxt)
             try:
                 save_jobs(jobs)
             except _SaveDeferred:
                 if advanced:
                     _advanced[key] = advanced  # for the undo of this tick's advance
                 return _CLAIM_DEFERRED  # not claimed (#60703): the next tick decides again
-            origin = advanced[0] if advanced and advanced[1] == before else before
+            origin, stamp = (advanced[0], advanced[2]) if advanced and advanced[1] == before else (before, stamp)
             stored, instant, due = due_kind or (None, None, "hand")
-            scheduled = due == "scheduled" and stored == origin and _hand_instant(hand) != scheduled_instant(origin)
+            scheduled = (due == "scheduled" and stored == origin and _hand_instant(hand) != scheduled_instant(origin)
+                         and _stamp_names(stamp, scheduled_instant(origin)))  # the occurrence's own stamp
             claimed_occurrence.set((key[0], job_id, instant, "scheduled" if scheduled else "hand"))
             _fire_writes[key] = (
                 owner, copy.deepcopy(job["fire_claim"]), origin, job.get("next_run_at"), copy.deepcopy(job.get("run_claim")),
+                hand, stamp, job.get(_SCHEDULE_STAMP),
             )
             return copy.deepcopy(job) if return_job else True
         return False
@@ -3884,7 +3909,7 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                 if not recovered_next:
                     continue
 
-                job["next_run_at"] = recovered_next
+                _schedule_next_run(job, recovered_next)
                 next_run = recovered_next
                 logger.info(
                     "Job '%s' had no next_run_at; recovering %s run at %s",
@@ -3894,7 +3919,7 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                 )
                 for rj in raw_jobs:
                     if rj["id"] == job["id"]:
-                        rj["next_run_at"] = recovered_next
+                        _schedule_next_run(rj, recovered_next)
                         needs_save = True
                         break
 
@@ -3936,7 +3961,7 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                     )
                     for rj in raw_jobs:
                         if rj["id"] == job["id"]:
-                            rj["next_run_at"] = new_next
+                            _schedule_next_run(rj, new_next)
                             needs_save = True
                             break
                     continue
@@ -3988,11 +4013,11 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                         recovered_next,
                     )
                     _record_persisted_error_recovery(job, next_run)
-                    job["next_run_at"] = recovered_next
+                    _schedule_next_run(job, recovered_next)
                     next_run_dt = recovered_next_dt
                     for rj in raw_jobs:
                         if rj["id"] == jid:
-                            rj["next_run_at"] = recovered_next
+                            _schedule_next_run(rj, recovered_next)
                             needs_save = True
                             break
 
@@ -4027,7 +4052,7 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                         # the actual completion time, so this value is provisional.
                         for rj in raw_jobs:
                             if rj["id"] == job["id"]:
-                                rj["next_run_at"] = new_next
+                                _schedule_next_run(rj, new_next)
                                 needs_save = True
                                 break
                         record_catch_up_occurrence()
@@ -4113,6 +4138,7 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                 stored = next((rj.get("next_run_at") for rj in raw_jobs if rj["id"] == job["id"]), None)
                 instant = scheduled_instant(job.get("next_run_at"))
                 hand = _hand_instant(job.get(_HAND_MARK)) == instant  # a mark at this very instant
+                hand = hand or not _stamp_names(job.get(_SCHEDULE_STAMP), instant)  # unstamped: unproved
                 _due_kinds[(_current_cron_store(), job["id"])] = (stored, instant, "hand" if hand else "scheduled")
                 due.append(job)
         except Exception:
