@@ -274,6 +274,8 @@ class App:
     # Card 11: the journeys rehearsal; None passes it unnoted (test_release_owner_app_rehearsal.py).
     rehearsal: Callable[..., str | None] | None = None
     rehearsed: list = field(default_factory=list)
+    # Card 12: the page check after a released part, noted here only (test_release_owner_app_after.py).
+    page_checks: list = field(default_factory=list)
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> App:
         from hermes_cli import release_cmd
@@ -292,11 +294,17 @@ class App:
         # The merged runner asks the owner app guards through its own name: here they all pass.
         monkeypatch.setattr(release_owner_app_runner, "prepare", self.passing)
         monkeypatch.setattr(release_owner_app_rehearsal, "rehearse", self.rehearsal or self.rehearse)
+        monkeypatch.setattr(release_cmd, "_check_pages", self.check_pages)
         return self
 
     def rehearse(self, image, pins, settings, journey_settings):
         """Card 11's rehearsal passes, out of the journal, so each order and outcome here stays."""
         self.rehearsed.append((image, pins))
+
+    def check_pages(self, batch_id):
+        """Card 12's page check after a released part, out of the journal and with no owner line, so
+        each order, outcome and line here stays (test_release_owner_app_after.py runs the real one)."""
+        self.page_checks.append(batch_id)
 
     def _called(self, name: str, *args, **kwargs) -> None:
         self.calls.setdefault(name, []).append((args, kwargs))
