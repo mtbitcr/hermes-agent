@@ -70,6 +70,7 @@ PAGE_CHECK_RETRY_WAIT_SECONDS = 30
 PAGE_CHECK_RETRY_MIN_SECONDS = 120
 PAGE_CHECK_OUTPUT_BYTES = 16000
 PAGE_CHECK_LINES = 20
+PAGE_CHECK_STOP_SECONDS = 10  # whole-tree mode: the longest wait for the supervisor's confirmed end of the tree
 # A page check line is kept only in the fixed form: FAIL <words> or the count line, 200 characters at most.
 _PAGE_LINE = re.compile(r"(?=.{1,200}\Z)(FAIL [A-Za-z0-9 :_()-]*|page check failed: [0-9]+ failure\(s\))")
 # The dashboard serving Connections and Models runs as the default profile; one job runs the
@@ -854,35 +855,254 @@ def _read_page_check_output(proc, deadline: float) -> Optional[bytes]:
         return None
 
 
-def _run_page_check(path: str, deadline: float):
-    """``(outcome, page_lines)``: page_lines is the kept lines of the script's standard output, None when none were captured.
-    ``deadline`` is the absolute time.monotonic() limit, taken before the first launch."""
-    floor = PAGE_CHECK_RETRY_MIN_SECONDS if isinstance(deadline, _RetryDeadline) else 0
-    for stdout in (subprocess.PIPE, subprocess.DEVNULL):  # no pipe: run the script as before, with no lines
-        left = deadline - time.monotonic()
-        if left <= 0 or left < floor:  # every launch, the fallback too, needs its time
-            return None if floor else (UNKNOWN, None)
-        try:
-            proc = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL)
-            break
-        except OSError:
-            pass
-    else:
-        return FAIL, None
+class PageCheckTreeRunning(RuntimeError):
+    """Whole-tree mode: the supervisor did not confirm the end of the page check's tree PAGE_CHECK_STOP_SECONDS after
+    the script's status or the stop request; it holds what it was given (the journeys run lock) until that end.
+    ``deadline_passed``: the absolute deadline had passed when the runner gave up waiting."""
+
+    def __init__(self, *args: Any, deadline_passed: bool = False) -> None:
+        super().__init__(*args)
+        self.deadline_passed = deadline_passed
+
+
+# Whole-tree mode: the supervisor, run as ``python -I -S -c _PAGE_CHECK_SUPERVISOR deadline status_fd path names...``
+# in a new session, with the standard library only. ``deadline`` is the caller's own absolute time.monotonic() limit
+# (CLOCK_MONOTONIC is system-wide), held as it is for the whole run. A child subreaper, it gets every orphan of the
+# script's tree however it detached (setsid, double fork, an ended launcher). Right before its one launch it checks the
+# deadline and the stop request (EOF on its standard input): when either holds, it starts nothing and reports nothing.
+# It starts the script with no standard input, its own standard output (the data pipe or /dev/null), no standard
+# error, no other descriptor and only the named variables of its own environment (never one its interpreter added,
+# such as the LC_CTYPE of PEP 538). It reports the script's status on status_fd ("S <code>", or "N" when the script
+# could not start) as soon as it sees it, then kills its children layer by layer (an unreaped child's pid is its own)
+# and reaps until waitpid raises ChildProcessError: no descendant is left. A listing of /proc that fails gives up
+# nothing: that round reaps, waits briefly and lists again. It stops the same way on EOF on its standard input, at the
+# deadline and on SIGTERM or SIGINT. It exits 0 only after that proof, and what it inherited (the journeys run lock)
+# is held until then.
+_PAGE_CHECK_SUPERVISOR = r"""
+import os, select, signal, subprocess, sys, time
+end, status_fd, path, names = float(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4:]
+asked = []
+signal.signal(signal.SIGTERM, lambda signum, frame: asked.append(signum))
+signal.signal(signal.SIGINT, lambda signum, frame: asked.append(signum))
+
+def report(text):
     try:
-        data = _read_page_check_output(proc, deadline) if proc.stdout else None
+        os.write(status_fd, text.encode())
+    except OSError:  # the caller is gone: the cleanup goes on
+        pass
+
+def children():
+    me, found = os.getpid(), []
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                with open("/proc/" + name + "/stat", "rb") as stat:
+                    data = stat.read()
+                if int(data[data.rindex(b")") + 2:].split()[1]) == me:
+                    found.append(int(name))
+            except (OSError, ValueError, IndexError):
+                continue
+    return found
+
+script = status = stop = None
+try:
+    try:
+        import ctypes
+        reaper = ctypes.CDLL(None, use_errno=True).prctl(36, *map(ctypes.c_ulong, (1, 0, 0, 0))) == 0
+    except Exception:
+        reaper = False
+    if reaper:
+        environ = {os.fsencode(name): os.environb[os.fsencode(name)] for name in names if os.fsencode(name) in os.environb}
+        stop = not time.monotonic() < end or select.select([0], [], [], 0)[0] and not os.read(0, 512)
+        if not stop:
+            try:
+                script = subprocess.Popen([path], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environ)
+            except OSError:
+                pass
+    if script is None and not stop:
+        report("N\n")
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.close(devnull)
+    while script is not None and status is None and not asked:
+        pid, code = os.waitpid(-1, os.WNOHANG)
+        if pid == script.pid:
+            script.returncode = status = os.waitstatus_to_exitcode(code)
+            report("S %d\n" % status)
+        elif not pid:
+            left = end - time.monotonic()
+            if left <= 0 or select.select([0], [], [], min(0.05, left))[0] and not os.read(0, 512):
+                break
+finally:
+    while True:
         try:
-            left = deadline - time.monotonic()
-            if left <= 0:  # an exit first seen after the deadline decides nothing
-                raise subprocess.TimeoutExpired(path, 0)
-            outcome = PASS if proc.wait(timeout=left) == 0 else FAIL
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            outcome = UNKNOWN
+            listed = children()
+        except OSError:  # no listing of /proc this round: it still reaps, waits briefly and lists again
+            listed = []
+        for pid in listed:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            while True:
+                pid, code = os.waitpid(-1, os.WNOHANG)
+                if not pid:
+                    break
+                if script is not None and pid == script.pid and status is None:
+                    script.returncode = status = os.waitstatus_to_exitcode(code)
+                    report("S %d\n" % status)
+        except ChildProcessError:
+            break
+        time.sleep(0.01)
+"""
+
+
+def _run_page_check_tree(path: str, deadline: float, options: Dict[str, Any], hold_fd: Optional[int]):
+    """Whole-tree mode of _run_page_check: ``(outcome, data)``. The supervisor runs the script (see
+    _PAGE_CHECK_SUPERVISOR) and holds ``hold_fd``; the status counts only when read before the deadline. It returns
+    once the supervisor exited 0 (the tree's end confirmed); else PageCheckTreeRunning."""
+    names = list(os.environ if options.get("env") is None else options["env"])
+    status_r, status_w = os.pipe()
+    try:
+        try:
+            for stdout in (subprocess.PIPE, subprocess.DEVNULL):  # no pipe: the script's output goes to /dev/null
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return UNKNOWN, None
+                try:
+                    proc = subprocess.Popen(
+                        [sys.executable, "-I", "-S", "-c", _PAGE_CHECK_SUPERVISOR, repr(deadline), str(status_w), path,
+                         *names], stdin=subprocess.PIPE, stdout=stdout, stderr=subprocess.DEVNULL,
+                        start_new_session=True, pass_fds=(status_w,) if hold_fd is None else (status_w, hold_fd),
+                        **options)
+                    break
+                except OSError:
+                    pass
+            else:
+                return FAIL, None
+        finally:
+            os.close(status_w)  # the supervisor's copy is the only writer
+        try:
+            data, status = _read_page_check_tree(proc, deadline, status_r)
+        finally:
+            try:
+                proc.stdin.close()  # the stop request; once the status is in, the supervisor stops the rest by itself
+            except OSError:
+                pass
+            ended = _page_check_tree_ended(proc, status_r)
+            if proc.stdout:
+                proc.stdout.close()
+            if not ended:
+                raise PageCheckTreeRunning("the page check's tree was not confirmed ended",
+                                           deadline_passed=time.monotonic() >= deadline)
     finally:
+        os.close(status_r)
+    if status is None:
+        return UNKNOWN, data
+    if status == "N":
+        return FAIL, None
+    return PASS if status == 0 else FAIL, data
+
+
+def _page_check_tree_ended(proc, status_r: int) -> bool:
+    """The supervisor exited 0 within PAGE_CHECK_STOP_SECONDS: the end of the status pipe (only the supervisor holds it)
+    and then its status, so that no wait sleeps on another clock than this module's."""
+    end = time.monotonic() + PAGE_CHECK_STOP_SECONDS
+    with selectors.DefaultSelector() as selector:
+        selector.register(status_r, selectors.EVENT_READ)
+        while True:
+            if selector.select(0.05) and not os.read(status_r, 64):
+                return proc.wait() == 0  # its descriptors close as it exits: no wait for long
+            if time.monotonic() >= end:
+                return False
+
+
+def _read_page_check_tree(proc, deadline: float, status_r: int):
+    """``(data, status)``: the first PAGE_CHECK_OUTPUT_BYTES of the data pipe (None on the fallback or after a read
+    that raised) and the script's status as the supervisor reported it ("N": the script did not start), None when it
+    was not read before the deadline: a status first seen at or after the deadline decides nothing."""
+    data = b"" if proc.stdout else None
+    said, status = b"", None
+    with selectors.DefaultSelector() as selector:
+        selector.register(status_r, selectors.EVENT_READ)
         if proc.stdout:
-            proc.stdout.close()
+            selector.register(proc.stdout, selectors.EVENT_READ)
+        while status is None:
+            if time.monotonic() >= deadline:
+                return data, None
+            for key, _ in selector.select(0.05):
+                if key.fd == status_r:
+                    chunk = os.read(status_r, 64)
+                    if not chunk:  # the supervisor ended with no status
+                        selector.unregister(status_r)
+                        return data, None
+                    said += chunk
+                    if b"\n" in said:
+                        word = said.split(b"\n", 1)[0]
+                        status = "N" if word == b"N" else int(word.split()[1])
+                    continue
+                try:
+                    chunk = os.read(key.fd, 65536)
+                except OSError:
+                    chunk, data = b"", None
+                if not chunk:  # the end of the pipe, or a read that raised: the status still decides
+                    selector.unregister(key.fd)
+                    if data is None:
+                        proc.stdout.close()
+                    continue
+                data += chunk[:PAGE_CHECK_OUTPUT_BYTES - len(data)]
+        if time.monotonic() >= deadline:  # read after the cutoff: an unknown outcome
+            return data, None
+        # one last read of what is ready, as with the direct child: only when the output pipe itself is ready (a status
+        # pipe at its end must not wake a read that a silent leftover holding the output pipe would block)
+        if data is not None and proc.stdout.fileno() in [key.fd for key, _ in selector.select(0)]:
+            try:
+                data += os.read(proc.stdout.fileno(), 65536)[:PAGE_CHECK_OUTPUT_BYTES - len(data)]
+            except OSError:
+                pass
+    return data, status
+
+
+def _run_page_check(path: str, deadline: float, *, env: Optional[Dict[str, str]] = None, whole_tree: bool = False,
+                    hold_fd: Optional[int] = None):
+    """``(outcome, page_lines)``: page_lines is the kept lines of the script's standard output, None when none were captured.
+    ``deadline`` is the absolute time.monotonic() limit, taken before the first launch. ``env``: the script's whole
+    environment, for both launches. ``whole_tree``: the script runs under the supervisor of _PAGE_CHECK_SUPERVISOR,
+    and the runner returns only once the supervisor confirmed that no process of its tree is left; else
+    PageCheckTreeRunning. ``hold_fd`` (whole-tree mode): a descriptor the supervisor holds to that end, never the
+    script."""
+    floor = PAGE_CHECK_RETRY_MIN_SECONDS if isinstance(deadline, _RetryDeadline) else 0
+    options: Dict[str, Any] = {} if env is None else {"env": env}
+    if whole_tree:
+        outcome, data = _run_page_check_tree(path, deadline, options, hold_fd)
+    else:
+        for stdout in (subprocess.PIPE, subprocess.DEVNULL):  # no pipe: run the script as before, with no lines
+            left = deadline - time.monotonic()
+            if left <= 0 or left < floor:  # every launch, the fallback too, needs its time
+                return None if floor else (UNKNOWN, None)
+            try:
+                proc = subprocess.Popen([path], stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL,
+                                        **options)
+                break
+            except OSError:
+                pass
+        else:
+            return FAIL, None
+        try:
+            data = _read_page_check_output(proc, deadline) if proc.stdout else None
+            try:
+                left = deadline - time.monotonic()
+                if left <= 0:  # an exit first seen after the deadline decides nothing
+                    raise subprocess.TimeoutExpired(path, 0)
+                outcome = PASS if proc.wait(timeout=left) == 0 else FAIL
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                outcome = UNKNOWN
+        finally:
+            if proc.stdout:
+                proc.stdout.close()
     if data is None:
         return outcome, None
     lines = data.decode("utf-8", "replace").split("\n")
