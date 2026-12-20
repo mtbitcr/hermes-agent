@@ -45,6 +45,7 @@ runs, and nothing in this script can stop that.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import decimal
 import fcntl
@@ -53,20 +54,23 @@ import json
 import os
 import pwd
 import re
+import sqlite3
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional, Union
+from urllib.parse import quote
 
 # No import from here on may write a .pyc, lazy imports included, even if a wrapper omits -B: the checkout can sit in
 # the home a release is snapshotting. Interpreter start-up has run already; only -B covers it (see the docstring).
 sys.dont_write_bytecode = True
 
 from hermes_cli.server_cleanup_worktrees import CleanupResult, remove_finished_worktrees  # noqa: E402
-from hermes_cli.kanban_db import kanban_home  # noqa: E402
-from hermes_constants import get_hermes_home  # noqa: E402
+from hermes_cli.kanban_db import DEFAULT_BOARD, board_dir, kanban_home, list_boards  # noqa: E402
+from hermes_constants import get_hermes_home, named_profile_is_deleted  # noqa: E402
 
 if TYPE_CHECKING:
     from hermes_cli.server_cleanup_room import RoomMargin
@@ -84,6 +88,34 @@ PRUNE_SECONDS = 600
 REPEAT_SECONDS = 24 * 60 * 60
 _STATE_MAX_BYTES = 1024
 _TARGETS = ("g8", "docker")
+SESSIONS_WEEK_SECONDS = 7 * 24 * 60 * 60  # the weekly session step: once per 7 days for each role profile at most,
+# counted from the time its last optimize completed
+SESSIONS_KEPT = timedelta(days=30)  # a session this old or younger is kept; prune removes only older ones
+# The most time of the weekly step in one run, all its commands together. It also stays inside what the scheduler allows
+# the whole job (cron/scheduler.py, _get_script_timeout), less the time the run has spent and SESSIONS_RESERVE_SECONDS
+# for the report and the state write: a slow command must never make the scheduler stop the job and lose its report.
+SESSIONS_SECONDS = 30 * 60
+SESSIONS_RESERVE_SECONDS = 15
+# The owner's quiet hour of 2026-12-18: the step acts only in a run whose time in UTC has one of these hours, 01:00 to
+# 03:59 UTC, because no run of a profile is held off while its store changes.
+SESSIONS_QUIET_HOURS = (1, 2, 3)
+_SCRIPT_TIMEOUT_DEFAULT = 3600  # the scheduler's own default (cron/scheduler.py, _DEFAULT_SCRIPT_TIMEOUT)
+# The weekly step's record lives beside the report state, never in it: a reverted version reads its state as before.
+_SESSIONS_RECORD = "server_cleanup_sessions.json"
+_SESSIONS_MAX_BYTES = 64 * 1024
+_PAUSE_MAX_BYTES = 64 * 1024
+_PINNED_KEPT = "COALESCE(s.pinned, 0) = 0"  # the platform's prune filter clause that leaves pinned sessions out
+_SESSION_STORE = ("state.db", "state.db-wal", "state.db-shm")
+_ALL_PROFILES = "Sessions of the role profiles"
+_NOT_DONE = {"failed": "failed", "timeout": "timed out"}
+_NO_STORE = "it has no session store"
+_NO_TIME_LEFT = "the weekly step has no time left in this run"
+_NO_ALLOWANCE = "the time the scheduler allows this run could not be read"
+_RELEASE_RUNNING = "a release is running"
+_NO_RELEASE_LOCK = "the release lock could not be taken"
+_KEPT_CHILD = "the prune would rewrite a kept session that is the child of a session it removes"
+_CHILDREN_UNREAD = "its sessions could not be checked for kept child sessions"
+_RELEASE_LOCK = ".release.lock"  # the release's host lock in the root home (hermes_cli/release_cmd.py, _LOCK)
 
 # The route rules of the journeys scripts (run_once.sh): the same alias and directory shapes.
 _SSH_ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*")
@@ -549,6 +581,407 @@ def _write_state(path: Path, state: dict[str, float]) -> bool:
     return True
 
 
+# The weekly step of the role profiles' session stores (owner's decision of 2026-12-18): at most once per 7 days for each
+# role profile, the platform's own `hermes sessions prune` removes its sessions older than 30 days, pinned ones never, and
+# then `hermes sessions optimize` compacts its store. Its record is a file of its own beside the report state, which stays
+# as the version before this step reads and writes it.
+
+
+_monotonic = time.monotonic  # the clock of the step's time in one run
+
+
+def _hermes_sessions(profile_home: Path, arguments: list[str], timeout: float) -> str:
+    """The platform's `hermes sessions <arguments>` for the profile at `profile_home`, stopped after `timeout` seconds:
+    "done", "failed" or "timeout". Its output never goes into the report. The platform's optimize tells a failure by an
+    `Error:` line with status 0."""
+    try:
+        done = subprocess.run(
+            [sys.executable, "-B", "-m", "hermes_cli.main", "sessions", *arguments],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+            env={**os.environ, "HERMES_HOME": str(profile_home)},
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except Exception:
+        return "failed"
+    said = (done.stdout or b"").splitlines() + (done.stderr or b"").splitlines()
+    if done.returncode != 0 or any(line.startswith(b"Error:") for line in said):
+        return "failed"
+    return "done"
+
+
+def _read_record(path: Path, now_ts: float) -> Optional[dict[str, float]]:
+    """When each role profile last completed the weekly step ({} when there is no record yet), or None when the record
+    cannot be used."""
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_SESSIONS_MAX_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    try:
+        if len(raw) > _SESSIONS_MAX_BYTES:
+            raise ValueError("too long")
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or any(
+        type(stamp) not in (int, float) or not 0 <= stamp <= now_ts for stamp in data.values()
+    ):
+        return None
+    return data
+
+
+def _scheduler_allowance() -> Optional[int]:
+    """The seconds the scheduler allows a run of this job before it stops it, resolved as the scheduler resolves them for
+    every script (cron/scheduler.py, _get_script_timeout): HERMES_CRON_SCRIPT_TIMEOUT, which the scheduler's child keeps,
+    then cron.script_timeout_seconds of the platform config, then its default. The owner's manual run reads the same
+    config. None when the config cannot be loaded."""
+    value = os.getenv("HERMES_CRON_SCRIPT_TIMEOUT", "").strip()
+    if value:
+        with contextlib.suppress(Exception):
+            timeout = int(float(value))
+            if timeout > 0:
+                return timeout
+    try:
+        with _read_only_start():
+            from hermes_cli.config import load_config
+
+            config = load_config() or {}
+    except Exception:
+        return None
+    with contextlib.suppress(Exception):
+        configured = (config.get("cron", {}) if isinstance(config, dict) else {}).get("script_timeout_seconds")
+        if configured is not None:
+            timeout = int(float(configured))
+            if timeout > 0:
+                return timeout
+    return _SCRIPT_TIMEOUT_DEFAULT
+
+
+@contextlib.contextmanager
+def _release_locked(home: Path):
+    """The release's own host lock (hermes_cli/release_cmd.py, _locked), taken as a release run or recovery takes it: no
+    release can start, so none can publish its drain, while the step makes its last checks and runs its two commands.
+    Yields None while it is held, else why the step must stop. Like the release, it removes the lock file before it lets
+    go of the lock."""
+    path = home / _RELEASE_LOCK
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        yield _NO_RELEASE_LOCK
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            refused = None if os.path.samestat(os.fstat(fd), os.stat(path)) else _RELEASE_RUNNING
+        except (BlockingIOError, FileNotFoundError):
+            refused = _RELEASE_RUNNING
+        except OSError:
+            refused = _NO_RELEASE_LOCK
+        try:
+            yield refused
+        finally:
+            if refused is None:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+    finally:
+        os.close(fd)
+
+
+def _kept_children(profile_home: Path, arguments: list[str]) -> Optional[int]:
+    """How many sessions that the prune given `arguments` keeps are children of a session it removes: the prune takes
+    the parent off each of them. The selection is the platform's own (its parser, its filters and its WHERE), counted on
+    the store opened read-only, and the command itself is not run. None when the sessions cannot be checked."""
+    try:
+        with _read_only_start():
+            from hermes_cli.session_filters import build_prune_filters
+            from hermes_cli.subcommands.sessions import build_sessions_parser
+            from hermes_state_maintenance import SessionMaintenanceMixin
+
+            parser = argparse.ArgumentParser(prog="hermes", add_help=False)
+            build_sessions_parser(parser.add_subparsers(dest="command"), cmd_sessions=_do_nothing)
+            parsed = parser.parse_args(["sessions", *arguments])
+            filters = build_prune_filters(parsed)
+        filters["archived"] = None if getattr(parsed, "include_archived", False) else False
+        filters["include_pinned"] = getattr(parsed, "include_pinned", False)
+        older, source = filters.pop("older_than_days", None), filters.pop("source", None)
+        where, params = SessionMaintenanceMixin._prune_where(SessionMaintenanceMixin, older, source, filters)
+        uri = f"file:{quote(os.fspath(profile_home / _SESSION_STORE[0]))}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as database:
+            tables = database.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+            if tables.fetchone()[0] == 0:
+                return 0
+            (found,) = database.execute(
+                f"SELECT COUNT(*) FROM sessions c WHERE c.parent_session_id IN (SELECT s.id FROM sessions s WHERE {where})"
+                f" AND c.id NOT IN (SELECT s.id FROM sessions s WHERE {where})",
+                [*params, *params],
+            ).fetchone()
+        return found
+    except (Exception, SystemExit):
+        return None
+
+
+def _role_profiles(home: Path) -> Optional[dict[str, Path]]:
+    """The installed role profiles of `home` by name: the profiles of the platform's role inventory (the team roles of the
+    owner app, hermes_cli/release_cmd.py, _ROLE_NAMES) but `default`, each a folder below `profiles`, with a valid
+    profile id and not deleted, as the platform picks named profiles. None when they cannot be listed."""
+    folder = home / "profiles"
+    try:
+        if not os.path.lexists(folder):
+            return {}
+        with _read_only_start():
+            from hermes_cli.profiles import _PROFILE_ID_RE
+        roles = _release()._ROLE_NAMES
+        if not isinstance(roles, dict):
+            return None
+        return {
+            entry.name: entry
+            for entry in sorted(folder.iterdir())
+            if entry.name in roles
+            and entry.name != "default"
+            and _PROFILE_ID_RE.fullmatch(entry.name)
+            and entry.is_dir()
+            and not named_profile_is_deleted(entry)
+        }
+    except Exception:
+        return None
+
+
+def _store_bytes(profile_home: Path) -> Optional[int]:
+    """The bytes of the profile's session store, its database with the two side files of SQLite (one that is not there
+    counts 0), or None when a size cannot be read."""
+    total = 0
+    for name in _SESSION_STORE:
+        try:
+            total += os.stat(profile_home / name).st_size
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+    return total
+
+
+def _pause_reason(home: Path, profile_home: Path) -> Optional[str]:
+    """Why no session store may be touched now, by the platform's pause sentinel `ESTOP` where a process of the profile
+    looks for it (the root and the profile home, agent/estop.py): a release publishes it with its token while it drains,
+    the owner's pause has none, and one that cannot be read counts as a pause. None when there is none."""
+    reasons = set()
+    for sentinel in (home / "ESTOP", profile_home / "ESTOP"):
+        try:
+            with open(sentinel, "rb") as handle:
+                raw = handle.read(_PAUSE_MAX_BYTES)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            reasons.add("the pause state could not be read")
+            continue
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            data = None
+        draining = isinstance(data, dict) and data.get("release_token")
+        reasons.add("a release is draining" if draining else "the platform is paused")
+    for reason in ("a release is draining", "the pause state could not be read", "the platform is paused"):
+        if reason in reasons:
+            return reason
+    return None
+
+
+def _open_runs(home: Path, profile: str) -> Optional[int]:
+    """How many runs of `profile` are open (no end yet) on all the boards of `home`, read only, whatever board the
+    process itself is pinned to; None when a board store cannot be read."""
+    try:
+        with _kanban_root(home):
+            if kanban_home() != home:  # fail closed, as the worktree cleanup does
+                return None
+            stores = [
+                home / "kanban.db" if board["slug"] == DEFAULT_BOARD else board_dir(board["slug"]) / "kanban.db"
+                for board in list_boards()
+            ]
+        count = 0
+        for store in stores:
+            if not os.path.lexists(store):
+                continue
+            uri = f"file:{quote(os.fspath(store))}?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as database:
+                (found,) = database.execute(
+                    "SELECT COUNT(*) FROM task_runs WHERE profile = ? AND ended_at IS NULL", (profile,)
+                ).fetchone()
+            count += found
+        return count
+    except Exception:
+        return None
+
+
+def _prune_keeps_pinned(arguments: list[str]) -> bool:
+    """Whether the platform's prune keeps pinned sessions when it is given `arguments` (point 4): its own parser leaves
+    the opt-in to pinned sessions off, and its own filter without that opt-in has the clause that leaves pinned rows out.
+    This asks the code the command runs; the command itself is not run."""
+    try:
+        with _read_only_start():
+            from hermes_cli.subcommands.sessions import build_sessions_parser
+            from hermes_state_maintenance import SessionMaintenanceMixin
+
+            parser = argparse.ArgumentParser(prog="hermes", add_help=False)
+            build_sessions_parser(parser.add_subparsers(dest="command"), cmd_sessions=_do_nothing)
+            parsed = parser.parse_args(["sessions", *arguments])
+            where, _ = SessionMaintenanceMixin._prune_filter_where(
+                last_active_before=0.0, archived=False, include_pinned=parsed.include_pinned
+            )
+    except (Exception, SystemExit):
+        return False
+    return parsed.include_pinned is False and _PINNED_KEPT in where.split(" AND ")
+
+
+def _runs_reason(runs: Optional[int]) -> str:
+    return "it has an open run" if runs else "its open runs could not be read"
+
+
+def _prune_and_optimize(
+    home: Path, folder: Path, name: str, arguments: list[str], until: float, before: int
+) -> tuple[str, bool, Optional[str]]:
+    """The prune and then the optimize of one profile, run while no release can start: its report line, whether both
+    are done, and the pause that stops the whole step (None: the step goes on). Each check is made again right before
+    the command it guards, the check for an open run of the profile last, so that only the command follows it; and each
+    command stops by `until` on the step's clock."""
+    pause = _pause_reason(home, folder)
+    if pause is not None:
+        return f"Sessions of {name}: skipped, {pause}.", False, pause
+    children = _kept_children(folder, arguments)
+    if children != 0:
+        return f"Sessions of {name}: not pruned, {_KEPT_CHILD if children else _CHILDREN_UNREAD}.", False, None
+    left = until - _monotonic()
+    if left <= 0:
+        return f"Sessions of {name}: skipped, {_NO_TIME_LEFT}.", False, None
+    runs = _open_runs(home, name)
+    if runs != 0:
+        return f"Sessions of {name}: skipped, {_runs_reason(runs)}.", False, None
+    pruned = _hermes_sessions(folder, arguments, left)
+    if pruned != "done":
+        return f"Sessions of {name}: prune {_NOT_DONE.get(pruned, 'failed')}, so it was not optimized.", False, None
+    pause = _pause_reason(home, folder)
+    if pause is not None:
+        return f"Sessions of {name}: pruned, but not optimized, {pause}.", False, pause
+    left = until - _monotonic()
+    if left <= 0:
+        return f"Sessions of {name}: pruned, but not optimized, {_NO_TIME_LEFT}.", False, None
+    runs = _open_runs(home, name)
+    if runs != 0:
+        return f"Sessions of {name}: pruned, but not optimized, {_runs_reason(runs)}.", False, None
+    optimized = _hermes_sessions(folder, ["optimize"], left)
+    if optimized != "done":
+        return f"Sessions of {name}: pruned, but optimize {_NOT_DONE.get(optimized, 'failed')}.", False, None
+    after = _store_bytes(folder)
+    after_text = "an unknown size" if after is None else f"{after} bytes"
+    return f"Sessions of {name}: {before} bytes before, {after_text} after the weekly prune and optimize.", True, None
+
+
+def _weekly_sessions(
+    home: Path,
+    now: datetime,
+    started: float,
+    record: Optional[dict[str, float]],
+    kept: dict[str, float],
+    lines: list[str],
+) -> None:
+    """The weekly step: one line in `lines` for each role profile it is due for, and `kept`, the record to save, marked
+    for a profile only once its prune and its optimize are both done, with the time its optimize completed. `started` is
+    when the run began, on the step's clock."""
+    profiles = _role_profiles(home)
+    if profiles is None:
+        lines.append(f"{_ALL_PROFILES}: skipped, the role profiles could not be listed.")
+        return
+    for name in set(kept) - set(profiles):
+        del kept[name]
+    now_ts = now.timestamp()
+    due = [name for name in profiles if name not in kept or now_ts - kept[name] >= SESSIONS_WEEK_SECONDS]
+    if not due:
+        return
+    if record is None:
+        lines += [f"Sessions of {name}: skipped, the record of the weekly step could not be read." for name in due]
+        return
+    arguments = ["prune", "--older-than", (now - SESSIONS_KEPT).astimezone(timezone.utc).isoformat(), "--yes"]
+    if not _prune_keeps_pinned(arguments):
+        lines += [f"Sessions of {name}: not pruned, the prune could not be confirmed to keep pinned sessions." for name in due]
+        return
+    step_start = _monotonic()
+    allowance = _scheduler_allowance()
+    if allowance is None:
+        lines += [f"Sessions of {name}: skipped, {_NO_ALLOWANCE}." for name in due]
+        return
+    # The step ends by its half hour and by what the scheduler allows the whole run, less what the run has spent and the
+    # reserve for the report. Each profile gets an equal share of the time left, so that one whose commands run out their
+    # time leaves the profiles after it theirs.
+    deadline = step_start + min(SESSIONS_SECONDS, allowance - (step_start - started) - SESSIONS_RESERVE_SECONDS)
+    for index, name in enumerate(due):
+        folder, rest = profiles[name], due[index:]
+        if not os.path.lexists(folder / _SESSION_STORE[0]):
+            lines.append(f"Sessions of {name}: skipped, {_NO_STORE}.")
+            continue
+        before = _store_bytes(folder)
+        if before is None:
+            lines.append(f"Sessions of {name}: skipped, its store size could not be read.")
+            continue
+        pause = _pause_reason(home, folder)
+        if pause is not None:  # a pause or a draining release stops the whole step; each is retried next quiet hour
+            lines += [f"Sessions of {other}: skipped, {pause}." for other in rest]
+            return
+        runs = _open_runs(home, name)
+        if runs != 0:
+            lines.append(f"Sessions of {name}: skipped, {_runs_reason(runs)}.")
+            continue
+        left = deadline - _monotonic()
+        if left <= 0:  # so does a step whose time in this run is used up
+            lines += [f"Sessions of {other}: skipped, {_NO_TIME_LEFT}." for other in rest]
+            return
+        until = _monotonic() + left / len(rest)
+        # No hold of the profile's runs: the owner accepted a brief overlap on 2026-12-18, so a run that opens during the
+        # prune or the optimize may wait for the database or start again.
+        with _release_locked(home) as refused:
+            if refused is not None:  # a release is running: nothing changes until it ends
+                lines += [f"Sessions of {other}: skipped, {refused}." for other in rest]
+                return
+            line, completed, pause = _prune_and_optimize(home, folder, name, arguments, until, before)
+        lines.append(line)
+        if completed:
+            kept[name] = now_ts + (_monotonic() - step_start)
+        if pause is not None:
+            lines += [f"Sessions of {other}: skipped, {pause}." for other in due[index + 1 :]]
+            return
+
+
+def _sessions_step(home: Path, now: datetime, started: float) -> list[str]:
+    """The weekly step apart from every other step (point 7): its report lines. It acts only when `now` in UTC has one of
+    SESSIONS_QUIET_HOURS; at any other hour it reads, takes and says nothing, whatever is due. Its record is read and
+    saved here, in a file of its own; one that cannot be used is put right once the step has skipped its profiles, so
+    that its next run in the quiet hours can act. A failure in the step ends only the step, with a line of its own and
+    the marks it has set so far."""
+    if now.astimezone(timezone.utc).hour not in SESSIONS_QUIET_HOURS:
+        return []
+    path = home / "cron" / _SESSIONS_RECORD
+    record = _read_record(path, now.timestamp())
+    kept = dict(record or {})
+    lines: list[str] = []
+    try:
+        _weekly_sessions(home, now, started, record, kept, lines)
+    except Exception:
+        lines.append(f"{_ALL_PROFILES}: the weekly step failed.")
+    if kept != record and not _write_state(path, kept):
+        lines.append(f"{_ALL_PROFILES}: the record of the weekly step could not be saved.")
+    return lines
+
+
+def _sessions_report(now: datetime, lines: list[str]) -> str:
+    """The report of a run in which only the weekly step has something to say: its lines alone, in the Server 1 part."""
+    if not lines:
+        return ""
+    return "\n".join([_title(now), "", "Server 1 (platform host)", *lines]) + "\n"
+
+
 def _title(now: datetime) -> str:
     return f"Server cleanup report, {now.astimezone(timezone.utc):%Y-%m-%d %H:%M} UTC"
 
@@ -557,7 +990,7 @@ def _decided(now: Optional[datetime]) -> datetime:
     return datetime.now(timezone.utc) if now is None else now
 
 
-def _run(home: Path, now: Optional[datetime]) -> str:
+def _run(home: Path, now: Optional[datetime], started: Optional[float] = None) -> str:
     journeys_fd, journeys_lock = _try_lock(home / "journeys" / "run.lock", parents=False)
     try:
         route = _runner_route(home)
@@ -591,6 +1024,8 @@ def _run(home: Path, now: Optional[datetime]) -> str:
         for name in _TARGETS
         if any(sample.readable and sample.margin >= 0 for sample in (before[name], after[name]))
     }
+    # The weekly step has its own record: its lines never make the rest of the report speak or keep it silent.
+    session_lines = _sessions_step(home, decided, _monotonic() if started is None else started)
     now_ts = decided.timestamp()
     state_path = home / "cron" / "server_cleanup_state.json"
     stored, state_error = _read_state(state_path, now_ts)
@@ -603,7 +1038,7 @@ def _run(home: Path, now: Optional[datetime]) -> str:
     if (state_error or state != stored) and not _write_state(state_path, state):
         state_error = speak = True
     if not speak:
-        return ""
+        return _sessions_report(decided, session_lines)
 
     target_kib = _room().DOCKER_ROOM_KIB
     gib = target_kib // (1024 * 1024)
@@ -621,6 +1056,7 @@ def _run(home: Path, now: Optional[datetime]) -> str:
         lines.append("")
     lines += ["Server 1 (platform host)", _room_line("Release room check (G8)", before_g8, after_g8)]
     lines += _worktree_lines(cleanup)
+    lines += session_lines
     lines += ["", "Server 2 (runner)", _room_line(docker_label, before_docker, after_docker)]
     lines += _prune_lines(prune)
     if state_error:
@@ -647,6 +1083,7 @@ def _same_home_as_launchers(home: Path) -> bool:
 
 
 def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) -> int:
+    started = _monotonic()  # the time of the run counts from here against what the scheduler allows it
     args = sys.argv[1:] if argv is None else list(argv)
     if args:
         sys.stderr.write(USAGE)
@@ -664,7 +1101,7 @@ def main(argv: Optional[list[str]] = None, *, now: Optional[datetime] = None) ->
         sys.stdout.flush()
         return 0
     try:
-        report = _run(home, now)
+        report = _run(home, now, started)
         if report:
             sys.stdout.write(report)
             sys.stdout.flush()
