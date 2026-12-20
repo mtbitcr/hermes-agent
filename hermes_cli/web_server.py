@@ -13593,6 +13593,128 @@ async def _forward_cron_resend_to_gateway(
     return resp.status_code, resp.content, resp.headers.get("content-type")
 
 
+def _read_cron_run_now_binding(home: Path) -> Optional[Dict[str, Any]]:
+    """The profile's own ``cron.owner_run_now`` binding, or None when absent, ambiguous or not exactly valid.
+
+    Raises when the profile's config.yaml exists but cannot be read or parsed; the caller
+    grants nothing then.
+    """
+    from gateway.platforms.api_server_cron_run_now import read_binding
+
+    return read_binding(Path(home) / "config.yaml")
+
+
+# Listen addresses through which a connection to 127.0.0.1 reaches the listener.
+_RUN_NOW_LOOPBACK_BINDS = frozenset({"127.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1"})
+
+
+def _run_now_listener_verified(profile: str, port: int) -> bool:
+    """Whether the live default gateway serves ``profile`` and itself owns the loopback listener on ``port``.
+
+    Read once per Run now request, before anything is sent: the gateway's verified identity from its
+    pid and runtime lock records; for a named profile, the served list of a runtime record written by
+    that same process; then a TCP socket of that process listening on exactly ``port`` on an address
+    that accepts 127.0.0.1, with no other process (or unknown pid) listening on that port. Raises on
+    ambiguous state, which the caller treats as unverified.
+    """
+    import psutil
+
+    from gateway.status import _start_times_agree, get_running_pid_identity_strict, read_runtime_status
+    from hermes_constants import get_default_hermes_root
+
+    root = get_default_hermes_root()
+    identity = get_running_pid_identity_strict(root / "gateway.pid")
+    if identity is None:
+        return False
+    pid, start = identity
+    if profile != "default":
+        record = read_runtime_status(root / "gateway_state.json") or {}
+        served, recorded_pid = record.get("served_profiles"), record.get("pid")
+        if isinstance(recorded_pid, bool) or recorded_pid != pid or not isinstance(served, list) or profile not in served:
+            return False
+        if record.get("start_time") is not None and not _start_times_agree(start, record["start_time"]):
+            return False
+    listening = [
+        conn for conn in psutil.net_connections(kind="tcp")
+        if conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port
+    ]
+    if any(conn.pid != pid for conn in listening):
+        return False
+    return any(
+        conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port
+        and conn.laddr.ip in _RUN_NOW_LOOPBACK_BINDS
+        for conn in psutil.Process(pid).net_connections(kind="tcp")
+    )
+
+
+async def _forward_cron_run_now_to_gateway(
+    profile: str, home: Path, job_id: str, body: Dict[str, str]
+) -> Tuple[int, Dict[str, Any]]:
+    """Forward one owner Run now request to the gateway serving the profile, on loopback.
+
+    Same listener and key as a re-send (``_gateway_resend_target``), sent only once
+    ``_run_now_listener_verified`` proves that socket is the live gateway's for the profile; no
+    redirect, proxy or fallback. Returns the fixed answer for the caller: 503 ``gateway_unavailable`` when nothing
+    can have been sent, 502 ``outcome_unconfirmed`` when a sent request got no usable reply,
+    else the projection of the gateway's reply, never the reply itself.
+    """
+    from gateway.platforms.api_server_cron_run_now import UNAVAILABLE, UNCONFIRMED, reply_answer
+
+    try:
+        base, key = await asyncio.to_thread(_gateway_resend_target, profile, home)
+    except Exception as exc:
+        base = key = None
+        _log.debug("cron run-now gateway settings failed to load (%s)", type(exc).__name__)
+    if base is None or key is None:
+        _log.warning("cron run-now refused: no supported gateway listener with a resolved port and key")
+        return UNAVAILABLE
+    # Neither the key nor the owner binding leaves before the socket is proven to be the live gateway's.
+    try:
+        from urllib.parse import urlsplit
+
+        verified = await asyncio.to_thread(_run_now_listener_verified, profile, urlsplit(base).port)
+    except Exception as exc:
+        verified = False
+        _log.debug("cron run-now listener check failed (%s)", type(exc).__name__)
+    if verified is not True:
+        _log.warning("cron run-now refused: no verified live gateway listener for the profile")
+        return UNAVAILABLE
+    import httpx
+
+    # Log lines carry the exception class only: never the URL, the body, the key or the reply.
+    async with httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=False,
+        timeout=httpx.Timeout(45.0, connect=5.0),
+    ) as client:
+        try:
+            request = client.build_request(
+                "POST",
+                base + f"/api/cron/jobs/{job_id}/run-now",
+                params={"profile": profile},
+                json=body,
+                headers={"Authorization": f"Bearer {key}"},
+            )
+        except Exception as exc:
+            _log.warning("cron run-now forward could not reach the gateway (%s)", type(exc).__name__)
+            return UNAVAILABLE
+        try:
+            resp = await client.send(request)
+        except (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.UnsupportedProtocol,
+        ) as exc:
+            _log.warning("cron run-now forward could not reach the gateway (%s)", type(exc).__name__)
+            return UNAVAILABLE
+        except Exception as exc:
+            # Sent, so the gateway may have started it: only the same key can tell.
+            _log.warning("cron run-now forward got no answer from the gateway (%s)", type(exc).__name__)
+            return UNCONFIRMED
+    return reply_answer(body["mode"], resp.status_code, resp.content, resp.headers.get("content-type"))
+
+
 def _gateway_intentionally_stopped(profile: Optional[str]) -> bool:
     """True when the profile's gateway is stopped BY OPERATOR INTENT.
 
