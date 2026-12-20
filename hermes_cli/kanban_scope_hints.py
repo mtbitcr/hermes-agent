@@ -49,15 +49,20 @@ check lanes that run each owned or listed test file:
    the node (line, then column). A file that only this rule names is not a listed file for rules 5
    and 6. The count of rule 7 counts these rows; with no symbol it is 0.
 8. a dormant list: each distinct file the caller owns by name (a folder, and ``.``, gives no row; the
-   file need not exist) that is on either list of the checkout, one row per file naming each list that
+   file need not exist) that is on any list of the checkout, one row per file naming each list that
    matched (``tests/fork_dormant_skips.txt``: stripped lines, blank lines and ``#`` lines ignored, an
    entry matches when its resolved path is the file, the file is under ``tests/`` and its name matches
    ``test_*.py``, as ``scripts/ci/check_dormant_changed.py`` reads it; ``tests/fork_freeze/dormant_modules.json``:
-   a JSON object, the file's path is one of its keys, no value is read). A file on both lists is one row
-   and counts once. A list that is missing has no entries; a list that is there but cannot be read or parsed
+   a JSON object, the file's path is one of its keys, no value is read; the folder
+   ``tests/fork_freeze/dormant_modules.d``, as ``tests/test_fork_freeze.py`` reads it: each regular file directly in it
+   whose name ends in ``.json`` is read as one JSON object and matched by its keys like the main file, other names
+   such as ``README.md`` are ignored). A file on several lists is one row and counts once. A list that is missing,
+   and a missing folder, has no entries; a list that is there but cannot be read or parsed
    (also: not a regular file, such as a folder, a pipe or a device, or a link or, on Windows, a reparse point anywhere on its
    path from the checkout root, parent folders included: no link is followed or resolved, even one that stays inside the
-   checkout) is listed in ``Report.unreadable`` like any unreadable file. The two lists are read only when a file is
+   checkout), and a folder that cannot be listed or is a link, or holds a ``.json`` file or link that cannot be read or
+   parsed or is not a JSON object, is listed in ``Report.unreadable`` like any unreadable file (the folder under its name
+   without a trailing ``/``). The lists are read only when a file is
    owned by name. Nothing is written. The count of rule 8 counts these rows.
 9. a line ceiling: each distinct file the caller owns by name (the files of rule 8; a folder, and ``.``, gives no
    row) whose path is a key of ``tests/fork_freeze/line_ratchet.json`` (a JSON object with no ``NaN`` or ``Infinity``
@@ -135,6 +140,7 @@ RULE_NAMES = {
 }
 SKIP_LIST = "tests/fork_dormant_skips.txt"
 MODULE_LIST = "tests/fork_freeze/dormant_modules.json"
+MODULE_DIR = "tests/fork_freeze/dormant_modules.d"
 RATCHET_LIST = "tests/fork_freeze/line_ratchet.json"
 EXAMPLES_DIR = "tests/contracts/owner_payloads"
 EXAMPLE_CALL = "owner_payload_example"
@@ -361,6 +367,44 @@ def _module_list_keys(text: str) -> Iterable[str]:
     return data.keys()
 
 
+def _load_module_folder(root: Path) -> tuple[frozenset[str], bool]:
+    """The keys of every ``*.json`` regular file directly in ``MODULE_DIR``, each read with ``_load_list``, and whether the
+    folder could be read: a missing folder has no entries and counts as read; a folder that is a link or redirect (or has
+    one on its path), is not a folder, cannot be listed, or holds a ``*.json`` link or file that cannot be read or parsed
+    (not a JSON object included) is not read. Other names, and ``*.json`` names that are neither a regular file nor a
+    link, are ignored. The keys of the files that could be read are kept."""
+    path = root
+    try:
+        for name in PurePosixPath(MODULE_DIR).parts:
+            path = path / name
+            if _is_redirect(st := os.lstat(path)):
+                return frozenset(), False
+        if not stat.S_ISDIR(st.st_mode):
+            return frozenset(), False
+        names = sorted(os.listdir(path))
+    except (FileNotFoundError, NotADirectoryError):
+        return frozenset(), True
+    except OSError:
+        return frozenset(), False
+    keys, ok = set(), True
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            st = os.lstat(path / name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            ok = False
+            continue
+        if not _is_redirect(st) and not stat.S_ISREG(st.st_mode):
+            continue
+        entries, read = _load_list(root, f"{MODULE_DIR}/{name}", _module_list_keys)
+        keys |= entries
+        ok = ok and read
+    return frozenset(keys), ok
+
+
 def _dormant_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[str]]:
     """The rule 8 rows for the owned *files* (repository paths), and the lists that could not be read."""
     files = list(dict.fromkeys(files))
@@ -368,13 +412,14 @@ def _dormant_hints(root: Path, files: Iterable[str]) -> tuple[list[Hint], list[s
         return [], []
     skipped, skip_ok = _load_list(root, SKIP_LIST, lambda text: _skip_list_files(root, text))
     modules, modules_ok = _load_list(root, MODULE_LIST, _module_list_keys)
+    folder, folder_ok = _load_module_folder(root)
     rows = []
     for rel in files:
         on_skip_list = rel.startswith("tests/") and fnmatchcase(PurePosixPath(rel).name, "test_*.py") and rel in skipped
-        lists = tuple(name for name, on in ((SKIP_LIST, on_skip_list), (MODULE_LIST, rel in modules)) if on)
+        lists = tuple(name for name, on in ((SKIP_LIST, on_skip_list), (MODULE_LIST, rel in modules), (MODULE_DIR, rel in folder)) if on)
         if lists:
             rows.append(Hint(rel, (8,), lists=lists))
-    return rows, [name for name, ok in ((SKIP_LIST, skip_ok), (MODULE_LIST, modules_ok)) if not ok]
+    return rows, [name for name, ok in ((SKIP_LIST, skip_ok), (MODULE_LIST, modules_ok), (MODULE_DIR, folder_ok)) if not ok]
 
 
 def _is_plain_test_file(root: Path, rel: str) -> bool:
@@ -945,7 +990,7 @@ def plan_scope(report: Report) -> dict[str, object]:
             whole.add(hint.path)
         if 8 in hint.rules and SKIP_LIST in hint.lists:
             skipped.add(hint.path)
-        if (8 in hint.rules and MODULE_LIST in hint.lists) or (9 in hint.rules and hint.ceiling - hint.line_count == 0):
+        if (8 in hint.rules and (MODULE_LIST in hint.lists or MODULE_DIR in hint.lists)) or (9 in hint.rules and hint.ceiling - hint.line_count == 0):
             stop.add(hint.path)
     own = saved | whole | skipped
     must -= own
