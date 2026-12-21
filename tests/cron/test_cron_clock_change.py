@@ -504,6 +504,7 @@ def test_monthly_period_matches_the_gap_between_two_next_starts(clock):
 RUN_FIELDS = {
     "last_run_at", "last_status", "last_error", "last_delivery_error", "failure_streak",
     "fire_claim", "repeat", "next_run_at", "state",
+    "scheduled_run_at",
 }
 
 
