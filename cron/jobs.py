@@ -2584,7 +2584,9 @@ def create_job(
     if idempotency_metadata is not None:
         job["idempotency"] = idempotency_metadata
 
-    with _jobs_lock(require_file=grant is not None):
+    # An ordinary create locks as it always did; only the approved create
+    # requires the cross-process file lock (facts m2-r20, point 13).
+    with _jobs_lock() if grant is None else _jobs_lock(require_file=True):
         jobs = load_jobs()
         if idempotency_metadata is not None:
             for existing in jobs:
