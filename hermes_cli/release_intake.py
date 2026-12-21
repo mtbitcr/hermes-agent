@@ -7,6 +7,9 @@ values recomputed from the merge: a later release check judges those against git
 and the card's recorded risk tier, plain title and board. A repeat of the same merge
 writes nothing.
 
+The release record keeps the platform and the owner app merges, each in its part of the
+one waiting decision (owner app release plan, card 16).
+
 The release store is opened through :func:`hermes_cli.release_ledger.connect`, which
 resolves the kanban root, never a board file or a profile home, so a dispatched
 worker's environment reaches the same store as the dispatcher.
@@ -18,10 +21,12 @@ from typing import Any
 
 from hermes_cli import release_ledger, release_website_ledger
 
-# The release record keeps merges of the platform repository only, compared byte for byte:
-# a release run takes NEW, the last change's merge commit, in the platform checkout
-# (release_cmd), which holds no commit of another repository.
+# The release record keeps the platform and the owner app merges, compared byte for byte:
+# a release run takes NEW, the last platform change's merge commit, in the platform checkout
+# (release_cmd), which holds no commit of another repository, and APP_NEW, the last owner
+# app change's merge commit, for the owner app part (release_ledger._parts splits the two).
 _PLATFORM_REPOSITORY = "mtbitcr/hermes-agent"
+_OWNER_APP_REPOSITORY = "mtbitcr/raphael-workspace"
 # A merge of the website repository goes to the website release store, never to the release
 # record; compared byte for byte too.
 _WEBSITE_REPOSITORY = "mtbitcr/raphael-first-project"
@@ -47,10 +52,9 @@ def record_merged_change(
     :func:`release_website_ledger.record_website_merge`'s; ``recorded`` is False for a
     repeat. Any failure raises, and nothing is written.
 
-    Only a platform merge is recorded in the release record and only a website merge in
-    the website release store: a merge of any other repository writes nothing and
-    answers ``recorded`` False, with no member and no batch, since the owner app deploy
-    releases it."""
+    Only a platform or an owner app merge is recorded in the release record and only a
+    website merge in the website release store: a merge of any other repository writes
+    nothing and answers ``recorded`` False, with no member and no batch."""
     if repository == _WEBSITE_REPOSITORY:
         return release_website_ledger.record_website_merge(
             repository=repository,
@@ -60,7 +64,7 @@ def record_merged_change(
             reviewed_head=reviewed_head,
             reviewed_tree=reviewed_tree,
         )
-    if repository != _PLATFORM_REPOSITORY:
+    if repository not in (_PLATFORM_REPOSITORY, _OWNER_APP_REPOSITORY):
         return {"recorded": False, "member": None, "batch": None}
     conn = release_ledger.connect()
     try:
