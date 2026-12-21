@@ -235,3 +235,135 @@ def test_nested_create_survives_outer_stale_save(hermes_env):
     ids = {j["id"] for j in load_jobs()}
     assert created["id"] in ids, "nested create was clobbered by outer stale save"
     assert seed["id"] in ids
+
+
+# The owner's report-approval receipts (facts m2-r20, point 14) ride every
+# save beside the jobs: stale, nested, wholesale and failed writes keep them.
+
+_KEY = "approval-" + "d" * 32
+
+
+def _approved(prompt="Report"):
+    from datetime import timedelta
+
+    from cron import report_approval
+    from cron.jobs import _hermes_now, create_job
+
+    grant = report_approval.grant_owner_approval(
+        actor="default", profile="default", provider="basic", user_id="owner",
+        namespace="default", project_id="p_alpha", slug="alpha-garden",
+        project_created_at=1_700_000_000, lifecycle_revision=0, recheck=lambda saved_at: None,
+    )
+    run_at = (_hermes_now() + timedelta(days=1)).replace(microsecond=0).isoformat()
+    return create_job(prompt=prompt, schedule=run_at, project="alpha-garden",
+                      idempotency_key=_KEY, owner_approval=grant)
+
+
+def _disk(hermes_env) -> dict:
+    return json.loads((Path(hermes_env) / "cron" / "jobs.json").read_text(encoding="utf-8"))
+
+
+def test_stale_and_nested_saves_keep_the_receipt(hermes_env):
+    import cron.jobs as jobs
+    from cron.jobs import save_jobs
+
+    seed = {"id": "aaaaaaaaaaaa", "name": "a"}
+    save_jobs([seed], replace=True)
+    with jobs._jobs_lock():
+        stale = jobs.load_jobs()
+        approved = _approved()
+        jobs._save_jobs_unlocked(stale)  # outer save with the pre-create payload
+    entry = _disk(hermes_env)["report_approvals"][approved["id"]]
+    save_jobs([])  # a stale empty writer
+    payload = _disk(hermes_env)
+    assert {j["id"] for j in payload["jobs"]} == {seed["id"], approved["id"]}
+    assert payload["report_approvals"] == {approved["id"]: entry} and entry["superseded"] is False
+
+
+def test_wholesale_rewrite_keeps_kept_jobs_receipts_and_drops_orphans(hermes_env):
+    from cron.jobs import load_jobs, save_jobs
+
+    approved = _approved()
+    row = next(j for j in load_jobs() if j["id"] == approved["id"])
+    entry = _disk(hermes_env)["report_approvals"][approved["id"]]
+    save_jobs([row, {"id": "bbbbbbbbbbbb", "name": "b"}], replace=True)
+    assert _disk(hermes_env)["report_approvals"] == {approved["id"]: entry}
+    save_jobs([{"id": "bbbbbbbbbbbb", "name": "b"}], replace=True)
+    assert _disk(hermes_env)["report_approvals"] == {}
+
+
+def test_fast_path_keeps_the_receipt_without_another_read(hermes_env, monkeypatch):
+    import cron.jobs as jobs
+
+    approved = _approved()
+    entry = _disk(hermes_env)["report_approvals"][approved["id"]]
+    reads = []
+    real_parse, real_peek = jobs._parse_jobs_file, jobs._peek_jobs_unlocked
+    with jobs._jobs_lock():
+        current = jobs.load_jobs()
+        monkeypatch.setattr(jobs, "_parse_jobs_file", lambda *a, **k: (reads.append(1), real_parse(*a, **k))[1])
+        monkeypatch.setattr(jobs, "_peek_jobs_unlocked", lambda: (reads.append(2), real_peek())[1])
+        jobs._save_jobs_unlocked(current)
+    assert reads == [], "an unchanged store needs no second read"
+    assert _disk(hermes_env)["report_approvals"] == {approved["id"]: entry}
+
+
+def test_unreadable_store_holding_receipts_is_never_written_over(hermes_env):
+    import cron.jobs as jobs
+    from cron.jobs import save_jobs
+
+    _approved()
+    jobs_file = jobs._current_cron_store().jobs_file
+    torn = jobs_file.read_bytes()[:-40]  # a torn copy that still names the map
+    jobs_file.write_bytes(torn)
+    with pytest.raises(jobs._SaveDeferred):
+        save_jobs([{"id": "aaaaaaaaaaaa", "name": "a"}])
+    assert jobs_file.read_bytes() == torn
+    jobs_file.write_bytes(b'{"jobs": [{"id": "ccc')  # no map named: the old repair still writes
+    save_jobs([{"id": "aaaaaaaaaaaa", "name": "a"}])
+    assert "report_approvals" not in _disk(hermes_env)
+
+
+def test_failed_write_after_open_leaves_store_and_receipt(hermes_env, monkeypatch):
+    import cron.jobs as jobs
+    from cron.jobs import update_job
+
+    approved = _approved()
+    jobs_file = jobs._current_cron_store().jobs_file
+    before = jobs_file.read_bytes()
+
+    def full_disk(fd):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(jobs.os, "fsync", full_disk)
+    with pytest.raises(OSError):
+        update_job(approved["id"], {"prompt": "Changed"})
+    monkeypatch.undo()
+    assert jobs_file.read_bytes() == before
+    assert not list(jobs_file.parent.glob(".jobs_*.tmp"))
+
+
+def test_sibling_write_during_staging_restages_with_its_receipt(hermes_env, monkeypatch):
+    """A degraded writer whose disk changed after its map read restages, so a
+    receipt a sibling saved meanwhile survives."""
+    import cron.jobs as jobs
+    from cron.jobs import save_jobs
+
+    seed = {"id": "aaaaaaaaaaaa", "name": "a"}
+    save_jobs([seed], replace=True)
+    sibling = {}
+    real_fsync = jobs.os.fsync
+
+    def sibling_lands(fd):
+        real_fsync(fd)
+        if not sibling:
+            monkeypatch.setattr(jobs.os, "fsync", real_fsync)
+            sibling["job"] = _approved()
+
+    with jobs._jobs_lock():
+        stale = jobs.load_jobs()
+        monkeypatch.setattr(jobs.os, "fsync", sibling_lands)
+        jobs._save_jobs_unlocked(stale)
+    payload = _disk(hermes_env)
+    assert {j["id"] for j in payload["jobs"]} == {seed["id"], sibling["job"]["id"]}
+    assert set(payload["report_approvals"]) == {sibling["job"]["id"]}
