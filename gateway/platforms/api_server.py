@@ -7341,6 +7341,8 @@ class APIServerAdapter(BasePlatformAdapter):
             routes.append(
                 ("POST", "/api/cron/executions/{execution_id}/resend", self._handle_cron_resend)
             )
+            # Owner Run now: handler, gates and receipt projection live in their own module.
+            routes.append(("POST", "/api/cron/jobs/{job_id}/run-now", __import__("gateway.platforms.api_server_cron_run_now", fromlist=["route"]).route(self)))
         return routes
 
     # ------------------------------------------------------------------

@@ -29,6 +29,7 @@
   "PATCH /api/sessions/{session_id}": [],
   "POST /api/cron/executions/{execution_id}/resend": [],
   "POST /api/cron/fire": [],
+  "POST /api/cron/jobs/{job_id}/run-now": [],
   "POST /api/jobs": [],
   "POST /api/jobs/{job_id}/pause": [],
   "POST /api/jobs/{job_id}/resume": [],

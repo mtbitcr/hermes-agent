@@ -50,7 +50,7 @@ from hermes_cli import (
     release_guards, release_host_actions, release_job_script, release_ledger, release_owner_app_build,
     release_owner_app_cleanup, release_owner_app_guards, release_owner_app_page_check,
     release_owner_app_runner, release_owner_app_source, release_runner, release_unit,
-    release_owner_app_rehearsal,
+    release_owner_app_rehearsal, release_owner_app_after,
 )
 from hermes_cli.config import (
     DEFAULT_CONFIG,
@@ -488,10 +488,11 @@ def run(batch_id: int | None = None) -> int:
 
     Returns 0 when the batch was released, 1 otherwise, and 1 when the release's own pause is
     still in place after its removal. A run that returns 0 for a released batch then starts the
-    owner journeys once (see _start_journeys); the start changes neither the outcome nor the exit
-    status nor the pause. A run whose batch was restored returns release_unit's
-    RESTORED_EXIT_STATUS instead, also when its pause could not be read or removed, so the release
-    unit does not start it again.
+    owner journeys once (see _start_journeys), and first, when the batch has an owner app part,
+    runs the hourly page check once and tells the owner its line (see _check_pages); neither the
+    check nor the start changes the outcome nor the exit status nor the pause. A run whose batch
+    was restored returns release_unit's RESTORED_EXIT_STATUS instead, also when its pause could not
+    be read or removed, so the release unit does not start it again.
     """
     for name in [name for name in os.environ if name.startswith("HERMES_KANBAN")]:
         del os.environ[name]
@@ -529,7 +530,8 @@ def _run(batch_id: int | None) -> int:
 
 def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
     """``run`` from the begin commit to the readback of the pause's removal, under its handlers,
-    and then, for a released batch that returns 0, the start of the owner journeys.
+    and then, for a released batch that returns 0, the page check after its owner app part (card
+    12) and the start of the owner journeys.
 
     A batch with an owner app part runs it after its platform part released, under the same
     pause; with no platform part, after the begin commit and with no pause (card 9, points 35 and
@@ -597,6 +599,8 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
         return 1
     if merges:
         _deliver_skills(batch_id, actions)
+    if app is not None:  # card 12: the page check's browser is done before the journeys start theirs
+        _check_pages(batch_id)
     _start_journeys()
     return 0
 
@@ -1046,6 +1050,13 @@ def _deliver_skills(batch_id: int, actions: ReleaseHostActions) -> None:
         print(f"The skill record could not be saved ({type(error).__name__}).")
         saved = False
     _tell_owner_about_skills(lambda: _skills_to_send(batch_id, roles, saved, _skills_message(batch_id, roles, saved)))
+
+
+def _check_pages(batch_id: int) -> None:
+    """After a released owner app part, before the journeys start their own browser on Server 1: the
+    hourly page check once, and its one line to the owner (card 12). Neither the check nor the send
+    changes the outcome, the exit status, the record or the pause."""
+    _tell_owner(release_owner_app_after.check_pages(batch_id))
 
 
 def _start_journeys() -> None:
