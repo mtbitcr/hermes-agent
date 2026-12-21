@@ -38367,6 +38367,8 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
           the LATEST typed review-findings document INLINED
           (:func:`_review_findings_context_lines`), because that path is
           not readable on a remote worker.
+      2b. Owner rules of this task, own card only, read with the card and its attachments in
+          one snapshot (``kanban_db_owner_rules_context``); they add one sentence to 1a.
       3. Prior attempts on THIS task (most recent ``_CTX_MAX_PRIOR_ATTEMPTS``
          shown; older attempts collapsed into a one-line summary).
          Each attempt's ``summary`` / ``error`` / ``metadata`` capped at
@@ -38388,7 +38390,12 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     boards (retry-heavy tasks, comment storms). The per-field char cap
     prevents a single 1 MB summary from dominating context.
     """
-    task = get_task(conn, task_id)
+    # Bytes are inlined only into the context of the task the worker was
+    # spawned for; asking for another task's context lists them.
+    own_task = os.environ.get("HERMES_KANBAN_TASK") or task_id
+    inline_allowed = own_task == task_id
+    from hermes_cli.kanban_db_owner_rules_context import read_card_with_owner_rules
+    task, attachments, owner_rules = read_card_with_owner_rules(conn, task_id, inline_allowed=inline_allowed)
     if not task:
         raise ValueError(f"unknown task {task_id}")
 
@@ -38458,6 +38465,7 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
             "the only thing that approves the task. That single entry point "
             "is the only handback path — do not block or comment findings "
             "instead. The repository CI runs on the delivery pull request after your approval, and the merge waits for it; judge the candidate on your own checks and on the test results of the handover; a missing CI result is not a finding."
+            + (" The owner rules of this work below bind this review: each accepted limit binds you and is not raised again, a repair grants one more round, and you must honor the scope of each rule." if owner_rules else "")
         )
         lines.append("")
 
@@ -38471,11 +38479,6 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     # full file-tool access, can read them directly (read_file, terminal
     # `pdftotext`, etc.). On the local terminal backend the path resolves
     # as-is; remote backends need the kanban attachments dir mounted.
-    attachments = list_attachments(conn, task_id)
-    # Bytes are inlined only into the context of the task the worker was
-    # spawned for; asking for another task's context lists them.
-    own_task = os.environ.get("HERMES_KANBAN_TASK") or task_id
-    inline_allowed = own_task == task_id
     if attachments:
         lines.append("## Attachments")
         lines.append(
@@ -38493,6 +38496,8 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     # path above is unreadable on a remote worker.
     if inline_allowed:
         lines.extend(_review_findings_context_lines(conn, task_id))
+    if owner_rules:
+        lines.extend(["## " + owner_rules, ""])
 
     # Prior attempts — show closed runs so a retrying worker sees the
     # history. Skip the currently-active run (that's this worker).
@@ -39354,9 +39359,10 @@ def gc_events(
     regardless of age: this bounded one-row fold head classifies deletion and
     cleanup authority, including malformed events that must fail closed.
     Every ``review_followup_recorded``, ``owner_project_plan_change``,
-    ``delivery_published`` and ``delivery_review_repository`` event is retained
-    regardless of age: lineage keys (``kanban_work_items``) and a delivery's
-    repository for the item's life, its review card's once its source is removed.
+    ``delivery_published``, ``delivery_review_repository`` and ``owner_rule_added``
+    event is retained regardless of age: lineage keys (``kanban_work_items``), a
+    delivery's repository for the item's life, its review card's once its source
+    is removed, and the index of an owner rule (number, file, fingerprint).
     """
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
@@ -39364,7 +39370,7 @@ def gc_events(
             "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
             "(SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
             "AND kind NOT IN ('review_followup_recorded', 'owner_project_plan_change', 'delivery_published', "
-            "'delivery_review_repository') "
+            "'delivery_review_repository', 'owner_rule_added') "
             "AND NOT (run_id IS NOT NULL AND kind IN ("
             " 'sandbox_reserved', 'sandbox_created', "
             " 'sandbox_provisioned', 'sandbox_released'"

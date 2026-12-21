@@ -131,7 +131,7 @@ def test_a_platform_merge_lands_only_in_the_release_record(root):
 
 
 @pytest.mark.parametrize("repository", [
-    OWNER_APP, "", WEBSITE.upper(), WEBSITE + " ", WEBSITE + "\n", WEBSITE + "\x00", "other/raphael-first-project",
+    "", WEBSITE.upper(), WEBSITE + " ", WEBSITE + "\n", WEBSITE + "\x00", "other/raphael-first-project",
     "mtbitcr/raphaël-first-project", WEBSITE + "-2",
 ])
 def test_a_merge_of_any_other_repository_writes_nothing_and_creates_no_file(root, repository):

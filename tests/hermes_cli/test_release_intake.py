@@ -232,11 +232,27 @@ def test_intake_reaches_the_root_store_under_a_worker_env(merged, monkeypatch):
     assert (_state(kb, head, other_db), _state(kb, home_head, root_db)) == ("merged", "merged")
 
 
+@pytest.mark.parametrize("given, kept", [
+    ({}, {}),
+    ({"tier": 0}, {}),
+    ({"tier": -1}, {"tier": 2, "tier_recorded": 0}),
+    ({"tier": None}, {"tier": 2, "tier_recorded": 0}),
+    ({"tier": "1"}, {"tier": 2, "tier_recorded": 0}),
+    ({"title": "", "board": ""}, {}),
+    ({"title": "Gr\u00f6\u00dfe \u540d\u524d \U0001f680"}, {}),
+    ({"title": "build\x00app"}, {}),
+], ids=["as_given", "zero_tier", "negative_tier", "missing_tier", "text_tier", "empty_title_and_board",
+        "multibyte_title", "nul_title"])
 @pytest.mark.parametrize("waiting", [False, True], ids=["no_batch", "waiting_batch"])
-def test_an_owner_app_merge_writes_nothing_to_the_release_record(board, waiting):
-    """An owner app merge never joins the platform release batch, whose last change's merge commit is the NEW a
-    release run takes in the platform checkout: no batch is created, the waiting batch's row and changes stay as
-    they were, read straight from the store's file, and the answer is not recorded."""
+def test_an_owner_app_merge_joins_the_one_waiting_decision_and_a_repeat_writes_nothing(
+        board, monkeypatch, waiting, given, kept):
+    """An owner app merge joins the one waiting release decision, the batch a platform change recorded by the
+    previous version waits in or else a new one, as the owner app part's change, with its tier, title and board,
+    read straight from the store's file. It makes the release_ledger.record_merge call of a platform merge of the
+    same values, on the root store, with the same arguments but the merge commit and the pull request address:
+    each value is kept as given, as the platform's is (the record stores a tier other than exactly 0, 1 or 2 as
+    2, not recorded). A repeat of the same merge answers not recorded with the same member and batch, and the
+    store's file stays as it was."""
     kb, root, repo = board
     if waiting:
         conn = release_ledger.connect()
@@ -246,24 +262,141 @@ def test_an_owner_app_merge_writes_nothing_to_the_release_record(board, waiting)
                 reviewed_head="3" * 40, reviewed_tree="4" * 40, tier=0, card_id="t_earlier", on_main=True)
         finally:
             conn.close()
-    record = ("SELECT * FROM release_batches ORDER BY id", "SELECT * FROM release_members ORDER BY rowid")
-    before = [_store(root, statement) for statement in record]
-    assert [len(rows) for rows in before] == [int(waiting)] * 2
+    calls, record_merge = [], release_ledger.record_merge
+
+    def recording(conn, **arguments):
+        answer = record_merge(conn, **arguments)
+        calls.append((conn, conn.execute("PRAGMA database_list").fetchone()[2], arguments, answer))
+        return answer
+
+    monkeypatch.setattr(release_ledger, "record_merge", recording)
+    reviewed = {"reviewed_base": "6" * 40, "reviewed_head": "7" * 40, "reviewed_tree": "8" * 40, "tier": 1,
+                "card_id": "t_app", "title": "build app", "board": "default", **given}
+
+    def merge(repository, merge_commit):
+        return release_intake.record_merged_change(
+            repository=repository, number=7, merge_commit=merge_commit, **reviewed)
+
+    answer = merge(ELSEWHERE, "5" * 40)
+
+    stored = {**reviewed, "tier_recorded": 1, **kept}
+    columns = ("batch_id", "position", "merge_commit", "pr_url", *stored, "state")
+    assert [{column: m[column] for column in columns} for m in _store(root)] == [
+        {"batch_id": 1, "position": 1, "merge_commit": "1" * 40, "pr_url": f"https://github.com/{REPO}/pull/40",
+         "reviewed_base": "2" * 40, "reviewed_head": "3" * 40, "reviewed_tree": "4" * 40, "tier": 0,
+         "tier_recorded": 1, "card_id": "t_earlier", "title": "", "board": "", "state": "open"}] * waiting + [
+        dict(stored, batch_id=1, position=1 + waiting, merge_commit="5" * 40,
+             pr_url=f"https://github.com/{ELSEWHERE}/pull/7", state="open")]
+    assert _store(root, "SELECT id, state, version, tier FROM release_batches") == [
+        {"id": 1, "state": "open", "version": 1 + waiting, "tier": stored["tier"]}]
+    assert answer["recorded"] is True
+    assert [[m["merge_commit"] for m in part] for part in release_ledger._parts(answer["batch"]["members"])] == [
+        ["1" * 40] * waiting, ["5" * 40]]
+    path = root / "kanban" / "release_ledger.db"
+    written = path.read_bytes()
+
+    assert merge(ELSEWHERE, "5" * 40) == dict(answer, recorded=False)
+    assert path.read_bytes() == written
+
+    platform = merge(REPO, "a" * 40)
+
+    assert [(store, arguments) for _, store, arguments, _ in calls] == [
+        (str(path), dict(reviewed, merge_commit=commit, pr_url=f"https://github.com/{repository}/pull/7",
+                         on_main=True))
+        for repository, commit in ((ELSEWHERE, "5" * 40), (ELSEWHERE, "5" * 40), (REPO, "a" * 40))]
+    assert (answer is calls[0][3], platform is calls[2][3], platform["recorded"]) == (True, True, True)
+    assert [{column: m[column] for column in stored} for m in _store(root)[-2:]] == [stored, stored]
+    for conn, *_ in calls:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("fails, waiting", [("read", False), ("write", False), ("write", True)], ids=[
+    "read_raises", "write_fails_after_open-no_batch", "write_fails_after_open-waiting_batch"])
+def test_an_owner_app_merge_the_store_cannot_take_raises_and_writes_nothing(board, monkeypatch, fails, waiting):
+    """An owner app merge the root store cannot take raises and writes nothing, so the delivery step tries it again
+    on a later pass: the store's file reads as no database, or the store opens and the write of the member fails,
+    after the new batch's row when no batch waits. No file under the root changes or appears, the batch a platform
+    change waits in included, and the store's connection is closed."""
+    kb, root, repo = board
+    store = root / "kanban" / "release_ledger.db"
+    if fails == "read":
+        store.parent.mkdir(parents=True, exist_ok=True)
+        store.write_bytes(b"not a release store\n")
+    else:
+        conn = release_ledger.connect()
+        try:
+            if waiting:
+                release_ledger.record_merge(
+                    conn, merge_commit="1" * 40, pr_url=f"https://github.com/{REPO}/pull/40", reviewed_base="2" * 40,
+                    reviewed_head="3" * 40, reviewed_tree="4" * 40, tier=0, card_id="t_earlier", on_main=True)
+            conn.execute("CREATE TRIGGER fails BEFORE INSERT ON release_members "
+                         "BEGIN SELECT RAISE(ABORT, 'the write failed'); END")
+        finally:
+            conn.close()
+    files = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    opened, connect = [], release_ledger.connect
+
+    def connecting():
+        opened.append(connect())
+        return opened[-1]
+
+    monkeypatch.setattr(release_ledger, "connect", connecting)
+
+    failure = "file is not a database" if fails == "read" else "the write failed"
+    with pytest.raises(sqlite3.DatabaseError, match=failure):
+        release_intake.record_merged_change(
+            repository=ELSEWHERE, number=7, merge_commit="5" * 40, reviewed_base="6" * 40, reviewed_head="7" * 40,
+            reviewed_tree="8" * 40, tier=1, card_id="t_app", title="build app", board="default")
+
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == files
+    assert len(opened) == int(fails == "write")
+    for conn in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("repository", [
+    "", "mtbitcr/Raphael-workspace", " " + ELSEWHERE, ELSEWHERE + " ", ELSEWHERE + "\n", ELSEWHERE + ".git",
+    ELSEWHERE + "\x00", "mtbitcr/r\u0430phael-workspace", "other/raphael-workspace", "mtbitcr/raphael-mobile",
+    ELSEWHERE.encode(), None,
+], ids=["empty", "letter_case", "leading_space", "trailing_space", "trailing_newline", "dot_git", "trailing_nul",
+        "cyrillic_a", "other_owner", "other_repository", "bytes", "none"])
+@pytest.mark.parametrize("waiting", [False, True], ids=["no_batch", "waiting_batch"])
+def test_a_merge_of_another_repository_still_writes_nothing(board, waiting, repository):
+    """A merge of any repository but the platform, the owner app and the website answers not recorded, with no
+    member and no batch, and writes nothing: no file under the root changes or appears, the batch a platform
+    change waits in included. The owner app's name is compared byte for byte, so its near misses (empty, another
+    letter case, white space around it, a .git suffix, a trailing NUL, a look-alike letter, its bytes, None) are
+    other repositories too."""
+    kb, root, repo = board
+    if waiting:
+        conn = release_ledger.connect()
+        try:
+            release_ledger.record_merge(
+                conn, merge_commit="1" * 40, pr_url=f"https://github.com/{REPO}/pull/40", reviewed_base="2" * 40,
+                reviewed_head="3" * 40, reviewed_tree="4" * 40, tier=0, card_id="t_earlier", on_main=True)
+        finally:
+            conn.close()
+    files = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
 
     answer = release_intake.record_merged_change(
-        repository=ELSEWHERE, number=7, merge_commit="5" * 40, reviewed_base="6" * 40, reviewed_head="7" * 40,
-        reviewed_tree="8" * 40, tier=2, card_id="t_app", title="build app", board="default")
+        repository=repository, number=7, merge_commit="5" * 40, reviewed_base="6" * 40, reviewed_head="7" * 40,
+        reviewed_tree="8" * 40, tier=1, card_id="t_app", title="build app", board="default")
 
-    assert (answer["recorded"], [_store(root, statement) for statement in record]) == (False, before)
+    assert answer == {"recorded": False, "member": None, "batch": None}
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == files
+    assert len(_store(root)) == int(waiting)
 
 
 def test_a_platform_merge_is_recorded_as_before_beside_an_owner_app_merge_under_a_worker_env(merged, monkeypatch):
     """The dispatcher's worker environment for proj-a (HERMES_KANBAN_DB, HERMES_KANBAN_BOARD and
     HERMES_KANBAN_TASK pinned to proj-a, HERMES_HOME a profile home under the root) ticks the board other, where
     pull request 41 of the platform merged, then the root board, where pull request 44 of the owner app merged
-    after it. The platform merge is recorded as before and answers recorded; as the batch's one change it is the
-    NEW a release run takes. The owner app merge answers not recorded and its row ends merged as today. The
-    release store is counted straight from its one file at the root."""
+    after it. Both merges reach the root store and answer recorded, in the one waiting decision: the platform merge
+    is recorded as before and, as the batch's one platform change, it is the NEW a release run takes; the owner
+    app merge follows it as the owner app part's change. Both rows end merged. The release store is counted
+    straight from its one file at the root."""
     kb, root, repo, gh = merged
     kb.create_board("proj-a")
     kb.create_board("other")
@@ -305,14 +438,19 @@ def test_a_platform_merge_is_recorded_as_before_beside_an_owner_app_merge_under_
         _dispatch(kb, db, board_name)
 
     tree = _git(repo, "rev-parse", f"{head}^{{tree}}")
+    app_tree = _git(repo, "rev-parse", f"{app_head}^{{tree}}")
     assert [(m["merge_commit"], m["pr_url"], m["reviewed_base"], m["reviewed_head"], m["reviewed_tree"], m["tier"],
              m["tier_recorded"], m["card_id"], m["title"], m["board"], m["state"]) for m in _store(root)] == [
         (gh["merges"][41], f"https://github.com/{REPO}/pull/41", base, head, tree, 1, 1, tid, "build beta", "other",
-         "open")]
-    assert _store(root, "SELECT version FROM release_batches") == [{"version": 1}]
+         "open"),
+        (gh["merges"][44], f"https://github.com/{ELSEWHERE}/pull/44", base, app_head, app_tree, 2, 0, app,
+         "build app", kb.DEFAULT_BOARD, "open")]
+    assert _store(root, "SELECT version FROM release_batches") == [{"version": 2}]
+    assert [[m["merge_commit"] for m in part] for part in release_ledger._parts(_store(root))] == [
+        [gh["merges"][41]], [gh["merges"][44]]]
     assert [(p["repository"], p["merge_commit"], p["recorded"]) for db, card in ((other_db, tid), (root_db, app))
             for kind, p in _events(kb, card, db) if kind == "delivery_merged"] == [
-        (REPO, gh["merges"][41], True), (ELSEWHERE, gh["merges"][44], False)]
+        (REPO, gh["merges"][41], True), (ELSEWHERE, gh["merges"][44], True)]
     assert [path for path in root.rglob("*") if "release" in path.name] == [root / "kanban" / "release_ledger.db"]
     assert (_state(kb, head, other_db), _state(kb, app_head, root_db)) == ("merged", "merged")
 
