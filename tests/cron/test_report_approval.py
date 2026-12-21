@@ -1026,6 +1026,50 @@ def test_finding_1e_the_served_profile_is_the_receipt_namespace(world, root, ser
 
 
 # --------------------------------------------------------------------------
+# Review round 2: the lookup's last check that the store did not change while
+# it was checked, caught by a test that fails when that check is taken out.
+# --------------------------------------------------------------------------
+
+
+def test_finding_2_an_edit_during_owner_verification_returns_no_proof(
+    world, root, served, scheduler, clock, monkeypatch,
+):
+    """Fact 16 (changing evidence): the owner check runs after the lookup has
+    read the store and released its lock, so an owner edit can land while it
+    runs. The edit's own save supersedes the receipt; the lookup, holding the
+    read from before it, sees the store changed and returns no proof, though
+    the owner check itself still passes."""
+    a = world["A"]
+    created = _post(served, _body(a, clock))
+    assert created.status_code == 200, created.text
+    job_id = created.json()["id"]
+    assert ra.lookup_report_approval("default", job_id) is not None  # control: nothing wrapped yet
+    before = _disk(root)
+    [original] = before["jobs"]
+    entry = before["report_approvals"][job_id]
+    assert entry["superseded"] is False
+    edited = "An owner edit that lands while the owner check runs."
+    real = ow.verify_report_approval_owner
+    answers: list = []
+
+    def edits_then_verifies(*args, **kwargs):
+        if not answers:  # the first call only
+            cron_jobs.update_job(job_id, {"prompt": edited})
+        answers.append(real(*args, **kwargs))
+        return answers[-1]
+
+    monkeypatch.setattr(ow, "verify_report_approval_owner", edits_then_verifies)
+    assert ra.lookup_report_approval("default", job_id) is None
+    assert answers == [True]  # called once, and the owner check itself passed
+    data = _disk(root)
+    [stored] = data["jobs"]
+    assert original["prompt"] != edited and stored["prompt"] == edited  # the edit really landed
+    assert data["report_approvals"] == {job_id: {"receipt": entry["receipt"], "superseded": True}}
+    assert stored["state"] == "scheduled"
+    _stamps_kept(data, "edit during the owner check")
+
+
+# --------------------------------------------------------------------------
 # Review round 1, finding 2: the sub-cases of the three named tests, each in
 # a test whose name starts with its named test (so -k selects it with them).
 # --------------------------------------------------------------------------
