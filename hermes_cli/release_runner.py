@@ -149,6 +149,9 @@ READBACKS: tuple[tuple[str, Callable[[ReleaseHost, str], bool]], ...] = (
     ),
     # The platform environment holds the checked-out lock file's packages.
     ("environment", lambda host, expected: host.environment_matches_lock()),
+    # Each route the release's plan adds answers on the local listener for each of its roles
+    # (plan 2.6). Only a readback of NEW asks it, and only when the plan adds an entry (_asked).
+    ("routes", lambda host, expected: host.routes_answer(expected)),
 )
 # Recovery compares the configuration only when NEW's configuration snapshot may exist (see
 # recover). Without it, the check is left out, or counts as not held.
@@ -211,6 +214,30 @@ class EnvironmentUnreadable(ReadbackFailed):
     reason, which names no path, address or setting."""
 
 
+class RouteNotProven(ReadbackFailed):
+    """A route the release's plan adds did not prove itself for a role on the local listener
+    (plan 2.6). Its message is the owner's sentence: the route, the role, the verdict word and the
+    status, and never a path, an address or a key."""
+
+    def __init__(self, route: str, role: str, verdict: str, status: int | str) -> None:
+        super().__init__(
+            f"The route {route} did not answer for role {role} after the release: "
+            f"{verdict} ({status})."
+        )
+        self.route, self.role, self.verdict, self.status = route, role, verdict, status
+
+
+def route_not_proven(readbacks: Sequence[Readback]) -> str:
+    """The sentence of the last readback whose routes check found a route not proven, or "". Any
+    other error there may name a path or a key, so it gives none."""
+    prefix = f"{RouteNotProven.__name__}: "
+    for readback in reversed(readbacks):
+        error = readback.errors.get("routes", "")
+        if error.startswith(prefix):
+            return error[len(prefix):]
+    return ""
+
+
 # An environment mismatch names at most this many differing packages, then how many more.
 DIFFERENCES_SHOWN = 10
 
@@ -243,18 +270,21 @@ def run_release(
         for move in moves:
             steps.append(move)
             expected = MOVES[move](host, pins)
-            _require(_read_back(host, expected, steps, readbacks, reads, started=True))
+            asked = _asked(host, expected, pins, reads)
+            _require(_read_back(host, expected, steps, readbacks, asked, started=True))
         # The last move already brought both units up on NEW, so this start changes nothing on a
         # healthy host; it closes the sequence the way the plan lays it out, after the same proof
         # as every other start.
         steps.append("start")
         _prove_start(host, pins.new)
         host.start_units(PLATFORM_UNITS)
-        _require(_read_back(host, pins.new, steps, readbacks, reads, started=True))
+        asked = _asked(host, pins.new, pins, reads)
+        _require(_read_back(host, pins.new, steps, readbacks, asked, started=True))
     except BaseException as failure:
         steps.append("restore")
         restore_errors, started, script_restored = _restore(host, pins)
-        restored = _read_back(host, pins.prev, steps, readbacks, reads, started=started).ok
+        asked = _asked(host, pins.prev, pins, reads)
+        restored = _read_back(host, pins.prev, steps, readbacks, asked, started=started).ok
         return ReleaseResult(
             "restored" if restored and script_restored else "failed",
             tuple(steps),
@@ -299,11 +329,12 @@ def recover(
         first = reads
         if head == pins.prev and not saved:
             first = _with_job_script(host, job_script, _NO_CONFIGURATION)[1]
-        _require(_read_back(host, head, steps, readbacks, first))
+        _require(_read_back(host, head, steps, readbacks, _asked(host, head, pins, first)))
     except BaseException as failure:
         steps.append("restore")
         restore_errors, started, script_restored = _restore(host, pins)
-        restored = _read_back(host, pins.prev, steps, readbacks, reads, started=started).ok
+        asked = _asked(host, pins.prev, pins, reads)
+        restored = _read_back(host, pins.prev, steps, readbacks, asked, started=started).ok
         return ReleaseResult(
             "restored" if restored and script_restored else "failed",
             tuple(steps),
@@ -330,7 +361,8 @@ def take_back(host: ReleaseHost, pins: Pins, *, job_script: JobScriptMove | None
     readbacks: list[Readback] = []
     host, reads = _with_job_script(host, job_script, READBACKS)
     restore_errors, started, script_restored = _restore(host, pins)
-    restored = _read_back(host, pins.prev, steps, readbacks, reads, started=started).ok
+    asked = _asked(host, pins.prev, pins, reads)
+    restored = _read_back(host, pins.prev, steps, readbacks, asked, started=started).ok
     return ReleaseResult(
         "restored" if restored and script_restored else "failed",
         tuple(steps),
@@ -491,6 +523,20 @@ def _restore(host: ReleaseHost, pins: Pins) -> tuple[tuple[str, ...], bool, bool
 
 
 MOVES: dict[str, Callable[[ReleaseHost, Pins], str]] = {"forward": _forward, "back": _back}
+
+
+def _asked(host: ReleaseHost, expected: str, pins: Pins, reads: Sequence) -> tuple:
+    """The reads of a readback expecting ``expected``: the routes check only for NEW, and only when
+    the release's plan adds an entry. A readback of PREV never reads the plan."""
+    if expected == pins.new and adds_routes(getattr(host, "planned_routes", None)):
+        return tuple(reads)
+    return tuple(read for read in reads if read[0] != "routes")
+
+
+def adds_routes(plan: object) -> bool:
+    """Whether ``plan`` is a route plan that adds at least one entry."""
+    added = getattr(plan, "added", None)
+    return callable(added) and bool(added())
 
 
 def _read_back(

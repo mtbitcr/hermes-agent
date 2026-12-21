@@ -857,6 +857,9 @@ class RouteFiles:
         self.calls.append("write routes")
         self.actions.write_route_entries()
 
+    def routes_answer(self, version):
+        return True  # no listener here: test_release_routes_proof asks the real one
+
     def restore_config(self):
         super().restore_config()
         self.actions.restore_config()
@@ -1223,3 +1226,90 @@ def test_the_protocol_names_the_two_route_members_with_the_signatures_of_the_act
     for name, signature in signatures.items():
         assert shape(getattr(release_runner.ReleaseHost, name)) == signature
         assert shape(getattr(ReleaseHostActions, name)) == signature
+
+
+# The routes readback (card 7): asked of each readback of NEW, and only when the plan adds an entry.
+
+ADDS_MODELS = RoutePlan((RouteChange("coder", ("GET /v1/models",), ()),), ())
+NOT_PROVEN = "The route GET /v1/models did not answer for role coder after the release: entry missing (403)."
+
+
+def _routes(host: FakeHost, plan: RoutePlan = ADDS_MODELS, proves_from: int | None = None) -> list[str]:
+    """Give ``host`` the release's plan and a routes readback that holds from its read numbered
+    ``proves_from`` on (never when None); returns the versions it was asked, in order."""
+    asked: list[str] = []
+
+    def routes_answer(version):
+        asked.append(version)
+        if proves_from is None or len(asked) < proves_from:
+            raise release_runner.RouteNotProven("GET /v1/models", "coder", "entry missing", 403)
+        return True
+
+    host.planned_routes, host.routes_answer = plan, routes_answer
+    return asked
+
+
+def test_the_routes_check_is_asked_of_each_readback_of_new_and_of_none_of_prev():
+    host = FakeHost()
+    asked = _routes(host, proves_from=1)
+
+    result = run_release(host, PINS, 2, MERGES)
+
+    assert result.outcome == "released"
+    assert [(readback.expected, list(readback.checks)[-1]) for readback in result.readbacks] == [
+        (NEW, "routes"), (PREV, "environment"), (NEW, "routes"), (NEW, "routes"),
+    ]
+    assert asked == [NEW, NEW, NEW]
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [RoutePlan((), ()), RoutePlan((RouteChange("coder", (), ("GET /v1/models",)),), ()), None],
+    ids=["empty", "removes-only", "missing"],
+)
+def test_a_plan_that_adds_no_entry_asks_no_routes_check(plan):
+    host = FakeHost()
+    asked = _routes(host, plan)
+
+    result = run_release(host, PINS, 2, MERGES)
+
+    assert result.outcome == "released"
+    assert not any("routes" in readback.checks for readback in result.readbacks)
+    assert asked == []
+
+
+def test_a_route_that_never_proves_itself_takes_the_release_back_after_twelve_reads(waits):
+    """Twelve reads, five seconds apart; the restore's PREV readback does not ask the check."""
+    host = FakeHost()
+    asked = _routes(host)
+
+    result = run_release(host, PINS, 1, MERGES)
+
+    assert (result.outcome, result.steps) == ("restored", RESTORE_AFTER_FORWARD)
+    assert (waits, asked) == ([5] * 11, [NEW] * 12)
+    assert result.error == f"ReadbackFailed: routes did not hold on {NEW}"
+    assert [(readback.expected, readback.ok) for readback in result.readbacks] == [
+        (NEW, False), (PREV, True),
+    ]
+    assert result.readbacks[0].errors == {"routes": f"RouteNotProven: {NOT_PROVEN}"}
+    assert release_runner.route_not_proven(result.readbacks) == NOT_PROVEN
+
+
+def test_a_route_that_proves_itself_on_a_later_read_keeps_new(waits):
+    host = FakeHost()
+    asked = _routes(host, proves_from=3)
+
+    result = run_release(host, PINS, 1, MERGES)
+
+    assert result.outcome == "released"
+    assert (waits, asked) == ([5, 5], [NEW] * 4)  # three reads after the move, one after the start
+    assert release_runner.route_not_proven(result.readbacks) == ""
+
+
+def test_a_take_back_reads_prev_without_the_routes_check(waits):
+    host = FakeHost(head=NEW, running=NEW)
+    asked = _routes(host)
+
+    result = release_runner.take_back(host, PINS)
+
+    assert asked == [] and not any("routes" in readback.checks for readback in result.readbacks)
