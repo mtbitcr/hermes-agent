@@ -41,6 +41,7 @@ from agent import turn_finalizer, turn_stop_gates
 from agent.activity_tracking import ActivityTrackingMixin
 from agent.kanban_stop import build_kanban_stop_nudge
 from cron import jobs as cron_jobs
+from cron import report_approval
 from hermes_cli import kanban_db, owner_workspace as ow, projects_db, web_server
 from hermes_cli.web_models import CronJobCreate
 from tools import approval, kanban_tools
@@ -782,6 +783,101 @@ def test_dated_binding_revalidates_and_does_not_leak_between_runs(world, root, r
     assert cron_scheduler.run_job(revoked)[0] is True
     assert [_refused(raw) for raw in record["results"][revoked["id"]]] == [True]
     assert _boards_opened(windows["revoked"]) == []
+
+
+@pytest.fixture
+def owner_client(root, monkeypatch):
+    """The real dashboard app behind its gate, signed in once as the one basic
+    account with a disposable password: the only caller that can approve."""
+    import secrets
+
+    from fastapi.testclient import TestClient
+
+    import plugins.dashboard_auth.basic as basic
+    from hermes_cli.dashboard_auth import clear_providers, register_provider
+
+    password = secrets.token_urlsafe(18)
+    state = web_server.app.state
+    previous = {name: getattr(state, name, None) for name in ("bound_host", "bound_port", "auth_required")}
+    clear_providers()
+    register_provider(basic.BasicAuthProvider(
+        username="owner", password_hash=basic.hash_password(password), secret=secrets.token_bytes(32),
+    ))
+    state.bound_host, state.bound_port, state.auth_required = "fly-app.fly.dev", 443, True
+    client = TestClient(web_server.app, base_url="https://fly-app.fly.dev")
+    login = client.post("/auth/password-login", json={
+        "provider": "basic", "username": "owner", "password": password,
+    })
+    assert login.status_code == 200, login.text
+    try:
+        yield client
+    finally:
+        client.close()
+        clear_providers()
+        for name, value in previous.items():
+            setattr(state, name, value)
+
+
+def _approved_job(client, project: dict, key: str = "binding-" + "a" * 32) -> str:
+    """The owner's one explicit action: a dated report on ``project``, approved."""
+    run_at = (cron_jobs._hermes_now() + timedelta(days=1)).replace(microsecond=0).isoformat()
+    response = client.post("/api/cron/jobs?profile=default", headers={"Idempotency-Key": key}, json={
+        "prompt": "Write the dated Project report.", "schedule": run_at, "name": "dated report",
+        "project": project["slug"], "enabled_toolsets": ["project_steward"],
+        "approve_project_report": {"project_id": project["id"], "lifecycle_revision": 0,
+                                   "step": "project_steward_snapshot", "required": True},
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["id"]
+
+
+def _approvals(root: Path) -> dict:
+    """The private map, read straight from the file."""
+    return json.loads((root / "cron" / "jobs.json").read_text(encoding="utf-8"))["report_approvals"]
+
+
+def test_dated_binding_receipted_job_refuses_a_replacement_with_the_same_slug_and_id(
+    world, root, runtime, opens, owner_client, monkeypatch,
+):
+    """Review round 1, finding 3 (facts points 8, 15 and 16): A is removed and
+    created again under its same derived ID and slug after the owner approved a
+    dated report on it. The run is refused with no board read and B is not
+    substituted; the lookup gives no proof; the receipt is left as written."""
+    a, b = world["A"], world["B"]
+    job_id = _approved_job(owner_client, a)
+    entry = _approvals(root)[job_id]
+    assert report_approval.lookup_report_approval("default", job_id) is not None
+
+    _remove(world, root, None)
+    _no_receipt(world, root, None)  # the old bootstrap receipt; the same key derives the same ID
+    again = _bootstrap("Alpha Garden")
+    _fill(again, "Alpha")
+    [(slug, created_at)] = _rows(
+        root / "projects.db", "SELECT slug, created_at FROM projects WHERE id = ?", (a["id"],),
+    )
+    assert (again["project_id"], again["board"], slug) == (a["id"], a["slug"], a["slug"])
+    assert created_at > entry["receipt"]["project_created_at"]
+
+    assert report_approval.lookup_report_approval("default", job_id) is None
+    window: list = []
+
+    def script(prompt):
+        start = len(opens)
+        yield _call(a["id"])
+        yield _call(b["id"])
+        window.extend(opens[start:])
+
+    record = _install_agent(monkeypatch, {job_id: script})
+    success, _doc, final, error = cron_scheduler.run_job(cron_jobs.get_job(job_id))
+
+    assert (success, final, error) == (True, "report written", None)
+    assert [_refused(raw) for raw in record["results"][job_id]] == [True, True]
+    assert _boards_opened(window) == []
+    assert DENY_HINT in "\n".join(record["systems"][job_id])
+    for raw in record["results"][job_id]:
+        _no_trace(raw, a)
+    assert report_approval.lookup_report_approval("default", job_id) is None
+    assert _approvals(root) == {job_id: entry} and entry["superseded"] is False
 
 
 _PRESERVED = (
@@ -2843,3 +2939,58 @@ def test_item_249a_owner_edit_sets_the_dated_project_and_the_agent_tool_cannot(
     assert b["id"] in system and b["id"] not in prompt
     _no_trace(prompt + system, a)
     assert _boards_opened(window) == [_board_db(root, b["board"]).resolve()]
+
+
+def test_item_249a_owner_edit_of_a_receipted_job_keeps_the_run_and_ends_the_proof(
+    world, root, runtime, opens, owner_client, monkeypatch,
+):
+    """Review round 1, finding 3 (facts point 15, item 249 (a)): the owner's
+    served edit moves a job approved for A to B. The same save marks the receipt
+    superseded and keeps the receipt itself; the next run reads B only; moving
+    the job back to A revives no proof."""
+    a, b = world["A"], world["B"]
+    job_id = _approved_job(owner_client, a)
+    job = cron_jobs.get_job(job_id)
+    entry = _approvals(root)[job_id]
+    assert report_approval.lookup_report_approval("default", job_id) is not None
+
+    response = owner_client.put(
+        f"/api/cron/jobs/{job_id}", json={"updates": {"project": b["slug"]}}, params={"profile": "default"},
+    )
+    assert response.status_code == 200, response.text
+    edited = cron_jobs.get_job(job_id)
+    assert response.json()["project"] == edited["project"] == b["slug"]
+    kept = [key for key in _PRESERVED if key != "project"]
+    assert {key: edited.get(key) for key in kept} == {key: job.get(key) for key in kept}
+    [stored] = json.loads((root / "cron" / "jobs.json").read_text(encoding="utf-8"))["jobs"]
+    assert stored["scheduled_run_at"] == stored["schedule"]["run_at"]  # PR 699's stamp kept
+    assert _approvals(root) == {job_id: {"receipt": entry["receipt"], "superseded": True}}
+    assert report_approval.lookup_report_approval("default", job_id) is None
+    for name in ("report_approvals", "approver_ref", "definition_sha256", "superseded",
+                 entry["receipt"]["approver_ref"], entry["receipt"]["definition_sha256"]):
+        assert name not in response.text
+
+    window: list = []
+
+    def script(prompt):
+        start = len(opens)
+        yield _call(b["id"])
+        yield _call(a["id"])
+        window.extend(opens[start:])
+
+    record = _install_agent(monkeypatch, {job_id: script})
+    success, _doc, final, error = cron_scheduler.run_job(cron_jobs.get_job(job_id))
+
+    assert (success, final, error) == (True, "report written", None)
+    read_b, read_a = record["results"][job_id]
+    _assert_reads_only(read_b, world, root, key="B")
+    assert _refused(read_a)
+    assert _boards_opened(window) == [_board_db(root, b["board"]).resolve()]
+
+    back = owner_client.put(
+        f"/api/cron/jobs/{job_id}", json={"updates": {"project": a["slug"]}}, params={"profile": "default"},
+    )
+    assert back.status_code == 200, back.text
+    assert cron_jobs.get_job(job_id)["project"] == a["slug"]
+    assert _approvals(root) == {job_id: {"receipt": entry["receipt"], "superseded": True}}
+    assert report_approval.lookup_report_approval("default", job_id) is None

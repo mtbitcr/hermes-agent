@@ -164,3 +164,111 @@ def test_list_route_reads_the_capabilities_query_parameter():
     assert plain.status_code == 200
     assert all("project" not in job for job in plain.json())
     assert [job["project"] for job in asked.json()] == [project["slug"]]
+
+
+_RECEIPT_ONLY = (
+    "report_approvals", "receipt", "superseded", "schema_version", "job_id", "namespace",
+    "actor", "approver_ref", "project_id", "slug", "project_created_at", "saved_at", "step",
+    "required", "definition_sha256",
+)
+
+
+@pytest.fixture
+def owner_client():
+    """The real dashboard app behind its gate, signed in once as the one basic
+    account with a disposable password."""
+    import secrets
+
+    from fastapi.testclient import TestClient
+
+    import plugins.dashboard_auth.basic as basic
+    from hermes_cli.dashboard_auth import clear_providers, register_provider
+
+    password = secrets.token_urlsafe(18)
+    state = web_server.app.state
+    previous = {name: getattr(state, name, None) for name in ("bound_host", "bound_port", "auth_required")}
+    clear_providers()
+    register_provider(basic.BasicAuthProvider(
+        username="owner", password_hash=basic.hash_password(password), secret=secrets.token_bytes(32),
+    ))
+    state.bound_host, state.bound_port, state.auth_required = "fly-app.fly.dev", 443, True
+    client = TestClient(web_server.app, base_url="https://fly-app.fly.dev")
+    login = client.post("/auth/password-login", json={
+        "provider": "basic", "username": "owner", "password": password,
+    })
+    assert login.status_code == 200, login.text
+    try:
+        yield client
+    finally:
+        client.close()
+        clear_providers()
+        for name, value in previous.items():
+            setattr(state, name, value)
+
+
+def test_receipted_job_keeps_the_link_capability_and_hides_the_receipt(owner_client, monkeypatch):
+    """Review round 1, finding 3 (facts points 3, 5 and 17): with a job the
+    signed-in owner approved in the store, the optional link and the list
+    answer keep their capability, and no answer carries the private map or any
+    receipt field: the approved job answers with the same fields as an ordinary
+    dated job saved through the same route."""
+    import time
+    from datetime import timedelta
+
+    with monkeypatch.context() as clock:  # the Project predates the job by an hour
+        backdated = int(time.time()) - 3600
+        clock.setattr(projects_db, "_now", lambda: backdated)
+        project = _make_project()
+    run_at = (cron_jobs._hermes_now() + timedelta(days=1)).replace(microsecond=0).isoformat()
+    body = {
+        "prompt": "say hi", "schedule": run_at, "name": "linked", "project": project["slug"],
+        "enabled_toolsets": ["project_steward"],
+    }
+    approved = owner_client.post(
+        "/api/cron/jobs?profile=default", headers={"Idempotency-Key": "link-" + "a" * 32},
+        json={**body, "approve_project_report": {
+            "project_id": project["id"], "lifecycle_revision": 0,
+            "step": "project_steward_snapshot", "required": True,
+        }},
+    )
+    assert approved.status_code == 200, approved.text
+    plain = owner_client.post(
+        "/api/cron/jobs?profile=default", headers={"Idempotency-Key": "link-" + "b" * 32}, json=body,
+    )
+    assert plain.status_code == 200, plain.text
+    recurring = _create(project=project["slug"])
+    ids = [approved.json()["id"], plain.json()["id"], recurring["id"]]
+
+    data = json.loads(cron_jobs._current_cron_store().jobs_file.read_text(encoding="utf-8"))
+    assert list(data["report_approvals"]) == [ids[0]]
+    receipt = data["report_approvals"][ids[0]]["receipt"]
+    assert receipt["project_id"] == project["id"] and receipt["slug"] == project["slug"]
+
+    with_cap = {job["id"]: job for job in web_server._list_cron_jobs_sync("default", include_project=True)}
+    without_cap = {job["id"]: job for job in web_server._list_cron_jobs_sync("default")}
+    assert [with_cap[job_id]["project"] for job_id in ids] == [project["slug"]] * 3
+    assert sorted(without_cap) == sorted(ids)
+    assert all("project" not in job for job in without_cap.values())
+    routed_plain = owner_client.get("/api/cron/jobs?profile=default")
+    routed_asked = owner_client.get("/api/cron/jobs?profile=default&capabilities=automation_project")
+    one = owner_client.get(f"/api/cron/jobs/{ids[0]}?profile=default")
+    assert routed_plain.status_code == routed_asked.status_code == one.status_code == 200
+    assert all("project" not in job for job in routed_plain.json())
+    assert {job["id"]: job["project"] for job in routed_asked.json()} == dict.fromkeys(ids, project["slug"])
+
+    answers = {
+        "create": (approved.json(), plain.json()),
+        "list": (with_cap[ids[0]], with_cap[ids[1]]),
+        "plain list": (without_cap[ids[0]], without_cap[ids[1]]),
+        "routed": tuple({job["id"]: job for job in routed_asked.json()}[i] for i in ids[:2]),
+        "one": (one.json(), owner_client.get(f"/api/cron/jobs/{ids[1]}?profile=default").json()),
+    }
+    for name, (receipted, ordinary) in answers.items():
+        assert sorted(receipted) == sorted(ordinary), name
+        assert not set(receipted) & set(_RECEIPT_ONLY), name
+    texts = [approved.text, routed_plain.text, routed_asked.text, one.text,
+             json.dumps(list(with_cap.values())), json.dumps(list(without_cap.values()))]
+    for text in texts:
+        for name in ("report_approvals", "approver_ref", "definition_sha256", "superseded",
+                     receipt["approver_ref"], receipt["definition_sha256"], project["id"]):
+            assert name not in text
