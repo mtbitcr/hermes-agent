@@ -13507,6 +13507,14 @@ class APIServerAdapter(BasePlatformAdapter):
                 **waiting,
                 **planning_v2,
             )
+            from hermes_cli.owner_planning_results import PLANNING_RESULTS_CAPABILITY, read_planning_results
+
+            if _owner_workspace_capability_requested(request, PLANNING_RESULTS_CAPABILITY):
+                # Cleaning a long file can take seconds, so it leaves the event loop.
+                snapshot["planning_results"] = await asyncio.to_thread(
+                    read_planning_results, snapshot["project"]["id"], snapshot["project"]["board"],
+                    request.query.getall("planning_result", []),
+                )
         except OwnerWorkspaceError as exc:
             if exc.code == "project_not_found":
                 return web.json_response(
