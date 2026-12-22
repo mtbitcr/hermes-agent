@@ -17,7 +17,7 @@ import os
 import random
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional
 
 from agent.display import (
@@ -100,7 +100,12 @@ def _budget_for_agent(agent) -> BudgetConfig:
     """
     try:
         ctx = getattr(getattr(agent, "context_compressor", None), "context_length", None)
-        return budget_for_context_window(int(ctx) if ctx else None)
+        budget = budget_for_context_window(int(ctx) if ctx else None)
+        from model_tools import _task_tool_limit
+        if _task_tool_limit() is not None:
+            # A daily review worker has no file tool: its one card read may fill the turn budget instead of spilling.
+            budget = replace(budget, tool_overrides={**budget.tool_overrides, "kanban_show": budget.turn_budget})
+        return budget
     except Exception:
         return DEFAULT_BUDGET
 
