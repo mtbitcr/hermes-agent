@@ -7,6 +7,7 @@ origin a real bare repository, so every call passes the allowlist."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -478,6 +479,160 @@ def test_evidence_that_changed_while_main_was_read_again_stores_no_second_start(
     assert happened == [changed] and _not_sent(scene, tid) and _codes(kb, tid) == RED
     assert [row[:4] for row in _ledger(kb, tid)] == [
         (head, 41, head, "closed_outside" if changed == "row_state" else "open")]
+
+
+# --- an opt-in withdrawn before the second start is stored ------------------------------------------------------------
+
+WITHDRAWN = {  # what the config file says once one of the three settings no longer opts in
+    "record": {**ACT, "outside_cause": "record"}, "off": {**ACT, "outside_cause": "off"},
+    "no_outside_cause": {"exact_base": True}, "exact_base_off": {**ACT, "exact_base": False},
+    "no_exact_base": {"outside_cause": "act"}, "delivery_off": {**ACT, "enabled": False}}
+
+
+def _as_the_pull_request_is_read_again(scene, tid, change) -> None:
+    """``change`` happens once, at the second start's read of the pull request after main: its last read of GitHub."""
+    _as_main_is_read_again(scene, tid, lambda: scene[3]["hooks"].update(PULL=change))
+
+
+def _stored(scene, tid) -> tuple:
+    """All that a second start changes: the card's delivery rows, whole, each event on the board, and the head of the
+    card's branch in the bare repository."""
+    kb, root, repo, gh = scene
+    db = kb.kanban_db_path()
+    return (_raw(db, "SELECT * FROM kanban_deliveries WHERE source_task_id = ?", tid),
+            [(event["task_id"], event["kind"], json.loads(event["payload"] or "{}").get("code"))
+             for event in _raw(db, "SELECT task_id, kind, payload FROM task_events ORDER BY id")],
+            _git(gh["bare"], "rev-parse", f"refs/heads/delivery/{tid}"))
+
+
+@pytest.mark.parametrize("read", ["main", "pull_request"])
+@pytest.mark.parametrize("withdrawn", WITHDRAWN)
+def test_an_opt_in_withdrawn_while_the_second_start_reads_github_stores_none_and_the_next_pass_ends_as_today(
+        scene, monkeypatch, withdrawn, read):
+    """The settings count as they are when the second start would be stored, not as they were before its reads. The row
+    stays as it was, so the next pass acts on the settings of its own time."""
+    kb, root, repo, gh = scene
+    tid, head, main = _red_head(scene, monkeypatch)
+    rows, events, branch = _stored(scene, tid)
+    kept = (rows, [*events, *((tid, "delivery_review_waiting", code) for code in RED)], branch)
+    happened = []
+
+    def withdraw():
+        happened.append((_codes(kb, tid), len(gh["calls"])))
+        _delivery(root, **WITHDRAWN[withdrawn])
+
+    (_as_main_is_read_again if read == "main" else _as_the_pull_request_is_read_again)(scene, tid, withdraw)
+
+    _tick(kb)
+
+    [(codes, calls)] = happened
+    assert codes == RED  # the pass had made its records, so this was no earlier read
+    assert _not_sent(scene, tid) and _stored(scene, tid) == kept and branch == head
+    assert _ledger(kb, tid) == [(head, 41, head, "open", None, None)]
+    assert gh["calls"][calls:] == [("GET", f"/repos/{REPO}/pulls/41")] * (read == "main")  # the pass's last read
+    for _ in range(2):  # the work goes back in the next pass, and one time
+        _tick(kb)
+        if withdrawn == "delivery_off":
+            assert _stored(scene, tid) == kept
+            continue
+        assert _returned_once(kb, tid, REASON, [FLAKY])["branch_name"] == _branch(tid, head)
+        assert _codes(kb, tid) == [*RED, "red_check_returned"] and _second_starts(kb, tid) == _updated(kb, tid) == []
+        assert _ledger(kb, tid) == [(head, 41, head, "open", None, None)]
+
+
+@pytest.mark.parametrize("withdrawn", WITHDRAWN)
+def test_an_opt_in_set_again_after_a_withdrawal_gives_the_approved_head_its_one_second_start(
+        scene, monkeypatch, withdrawn):
+    """A second start that was not stored is not used up; the one made later is, and the next red check goes back."""
+    kb, root, repo, gh = scene
+    tid, head, main = _red_head(scene, monkeypatch)
+    _as_the_pull_request_is_read_again(scene, tid, lambda: _delivery(root, **WITHDRAWN[withdrawn]))
+    _tick(kb)
+    assert _not_sent(scene, tid) and _codes(kb, tid) == RED
+    _delivery(root, **ACT)
+    os.utime(root / "config.yaml", (0, 0))  # "act" is as long as "off", and the loader compares time and length
+
+    _tick(kb)
+
+    [updated] = _updated(kb, tid)
+    update = updated["update_head"]
+    assert _second_starts(kb, tid) == [head] and _parents(repo, update) == [head, main]
+    assert _ledger(kb, tid) == [(head, 41, head, "updated", None, None), (update, 41, update, "open", None, None)]
+    assert _git(gh["bare"], "rev-parse", f"refs/heads/delivery/{tid}") == update
+    for _ in range(2):
+        _tick(kb)
+    assert _second_starts(kb, tid) == [head] and len(_updated(kb, tid)) == 1
+    assert _returned_once(kb, tid, REASON, [FLAKY])["branch_name"] == _branch(tid, update)
+
+
+@pytest.mark.parametrize("withdrawn", WITHDRAWN)
+def test_an_opt_in_withdrawn_as_the_write_transaction_begins_stores_no_second_start(scene, monkeypatch, withdrawn):
+    """The write can wait for the board after the last read of GitHub, so only settings read inside it are current."""
+    kb, root, repo, gh = scene
+    tid, head, main = _red_head(scene, monkeypatch)
+    begin, due, happened = kb.write_txn, [], []
+
+    @contextlib.contextmanager
+    def write_txn(conn, **options):
+        with begin(conn, **options) as begun:
+            if due:
+                due.clear()
+                happened.append(conn.in_transaction)
+                _delivery(root, **WITHDRAWN[withdrawn])
+            yield begun
+
+    monkeypatch.setattr(kb, "write_txn", write_txn)
+    _as_the_pull_request_is_read_again(scene, tid, lambda: due.append(withdrawn))
+
+    _tick(kb)
+
+    assert happened == [True] and _not_sent(scene, tid) and _codes(kb, tid) == RED
+    assert _ledger(kb, tid) == [(head, 41, head, "open", None, None)]
+
+
+def _a_link_to_itself(config) -> None:
+    config.unlink()
+    config.symlink_to(config)
+
+
+def _a_folder(config) -> None:
+    config.unlink()
+    config.mkdir()
+
+
+@pytest.mark.parametrize("written, stored", [
+    *(pytest.param({setting: value}, False, id=f"{setting}_{name}")
+      for setting, on in (("enabled", "true"), ("outside_cause", "act"), ("exact_base", "true"))
+      for name, value in (("negative", -1), ("zero", 0), ("empty", ""), ("multibyte", f"{on}ā"), ("nul", f"{on}\0"))),
+    pytest.param(lambda config: config.unlink(), False, id="no_file"),
+    pytest.param(lambda config: config.write_text("", encoding="utf-8"), False, id="empty_file"),
+    pytest.param(_a_link_to_itself, False, id="a_read_that_raises"),
+    pytest.param(lambda config: config.write_text("kanban: [", encoding="utf-8"), True, id="not_parsed"),
+    pytest.param(_a_folder, True, id="not_opened"),
+])
+def test_the_settings_count_at_the_write_as_their_readers_answer_them(scene, monkeypatch, written, stored):
+    """Any other value, no file, or a file the loader cannot look at is a withdrawal. One it cannot open or parse is
+    not: the loader keeps the settings it read last, for this read as for every other of the process."""
+    kb, root, repo, gh = scene
+    tid, head, main = _red_head(scene, monkeypatch)
+    happened = []
+
+    def change():
+        happened.append(_codes(kb, tid))
+        if callable(written):
+            written(root / "config.yaml")
+        else:
+            _delivery(root, **{**ACT, **written})
+
+    _as_the_pull_request_is_read_again(scene, tid, change)
+
+    _tick(kb)
+
+    assert happened == [RED]
+    if stored:
+        assert _second_starts(kb, tid) == [head] and len(_updated(kb, tid)) == 1
+    else:
+        assert _not_sent(scene, tid) and _ledger(kb, tid) == [(head, 41, head, "open", None, None)]
 
 
 # --- the record of a second start -------------------------------------------------------------------------------------

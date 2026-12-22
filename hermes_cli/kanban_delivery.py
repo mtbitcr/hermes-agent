@@ -1296,7 +1296,8 @@ def _second_start(db_path: Path, github, repository: str, row: dict, read: tuple
     step then makes a new head, on which GitHub starts the checks by itself. ``(the work goes back as today, the
     state stored)``: it goes back once a second start or a return of that approved head is recorded, on whichever head
     of its update chain the row is, and for a head the update step makes no clean update of: it would send that one
-    back naming no failed test, or refuse it on each pass."""
+    back naming no failed test, or refuse it on each pass. The transaction that stores the record reads the settings
+    again: with an opt-in withdrawn by then nothing is stored, and a later pass acts on the settings of its own time."""
     from hermes_cli.kanban_delivery_update import _approved_base
 
     if outside_cause_settings() != "act" or not exact_base_settings():
@@ -1320,7 +1321,9 @@ def _second_start(db_path: Path, github, repository: str, row: dict, read: tuple
     if not at_head:
         return False, stored
     with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
-        if not delivery_settings() or not _unchanged(conn, row, read):
+        if not delivery_settings() or outside_cause_settings() != "act" or not exact_base_settings():
+            return False, None  # an opt-in was withdrawn while GitHub was read: the second start is not used up
+        if not _unchanged(conn, row, read):
             return False, None  # the row or its source card changed while GitHub was read: nothing is stored
         if _reworking(conn, source, head):
             return True, None  # H's work is back with its builder already: this is not its first red check
