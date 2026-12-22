@@ -65,6 +65,7 @@ from hermes_cli import kanban_db, owner_project_review_owner_line as owner_steps
 from hermes_cli import owner_project_summary as summary
 from hermes_cli import owner_project_summary_events as events
 from hermes_cli.kanban_recommendation_closure import content_link, delivery_after_undo
+from hermes_cli.owner_project_review_refusal import class_refusal
 from hermes_cli.owner_project_review_suggestions import _review_closures, check_closure_shapes, check_plan_suggestions, check_required_closures, check_required_proof_current, closure_rule_published, needs_no_card
 from hermes_cli.sqlite_util import write_txn
 
@@ -400,7 +401,7 @@ def _classify_review(sources: dict[str, list[dict]], claims: Any, *, now: int, s
                 )
             ), None)
             if replacement is None:
-                raise ReviewRefused("review_class_evidence_required")
+                raise class_refusal(ReviewRefused, tid, by_item[tid]["class"])
             actual, evidence = "superseded", [replacement]
         elif card.get("status") == "archived" and isinstance(card.get("last_event_at"), int) and is_stale(
             vienna_date(card["last_event_at"]), vienna_date(now), stale_days,
@@ -408,7 +409,7 @@ def _classify_review(sources: dict[str, list[dict]], claims: Any, *, now: int, s
             actual, evidence = "stale", [f"tasks:{tid}"]
         elif card.get("status") in {"running", "review"}:
             actual, evidence = "current", [f"tasks:{tid}"]
-        elif waiting and by_item[tid]["class"] == "still actionable" and f"decisions:wait:{tid}" in by_item[tid]["evidence"]:
+        elif waiting and by_item[tid]["class"] in ("still actionable", "current") and f"decisions:wait:{tid}" in by_item[tid]["evidence"]:
             actual, evidence, actor = "still actionable", [f"decisions:wait:{tid}"], "owner"
         elif (tid in suggestions and suggestions[tid]["decision"] == "pending"
               and not (suggestions[tid].get("closure") and suggestions[tid]["closure"].get("undone_at") is None)
@@ -435,14 +436,14 @@ def _classify_review(sources: dict[str, list[dict]], claims: Any, *, now: int, s
                     not set(evidence) <= set(by_item[tid]["evidence"])
                     or (tid in tasks and kanban_db.task_event_revision(board, tid) != card.get("event_revision"))
                 ):
-                    raise ReviewRefused("review_class_evidence_required")
+                    raise class_refusal(ReviewRefused, tid, by_item[tid]["class"])
         else:
-            raise ReviewRefused("review_class_evidence_required")
+            raise class_refusal(ReviewRefused, tid, by_item[tid]["class"])
         # The owner accepted the suggestion, so a claim of still actionable is not refused; the kernel's class is stored.
         accepted_claim = (tid in suggestions and suggestions[tid]["decision"] == "accepted"
                           and by_item[tid]["class"] == "still actionable")
         if by_item[tid]["class"] not in {"answered", "stale", "current", actual} and not accepted_claim:
-            raise ReviewRefused("review_class_evidence_required")
+            raise class_refusal(ReviewRefused, tid, by_item[tid]["class"], actual or "answered")
         if actual is None:
             continue
         # Worker labels never settle an item. Each saved mechanical class names the kernel's own state evidence.
