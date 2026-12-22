@@ -152,17 +152,55 @@ def _database_has_content(conn: sqlite3.Connection) -> bool:
         return False
 
 
+# Longest ``resolve_journal_mode`` waits for ``hermes_cli.config._CONFIG_LOCK`` when another thread holds it and nothing
+# is remembered yet for the active home.
+_CONFIG_LOCK_WAIT_SECONDS = 5.0
+# ``database.journal_mode`` as last read from the configuration, per active home (``str(get_hermes_home())``).
+_journal_mode_by_home: Dict[str, str] = {}
+_journal_mode_by_home_lock = threading.Lock()
+
+
 def resolve_journal_mode() -> str:
     """The configured ``database.journal_mode`` (``wal`` default; ``delete`` for filesystems without WAL-safe
-    durability: macOS virtiofs, NFS, SMB). Invalid values fail safe to ``wal``."""
+    durability: macOS virtiofs, NFS, SMB). Invalid values fail safe to ``wal``.
+
+    Reading the setting takes ``hermes_cli.config._CONFIG_LOCK``, while ``save_config`` holds that lock and waits for
+    the init lock of a store whose opener is in here, so this never waits for it without a limit. With the lock free
+    or held by this thread it reads the setting and remembers the answer for the active home. With another thread
+    holding it, it answers what was last read for that home at once; with nothing read yet it waits for the lock at
+    most ``_CONFIG_LOCK_WAIT_SECONDS`` and then answers ``wal``, as it does for an unreadable config. Remembering is
+    safe because ``apply_wal_with_fallback`` never turns a live WAL database into ``delete``."""
     try:
         from hermes_cli.config import load_config_readonly
-        database = (load_config_readonly() or {}).get("database", {})
-        raw = database.get("journal_mode", "wal") if isinstance(database, dict) else "wal"
+        from hermes_constants import get_hermes_home
+
+        home = str(get_hermes_home())
+        config_lock = getattr(sys.modules.get("hermes_cli.config"), "_CONFIG_LOCK", None)
+        with contextlib.ExitStack() as held:
+            if config_lock is not None:
+                if not config_lock.acquire(blocking=False):
+                    with _journal_mode_by_home_lock:
+                        remembered = _journal_mode_by_home.get(home)
+                    if remembered is not None:
+                        return remembered
+                    wait = _CONFIG_LOCK_WAIT_SECONDS
+                    wait = wait if isinstance(wait, (int, float)) and wait > 0 else 0
+                    if not config_lock.acquire(timeout=wait):
+                        logger.warning(
+                            "journal_mode: the configuration lock stayed taken by another thread for %.1fs and no "
+                            "earlier answer is known for %s; using journal_mode=wal for this open.", wait, home)
+                        return "wal"
+                # Held across the whole read, then released through its context-manager exit on every way out.
+                held.push(config_lock)
+            database = (load_config_readonly() or {}).get("database", {})
+            raw = database.get("journal_mode", "wal") if isinstance(database, dict) else "wal"
+            mode = raw.strip().lower() if isinstance(raw, str) else ""
+            mode = mode if mode in ("wal", "delete") else "wal"
+            with _journal_mode_by_home_lock:
+                _journal_mode_by_home[home] = mode
     except Exception:
         return "wal"
-    mode = raw.strip().lower() if isinstance(raw, str) else ""
-    return mode if mode in ("wal", "delete") else "wal"
+    return mode
 
 
 class WalUnsupportedError(sqlite3.OperationalError):
