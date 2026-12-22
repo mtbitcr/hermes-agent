@@ -48,7 +48,7 @@ from hermes_cli.backup import _SQLITE_HEADER, _iter_backup_files, _safe_copy_db
 from hermes_cli.managed_uv import resolve_uv
 from hermes_cli.profiles import _PROFILE_ID_RE
 from hermes_cli.release_routes import RoutePlan, apply_routes
-from hermes_cli.release_runner import PLATFORM_UNITS, EnvironmentUnreadable
+from hermes_cli.release_runner import PLATFORM_UNITS, EnvironmentUnreadable, RouteNotProven
 from hermes_cli.sqlite_safe_read import has_live_connection, read_header_bytes_preopen
 from hermes_cli.update_receipt import collect_fleet_versions
 from hermes_constants import get_default_hermes_root, named_profile_is_deleted
@@ -77,6 +77,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # The health readback asks the host's own address, so no proxy from the environment stands
 # between, and the answer must come from the address itself.
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+# The routes readback (plan 2.6) asks each added route with every template name as this
+# reference, which no record holds, and reads at most this much of each answer. _NOT_SERVED is
+# the listener's error for a role it does not serve.
+_TEMPLATE_NAME = re.compile(r"\{[^{}]*\}")
+_ROUTE_REFERENCE = "0" * 32
+_ROUTE_ANSWER_BYTES = 65536
+_NOT_SERVED = "Unknown or unconfigured profile"
 # R6's two reads, run by node inside the Workspace container as the manual release runs them: with
 # the platform address and access file the container's environment names, the projects list, then
 # the board of the first project. The script writes nothing, not even an error, so neither a
@@ -136,6 +143,9 @@ class ReleaseHostActions:
         self.config_snapshot = ""
         # The route entries the forward move writes into the live configuration. Empty: none.
         self.planned_routes = RoutePlan((), ())
+        # The local listener's address, read by the owner write watch's rule before the units
+        # stop; the routes readback asks it. Empty: unknown.
+        self.listener_base = ""
         # The environment snapshot this release took: the one its restore moves back.
         self.environment_snapshot = ""
 
@@ -580,6 +590,17 @@ class ReleaseHostActions:
     def health_ok(self) -> bool:
         return _answers_ok(self.health_url)
 
+    def routes_answer(self, version: str) -> bool:
+        """The routes readback (plan 2.6): on NEW, each route the plan adds answers for each of its
+        roles, one request each with no key to the local listener. True for PREV and for a plan
+        that adds none, with no request; otherwise raises RouteNotProven naming the first route
+        and role that did not prove itself, with its verdict."""
+        for role, route in self.planned_routes.added() if version == self.config_snapshot else ():
+            verdict, status = _route_verdict(self.listener_base, role, route)
+            if verdict:
+                raise RouteNotProven(route, role, verdict, status)
+        return True
+
     def workspace_reads_ok(self) -> bool:
         """R6: the projects list and one board read both succeed inside the Workspace container,
         within the time limit. What the read writes goes nowhere, so neither a response nor the
@@ -790,6 +811,53 @@ def _read_config_save(saved: Path) -> list[Path]:
 def _sha256(path: Path) -> str:
     """The SHA-256 of the bytes of a file, as release_host's _digests takes it."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _route_verdict(base: str, role: str, route: str) -> tuple[str, int | str]:
+    """Plan 2.6's verdict on one request for ``route`` to the local listener at ``base``, under the
+    role's prefix: the route's method, each template name as zeros, no key, no body, no proxy, no
+    redirect, the readback's time limit. "" when the route is live, with the status, or why no
+    status came."""
+    if not base:
+        return "did not answer", "listener unknown"
+    method, _, template = route.partition(" ")
+    path = _TEMPLATE_NAME.sub(_ROUTE_REFERENCE, template)
+    request = urllib.request.Request(f"{base}/p/{role}{path}", method=method)
+    try:
+        try:
+            with _DIRECT.open(request, timeout=READBACK_TIMEOUT_SECONDS) as answer:
+                return _route_answer(answer.status, answer.read(_ROUTE_ANSWER_BYTES))
+        except urllib.request.HTTPError as answer:  # a 4xx or 5xx, or a redirect not followed
+            with answer:
+                return _route_answer(answer.code, answer.read(_ROUTE_ANSWER_BYTES))
+    except TimeoutError:
+        return "did not answer", "timeout"
+    except urllib.request.URLError as error:
+        if isinstance(error.reason, TimeoutError):
+            return "did not answer", "timeout"
+        if isinstance(error.reason, ConnectionRefusedError):
+            return "did not answer", "refused connection"
+        return "did not answer", "no answer"
+    except (OSError, ValueError, http.client.HTTPException):
+        return "did not answer", "no answer"
+
+
+def _route_answer(status: int, body: bytes) -> tuple[str, int]:
+    """The verdict table of plan 2.6 on a status and the start of its body."""
+    if status == 401:
+        return "", status
+    try:
+        data = json.loads(body.decode("utf-8"))  # decoded here: no codec is looked up
+    except (ValueError, RecursionError):  # not JSON
+        return ("route not registered by NEW" if status == 404 else "did not answer"), status
+    error = data.get("error") if isinstance(data, dict) else None
+    if status == 403 and isinstance(error, dict) and error.get("code") == "route_not_allowed":
+        return "entry missing", status
+    if status == 404 and error == _NOT_SERVED:
+        return "role not served by the gateway", status
+    if status == 404 and error:
+        return "", status  # the route answered about the zero reference
+    return "did not answer", status
 
 
 def _answers_ok(url: str) -> bool:
