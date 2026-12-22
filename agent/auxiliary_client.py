@@ -2077,18 +2077,29 @@ class _AnthropicCompletionsAdapter:
         # form is the documented Anthropic SDK passthrough for non-standard
         # request body keys; merge on top of whatever build_anthropic_kwargs
         # already produced (e.g. fast-mode ``speed``) so call-time settings
-        # survive. Two exclusions:
+        # survive. Three exclusions:
         #   - ``reasoning``: the OpenAI-shaped config dict is TRANSLATED into
         #     the native ``thinking`` field above (build_anthropic_kwargs);
         #     forwarding the raw field alongside would double-specify
         #     reasoning and 400 on strict gateways.
         #   - ``_``-prefixed keys: private Hermes plumbing (_reasoning_config
         #     et al.), never wire fields.
+        #   - a raw ``thinking`` entry of type disabled/between_tools on the
+        #     5.6 models, which answer it with HTTP 400.
         caller_extra_body = kwargs.get("extra_body")
         if caller_extra_body and isinstance(caller_extra_body, dict):
+            from agent.anthropic_adapter import _NO_DISABLE_5_6_CLAUDE_SUBSTRINGS, _model_matches
+
+            no_raw_disable = _model_matches(model, _NO_DISABLE_5_6_CLAUDE_SUBSTRINGS)
             passthrough = {
                 k: v for k, v in caller_extra_body.items()
                 if k != "reasoning" and not str(k).startswith("_")
+                and not (
+                    no_raw_disable
+                    and k == "thinking"
+                    and isinstance(v, dict)
+                    and v.get("type") in ("disabled", "between_tools")
+                )
             }
             if passthrough:
                 existing = anthropic_kwargs.get("extra_body") or {}

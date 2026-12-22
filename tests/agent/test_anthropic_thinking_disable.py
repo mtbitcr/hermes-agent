@@ -210,3 +210,126 @@ class TestDisableVerdictHelper:
         from agent.anthropic_adapter import _accepts_thinking_disable
 
         assert _accepts_thinking_disable("anthropic/claude-opus-6") is True
+
+
+# Opus 5.6 and Sonnet 5.6 answer ``thinking: {"type": "disabled"}`` (and
+# ``between_tools``) with HTTP 400, so a thinking-off request carries no field.
+MODELS_56 = [
+    f"{prefix}claude-{family}-5{sep}6"
+    for family in ("opus", "sonnet")
+    for sep in ("-", ".")
+    for prefix in ("", "anthropic/")
+]
+# The older 5.0 models still accept the disable.
+OLDER_MODELS = ["claude-opus-5", "claude-sonnet-5"]
+
+
+class _AgentStandIn:
+    """Minimal agent surface _reasoning_config_for_wire needs."""
+
+    def __init__(self, reasoning_config, ephemeral_off=False):
+        self.reasoning_config = reasoning_config
+        self._ephemeral_reasoning_off = ephemeral_off
+
+
+class TestFiveSixModelsNeverGetTheDisable:
+    @pytest.mark.parametrize("preserve_dots", [False, True])
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_thinking_off_sends_no_thinking_and_no_output_config(
+        self, model: str, preserve_dots: bool
+    ) -> None:
+        for cfg in (
+            {"enabled": False},
+            {"enabled": False, "effort": "high"},
+            {"enabled": False, "effort": "none"},
+        ):
+            kwargs = _kwargs(model, cfg, preserve_dots=preserve_dots)
+            assert "thinking" not in kwargs, (model, cfg)
+            assert "output_config" not in kwargs, (model, cfg)
+
+    def test_mixed_case_id_is_the_same_family(self) -> None:
+        kwargs = _kwargs("Claude-Opus-5-6", {"enabled": False})
+        assert "thinking" not in kwargs
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_thinking_off_on_the_portal_route_keeps_the_id_and_omits_the_field(
+        self, model: str
+    ) -> None:
+        kwargs = _kwargs(
+            model,
+            {"enabled": False},
+            base_url="https://inference-api.nousresearch.com/v1",
+        )
+        assert "thinking" not in kwargs
+
+    @pytest.mark.parametrize("preserve_dots", [False, True])
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_thinking_on_is_still_adaptive_with_the_requested_effort(
+        self, model: str, preserve_dots: bool
+    ) -> None:
+        for effort in ("low", "high", "xhigh", "max"):
+            kwargs = _kwargs(
+                model, {"enabled": True, "effort": effort}, preserve_dots=preserve_dots
+            )
+            assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+            assert kwargs["output_config"] == {"effort": effort}
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_no_reasoning_config_sends_no_thinking_field(self, model: str) -> None:
+        assert "thinking" not in _kwargs(model, None)
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_verdict_helper_refuses_the_disable(self, model: str) -> None:
+        from agent.anthropic_adapter import _accepts_thinking_disable
+
+        assert _accepts_thinking_disable(model) is False
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_later_try_after_a_cut_off_answer_sends_no_thinking(self, model: str) -> None:
+        """The one-shot thinking-off flag turns a thinking-ON config into a
+        disable; for the 5.6 models that must still leave the field out."""
+        from agent.chat_completion_helpers import _reasoning_config_for_wire
+
+        agent = _AgentStandIn({"enabled": True, "effort": "high"}, ephemeral_off=True)
+        cfg = _reasoning_config_for_wire(agent)
+        assert cfg["enabled"] is False
+        kwargs = _kwargs(model, cfg)
+        assert "thinking" not in kwargs
+        assert "output_config" not in kwargs
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_after_the_one_shot_flag_is_spent_thinking_is_adaptive_again(
+        self, model: str
+    ) -> None:
+        from agent.chat_completion_helpers import _reasoning_config_for_wire
+
+        agent = _AgentStandIn({"enabled": True, "effort": "high"}, ephemeral_off=True)
+        _reasoning_config_for_wire(agent)
+        kwargs = _kwargs(model, _reasoning_config_for_wire(agent))
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert kwargs["output_config"] == {"effort": "high"}
+
+
+class TestOlderModelsKeepTheDisable:
+    @pytest.mark.parametrize("preserve_dots", [False, True])
+    @pytest.mark.parametrize("model", OLDER_MODELS)
+    def test_first_try_still_sends_the_disable(
+        self, model: str, preserve_dots: bool
+    ) -> None:
+        kwargs = _kwargs(model, {"enabled": False}, preserve_dots=preserve_dots)
+        assert kwargs["thinking"] == {"type": "disabled"}
+        assert "output_config" not in kwargs
+
+    @pytest.mark.parametrize("model", OLDER_MODELS)
+    def test_later_try_still_sends_the_disable(self, model: str) -> None:
+        from agent.chat_completion_helpers import _reasoning_config_for_wire
+
+        agent = _AgentStandIn({"enabled": True, "effort": "high"}, ephemeral_off=True)
+        kwargs = _kwargs(model, _reasoning_config_for_wire(agent))
+        assert kwargs["thinking"] == {"type": "disabled"}
+
+    @pytest.mark.parametrize("model", OLDER_MODELS)
+    def test_thinking_on_is_unchanged(self, model: str) -> None:
+        kwargs = _kwargs(model, {"enabled": True, "effort": "high"})
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert kwargs["output_config"] == {"effort": "high"}
