@@ -16,7 +16,6 @@ from aiohttp.test_utils import TestClient, TestServer
 from hermes_cli import kanban_db as kb
 from hermes_cli import owner_rules
 from hermes_cli import owner_workspace as ow
-from hermes_cli.owner_questions import _checked_lookups
 from tests.gateway.test_api_server_owner_answers import (
     _API_KEY, _IDEMPOTENCY_KEY, _NOT_WAITING, _STORED_FAILURE, _answer, _answered, _app,
 )
@@ -171,9 +170,31 @@ async def test_the_route_takes_one_click_once_and_a_failed_step_saves_nothing(sc
     _assert_refused(two, 404, _NOT_WAITING, "decision_not_found")
     assert (_rules(scene, card), _rules(scene, raced)) == ([_rule(kind, _WORDS)], [_rule("stop")])
     assert [kb.get_task(scene.conn, c).status for c in (card, raced)] == ["review" if resumes else "blocked", "blocked"]
-    # Of an earlier stop only the declaration is a checked read, so a later lookup that fails ends as it did.
-    earlier = [make(scene.conn, scene.project, "Earlier") for make in (_stopped, _asked)]
-    assert [_checked_lookups(scene.conn, each)[0] for each in earlier] == [scene.conn] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["question", "finding"])
+async def test_one_rule_for_every_kind_of_stop_when_its_first_read_fails(scene, monkeypatch, stop):  # noqa: F811
+    """One rule for every kind of stop: the reply is unavailable, nothing is saved, and the question keeps waiting."""
+    card = _asked(scene.conn, scene.project, "Sign up form") if stop == "question" else _held(scene)
+    item, before = _served_item(await _served("owner_answer_v1"), scene.owner, card), scene.observed()
+    ref, owner, failed = item["decision_ref"], {"Authorization": f"Bearer {_API_KEY}"}, []
+    click = {"stop_ref": item["question"]["stop_ref"], "choice": 1, "words": None}
+
+    def execute(conn, sql, *given):
+        # The first lookup of the waiting cards inside the write, not the route's own read of the list before it.
+        if conn.in_transaction and not failed and sql.startswith("SELECT id, status, block_kind FROM tasks"):
+            failed.append(sql)
+            raise sqlite3.OperationalError("disk I/O error")
+        return conn.cursor().execute(sql, *given)
+
+    async with TestClient(TestServer(_app(_API_KEY))) as client:
+        with monkeypatch.context() as patch:
+            patch.setattr(type(scene.conn), "execute", execute)
+            refused = await _answer(client, ref, click, owner)
+        assert (refused[0], len(failed), scene.observed()) == (503, 1, before)
+        _assert_refused(refused, 503, _STORED_FAILURE, "owner_workspace_unavailable")
+        assert await _answer(client, ref, click, owner) == _answered(ref, click["stop_ref"], 1, True)
 
 
 def test_a_card_that_moved_on_takes_no_answer_and_a_rule_lasts_for_who_comes_after_it(scene):  # noqa: F811
