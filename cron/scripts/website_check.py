@@ -49,8 +49,8 @@ def _read(path: str) -> str:
 def _measure(alias: str, pages: list[str]) -> dict:
     command = ('docker run --rm -i --entrypoint sh "$(docker images -q raphael-journeys-browser | head -1)" -s -- '
                + " ".join(pages))
-    done = subprocess.run(["ssh", alias, command], input=IN_CONTAINER, capture_output=True, text=True, timeout=1500,
-                          check=True)
+    done = subprocess.run(["ssh", alias, command], input=IN_CONTAINER, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=1500, check=True)
     rows = {(page, form): scores for page, form, scores in map(json.loads, done.stdout.splitlines())}
     return {(page, form): rows[page, form] for page in pages for form in FORMS}  # KeyError: the run was cut off
 

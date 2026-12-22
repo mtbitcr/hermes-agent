@@ -120,6 +120,13 @@ def test_only_plain_page_addresses_reach_the_remote_command(site, monkeypatch):
     assert re.fullmatch(r"[^\n]* -s -- [a-z0-9/ -]+", seen[0][2])
 
 
+def test_the_remote_run_is_decoded_as_utf8_with_replacement(site, monkeypatch):
+    seen = []
+    monkeypatch.setattr(website_check.subprocess, "run", lambda command, **kw: seen.append(kw) or site.ssh(command, **kw))
+    website_check.main()
+    assert seen and all(kw["encoding"] == "utf-8" and kw["errors"] == "replace" for kw in seen)
+
+
 @pytest.mark.parametrize("html", ["", "no links", '<a href="/">', "é\x00٣"])
 def test_a_home_page_without_links_is_checked_alone(site, capsys, monkeypatch, html):
     _home(monkeypatch, site, html)
