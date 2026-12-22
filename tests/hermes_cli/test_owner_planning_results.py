@@ -14,8 +14,13 @@ import errno
 import io
 import json
 import os
+import shlex
 import sqlite3
+import subprocess
+import sys
 import time
+from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -25,9 +30,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from hermes_cli import kanban_db, owner_planning_results as planning, owner_workspace as ow
+from hermes_cli import kanban, kanban_db, owner_planning_results as planning, owner_workspace as ow
 from hermes_cli.config import get_config_path
 from hermes_constants import get_hermes_home
+from tools import kanban_tools
 
 _CAPABILITY = "planning_results_v1"
 _PLANNER = "raphael-planner"
@@ -104,6 +110,22 @@ def _attach(project: dict, task_id: str, name: str, data: bytes | str, *,
                     "UPDATE task_attachments SET created_at = ? WHERE id = ?", (at, attachment_id),
                 )
     return attachment_id
+
+
+def _uploaders(project: dict, task_id: str) -> list[str | None]:
+    """The stored uploader of each file of the task, oldest first."""
+    with _board(project) as conn:
+        return [item.uploaded_by for item in kanban_db.list_attachments(conn, task_id)]
+
+
+def _hermes(*argv: str) -> None:
+    """Run the real command in its own process: it chooses its profile when it starts."""
+    root = Path(__file__).resolve().parents[2]
+    done = subprocess.run(
+        [sys.executable, "-m", "hermes_cli.main", *argv], cwd=root,
+        env={**os.environ, "PYTHONPATH": str(root)}, capture_output=True, text=True, timeout=30,
+    )
+    assert done.returncode == 0, done.stderr or done.stdout
 
 
 def _execute(project: dict, sql: str, *params) -> None:
@@ -390,16 +412,92 @@ async def test_every_other_input_form_gives_null_without_an_error(project):
 # ---------------------------------------------------------------------------
 
 
+def _owner_types(line: str, home: Path) -> None:
+    """Run one line of the owner on a default install: no variable names a home or a profile."""
+    (home / ".hermes").symlink_to(get_hermes_home())
+    (home / ".hermes" / "profiles" / "work").mkdir(parents=True)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("HOME", str(home))
+        for name in ("HERMES_HOME", "HERMES_PROFILE", "HERMES_PROFILE_NAME"):
+            patch.delenv(name, raising=False)
+        if line.startswith("/kanban "):
+            assert "Attached" in kanban.run_slash(line.removeprefix("/kanban "))
+        else:
+            _hermes(*shlex.split(line)[1:])
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("uploader", ["owner", "dashboard", "user"])
-async def test_an_owner_upload_is_not_served(project, uploader):
+@pytest.mark.parametrize(("line", "uploader"), [
+    pytest.param("hermes kanban --board {board} attach {task} {file}", "default", id="plain"),
+    pytest.param("hermes kanban --board {board} attach {task} {file} --author anna", "anna", id="author"),
+    pytest.param("hermes -p work kanban --board {board} attach {task} {file}", "work", id="profile"),
+    pytest.param("/kanban --board {board} attach {task} {file}", "default", id="chat-command"),
+    *(pytest.param(None, name, id=ascii(name)) for name in (
+        "owner", "dashboard", "user", "0", "-1", " ", "Agent", "agent\x00", "Åsa 計画",
+    )),
+])
+async def test_an_owner_upload_is_not_served(project, tmp_path, line, uploader):
+    # The owner's file is the newest and alone longer than one answer may be.
+    text = "Text the owner uploaded\n" * 3000
     task_id = _task(project, summary="The draft is attached.")
-    _attach(project, task_id, "input.md", "Text the owner uploaded", by=uploader)
-    _attach(project, task_id, "draft.md", "The draft")
+    _attach(project, task_id, "draft.md", "The draft", at=1000)
+    if line is None:
+        _attach(project, task_id, "input.md", text, by=uploader)
+    else:
+        file = tmp_path / "input.md"
+        file.write_text(text, encoding="utf-8")
+        _owner_types(line.format(board=project["board"], task=task_id, file=file), tmp_path)
+    assert _uploaders(project, task_id) == ["agent", uploader]
     [body] = await _bodies(project, _query(task_id))
     assert b"Text the owner uploaded" not in body
     assert await _parts(project, task_id) == [
         _part("summary", "The draft is attached."), _part("file", "The draft"),
+    ]
+
+
+@contextlib.contextmanager
+def _planner_run(project: dict, task_id: str):
+    """Go on as the worker the dispatcher starts for the task, in the environment it gives that worker."""
+    (get_hermes_home() / "profiles" / _PLANNER).mkdir(parents=True)
+    with _board(project) as conn:
+        task = kanban_db.claim_task(conn, task_id)
+        workspace = kanban_db.resolve_workspace(task, board=project["board"])
+        kanban_db.set_workspace_path(conn, task_id, str(workspace))
+    worker = {}
+
+    def start(_argv, *, env, stdout, **_kwargs):
+        stdout.close()
+        worker.update(env)
+        return SimpleNamespace(pid=4242)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(subprocess, "Popen", start)
+        kanban_db._default_spawn(task, str(workspace), board=project["board"])
+    with pytest.MonkeyPatch.context() as patch:
+        for name in set(os.environ) - set(worker):
+            patch.delenv(name)
+        for name, value in worker.items():
+            patch.setenv(name, value)
+        yield workspace
+
+
+@pytest.mark.asyncio
+async def test_a_planner_file_is_served_whichever_platform_writer_stored_it(project):
+    task_id = _task(project, status="ready", completed_at=None)
+    with _planner_run(project, task_id) as workspace:
+        kanban_tools._handle_attach({"filename": "tool.md", "content_text": "From the attach tool"})
+        for name, text in (("command.md", "From the command"), ("artifact.md", "From the completion")):
+            (workspace / name).write_text(text, encoding="utf-8")
+        _hermes("kanban", "attach", task_id, str(workspace / "command.md"))
+        kanban_tools._handle_complete({
+            "summary": "The drafts are attached.", "artifacts": [str(workspace / "artifact.md")],
+        })
+    _attach(project, task_id, "rule.md", "From the owner rules", by="raphael")
+    assert _uploaders(project, task_id) == ["agent", _PLANNER, "kanban_complete", "raphael"]
+    assert await _parts(project, task_id) == [
+        _part("summary", "The drafts are attached."), _part("file", "From the owner rules"),
+        _part("file", "From the completion"), _part("file", "From the command"),
+        _part("file", "From the attach tool"),
     ]
 
 
@@ -430,10 +528,12 @@ async def test_a_copy_of_another_attachment_is_not_served(project):
 
 
 @pytest.mark.asyncio
-async def test_a_file_stored_without_an_uploader_or_type_is_served(project):
+@pytest.mark.parametrize("uploader", [None, ""])
+async def test_a_file_stored_without_an_uploader_or_type_is_served(project, uploader):
     task_id = _task(project)
-    attachment_id = _attach(project, task_id, "draft.md", "The draft", by=None)
+    attachment_id = _attach(project, task_id, "draft.md", "The draft", by=uploader)
     _execute(project, "UPDATE task_attachments SET content_type = NULL, size = 0 WHERE id = ?", attachment_id)
+    assert _uploaders(project, task_id) == [uploader]
     assert await _parts(project, task_id) == [_part("file", "The draft")]
 
 
@@ -728,13 +828,17 @@ async def test_commands_come_back_as_plain_text_and_nothing_is_written(project):
 
 
 @pytest.mark.asyncio
-async def test_a_board_that_cannot_be_read_makes_the_answer_unavailable(project, monkeypatch):
+@pytest.mark.parametrize("read", ["comments", "uploaders"])
+async def test_a_board_that_cannot_be_read_makes_the_answer_unavailable(project, monkeypatch, read):
     task_id = _task(project, summary="The draft is attached.")
 
     def fail(*_args, **_kwargs):
         raise sqlite3.OperationalError("made-up failure")
 
-    monkeypatch.setattr(kanban_db, "list_comments", fail)
+    if read == "comments":
+        monkeypatch.setattr(kanban_db, "list_comments", fail)
+    else:
+        _execute(project, "ALTER TABLE task_attachments RENAME COLUMN uploaded_by TO lost")
     [body] = await _bodies(project, _query(task_id), status=503)
     assert json.loads(body)["error"]["code"] == "owner_workspace_unavailable"
     # The reader that does not ask is not touched by it.

@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from hermes_cli import kanban_db
-from hermes_cli.owner_named_inputs import OWNER_UPLOADER
 from hermes_cli.owner_project_summary import PLANNING_ROLE
 from hermes_cli.owner_workspace import (
     OwnerWorkspaceError,
@@ -38,16 +37,19 @@ _FINISHED_PLANNING_TASK = (
     "project_id = ? AND task_kind = 'work' AND status = 'done' AND assignee = ?"
 )
 
-# Who uploads as the owner: the owner app, the web dashboard when it names
-# nobody, and the command line outside any profile. A worker's file names its
-# profile or the tool that stored it.
-_OWNER_UPLOADERS = (OWNER_UPLOADER, "dashboard", "user")
+# The names the platform's own writers store: the attach tools and the build
+# machine's artifact tool (``agent``), a completion for its artifacts
+# (``kanban_complete``), the owner rules for a rule file (``raphael``) and the
+# ``hermes`` command in a planner's run (its profile). A file may also name
+# nobody. The owner cannot be listed instead: the command and the dashboard
+# store any name, such as the active profile or the one given as ``--author``.
+_PLATFORM_UPLOADERS = ("agent", "kanban_complete", "raphael", PLANNING_ROLE, "")
 # A copy names its source on its row. Hermes before that column named it only
 # in the ``attached`` event.
 _PLANNER_FILES_SQL = (
     "SELECT a.stored_path FROM task_attachments a WHERE a.task_id = ? "
     "AND (LOWER(a.filename) LIKE '%.md' OR LOWER(a.filename) LIKE '%.txt') "
-    "AND COALESCE(a.uploaded_by, '') NOT IN (?, ?, ?) "
+    "AND COALESCE(a.uploaded_by, '') IN (?, ?, ?, ?, ?) "
     "AND a.source_attachment_id IS NULL AND NOT EXISTS ("
     "SELECT 1 FROM task_events e WHERE e.task_id = a.task_id AND e.kind = 'attached' "
     "AND json_extract(e.payload, '$.attachment_id') = a.id "
@@ -93,7 +95,7 @@ def read_planning_results(project_id: str, board: str, requested: list[str]) -> 
         if task is not None:
             texts = _stored_texts(conn, task)
             files = [str(row["stored_path"]) for row in conn.execute(
-                _PLANNER_FILES_SQL, (task["id"], *_OWNER_UPLOADERS),
+                _PLANNER_FILES_SQL, (task["id"], *_PLATFORM_UPLOADERS),
             )]
     except sqlite3.Error as exc:
         raise OwnerWorkspaceError(
