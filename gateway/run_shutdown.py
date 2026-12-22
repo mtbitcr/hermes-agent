@@ -830,8 +830,9 @@ class GatewayShutdownMixin:
         try:
             from cron.jobs import get_job
             from cron.scheduler import _resolve_delivery_targets
+            from gateway import owner_channel_pause
         except Exception as e:
-            logger.debug("Cron interrupt notification unavailable: %s", e)
+            logger.warning("Cron interrupt notification unavailable: %s", e)
             return 0
         action = "restarting" if self._restart_requested else "shutting down"
         notified: set = set()
@@ -839,13 +840,13 @@ class GatewayShutdownMixin:
             try:
                 job = get_job(job_id)
                 if not job:
+                    logger.warning("Cron interrupt notice not sent: job %s is not in this profile's job store", job_id)
                     continue
                 # deliver=local / unresolvable-origin jobs resolve to zero targets and stay silent (no home-
-                # channel fallback). Interrupted notices are failure-category status: honor failure_deliver.
-                # See #43014.
-                targets = _resolve_delivery_targets(job, for_failure=True)
+                # channel fallback). See #43014.
+                targets = _resolve_delivery_targets(job)
             except Exception as e:
-                logger.debug("Cron interrupt targets unresolved for %s: %s", job_id, e)
+                logger.warning("Cron interrupt targets unresolved for %s: %s", job_id, e)
                 continue
             msg = (
                 f"⚠️ Cron job '{job.get('name') or job_id}' was interrupted — "
@@ -857,21 +858,29 @@ class GatewayShutdownMixin:
                     platform = Platform(str(target.get("platform", "")).lower())
                 except Exception:
                     continue
+                if not self._restart_notification_allowed(platform):
+                    continue
                 adapter = self.adapters.get(platform)
-                if adapter is None or not self._restart_notification_allowed(platform):
+                if adapter is None:
+                    logger.warning("Cron interrupt notice for %s not sent: %s is not connected", job_id, platform.value)
                     continue
                 chat_id = str(target.get("chat_id"))
                 thread_id = target.get("thread_id")
                 dedup_key = (job_id, *_notice_target_key(platform.value, chat_id, thread_id))
                 if dedup_key in notified:
                     continue
-                with _log_suppressed(logging.DEBUG, "Cron interrupt notice to %s:%s raised: %s", platform.value, chat_id):
+                with _log_suppressed(logging.WARNING, "Cron interrupt notice for %s raised: %s", job_id):
+                    if owner_channel_pause.refuses_report(platform, chat_id):
+                        logger.info("Cron interrupt notice for %s not sent: the owner paused this chat", job_id)
+                        continue
                     metadata = self._thread_metadata_for_target(platform, chat_id, thread_id, adapter=adapter)
                     if await self._send_notice_logged(
                         adapter, chat_id, msg, platform.value, "Cron interrupt notice to %s:%s failed: %s",
                         "Cron interrupt notice to %s:%s raised: %s", metadata=metadata,
                     ):
                         notified.add(dedup_key)
+                    else:
+                        logger.warning("Cron interrupt notice for %s was not delivered on %s", job_id, platform.value)
         if notified:
             logger.info("Shutdown: delivered %d interrupted-cron-job notice(s)", len(notified))
         return len(notified)
@@ -1659,10 +1668,11 @@ class GatewayShutdownMixin:
         _interrupted_cron_jobs = GatewayRunner._stop_kill_tool_subprocesses("post-interrupt")
         logger.info("Shutdown phase: post-interrupt tool kill done at +%.2fs", ctx.elapsed())
         # Last window with the transport up (the cron worker's own notice arrives after teardown).
-        with _log_suppressed(logging.DEBUG, "Cron interrupt notification failed: %s"):
+        with _log_suppressed(logging.WARNING, "Cron interrupt notices did not finish", exc_info=True):
             # The cron worker whose run we just killed will try to deliver its own "interrupted" notice, but
             # it gets there after the adapter teardown below and the message is lost (#82232).
-            await self._notify_interrupted_cron_jobs(_interrupted_cron_jobs)
+            # Bounded: a hanging send must not use up the shutdown watchdog's time.
+            await asyncio.wait_for(self._notify_interrupted_cron_jobs(_interrupted_cron_jobs), timeout=10.0)
         logger.info("Shutdown phase: cron interrupt notices done at +%.2fs", ctx.elapsed())
 
     async def _stop_finalize_agents_and_adapters(self, ctx: "GatewayShutdownMixin._StopContext") -> None:
