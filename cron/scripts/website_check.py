@@ -23,6 +23,7 @@ GOALS = {"accessibility": "accessibility", "best-practices": "best practices", "
 # The speed score depends on the load of Server 2 (50 to 98 for the same pages on 2026-12-21), so the weight of the page
 # stands for it: 74 to 83 KB on that day.
 MAX_KB = 150
+MAX_BYTES = 2_000_000
 FORMS = {"desktop": "a computer", "mobile": "a phone"}
 IN_CONTAINER = """
 export CHROME_PATH=$(ls -d /ms-playwright/chromium-*/chrome-linux*/chrome | head -1)
@@ -30,9 +31,9 @@ for page in "$@"; do for form in desktop mobile; do
   preset=; [ $form = desktop ] && preset=--preset=desktop
   npx -y lighthouse@12.8.2 "%s$page" $preset --output=json --output-path=/tmp/r.json --quiet \\
     --chrome-flags="--headless=new --no-sandbox --disable-dev-shm-usage" >/dev/null 2>&1
-  node -e 'let s = {}; try { const r = JSON.parse(require("fs").readFileSync("/tmp/r.json"));
-    for (const k in r.categories) s[k] = Math.round((r.categories[k].score || 0) * 100);
-    s.kb = Math.round(r.audits["total-byte-weight"].numericValue / 1024) } catch {}
+  node -e 'let s = null; try { const r = JSON.parse(require("fs").readFileSync("/tmp/r.json")), t = {};
+    for (const k in r.categories) t[k] = Math.round((r.categories[k].score || 0) * 100);
+    t.kb = Math.round(r.audits["total-byte-weight"].numericValue / 1024); s = t } catch {}
     console.log(JSON.stringify([process.argv[1], process.argv[2], s]))' "$page" $form
   rm -f /tmp/r.json
 done; done
@@ -43,7 +44,11 @@ def _read(path: str) -> str:
     # The hosting answers 403 to the default name of urllib.
     request = urllib.request.Request(SITE + path, headers={"User-Agent": "website-check"})
     with urllib.request.urlopen(request, timeout=20) as answer:
-        return answer.read(2_000_000).decode("utf-8")
+        body = answer.read(MAX_BYTES + 1)
+        length = answer.headers.get("Content-Length")
+        if len(body) > MAX_BYTES or (length is not None and int(length) != len(body)):
+            raise ValueError("the answer is cut off or too big")
+        return body.decode("utf-8")
 
 
 def _measure(alias: str, pages: list[str]) -> dict:
@@ -66,9 +71,11 @@ def _report(version: str) -> str:
     pages = sorted({"/", *re.findall(r'href="(/(?:[a-z0-9-]+/)+)"', _read("/"))})
     alias, _ = _runner_route(get_hermes_home())
     rows = _measure(alias, pages)
-    again = sorted({page for (page, _), scores in rows.items() if _low(scores)})
+    again = sorted({page for (page, _), scores in rows.items() if scores is None or _low(scores)})
     if again:  # about one run in 25 cannot read robots.txt, so only a second low result counts
         rows.update(_measure(alias, again))
+    if None in rows.values():  # no report, not a failed page: the next run tries again
+        raise RuntimeError("Lighthouse gave no report")
     low = [f"- {page} on {FORMS[form]}: {_low(scores)}" for (page, form), scores in rows.items() if _low(scores)]
     if not low:
         return f"The website version {version[:8]} is live. All {len(pages)} pages passed the check at both sizes."

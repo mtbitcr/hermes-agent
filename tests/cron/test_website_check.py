@@ -9,6 +9,7 @@ import pytest
 
 from cron.scripts import website_check
 
+REAL_READ = website_check._read
 OLD, NEW = "a" * 40, "b" * 40
 GOOD = {"performance": 60, "accessibility": 100, "best-practices": 100, "seo": 100, "kb": 80}
 
@@ -50,18 +51,19 @@ def test_a_new_version_is_checked_and_reported_once(site, capsys):
     assert capsys.readouterr().out == "" and site.runs == [["/", "/contact/"]]
 
 
+GONE = {"performance": 0, "accessibility": 0, "best-practices": 0, "seo": 0, "kb": None}
+
+
 def test_only_a_second_low_result_counts(site, capsys):
     heavy = {**GOOD, "seo": 92, "kb": 151}
     site.answers = {(1, "/", "mobile"): {**GOOD, "seo": 91}, (1, "/contact/", "desktop"): heavy,
-                    (2, "/contact/", "desktop"): heavy, (2, "/contact/", "mobile"): {}}
+                    (2, "/contact/", "desktop"): heavy, (2, "/contact/", "mobile"): GONE}
     website_check.main()
     assert site.runs == [["/", "/contact/"], ["/", "/contact/"]]
     assert capsys.readouterr().out.splitlines()[1:] == [
         "- /contact/ on a computer: search 92, 151 KB", "- /contact/ on a phone: no result"]
     assert json.loads(site.record.read_text()) == {"checked": NEW}
 
-
-GONE = {"performance": 0, "accessibility": 0, "best-practices": 0, "seo": 0, "kb": None}
 
 
 def test_a_page_that_lighthouse_cannot_load_is_reported_as_no_result(site, capsys):
@@ -164,6 +166,10 @@ def test_a_home_page_that_cannot_be_read_counts_as_a_failure(site, capsys, monke
 
 
 class _Answer(io.BytesIO):
+    def __init__(self, data, length=None):
+        super().__init__(data)
+        self.headers = {} if length is None else {"Content-Length": str(length)}
+
     def __enter__(self):
         return self
 
@@ -288,3 +294,70 @@ def test_a_record_that_cannot_be_written_stops_loudly_and_is_tried_again(site, c
     assert json.loads(site.record.read_text()) == {"checked": NEW}
     website_check.main()
     assert capsys.readouterr().out == "" and len(site.runs) == 2
+
+
+def _web(monkeypatch, home, length=None):
+    def urlopen(request, timeout):
+        if request.full_url.endswith("/version.json"):
+            return _Answer(json.dumps({"commit": NEW}).encode())
+        return _Answer(home, length)
+
+    monkeypatch.setattr(website_check.urllib.request, "urlopen", urlopen)
+
+
+@pytest.mark.parametrize("home, length", [
+    (b'<a href="/contact/"', 1000), (b"", 5), ("é".encode()[:1], 2), (b"x" * 2_000_001, None),
+    (b"x" * 2_000_001, 2_000_001), (b'<a href="/contact/">', 5), (b"x", "abc"), (b"x", -1)])
+def test_a_home_page_that_is_cut_off_or_too_big_leaves_the_version_unchecked_and_is_tried_again(
+        site, capsys, monkeypatch, home, length):
+    site.record.parent.mkdir()
+    site.record.write_text(json.dumps({"checked": OLD}))
+    monkeypatch.setattr(website_check, "_read", REAL_READ)
+    _web(monkeypatch, home, length)
+    website_check.main()
+    assert capsys.readouterr().out == "The check of the live website could not run. It tries again each hour.\n"
+    assert site.runs == [] and json.loads(site.record.read_text()) == {"checked": OLD, "failed": "ValueError"}
+    _web(monkeypatch, b'<a href="/contact/">', 20)
+    website_check.main()
+    assert "All 2 pages passed" in capsys.readouterr().out and site.runs == [["/", "/contact/"]]
+    assert json.loads(site.record.read_text()) == {"checked": NEW}
+
+
+@pytest.mark.parametrize("home, length", [
+    (b"x" * 2_000_000, None), (b"x" * 2_000_000, 2_000_000), ("é\x00٣".encode(), len("é\x00٣".encode())), (b"", 0),
+    (b"abc", None)])
+def test_read_takes_a_whole_body_up_to_the_limit(monkeypatch, home, length):
+    monkeypatch.setattr(website_check.urllib.request, "urlopen", lambda request, timeout: _Answer(home, length))
+    assert website_check._read("/") == home.decode()
+
+
+def test_a_report_that_is_missing_after_the_immediate_retry_counts_as_a_failure_and_is_tried_again(
+        site, capsys):
+    site.record.parent.mkdir()
+    site.record.write_text(json.dumps({"checked": OLD}))
+    site.answers = {(run, "/contact/", "mobile"): None for run in (1, 2, 3, 4)}
+    website_check.main()
+    website_check.main()
+    assert capsys.readouterr().out == "The check of the live website could not run. It tries again each hour.\n"
+    assert site.runs == [["/", "/contact/"], ["/contact/"]] * 2
+    assert json.loads(site.record.read_text()) == {"checked": OLD, "failed": "RuntimeError"}
+    site.answers, site.runs = {}, []
+    website_check.main()
+    assert "All 2 pages passed" in capsys.readouterr().out and site.runs == [["/", "/contact/"]]
+    assert json.loads(site.record.read_text()) == {"checked": NEW}
+
+
+def test_a_report_that_is_missing_at_first_and_there_on_the_immediate_retry_gives_a_normal_result(site, capsys):
+    site.answers = {(1, "/", "desktop"): None, (1, "/contact/", "mobile"): None}
+    website_check.main()
+    assert site.runs == [["/", "/contact/"], ["/", "/contact/"]]
+    assert capsys.readouterr().out == "The website version bbbbbbbb is live. All 2 pages passed the check at both sizes.\n"
+    assert json.loads(site.record.read_text()) == {"checked": NEW}
+
+
+def test_a_valid_report_of_a_failing_page_is_recorded_beside_a_report_that_came_back_on_the_retry(site, capsys):
+    low = {**GOOD, "seo": 90}
+    site.answers = {(1, "/", "desktop"): None, (1, "/contact/", "mobile"): low, (2, "/contact/", "mobile"): low}
+    website_check.main()
+    assert capsys.readouterr().out.splitlines()[1:] == ["- /contact/ on a phone: search 90"]
+    assert json.loads(site.record.read_text()) == {"checked": NEW}
