@@ -1,7 +1,4 @@
-"""``kanban_ask_owner`` offers the stop of one review finding (card 3b): real registry dispatch, real boards.
-
-Each call here is refused; ``test_owner_questions_review_finding.py`` holds the worker's calls that ask the owner.
-"""
+"""The calls that ``kanban_ask_owner`` refuses for the stop of a review finding (card 3b): real registry and boards."""
 
 from __future__ import annotations
 
@@ -26,10 +23,8 @@ def test_a_caller_the_design_options_tool_refuses_cannot_offer_the_stop(worker, 
 
 def test_no_handback_a_mixed_form_another_card_and_an_ended_run_are_refused(worker, monkeypatch):  # noqa: F811
     card, before = worker.mine.id, _every_row(worker.stores)
-    assert _dispatch(TOOL, ASK) == {"error": (
-        f"{TOOL}: task '{card}' cannot ask about a review finding: this run is not a review, and no review delivered "
-        "findings back on the card"
-    )}
+    reason = "this run is not a review, and no review delivered findings back on the card"
+    assert _dispatch(TOOL, ASK) == {"error": f"{TOOL}: task '{card}' cannot ask about a review finding: {reason}"}
     assert _every_row(worker.stores) == before
 
     run = _eligible_worker(worker, monkeypatch, "repair").current_run_id
@@ -38,14 +33,15 @@ def test_no_handback_a_mixed_form_another_card_and_an_ended_run_are_refused(work
         'the stop review_finding needs empty choices, the words "optional", no path and no paths': [
             *({"choices": given} for given in (CHOICES, None, {}, "", 0)),
             *({"words": given} for given in ("required", None, "")),
-            {"path": "tests/test_form.py"}, {"path": ""}, {"paths": ["src/form.py"]}, {"paths": []},
+            *({"path": given} for given in ("tests/test_form.py", "", None)),
+            *({"paths": given} for given in (["src/form.py"], [], None)),
         ],
         'the parts of a finding are "repair" and, only where they apply, "limit" and "scope"': [
             {"parts": given}
             for given in (None, {}, [], "repair", 0, {"limit": _PARTS["limit"]}, {**_PARTS, "stop": "release nothing."})
         ],
         "the parts are only for the stop review_finding": [
-            {"stop": stop, "parts": given} for stop in (*STOPS, "pause", None) for given in (_PARTS, {})
+            {"stop": stop, "parts": given} for stop in (*STOPS, "pause", None) for given in (_PARTS, {}, None)
         ],
         "the finding must be one line": [{"question": f"{_FINDING}\nIt also loses the first."}],
     }.items():

@@ -45,15 +45,15 @@ def _check_ask_owner_mode() -> bool:
     return bool(os.environ.get("HERMES_KANBAN_TASK")) and _is_dispatcher_owned_worker()
 
 
-def _declare(conn, tid, stop, question, choices, words, *, path, paths, parts, **run) -> None:
-    """Hand the call to the declaration of its stop, or raise ``ValueError`` when it mixes the forms of two stops."""
+def _declare(args, conn, tid, stop, question, choices, words, *, path, paths, **run) -> None:
+    """Hand the call to the declaration of its stop. A field of another stop, null too, raises ``ValueError``."""
     from hermes_cli.owner_questions import FINDING_STOP, declare_owner_question, declare_review_finding
 
     if stop == FINDING_STOP:
-        if (choices, words, path, paths) != ([], "optional", None, None):
+        if (choices, words) != ([], "optional") or "path" in args or "paths" in args:
             raise ValueError('the stop review_finding needs empty choices, the words "optional", no path and no paths')
-        declare_review_finding(conn, tid, question, parts, **run)
-    elif parts is not None:
+        declare_review_finding(conn, tid, question, args.get("parts"), **run)
+    elif "parts" in args:
         raise ValueError("the parts are only for the stop review_finding")
     else:
         declare_owner_question(conn, tid, stop, question, choices, words, path=path, paths=paths, **run)
@@ -79,6 +79,7 @@ def _handle_ask_owner(args: dict, **kw) -> str:
         kb, conn = _connect()
         try:
             _declare(
+                args,
                 conn,
                 tid,
                 args.get("stop", "question"),
@@ -89,7 +90,6 @@ def _handle_ask_owner(args: dict, **kw) -> str:
                 expected_run_id=_worker_run_id(tid),
                 path=args.get("path"),
                 paths=args.get("paths"),
-                parts=args.get("parts"),
             )
             landed = kb.get_task(conn, tid)
             return _ok(

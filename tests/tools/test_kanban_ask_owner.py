@@ -704,9 +704,8 @@ def test_the_schema_names_the_five_parameters_and_no_other():
     assert all(value in properties["stop"]["description"] for value in STOPS)
     parts = properties["parts"]
     assert (parts["type"], parts["required"], parts["additionalProperties"]) == ("object", ["repair"], False)
-    assert {name: part["type"] for name, part in parts["properties"].items()} == {
-        "repair": "string", "limit": "string", "scope": "string",
-    }
+    kinds = {name: part["type"] for name, part in parts["properties"].items()}
+    assert kinds == {"repair": "string", "limit": "string", "scope": "string"}
 
 
 def test_the_schema_tells_the_worker_the_rules_of_the_owner():

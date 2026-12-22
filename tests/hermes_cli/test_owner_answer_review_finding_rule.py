@@ -1,12 +1,8 @@
-"""The owner's answer to a review finding stores one rule and moves the card, in one write (card 3b).
-
-The answers that are no answer to the finding are in ``test_owner_questions_review_finding.py``.
-"""
+"""The owner's answer to a review finding stores one rule and moves the card, in one write (card 3b)."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import io
 import itertools
@@ -18,16 +14,17 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from hermes_cli import kanban_db as kb
-from hermes_cli import owner_design_choices, owner_rules
+from hermes_cli import owner_rules
 from hermes_cli import owner_workspace as ow
+from hermes_cli.owner_questions import _checked_lookups
 from tests.gateway.test_api_server_owner_answers import (
     _API_KEY, _IDEMPOTENCY_KEY, _NOT_WAITING, _STORED_FAILURE, _answer, _answered, _app,
 )
 from tests.gateway.test_api_server_owner_choices import _assert_refused
 from tests.hermes_cli.test_owner_questions_feed import _ANSWERING, _NOT_ANSWERING, _ranked
 from tests.hermes_cli.test_owner_questions_review_finding import (  # noqa: F401  (fired_hooks, scene, served: fixtures)
-    _ANOTHER_FINDING, _ANOTHER_REPAIR, _COMBINATIONS, _EITHER_CALLER, _FINDING, _PARTS, _SENTENCES, _WORDS, _found,
-    _served, _served_item, _shift, _stopped, fired_hooks, scene, served,
+    _ANOTHER_FINDING, _ANOTHER_REPAIR, _COMBINATIONS, _EITHER_CALLER, _FINDING, _PARTS, _SENTENCES, _WORDS, _asked,
+    _found, _served, _served_item, _shift, _stopped, fired_hooks, scene, served,
 )
 
 _NOW = 1_900_000_000
@@ -78,9 +75,8 @@ def test_each_choice_stores_one_rule_and_moves_the_card_as_it_says(scene, monkey
         rule = _rule(kind, words, now=_NOW)
         assert _rules(scene, card) == [rule]
         file = max(kb.list_attachments(scene.conn, card), key=lambda file: file.id)
-        assert (file.filename, file.content_type, file.size, file.created_at) == (
-            "owner-rule-1.md", "text/markdown", len(rule), _NOW,
-        )
+        stored = (file.filename, file.content_type, file.size, file.created_at)
+        assert stored == ("owner-rule-1.md", "text/markdown", len(rule), _NOW)
         folder = kb.task_attachments_dir(card, board=scene.project["board"]).resolve()
         assert [*folder.iterdir()] == [Path(file.stored_path).resolve()] == [folder / "owner-rule-1.md"]
         lines = [f"The owner answered: {_FINDING}", f"Choice {number}: {_SENTENCES[kind]}", *([words] if words else [])]
@@ -96,9 +92,8 @@ def test_each_choice_stores_one_rule_and_moves_the_card_as_it_says(scene, monkey
             }),
             ("commented", {"author": "owner", "len": len(comment)}), *moved,
         ]
-        assert [tuple(row) for row in scene.conn.execute(
-            "SELECT author, body, operation_key FROM task_comments WHERE task_id = ? AND author = 'owner'", (card,),
-        )] == [("owner", comment, f"owner_answer:{ref}")]
+        by_owner = "SELECT body, operation_key FROM task_comments WHERE task_id = ? AND author = 'owner'"
+        assert [tuple(row) for row in scene.conn.execute(by_owner, (card,))] == [(comment, f"owner_answer:{ref}")]
         # Every other row of every table is as it was: of the card, only where it stands changed.
         before["tasks"] = [
             (*row[:status], lands.encode(), *row[status + 1:]) if row[0] == card.encode() else row
@@ -111,44 +106,74 @@ def test_each_choice_stores_one_rule_and_moves_the_card_as_it_says(scene, monkey
 
 
 @pytest.mark.asyncio
-async def test_the_route_takes_one_click_once_and_a_failed_step_saves_nothing(scene, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("kind", ["scope", "repair"])
+async def test_the_route_takes_one_click_once_and_a_failed_step_saves_nothing(scene, monkeypatch, kind):  # noqa: F811
+    """One step fails at a time, from the begin of the write over each statement, row and file write to its commit."""
     card, raced, owner = _held(scene), _held(scene, title="Raced"), {"Authorization": f"Bearer {_API_KEY}"}
-    before, write, feed = scene.observed(), owner_rules.record_owner_rule, await _served("owner_answer_v1")
+    before, store, feed = scene.observed(), owner_rules.record_owner_rule, await _served("owner_answer_v1")
     item, other = _served_item(feed, scene.owner, card), _served_item(feed, scene.owner, raced)
-    ref, stop = item["decision_ref"], item["question"]["stop_ref"]
-    click, keyed = {"stop_ref": stop, "choice": 2, "words": _WORDS}, {**owner, "Idempotency-Key": _IDEMPOTENCY_KEY}
+    ref, stop, write, resumes = item["decision_ref"], item["question"]["stop_ref"], kb.os.write, kind == "repair"
+    click = {"stop_ref": stop, "choice": _NUMBERS[kind], "words": _WORDS}
+    keyed = {**owner, "Idempotency-Key": f"{_IDEMPOTENCY_KEY}-{kind}"}  # the route remembers a key beyond one test
+    left = kb.task_attachments_dir(card, board=scene.project["board"]) / "owner-rule-1.md"
+    left.parent.mkdir(parents=True)
+    # An OSError and a ValueError too: neither may pass for words that are not allowed.
+    failure, failed = type("Failure", (sqlite3.OperationalError, io.UnsupportedOperation), {}), []
 
-    def fail(*_args, **_kwargs):
-        raise io.UnsupportedOperation  # an OSError and a ValueError: neither may pass for words that are not allowed
+    def step(name, close=lambda: None):
+        if next(steps) == nth:
+            failed.append(name)
+            close()  # a read that stays open would block the commit of the next click
+            raise failure("disk I/O error")
+
+    def execute(conn, sql, *given):
+        cursor = conn.cursor()
+        # The kernel goes on without its setting of the timeout, which is no step of the write.
+        if (conn.in_transaction or sql == "BEGIN IMMEDIATE") and "busy_timeout" not in sql:
+            cursor.row_factory = lambda *row: step(f"a row of {sql}", cursor.close) or sqlite3.Row(*row)
+            step(sql)
+        return cursor.execute(sql, *given)
 
     async with TestClient(TestServer(_app(_API_KEY))) as client:
         assert (await _answer(client, ref, click))[0] == 401
-        for where, step in (
-            (owner_rules, "_highest_number"), (kb.os, "write"), (kb, "add_comment"), (kb, "_unblock_task_within_txn"),
-        ):
+        for nth in itertools.count(1):
+            steps = itertools.count(1)
+            left.write_bytes(b"left by a failed commit")  # with a file to replace, each click takes the same steps
             with monkeypatch.context() as patch:
-                patch.setattr(where, step, fail)
-                failed = await _answer(client, ref, click, owner)
-            _assert_refused(failed, 503, _STORED_FAILURE, "owner_workspace_unavailable")
-            assert (scene.observed(), owner_rules.owner_rules_section(scene.conn, card)) == (before, "")
-            assert _served_item(await _served("owner_answer_v1"), scene.owner, card) == item
+                patch.setattr(type(scene.conn), "execute", execute)
+                patch.setattr(kb.os, "write", lambda *given: step("write") or write(*given))
+                first, taken = await _answer(client, ref, click, keyed), scene.observed()
+            if len(failed) < nth:
+                break
+            assert (first[0], taken) == (503, before), failed[-1]
+            _assert_refused(first, 503, _STORED_FAILURE, "owner_workspace_unavailable")
+            assert owner_rules.owner_rules_section(scene.conn, card) == "", failed[-1]
+            assert _served_item(await _served("owner_answer_v1"), scene.owner, card) == item, failed[-1]
+            kept = [file.read_bytes() for file in left.parent.iterdir()]
+        assert (failed[0], failed[-1], "write" in failed) == ("BEGIN IMMEDIATE", "COMMIT", True)
+        assert kept == [_rule(kind, _WORDS)]  # the file that the failed commit left, which was served to nobody
+        # The lookup of the waiting cards runs more than once, and more than one run failed in each of the two ways.
+        for lookup in ("SELECT id, status, block_kind FROM tasks", "a row of SELECT id, status, block_kind FROM tasks"):
+            assert sum(name.startswith(lookup) for name in failed) > 1
 
-        first, taken = await _answer(client, ref, click, keyed), scene.observed()
-        assert first == await _answer(client, ref, click, keyed) == _answered(ref, stop, 2, True)
+        assert first == await _answer(client, ref, click, keyed) == _answered(ref, stop, _NUMBERS[kind], resumes)
         changed = await _answer(client, ref, {**click, "choice": 1}, keyed)
         assert (changed[0], changed[1]["error"]["code"]) == (409, "idempotency_conflict")
         _assert_refused(await _answer(client, ref, click, owner), 404, _NOT_WAITING, "decision_not_found")
         assert scene.observed() == taken
 
         # Two clicks at the same time: the first holds the write while the second waits for it.
-        monkeypatch.setattr(owner_rules, "record_owner_rule", lambda *args, **kw: time.sleep(0.3) or write(*args, **kw))
+        monkeypatch.setattr(owner_rules, "record_owner_rule", lambda *args, **kw: time.sleep(0.3) or store(*args, **kw))
         ref, click = other["decision_ref"], {"stop_ref": other["question"]["stop_ref"], "choice": 3, "words": None}
         both = await asyncio.gather(*(_answer(client, ref, click, owner) for _ in range(2)))
         one, two = sorted(both, key=lambda got: got[0])
     assert one == _answered(ref, click["stop_ref"], 3, False)
     _assert_refused(two, 404, _NOT_WAITING, "decision_not_found")
-    assert (_rules(scene, card), _rules(scene, raced)) == ([_rule("repair", _WORDS)], [_rule("stop")])
-    assert [kb.get_task(scene.conn, each).status for each in (card, raced)] == ["review", "blocked"]
+    assert (_rules(scene, card), _rules(scene, raced)) == ([_rule(kind, _WORDS)], [_rule("stop")])
+    assert [kb.get_task(scene.conn, c).status for c in (card, raced)] == ["review" if resumes else "blocked", "blocked"]
+    # Of an earlier stop only the declaration is a checked read, so a later lookup that fails ends as it did.
+    earlier = [make(scene.conn, scene.project, "Earlier") for make in (_stopped, _asked)]
+    assert [_checked_lookups(scene.conn, each)[0] for each in earlier] == [scene.conn] * 2
 
 
 def test_a_card_that_moved_on_takes_no_answer_and_a_rule_lasts_for_who_comes_after_it(scene):  # noqa: F811
@@ -194,34 +219,6 @@ def test_a_resume_goes_through_the_guards_of_the_route_and_of_the_parents(scene,
     assert item == _found(scene.owner, parked) and "question" not in item
 
 
-def test_whichever_step_fails_up_to_the_commit_nothing_of_the_answer_is_saved(scene, monkeypatch):  # noqa: F811
-    """SQLite denies one step at a time, from the begin of the write over each of its reads and writes to its commit."""
-    card = _held(scene)
-    before, asked, steps = scene.observed(), scene.question(card), []
-    # A failed read of the design choices counts as no such choices, whatever the stop.
-    monkeypatch.setattr(owner_design_choices, "decision_design_options", lambda *_args: {})
-
-    def decide(action, first, *_rest):
-        if action == sqlite3.SQLITE_PRAGMA:
-            return sqlite3.SQLITE_OK  # a setting of the connection is no step of the write
-        steps.append((action, first))
-        return sqlite3.SQLITE_DENY if len(steps) == denied else sqlite3.SQLITE_OK
-
-    for denied in itertools.count(1):
-        steps.clear()
-        scene.conn.set_authorizer(decide)
-        with contextlib.suppress(sqlite3.DatabaseError, kb.BoardFenceClosedError):
-            # The kernel gives no waiting card when its read of them fails, so the answer finds none.
-            assert scene.answer(card, 2, ref=asked["stop_ref"]) == "not_waiting"
-        scene.conn.set_authorizer(None)
-        assert scene.observed() == before, f"step {denied}, {steps[denied - 1]}, saved a part of the answer"
-        if steps[denied - 1] == (sqlite3.SQLITE_TRANSACTION, "COMMIT"):
-            break
-    # The file that the failed commit left is served to nobody, and the next answer replaces it.
-    assert (owner_rules.owner_rules_section(scene.conn, card), scene.question(card)) == ("", asked)
-    assert (scene.answer(card, 2, _WORDS), _rules(scene, card)) == ("resumed", [_rule("repair", _WORDS)])
-
-
 @pytest.mark.parametrize("kind", ["stop", "scope"])
 def test_a_card_that_a_choice_keeps_blocked_leaves_decisions_until_it_moves(scene, monkeypatch, kind):  # noqa: F811
     monkeypatch.setattr(ow, "_OWNER_DECISIONS_LIMIT", 3)
@@ -243,9 +240,7 @@ def test_a_card_that_a_choice_keeps_blocked_leaves_decisions_until_it_moves(scen
     assert listed() == (["Asked", "Kept 0", "Plain"], False)
     _shift(scene.conn, "UPDATE tasks SET status = 'archived' WHERE id = ?", kept[0])
     # So does each other stop, resume or move that the kernel records, and an answer that is no such record.
-    for event in (
-        "archived", "blocked", "gave_up", "owner_move", "owner_project_plan_change", "owner_work_activated", "unblocked"
-    ):
+    for event in "archived blocked gave_up owner_move owner_project_plan_change owner_work_activated unblocked".split():
         _shift(scene.conn, "INSERT INTO task_events (task_id, kind, created_at) VALUES (?, ?, 1)", kept[1], event)
         assert listed() == (["Asked", "Kept 1", "Plain"], False), event
         _shift(scene.conn, "DELETE FROM task_events WHERE id = (SELECT MAX(id) FROM task_events)")

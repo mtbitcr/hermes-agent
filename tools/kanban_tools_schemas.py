@@ -679,9 +679,8 @@ KANBAN_ASK_OWNER_SCHEMA = {
             "parts": {
                 "type": "object",
                 "description": (
-                    "Only with the stop review_finding: the words from which the "
-                    "platform makes the owner's choices; it adds the choice to stop. "
-                    "Each part is one line in plain words, of at most 130 characters."
+                    "Only with the stop review_finding: the words from which the platform makes the owner's choices; "
+                    "it adds the choice to stop. Each part is one line in plain words, of at most 130 characters."
                 ),
                 "properties": {
                     "repair": _prop("string", "What one more repair does, e.g. 'count the last entry and test it.'"),

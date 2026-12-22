@@ -42,6 +42,7 @@ import json
 import sqlite3
 import time
 import unicodedata
+from types import SimpleNamespace
 from typing import Any
 
 from hermes_cli.owner_text import check_owner_text
@@ -965,22 +966,38 @@ def kept_finding_filter() -> str:
 def _add_finding_rule(
     conn: sqlite3.Connection, task_id: str, question: dict, choice: int, kinds: list[str], words: str | None, now: int,
 ) -> tuple[str, bool]:
-    """Store the rule of the answer to a review finding, in the write transaction of :func:`accept_answer` (card 3b).
+    """Store the rule of the answer to a finding; give the comment's last line, and if the card stays blocked (card 3b).
 
-    Returns the last line of the comment, and whether the card stays blocked. Words that no rule can hold are
-    "not_allowed" before any write; whatever else fails raises, so nothing is saved.
+    Words that no rule can hold are "not_allowed" before any write; whatever else fails raises, so nothing is saved.
     """
     from hermes_cli.owner_rules import compose_owner_rule, record_owner_rule  # it imports this module's text checks
 
-    kind, finding, sentence = kinds[choice - 1], question["text"], question["choices"][choice - 1]["sentence"]
+    kind, text, chosen = kinds[choice - 1], question["text"], question["choices"][choice - 1]["sentence"]
     try:
-        compose_owner_rule(1, kind, finding, sentence, words, added_at=now)
+        compose_owner_rule(1, kind, text, chosen, words, added_at=now)
     except ValueError:
         raise _NothingAdded("not_allowed") from None
-    rule = record_owner_rule(
-        conn, task_id, stop_ref=question["stop_ref"], kind=kind, finding=finding, choice=sentence, words=words, now=now,
-    )
+    stop = question["stop_ref"]
+    rule = record_owner_rule(conn, task_id, stop_ref=stop, kind=kind, finding=text, choice=chosen, words=words, now=now)
     return f"Raphael added owner rule {rule['number']} to this work.", kind in _KEPT_KINDS
+
+
+def _checked_lookups(conn: sqlite3.Connection, task_id: str) -> tuple[Any, tuple[int, dict] | None]:
+    """What the lookups of an answer read through, and the current declaration, itself a checked read (card 3b).
+
+    The kernel takes a failed read for a card that waits on nothing, so a checked read raises what it does not catch.
+    """
+    def execute(*statement):
+        try:
+            rows = conn.execute(*statement).fetchall()
+        except sqlite3.Error as failed:
+            raise RuntimeError("a lookup of the owner's answer failed") from failed
+        return SimpleNamespace(fetchall=lambda: rows)
+
+    checked = SimpleNamespace(execute=execute, in_transaction=conn.in_transaction)
+    declared = current_questions(checked, [task_id]).get(task_id)
+    finding = declared is not None and isinstance(declared[1], dict) and declared[1].get("stop") == FINDING_STOP
+    return checked if finding else conn, declared  # the other stops keep their results
 
 
 def accept_answer(
@@ -1038,7 +1055,7 @@ def accept_answer(
 
     The answer to a review finding is its choice, with or without one line of words (card 3b). It also stores one owner
     rule, whose number ends the comment. A limit or a repair resumes the card. A stop or a scope keeps it blocked, off
-    the Decisions list, and returns "recorded".
+    the Decisions list, and returns "recorded". A failed lookup for it, or of any declaration, raises: nothing is saved.
     """
     from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
@@ -1048,12 +1065,12 @@ def accept_answer(
     now = int(time.time())
     try:
         with kanban_db.write_txn(conn):
-            if decision_missing_inputs(conn, [task_id]).get(task_id) or decision_design_options(conn, [task_id]):
+            reads, declared = _checked_lookups(conn, task_id)
+            if decision_missing_inputs(reads, [task_id]).get(task_id) or decision_design_options(reads, [task_id]):
                 return "not_waiting"
-            question = decision_questions(conn, [task_id], owner).get(task_id)
+            question = decision_questions(reads, [task_id], owner).get(task_id)
             if question is None or question["stop_ref"] != stop_ref:
                 return "not_waiting"
-            declared = current_questions(conn, [task_id]).get(task_id)
             stop_name = declared[1].get("stop") if declared is not None else None
             if stop_name in ("test_file", "files"):
                 recorded = _recorded_scope(conn, task_id, declared[0])

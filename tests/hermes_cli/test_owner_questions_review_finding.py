@@ -102,8 +102,7 @@ _ANOTHER_REPAIR = {"repair": "show the title."}
 _WORDS = "Keep the button green."
 # No rule can hold these words: more than one line, bytes that are no UTF-8, none at all, too many, or no text.
 _NOT_ONE_LINE_OF_WORDS = [
-    "Keep it.\nMake it green.", "Keep it.\n", "\nKeep it.", "Keep\u2028it.", "Keep it.\u2029", "Keep\ud800it.", "",
-    "w" * 1001, 7,
+    "Keep\nit.", "Keep it.\n", "\nKeep it.", "Keep\u2028it.", "Keep it.\u2029", "Keep\ud800it.", "", "w" * 1001, 7,
 ]
 _DIGEST = "digest-1"
 _REPORTED = {
