@@ -1783,10 +1783,13 @@ def bare_pycache(tmp_path):
 
 # A child that starts with an empty bytecode folder compiles all of its ~700 modules from source, which is most of the time
 # of a run. The tests of the job in the scheduler and the launchers start their child with a private COPY of one template
-# instead: the compiled modules the job imports, made once per session by a real run of the script, except `decimal`, a
-# standard library module that the script imports before its `sys.dont_write_bytecode` line. A child that writes bytecode
-# (no `-B`) then writes that one file, and `written_under` shows it; everything else of the copy it must leave as it is.
-CANARY = "decimal"
+# instead: the compiled modules the job imports, made once per session by a real run of the script, except the CANARIES.
+# A child that writes bytecode then writes those files, and `written_under` shows them; everything else of the copy it must
+# leave as it is. Each canary shows one thing: `decimal`, a standard library module that the script imports before its
+# `sys.dont_write_bytecode` line, shows a missing `-B`; `hermes_cli.server_cleanup_worktrees`, imported right after that
+# line, shows a guard that is missing or undone in the script after its guard line; `hermes_cli.config_backups`, imported
+# lazily inside the run, shows a guard undone before that lazy import.
+CANARIES = ("decimal", "hermes_cli.server_cleanup_worktrees", "hermes_cli.config_backups")
 BYTECODE_TEMPLATE_BUILDER = """\
 import importlib.util, py_compile, runpy, sys
 sys.argv = sys.argv[1:]
@@ -1835,10 +1838,11 @@ def bytecode_template(tmp_path_factory):
         timeout=300,
     )
     assert made.returncode == 0, made.stderr
-    canary = importlib.util.find_spec(CANARY).origin
-    mirrored = template / str(Path(canary).parent).lstrip("/") / f"{CANARY}.{sys.implementation.cache_tag}.pyc"
-    assert mirrored.is_file(), "the template has no bytecode of the module that shows a child writing bytecode"
-    mirrored.unlink()
+    for canary in CANARIES:
+        origin = importlib.util.find_spec(canary).origin
+        mirrored = template / str(Path(origin).parent).lstrip("/") / f"{Path(origin).stem}.{sys.implementation.cache_tag}.pyc"
+        assert mirrored.is_file(), f"the template has no bytecode of {canary}, a module that shows a child writing bytecode"
+        mirrored.unlink()
     return template
 
 
