@@ -362,6 +362,18 @@ async def test_missing_channel_is_a_warning(caplog):
 
 
 @pytest.mark.asyncio
+async def test_unknown_channel_is_a_warning_without_chat_or_text(caplog):
+    runner, adapter = make_restart_runner()
+    job = _job(deliver="nosuchplat:123")
+    with caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        assert await runner._notify_interrupted_cron_jobs([job["id"]]) == 0
+    assert adapter.sent == []
+    hits = [r for r in caplog.records if r.levelno >= logging.WARNING and job["id"] in r.getMessage()]
+    assert hits
+    assert all("123" not in r.getMessage().replace(job["id"], "") and "interrupted" not in r.getMessage() for r in hits)
+
+
+@pytest.mark.asyncio
 async def test_hanging_send_does_not_hold_the_stop(monkeypatch, quiet_kill, caplog):
     import cron.scheduler as s
     import gateway.run_shutdown as rs

@@ -857,6 +857,7 @@ class GatewayShutdownMixin:
                 try:
                     platform = Platform(str(target.get("platform", "")).lower())
                 except Exception:
+                    logger.warning("Cron interrupt notice for %s not sent: unknown channel", job_id)
                     continue
                 if not self._restart_notification_allowed(platform):
                     continue
