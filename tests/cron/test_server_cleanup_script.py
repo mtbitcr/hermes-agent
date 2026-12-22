@@ -1788,8 +1788,14 @@ def bare_pycache(tmp_path):
 # leave as it is. Each canary shows one thing: `decimal`, a standard library module that the script imports before its
 # `sys.dont_write_bytecode` line, shows a missing `-B`; `hermes_cli.server_cleanup_worktrees`, imported right after that
 # line, shows a guard that is missing or undone in the script after its guard line; `hermes_cli.config_backups`, imported
-# lazily inside the run, shows a guard undone before that lazy import.
-CANARIES = ("decimal", "hermes_cli.server_cleanup_worktrees", "hermes_cli.config_backups")
+# lazily inside the run, shows a guard undone before that lazy import; `hermes_cli.server_cleanup_room`, the last module
+# that the run imports, shows a guard undone at any earlier point and left off.
+CANARIES = (
+    "decimal",
+    "hermes_cli.server_cleanup_worktrees",
+    "hermes_cli.config_backups",
+    "hermes_cli.server_cleanup_room",
+)
 BYTECODE_TEMPLATE_BUILDER = """\
 import importlib.util, py_compile, runpy, sys
 sys.argv = sys.argv[1:]
