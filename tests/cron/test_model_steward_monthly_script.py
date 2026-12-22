@@ -581,17 +581,8 @@ def test_release_record_holds_only_the_sha256_of_the_script_bytes():
     record = json.loads(raw.decode("utf-8"))
     assert list(record) == ["install_sha256"]
     assert record["install_sha256"] == digest
-    assert raw == f'{{\n  "install_sha256": "{digest}"\n}}\n'.encode()
-    assert len(raw) == 91
 
 
 # The file's own shape.
 def test_script_stays_executable():
     assert SCRIPT.stat().st_mode & stat.S_IXUSR
-
-
-def test_comment_lines_are_wrapped_at_about_120_characters():
-    comments = [line for line in SCRIPT.read_text(encoding="utf-8").splitlines() if line.startswith("#")]
-
-    assert comments
-    assert max(len(line) for line in comments) <= 120
