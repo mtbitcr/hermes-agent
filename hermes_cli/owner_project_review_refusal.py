@@ -15,6 +15,8 @@ _COVERAGE_CODE = "review_class_coverage_invalid"
 _EVIDENCE_CODE = "review_class_evidence_invalid"
 _EVIDENCE_REASON = "a reference was outside the frozen input"
 _CLAIM_KEYS = {"item", "class", "evidence"}
+_CLASS_CODE = "review_class_evidence_required"
+_CLASSES = ("answered", "superseded", "stale", "still actionable", "current")
 _PORTFOLIO_TEXT_CODE = "portfolio_result_text_invalid"
 _PORTFOLIO_LIST_CODE = "portfolio_result_list_invalid"
 _MAX_IDS = 10
@@ -39,6 +41,7 @@ _SENTENCES = {
         "instructions and cite only references from the input."
     ),
     "review_class_coverage_invalid": "Classify each expected input item exactly once, and no other item.",
+    _CLASS_CODE: "A class of the result is not shown by the records of its item. Use the class that the records show.",
     "review_closure_list_invalid": "proposed_closures must be a list with no more closures than the task instructions allow.",
     "review_closure_keys_invalid": (
         "Each proposed closure must hold exactly recommendation_id, card_id, reason and evidence, with text ids."
@@ -51,6 +54,11 @@ _SENTENCES = {
     "portfolio_result_list_invalid": "Each list of the result must be a list within the task instructions' limit.",
     "portfolio_result_text_invalid": "A line of the result is empty, too long, not plain owner text or has no Project name.",
 }
+
+
+def class_refusal(refused: type, item: str, claimed: str, shown: Optional[str] = None) -> Exception:
+    """The class refusal of an item: its id and the claimed class, and the class that the kernel's records show, if known."""
+    return refused(_CLASS_CODE, {"item": item, "class": claimed, **({"shown": shown} if shown else {})})
 
 
 def _ids(items: Any) -> str:
@@ -135,6 +143,17 @@ def _detail_sentences(code: str, detail: Mapping[str, Any]) -> list[str]:
             raise ValueError(code)
         item = _item_text(detail["item"])
         return [f"Item {item}, class {detail['class']}: {_EVIDENCE_REASON}. Cite only references from the input."]
+    if code == _CLASS_CODE and detail:
+        keys = set(detail) - {"shown"}
+        if keys != {"item", "class"} or not isinstance(detail["item"], str) or not detail["item"].isprintable() or not detail["item"]:
+            raise ValueError(code)
+        if detail["class"] not in _CLASSES or detail.get("shown", "answered") not in _CLASSES:
+            raise ValueError(code)
+        head = f"Item {_item_text(detail['item'])}, class {detail['class']}: "
+        if "shown" in detail:
+            return [f"{head}the records of this item show the class {detail['shown']}."]
+        return [f"{head}the records do not show the claimed class. An item with an open question to the owner is still "
+                "actionable with that question as evidence."]
     if code == _COVERAGE_CODE and "missing" in detail:
         sentences = []
         if detail["missing"]:
