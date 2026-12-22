@@ -4397,7 +4397,9 @@ def list_owner_decisions(
     answer while the input is missing. All reads of the request share one
     snapshot. Every other item, and every item for another reader, is
     unchanged.
+    No reader gets the item of a card that the owner's stop or scope answer to a review finding keeps blocked (card 3b).
     """
+    from hermes_cli.owner_questions import kept_finding_filter
     from hermes_cli.owner_recommendation_closures import live_closure_filter, recent_closed_suggestions
 
     decisions: list[dict] = []
@@ -4453,7 +4455,7 @@ def list_owner_decisions(
                 "recommendation_decision, recommendation_kind, recommendation_subject_id "
                 "FROM tasks WHERE project_id = ? AND ("
                 "(task_kind = 'work' AND status = 'blocked' "
-                "AND block_kind = 'needs_input') OR "
+                f"AND block_kind = 'needs_input'{kept_finding_filter()}) OR "
                 "(task_kind = 'recommendation' AND status = 'review' "
                 "AND review_policy = 'owner' "
                 "AND COALESCE(recommendation_decision, 'pending') = 'pending'"

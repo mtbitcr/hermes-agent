@@ -3,7 +3,7 @@ with up to four choices, on its own card, and the card waits.
 
 Registered here, beside ``tools.kanban_tools``, and listed in the ``kanban``
 toolset; the built-in tool discovery imports this module by name. The rules
-and the one write transaction are ``owner_questions.declare_owner_question``;
+and the one write transaction are ``declare_owner_question`` and ``declare_review_finding`` in ``owner_questions``;
 this module decides only who may call it and on which card. Only a
 dispatcher-owned worker sees or runs the tool, and only on the card the
 dispatcher gave it (``HERMES_KANBAN_TASK``), on that card's own board.
@@ -45,10 +45,22 @@ def _check_ask_owner_mode() -> bool:
     return bool(os.environ.get("HERMES_KANBAN_TASK")) and _is_dispatcher_owned_worker()
 
 
+def _declare(conn, tid, stop, question, choices, words, *, path, paths, parts, **run) -> None:
+    """Hand the call to the declaration of its stop, or raise ``ValueError`` when it mixes the forms of two stops."""
+    from hermes_cli.owner_questions import FINDING_STOP, declare_owner_question, declare_review_finding
+
+    if stop == FINDING_STOP:
+        if (choices, words, path, paths) != ([], "optional", None, None):
+            raise ValueError('the stop review_finding needs empty choices, the words "optional", no path and no paths')
+        declare_review_finding(conn, tid, question, parts, **run)
+    elif parts is not None:
+        raise ValueError("the parts are only for the stop review_finding")
+    else:
+        declare_owner_question(conn, tid, stop, question, choices, words, path=path, paths=paths, **run)
+
+
 def _handle_ask_owner(args: dict, **kw) -> str:
     """Declare the question on the worker's own card and hold it for the owner."""
-    from hermes_cli.owner_questions import declare_owner_question
-
     delegated_err = _reject_delegated_child_mutation(TOOL_NAME)
     if delegated_err:
         return delegated_err
@@ -66,7 +78,7 @@ def _handle_ask_owner(args: dict, **kw) -> str:
     try:
         kb, conn = _connect()
         try:
-            declare_owner_question(
+            _declare(
                 conn,
                 tid,
                 args.get("stop", "question"),
@@ -77,6 +89,7 @@ def _handle_ask_owner(args: dict, **kw) -> str:
                 expected_run_id=_worker_run_id(tid),
                 path=args.get("path"),
                 paths=args.get("paths"),
+                parts=args.get("parts"),
             )
             landed = kb.get_task(conn, tid)
             return _ok(

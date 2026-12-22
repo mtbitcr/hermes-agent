@@ -594,6 +594,12 @@ KANBAN_ASK_OWNER_SCHEMA = {
         "programmer, and name no file path, no card id and no model name. "
         "The question has at most 500 characters. Give at most 4 choices, "
         "each one line of at most 160 characters. At a review round limit, "
+        "or when a finding needs the owner's word, a reviewer uses the stop "
+        "review_finding: the question is the finding on one line, choices is "
+        "an empty list, words is 'optional', and the platform makes the "
+        "choices from parts. Ask about one finding per question. A builder "
+        "uses it only after a reviewer delivered findings back on its card. "
+        "For the earlier fixed form of a review round limit, "
         "use the stop review_limit, with the summary of the corrections as "
         "the question. Use the stop test_file only when your rule file tells "
         "you to: give the one test file in path, never in the question. Use "
@@ -641,7 +647,7 @@ KANBAN_ASK_OWNER_SCHEMA = {
             },
             "stop": {
                 "type": "string",
-                "enum": ["question", "review_limit", "test_file", "files"],
+                "enum": ["question", "review_limit", "test_file", "files", "review_finding"],
                 "description": (
                     "'question' (the default, when you leave it out) is your "
                     "own question. 'review_limit' is for a review round "
@@ -669,6 +675,21 @@ KANBAN_ASK_OWNER_SCHEMA = {
                     "['hermes_cli/example.py']."
                 ),
                 "items": {"type": "string"},
+            },
+            "parts": {
+                "type": "object",
+                "description": (
+                    "Only with the stop review_finding: the words from which the "
+                    "platform makes the owner's choices; it adds the choice to stop. "
+                    "Each part is one line in plain words, of at most 130 characters."
+                ),
+                "properties": {
+                    "repair": _prop("string", "What one more repair does, e.g. 'count the last entry and test it.'"),
+                    "limit": _prop("string", "What stays as it is. Only when the finding can be accepted as a limit."),
+                    "scope": _prop("string", "What changes. Only if a repair needs another file, permission or cost."),
+                },
+                "required": ["repair"],
+                "additionalProperties": False,
             },
         },
         "required": ["question", "choices", "words"],
