@@ -735,6 +735,37 @@ def test_reviewer_contract_says_ci_runs_after_the_approval(kanban_home):
         ) in section
 
 
+def test_reviewer_contract_says_what_sends_work_back(kanban_home):
+    """A fault or a proof the reviewer cannot get goes back; a wrong handover sentence is a remark."""
+    with kb.connect() as conn:
+        tid, _review = _hand_off_to_review(conn, title="review lane task")
+        context = kb.build_worker_context(conn, tid)
+        section = context.split("## Reviewer contract", 1)[1].split("##", 1)[0]
+        assert (
+            "report only a fault in the change, its tests or something the owner asked for, "
+            "or a missing proof you cannot get yourself; re-report anything still wrong. "
+            "Any other wrong or unclear handover sentence is a remark for `kanban_comment` "
+            "and blocks no approval."
+        ) in section
+        assert "do not block or comment findings" not in section
+
+
+def test_an_approval_keeps_the_remark_of_the_reviewer(kanban_home):
+    """A wrong number in the handover of a correct change: a remark, one review, no return."""
+    remark = "Remark: the handover says 77 new tests; the change has 139."
+    with kb.connect() as conn:
+        tid, review = _hand_off_to_review(conn)
+        kb.add_comment(conn, tid, author="reviewer", body=remark)
+        result = kb.submit_review_findings(
+            conn, tid, findings=[], candidate_digest="digest-1",
+            expected_run_id=review.current_run_id,
+        )
+        assert result["outcome"] == "passed"
+        assert kb.get_task(conn, tid).status == "done"
+        assert [c.body for c in kb.list_comments(conn, tid)] == [remark]
+        assert _events(conn, tid, kind="changes_requested") == []
+
+
 # ---------------------------------------------------------------------------
 # 6b. The mutation fence sits on the MUTATOR, not on one of its helpers
 # ---------------------------------------------------------------------------
