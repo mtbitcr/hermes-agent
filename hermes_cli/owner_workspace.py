@@ -4637,6 +4637,10 @@ def list_owner_decisions(
                 if str(row["id"]) not in brief:
                     decisions[-1]["created_at"] = _owner_timestamp(waits[str(row["id"])]["since"])
 
+    if model_update:
+        from hermes_cli.owner_model_updates import number_equal_titles
+
+        number_equal_titles(decisions)
     authority_order = {"owner_input": 0, "capability": 1}
     decisions.sort(
         key=lambda item: (

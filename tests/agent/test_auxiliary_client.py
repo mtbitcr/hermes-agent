@@ -4617,3 +4617,128 @@ class TestFastModelTier:
             _FAST_MODEL_TASKS
         )
         assert not overlap
+
+
+class TestAnthropicAuxiliaryFiveSixThinkingSwitch:
+    """Opus 5.6 and Sonnet 5.6 answer a thinking-off call with HTTP 400, so a
+    helper call to them never carries a ``disabled`` or ``between_tools``
+    thinking entry; every other model and every other entry is passed on."""
+
+    MODELS_56 = [
+        f"{prefix}claude-{family}-5{sep}6"
+        for family in ("opus", "sonnet")
+        for sep in ("-", ".")
+        for prefix in ("", "anthropic/")
+    ]
+    REJECTED_RAW = [{"type": "disabled"}, {"type": "between_tools"}]
+
+    @staticmethod
+    def _call(model, **call_kwargs):
+        from agent.auxiliary_client import _AnthropicCompletionsAdapter
+
+        captured = {}
+
+        class _Messages:
+            def create(self, **kwargs):
+                captured.update(kwargs)
+                return SimpleNamespace(
+                    content=[SimpleNamespace(type="text", text="ok")],
+                    stop_reason="end_turn",
+                    usage=SimpleNamespace(input_tokens=1, output_tokens=1, total_tokens=2),
+                )
+
+        adapter = _AnthropicCompletionsAdapter(
+            SimpleNamespace(messages=_Messages()), model
+        )
+        adapter.create(
+            model=model,
+            messages=[{"role": "user", "content": "hi"}],
+            max_tokens=64,
+            **call_kwargs,
+        )
+        return captured
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_thinking_off_by_config_sends_no_thinking(self, model):
+        captured = self._call(model, _reasoning_config={"enabled": False})
+        assert "thinking" not in captured
+        assert "output_config" not in captured
+        assert "extra_body" not in captured
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_thinking_off_by_extra_body_reasoning_sends_no_thinking(self, model):
+        captured = self._call(
+            model, extra_body={"reasoning": {"enabled": False, "effort": "none"}}
+        )
+        assert "thinking" not in captured
+        assert "output_config" not in captured
+        assert "extra_body" not in captured
+
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_thinking_on_is_still_adaptive(self, model):
+        captured = self._call(
+            model, _reasoning_config={"enabled": True, "effort": "low"}
+        )
+        assert captured["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert captured["output_config"] == {"effort": "low"}
+
+    @pytest.mark.parametrize("raw", REJECTED_RAW)
+    @pytest.mark.parametrize("model", MODELS_56)
+    def test_raw_rejected_thinking_entry_is_dropped_and_the_rest_stays(self, model, raw):
+        captured = self._call(
+            model,
+            extra_body={"thinking": dict(raw), "metadata": {"user_id": "u1"}},
+        )
+        assert captured["extra_body"] == {"metadata": {"user_id": "u1"}}
+        assert "thinking" not in captured
+
+    @pytest.mark.parametrize("raw", REJECTED_RAW)
+    def test_raw_rejected_entry_alone_leaves_no_extra_body(self, raw):
+        captured = self._call("claude-opus-5-6", extra_body={"thinking": dict(raw)})
+        assert "extra_body" not in captured
+        assert "thinking" not in captured
+
+    def test_raw_entry_drop_keeps_multibyte_and_nul_values_and_private_keys_stay_out(self):
+        captured = self._call(
+            "claude-sonnet-5-6",
+            extra_body={
+                "thinking": {"type": "disabled"},
+                "metadata": {"user_id": "ü日本\x00z"},
+                "_private": 1,
+                "reasoning": {"enabled": False},
+            },
+        )
+        assert captured["extra_body"] == {"metadata": {"user_id": "ü日本\x00z"}}
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            {"type": "adaptive"},
+            {"type": "enabled", "budget_tokens": 2048},
+            {"type": "DISABLED"},
+            {},
+            {"budget_tokens": 1},
+            "disabled",
+            None,
+            ["disabled"],
+        ],
+    )
+    def test_other_raw_thinking_entries_are_passed_on_for_the_5_6_models(self, raw):
+        for model in ("claude-opus-5-6", "claude-sonnet-5.6"):
+            captured = self._call(model, extra_body={"thinking": raw})
+            assert captured["extra_body"] == {"thinking": raw}, (model, raw)
+
+    @pytest.mark.parametrize("raw", REJECTED_RAW)
+    @pytest.mark.parametrize("model", ["claude-opus-5", "claude-sonnet-5"])
+    def test_older_models_get_the_raw_entry_unchanged(self, model, raw):
+        captured = self._call(
+            model, extra_body={"thinking": dict(raw), "metadata": {"user_id": "u1"}}
+        )
+        assert captured["extra_body"] == {
+            "thinking": raw, "metadata": {"user_id": "u1"},
+        }
+
+    @pytest.mark.parametrize("model", ["claude-opus-5", "claude-sonnet-5"])
+    def test_older_models_still_get_the_disable_when_thinking_is_off(self, model):
+        captured = self._call(model, _reasoning_config={"enabled": False})
+        assert captured["thinking"] == {"type": "disabled"}
