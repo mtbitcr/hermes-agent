@@ -2,8 +2,8 @@
 
 ``owner_questions.declare_review_finding`` is internal. Only the run that holds the card now may call it: a reviewer's
 run, or a builder's run once a reviewer delivered findings back to that card. One write records the finding with its two
-to four choices and holds the card for the owner. Nothing takes in the answer before card 3b, so every answer is refused
-before any write, and no worker tool can name the stop.
+to four choices and holds the card for the owner. The worker tool offers the stop. What the owner's answer does is in
+``test_owner_answer_review_finding_rule.py`` (card 3b); an answer that is no answer to the finding is refused here.
 
 Each test runs the real kernel calls on a real project board in its own temporary home. What a test says about the
 stored data is read by a second, read-only connection to that board.
@@ -15,6 +15,7 @@ import contextlib
 import copy
 import itertools
 import json
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -59,6 +60,7 @@ from tests.hermes_cli.test_owner_questions_feed import (  # noqa: F401  (served 
 from tests.tools.test_kanban_ask_owner import (  # noqa: F401  (worker is a fixture)
     TOOL,
     _become_the_worker_of,
+    _board_state,
     _dispatch,
     _every_row,
     worker,
@@ -98,6 +100,10 @@ _ALL_FOUR = [
 _ANOTHER_FINDING = "The list page shows no title."
 _ANOTHER_REPAIR = {"repair": "show the title."}
 _WORDS = "Keep the button green."
+# No rule can hold these words: more than one line, bytes that are no UTF-8, none at all, too many, or no text.
+_NOT_ONE_LINE_OF_WORDS = [
+    "Keep\nit.", "Keep it.\n", "\nKeep it.", "Keep\u2028it.", "Keep it.\u2029", "Keep\ud800it.", "", "w" * 1001, 7,
+]
 _DIGEST = "digest-1"
 _REPORTED = {
     "severity": "major",
@@ -842,20 +848,20 @@ def test_a_question_that_cannot_be_read_ends_as_that_of_an_earlier_stop_does(sce
 
 
 # ---------------------------------------------------------------------------
-# The answer, before card 3b takes it in
+# The answers that are refused before any write (card 3b takes in the others)
 # ---------------------------------------------------------------------------
 
 
 @_EITHER_CALLER
 @pytest.mark.parametrize("kinds", _COMBINATIONS.values(), ids=_COMBINATIONS)
-def test_every_valid_answer_to_a_finding_is_refused_and_leaves_the_stored_data_unchanged(scene, caller, kinds):
+def test_every_invalid_answer_to_a_finding_is_refused_and_leaves_the_stored_data_unchanged(scene, caller, kinds):
     card, run = getattr(scene, caller)()
     scene.declare(card, run, parts={kind: _PARTS[kind] for kind in kinds if kind in _PARTS})
     asked, before = scene.question(card), scene.observed()
     numbers = [choice["n"] for choice in asked["choices"]]
 
-    answers = [scene.answer(card, number, words) for number in numbers for words in (None, _WORDS, "最後の項目")]
-    answers.append(scene.answer(card, None, _WORDS))
+    answers = [scene.answer(card, number, words) for number in numbers for words in _NOT_ONE_LINE_OF_WORDS]
+    answers += [scene.answer(card, None, words) for words in (None, _WORDS, "最後の項目")]
 
     assert answers == ["not_allowed"] * len(answers)
     assert scene.observed() == before
@@ -874,14 +880,14 @@ def test_an_answer_to_another_stop_or_with_a_choice_that_is_not_offered_is_not_w
 
 
 @pytest.mark.asyncio
-async def test_the_answer_route_refuses_each_choice_with_400_and_writes_nothing(scene):
+async def test_the_answer_route_refuses_words_that_are_no_single_line_with_400_and_writes_nothing(scene):
     card, run = scene.review()
     scene.declare(card, run)
     item = _served_item(await _served("owner_answer_v1"), scene.owner, card)
     before = scene.observed()
 
     async with TestClient(TestServer(_app())) as client:
-        for number, words in itertools.product((1, 2, 3, 4), (None, _WORDS)):
+        for number, words in itertools.product((1, 2, 3, 4, None), [*_NOT_ONE_LINE_OF_WORDS, "Keep\x00it."]):
             body = {"stop_ref": item["question"]["stop_ref"], "choice": number, "words": words}
             status, answer = await _answer(client, item["decision_ref"], body)
             assert (status, answer["error"]["code"]) == (400, "invalid_argument")
@@ -895,13 +901,8 @@ async def test_the_answer_route_refuses_each_choice_with_400_and_writes_nothing(
 # ---------------------------------------------------------------------------
 
 
-@_EITHER_CALLER
-def test_the_worker_tool_cannot_declare_the_stop_for_a_run_that_may_declare_it(
-    worker, monkeypatch, caller,  # noqa: F811  (the fixture imported above)
-):
-    """The worker of an eligible run asks through the real tool, and gets the refusal of any unknown stop."""
-    from tools.kanban_tools_schemas import KANBAN_ASK_OWNER_SCHEMA
-
+def _eligible_worker(worker, monkeypatch, caller: str):  # noqa: F811
+    """The reviewer's run, or the builder's after a delivered handback, as the dispatcher's worker of its card."""
     card = worker.mine.id
     with contextlib.closing(kb.connect(board="own-board")) as conn:
         assert kb.request_review(
@@ -916,20 +917,26 @@ def test_the_worker_tool_cannot_declare_the_stop_for_a_run_that_may_declare_it(
             assert handback["outcome"] == "handed_back"
             claimed = kb.claim_task(conn, card)
     _become_the_worker_of(claimed, monkeypatch)
-    before = _every_row(worker.stores)
+    return claimed
 
-    ask = {"stop": "review_finding", "question": _FINDING, "choices": copy.deepcopy(_ALL_FOUR), "words": "optional"}
-    for more in ({}, {"parts": dict(_PARTS)}, {"finding": _FINDING, "parts": dict(_PARTS)}):
-        assert _dispatch(TOOL, {**ask, **more}) == {"error": f"{TOOL}: {_STOPS_REFUSAL}"}
-    assert _every_row(worker.stores) == before
-    assert "review_finding" not in KANBAN_ASK_OWNER_SCHEMA["parameters"]["properties"]["stop"]["enum"]
 
-    # The same run declares through the internal entry point, so the tool alone refused it.
-    with contextlib.closing(kb.connect(board="own-board")) as conn:
-        oq.declare_review_finding(
-            conn, card, _FINDING, dict(_PARTS), board="own-board", expected_run_id=claimed.current_run_id,
-        )
-        assert _stored(conn, card)[1]["stop"] == "review_finding"
+@_EITHER_CALLER
+@pytest.mark.parametrize("kinds", _COMBINATIONS.values(), ids=_COMBINATIONS)
+def test_the_worker_tool_declares_the_stop_for_an_eligible_run(worker, monkeypatch, caller, kinds):  # noqa: F811
+    card = _eligible_worker(worker, monkeypatch, caller).id
+    parts = {kind: _PARTS[kind] for kind in kinds if kind in _PARTS}
+    ask = {"stop": "review_finding", "question": _FINDING, "choices": [], "words": "optional", "parts": parts}
+    assert [os.environ[f"HERMES_{name}"] for name in ("KANBAN_DB", "KANBAN_BOARD", "KANBAN_TASK", "HOME")] == [
+        str(worker.stores["own-board"]), "own-board", card, str(worker.root / "profiles" / "builder"),
+    ]
+    before, (cards, _none) = _every_row(worker.stores), _board_state(worker.stores)["own-board"]
+    assert _dispatch(TOOL, ask) == {"ok": True, "task_id": card, "status": "blocked", "block_kind": "needs_input"}
+    after, (held, ((asked_on, asked),)) = _every_row(worker.stores), _board_state(worker.stores)["own-board"]
+    assert {**after, "own-board": None} == {**before, "own-board": None}
+    assert held == [(card, "blocked", "needs_input") if row[0] == card else row for row in cards]
+    assert (asked_on, json.loads(asked)) == (card, oq._finding_declaration(_FINDING, parts))
+    assert json.loads(asked)["kinds"] == kinds
+    assert "error" in _dispatch(TOOL, ask) and _every_row(worker.stores) == after  # the question ended the run
 
 
 def test_the_entry_point_of_the_earlier_stops_refuses_the_new_one_with_its_old_text(scene):
