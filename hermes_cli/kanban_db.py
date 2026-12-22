@@ -38454,17 +38454,16 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     ):
         lines.append("## Reviewer contract")
         lines.append(
-            "This run was claimed from the review lane. Report findings ONLY "
-            "via the `kanban_review_findings` tool (severity: one of "
+            "Report findings ONLY via the `kanban_review_findings` tool (severity: one of "
             f"{', '.join(REVIEW_FINDING_SEVERITIES)}; each finding needs "
             "severity, file, lines, problem, impact, smallest_fix, and "
-            "candidate_digest). Every finding you report stays outstanding — "
-            "nothing is dropped because an earlier cycle reported it or "
-            "because the implementer says it is fixed, so re-report anything "
-            "still wrong. Submitting an explicitly EMPTY findings array is "
-            "the only thing that approves the task. That single entry point "
-            "is the only handback path — do not block or comment findings "
-            "instead. The repository CI runs on the delivery pull request after your approval, and the merge waits for it; judge the candidate on your own checks and on the test results of the handover; a missing CI result is not a finding."
+            "candidate_digest). Every finding stays outstanding and sends the work back, "
+            "so report only a fault in the change, its tests or something the owner "
+            "asked for, or a missing proof you cannot get yourself; re-report anything "
+            "still wrong. Any other wrong or unclear handover sentence is a remark "
+            "for `kanban_comment` and blocks no approval. Submitting an explicitly "
+            "EMPTY findings array is the only thing that approves the task. "
+            "The repository CI runs on the delivery pull request after your approval, and the merge waits for it; judge the candidate on your own checks and on the test results of the handover; a missing CI result is not a finding."
             + (" The owner rules of this work below bind this review: each accepted limit binds you and is not raised again, a repair grants one more round, and you must honor the scope of each rule." if owner_rules else "")
         )
         lines.append("")
