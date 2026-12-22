@@ -787,10 +787,15 @@ async def test_without_the_capability_the_row_stays_a_generic_suggestion(
 
     assert generic["kind"] == "capability"
     assert "actions" not in generic and "practice" not in generic
+    # Business operations and Delivery and infrastructure run the current version; the others do not.
+    named_title = (
+        "A newer AI model version (5.6 instead of 5.5) is ready for: "
+        "Business operations, Delivery and infrastructure."
+    )
     assert capable == {
         "decision_ref": generic["decision_ref"],
         "kind": "model_update",
-        "title": _TITLE,
+        "title": named_title,
         "reason": _REASON,
         "actions": ["update", "later", "keep_current"],
         "practice": False,
@@ -798,7 +803,7 @@ async def test_without_the_capability_the_row_stays_a_generic_suggestion(
     for text in (capable["title"], capable["reason"]):
         for name in ("claude", "sonnet", "anthropic", _CURRENT, _NEWER):
             assert name not in text.lower()
-    assert check_owner_text(capable["title"], "title") == _TITLE
+    assert check_owner_text(capable["title"], "title") == named_title
     assert check_owner_text(capable["reason"], "stop_reason_decision") == _REASON
 
 
@@ -874,8 +879,8 @@ def test_every_owner_text_is_fixed_and_names_no_model():
     from hermes_cli import owner_model_updates as updates
     from hermes_cli.owner_text import check_owner_text
 
+    assert not hasattr(updates, "TITLE")
     texts = {
-        "title": updates.TITLE,
         "reason": updates.REASON,
         "practice": updates.PRACTICE,
         "done": updates.DONE,
@@ -883,14 +888,12 @@ def test_every_owner_text_is_fixed_and_names_no_model():
         "not_applied": updates.NOT_APPLIED,
     }
     assert texts == {
-        "title": _TITLE,
         "reason": _REASON,
         "practice": _PRACTICE,
         "done": _DONE,
         "not_available": _NOT_AVAILABLE,
         "not_applied": _NOT_APPLIED,
     }
-    assert check_owner_text(_TITLE, "title") == _TITLE
     for text in texts.values():
         assert check_owner_text(text, "stop_reason_decision") == text
         for name in ("claude", "sonnet", "opus", "gpt", "anthropic", "openai"):
