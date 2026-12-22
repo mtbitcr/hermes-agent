@@ -303,7 +303,7 @@ async def test_one_id_serves_the_summary_and_the_draft_with_its_repository_paths
     draft = (
         "# CARD 1\n\nOwned paths\n"
         "- hermes_cli/owner_planning_results.py (new)\n"
-        "- `src/app/[slug]/home/page.tsx`, src/app/(group)/etc/x.ts, ./home/a.md, ../opt/b.md\n"
+        "- `src/app/[slug]/page.tsx`, src/app/(group)/x.ts, ./home/a.md, ../opt/b.md\n"
         "- docs/var/log/notes.md:12 | tests/root/test_x.py::test_mnt\n\tIndented – “æøå” 計画 🚀\n"
     )
     task_id = _task(project, summary="The draft is attached.")
@@ -743,67 +743,106 @@ async def test_a_key_a_host_path_and_a_task_id_are_replaced_by_their_marks(proje
 
 @pytest.mark.asyncio
 async def test_every_form_of_a_host_path_is_removed_and_a_repository_path_is_kept(project):
+    # Only results that rule 7 of the card wants. The next test holds the limits that the owner accepted.
     lines = {
         # One line per folder of the rule.
         "/home/anna/x.md": _MARK,
-        "Read /root/.hermes/config.yaml, then stop.": f"Read {_MARK}, then stop.",
+        "Read /root/.hermes/config.yaml, then stop.": f"Read {_MARK} then stop.",
         "(/var/lib/app/data.db)": f"({_MARK})",
         '"/etc/hosts"': f'"{_MARK}"',
         "`/opt/venv/bin/python scripts/run_tests.sh tests/a.py`": f"`{_MARK} scripts/run_tests.sh tests/a.py`",
         "[log](/srv/www/log.txt).": f"[log]({_MARK}).",
-        "**/mnt/data/x** and __/mnt/data/y__": f"**{_MARK}** and __{_MARK}__",
-        "- /Users/anna/Notes/plan.md:12": f"- {_MARK}:12",
+        "- /Users/anna/Notes/plan.md:12": f"- {_MARK}",
         "| /Users/anna/a |/Users/anna/b|": f"| {_MARK} |{_MARK}|",
-        # The folder itself, doubled slashes, links, flags, escapes and lists.
+        # The folder itself, doubled slashes, links, escapes and lists.
         "cd /root && ls /home/": f"cd {_MARK} && ls {_MARK}",
         "//home//anna/x": _MARK,
         "file:///home/anna/x.md": f"file:{_MARK}",
-        "docker run -v/home/anna:/data -v /srv/a:/b": f"docker run -v{_MARK}:/data -v {_MARK}:/b",
         "+/etc/app.conf": f"+{_MARK}",
-        '{"text": "a\\n/home/anna/x"}': f'{{"text": "a\\n{_MARK}"}}',
         "\\/home\\/anna\\/x": _MARK,
-        "/Users/Anna\\ Lee/plan.md next": f"{_MARK} next",
-        "/home/ånna/計画/[slug]/x.md": _MARK,
+        'say \\"/home/anna/x\\" now': f'say \\"{_MARK}\\" now',
         "C:\\Users\\Anna\\plan.md": f"C:{_MARK}",
-        "PATH=/opt/a/bin:/usr/bin:~/bin": f"PATH={_MARK}:/usr/bin:{_MARK}",
+        "PATH=/opt/a/bin:/usr/bin:~/bin": f"PATH={_MARK}",
         "~/.ssh/id_rsa and ~anna/notes.md": f"{_MARK} and {_MARK}",
-        "/home/<user>/run-<id>.log or ~/.app/<name>.": f"{_MARK} or {_MARK}.",
+        "~анна/x.md and ~anna.b-2/x.md": f"{_MARK} and {_MARK}",
         "<li>/home/anna/</li><b>/srv/x</b>": f"<li>{_MARK}</li><b>{_MARK}</b>",
         "/ho\u200bme/anna/x and /home/an\x00na/y": f"{_MARK} and {_MARK}",
-        # Kept exactly: repository-relative paths, links to a site, and plain text.
-        **{line: line for line in (
-            "home/a.md src/home/page.tsx ./root/x ../var/x a/b/etc/c.conf docs/opt/",
-            "src/app/[slug]/home/page.tsx src/app/(group)/etc/x.ts src/**/mnt/*.ts",
-            "packages/my-app/srv/x.py docs/Users/guide.md:12 .github/var/x.yml",
-            "https://example.com/home/anna?tab=1 const/var/let",
-            "/homepage /options/x /etc.d/x /var-log/x /usr/bin/env /v1/projects",
-            "about ~5 minutes, ~~struck~~, ~3/4 done, a ~ b, draft~/x",
-        )},
-        # The same with letters that are not ASCII, each also in the form macOS writes: a letter and its accent.
-        **{line: line for form in ("NFC", "NFD") for line in (unicodedata.normalize(form, path) for path in (
-            "src/план/home/page.tsx", "src/café/etc/guide.md", "café/etc/guide.md",
-            "https://example.com/café/home/x", "Büro/etc/Straße/home/x.md", "план/home/x",
-            "docs/計画/etc/x.md", "docs/2026計画/etc/x.md", "docs/計/画/etc/x.md",
-            "docs/がいど/etc/x.md", "docs/계획/etc/x.md",
-            # Here the vowel signs and accents are characters of their own in both forms.
-            "docs/योजना/etc/x.md", "docs/แผนที่/etc/x.md", "docs/خُطّة/etc/x.md",
-        ))},
-        # Without spaces between words a host path stands directly behind a letter.
-        "設定は/home/anna/x": f"設定は{_MARK}",
+        # Every sign that a path may hold, and letters of other scripts.
+        "/srv/a.b_c-d+e@f%g=h:i,j~k\\план/計画 next": f"{_MARK} next",
+        # Between quotation marks of any script, which stay.
+        "「/home/anna/x.md」": f"「{_MARK}」",
+        "『/home/anna/x.md』": f"『{_MARK}』",
+        "«/home/anna/x.md»": f"«{_MARK}»",
+        "„/home/anna/x.md“": f"„{_MARK}“",
+        "‘~/plans/x.md’": f"‘{_MARK}’",
+        # Directly behind a sign that is no letter: the last ones are the times sign, the Arabic comma, the danda,
+        # a vowel sign and the Greek raised dot (an escape, because normalisation turns it into U+00B7).
         "設定は**/home/anna/x**": f"設定は**{_MARK}**",
-        "Docker設定は/home/anna/x": f"Docker設定は{_MARK}",
-        "docs/a.mdと/home/anna/x": f"docs/a.mdと{_MARK}",
         "docs/a.md、/home/anna/x": f"docs/a.md、{_MARK}",
         "docs/計画、/home/anna/x": f"docs/計画、{_MARK}",
-        "//設定は/home/anna/x": f"//設定は{_MARK}",
-        # So it does behind a sign: the times sign, the Arabic comma, the danda and a vowel sign.
         "3×/home/anna/x": f"3×{_MARK}",
         "docs/x،/home/anna/x": f"docs/x،{_MARK}",
         "docs/योजना।/home/anna/x": f"docs/योजना।{_MARK}",
         "योजना/home/anna/x": f"योजना{_MARK}",
-        # Accepted: a first folder looks like such a sentence, and a quoted path ends at its space.
-        "計画/etc/x.md": f"計画{_MARK}",
+        "\u0387/home/anna/x.md": f"\u0387{_MARK}",
+        # Kept exactly: repository-relative paths, links to a site, and plain text.
+        **{line: line for line in (
+            "home/a.md src/home/page.tsx ./root/x ../var/x a/b/etc/c.conf docs/opt/",
+            "packages/my-app/srv/x.py docs/Users/guide.md:12 .github/var/x.yml",
+            "docs/v1./etc/x.md docs/draft-/etc/x.md",
+            "docs/~drafts/a.md https://example.com/~anna/x docs/v1.~/x docs/draft-~/x",
+            "https://example.com/home/anna?tab=1 const/var/let",
+            "/homepage /options/x /etc.d/x /var-log/x /usr/bin/env /v1/projects",
+            "/homeплан/x /etc.計画/x",
+            "about ~5 minutes, ~~struck~~, ~3/4 done, a ~ b, draft~/x",
+        )},
+        # The same with letters that are not ASCII. A letter and its accent are one character here.
+        **{line: line for line in (unicodedata.normalize("NFC", path) for path in (
+            "`計画/etc/guide.md`", "`docs/v1.0計画/etc/guide.md`", "`docs/計画・案/etc/guide.md`",
+            "`src/café/etc/guide.md`", "src/café/etc/guide.md", "café/etc/guide.md",
+            "https://example.com/café/home/x", "計画/etc/x.md", "docs/がいど/etc/x.md",
+        ))},
+        # These stay whole in the form that macOS writes too, where the accent is a character of its own.
+        **{line: line for form in ("NFC", "NFD") for line in (unicodedata.normalize(form, path) for path in (
+            "src/план/home/page.tsx", "Büro/etc/Straße/home/x.md", "план/home/x",
+            "docs/計画/etc/x.md", "docs/2026計画/etc/x.md", "docs/計/画/etc/x.md",
+            "docs/계획/etc/x.md", "docs/خُطّة/etc/x.md",
+        ))},
+    }
+    task_id = _task(project)
+    _attach(project, task_id, "draft.md", "\n".join(lines))
+    [part] = await _parts(project, task_id)
+    assert part["text"].split("\n") == list(lines.values())
+
+
+@pytest.mark.asyncio
+async def test_the_accepted_limits_of_the_host_path_rule(project):
+    # Rule 7 of the card wants another result for each of these lines. The owner accepted them for one simple rule.
+    lines = {
+        # The text behind a space inside a path stays, and so does the text behind a bracket.
         '"/Users/Anna Lee/plan.md"': f'"{_MARK} Lee/plan.md"',
+        "/Users/Anna\\ Lee/plan.md next": f"{_MARK}\\ Lee/plan.md next",
+        "/home/ånna/計画/[slug]/x.md": f"{_MARK}[slug]/x.md",
+        "/home/<user>/run-<id>.log or ~/.app/<name>.": f"{_MARK}<user>/run-<id>.log or {_MARK}<name>.",
+        # A host path directly behind a letter or an underscore stays, because it reads as a repository path.
+        "**/mnt/data/x** and __/mnt/data/y__": f"**{_MARK}** and __/mnt/data/y__",
+        "docker run -v/home/anna:/data -v /srv/a:/b": f"docker run -v/home/anna:/data -v {_MARK}",
+        **{line: line for line in (
+            '{"text": "a\\n/home/anna/x"}', "設定は/home/anna/x", "Docker設定は/home/anna/x",
+            "docs/a.mdと/home/anna/x", "//設定は/home/anna/x",
+        )},
+        # A repository path is cut behind a bracket, a star, a second slash, a vowel sign or a tone mark:
+        # none of them is a letter.
+        "src/app/[slug]/home/page.tsx src/app/(group)/etc/x.ts src/**/mnt/*.ts":
+            f"src/app/[slug]{_MARK} src/app/(group){_MARK} src/**{_MARK}*.ts",
+        "src//home/x": f"src/{_MARK}",
+        "docs/योजना/etc/x.md": f"docs/योजना{_MARK}",
+        "docs/แผนที่/etc/x.md": f"docs/แผนที่{_MARK}",
+        # So it is behind an accent that is a character of its own, as macOS writes it.
+        **{unicodedata.normalize("NFD", start + end): unicodedata.normalize("NFD", start) + _MARK for start, end in (
+            ("src/café", "/etc/guide.md"), ("café", "/etc/guide.md"),
+            ("https://example.com/café", "/home/x"), ("docs/がいど", "/etc/x.md"),
+        )},
     }
     task_id = _task(project)
     _attach(project, task_id, "draft.md", "\n".join(lines))

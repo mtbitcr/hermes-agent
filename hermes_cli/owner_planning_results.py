@@ -12,7 +12,6 @@ import os
 import re
 import sqlite3
 import stat
-import unicodedata
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -60,40 +59,25 @@ _PLANNER_FILES_SQL = (
     "ORDER BY a.created_at DESC, a.id DESC"
 )
 
-# A host path starts where no path is open yet: a letter, a digit or a dot
-# before its slash makes it the inside of a repository path or of a link. Only
-# marks such as Markdown's ``**`` (kept, group 2), a flag such as ``-v`` or an
-# escaped line break may stand there. It ends at a space, a quote or a list
-# separator, without the punctuation of the sentence around it. A ``<name>``
-# right after a separator stands for a part of the path.
+# A host path starts at a slash that has no word character, dot or hyphen
+# directly before it. It ends before the first character that is no word
+# character, no slash and none of the signs ``.-+@%=:,~``. ``\w`` knows the
+# letters of every script. A path that starts with a tilde follows the same
+# rule, and no slash stands directly before its tilde either.
 #
-# Such a letter is Latin, Greek or Cyrillic, or its accent, but not the signs
-# × and ÷ among them. In many other scripts a host path may stand right behind
-# a letter: they put no space between words, or they join small words to the
-# next or the last one. There only a whole folder name between two slashes, the
-# first one behind a name, is the inside of a path (kept, group 1). It holds no
-# dot, because the text behind ``docs/a.md`` is a sentence and not a folder.
+# Of the slashes in a row before the folder name at most three belong to the
+# path: without a bound, a long row of them would take quadratic time. A
+# backslash at the very end is no part of the path, because it escapes the
+# character behind it.
 #
-# Limits: a quoted path with a space inside is removed only up to the space
-# (accepted by the owner). A first folder such as ``計画/etc/x.md`` is removed,
-# because it cannot be told from a sentence. A sentence right behind a folder,
-# as in ``src/appは/home/x``, stays whole, because it looks like a folder name.
-_PLACEHOLDER = r"(?<=[\\/_\-])<[^\s<>\\/]+>"
-# Many scripts write a vowel sign or an accent as a character of its own, and so
-# does macOS. ``\w`` matches none of these Unicode marks. One wide range instead
-# would also hold the Arabic comma and the danda, which end a name.
-_NAME = r"\w\-" + "".join(
-    char for char in map(chr, range(0x300, 0x10000)) if unicodedata.category(char).startswith("M")
-)
+# Limits, accepted by the owner: a quoted path with a space inside is removed
+# only up to the space. Every other character next to a path is judged by this
+# rule alone: ``設定は/home/x`` stays whole, and ``src/[slug]/home/x`` is cut.
 _HOST_PATH = re.compile(
-    rf"((?<=[{_NAME}.]/)[{_NAME}]+/)|"
-    r"(?:(?<![A-Za-z0-9_.\-/\\)\]}*@%+$~#"
-    r"\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u052f\u1e00-\u1fff])|(?<=\\[nrt]))"
-    r"(-[A-Za-z]|[_\-)\]}*@%+$~#]*?)"
-    r"(?:~(?:[A-Za-z_][A-Za-z0-9_.\-]*)?[\\/]"
-    r"|[\\/]+(?:home|root|var|etc|opt|srv|mnt|Users)(?![A-Za-z0-9_\-]|\.[A-Za-z0-9_]))"
-    rf"(?:(?:\\ |{_PLACEHOLDER}|[^\s\"'`<>|;,:])*"
-    rf"(?:{_PLACEHOLDER}|[^\s\"'`<>|;,:.!?)\]}}*_~\\]))?"
+    r"(?<![\w.\-])"
+    r"(?:[\\/]{1,3}(?:home|root|var|etc|opt|srv|mnt|Users)(?![\w\-]|\.\w)"
+    r"|(?<![\\/])~(?:[^\W\d][\w.\-]*)?[\\/])"
+    r"[\w\\/.\-+@%=:,~]*(?<!\\)"
 )
 # Hermes gave ids of four digits before it gave ids of eight.
 _TASK_ID = re.compile(r"(?<![A-Za-z0-9])t_[0-9a-f]{4,}(?![A-Za-z0-9])")
@@ -226,5 +210,5 @@ def _clean(text: str) -> str:
     )
     if redacted(text) != text:
         return _REMOVED
-    text = _HOST_PATH.sub(lambda found: found[1] or found[2] + _REMOVED, text)
+    text = _HOST_PATH.sub(_REMOVED, text)
     return _TASK_ID.sub("[task id]", text)
