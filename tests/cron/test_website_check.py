@@ -61,6 +61,26 @@ def test_only_a_second_low_result_counts(site, capsys):
     assert json.loads(site.record.read_text()) == {"checked": NEW}
 
 
+GONE = {"performance": 0, "accessibility": 0, "best-practices": 0, "seo": 0, "kb": None}
+
+
+def test_a_page_that_lighthouse_cannot_load_is_reported_as_no_result(site, capsys):
+    site.answers = {(run, "/contact/", form): GONE for run in (1, 2) for form in ("desktop", "mobile")}
+    assert website_check.main() == 0
+    assert site.runs == [["/", "/contact/"], ["/contact/"]]
+    assert capsys.readouterr().out.splitlines()[1:] == [
+        "- /contact/ on a computer: no result", "- /contact/ on a phone: no result"]
+    assert json.loads(site.record.read_text()) == {"checked": NEW}
+
+
+def test_a_page_without_a_weight_in_the_first_run_passes_when_the_second_run_is_good(site, capsys):
+    site.answers = {(1, "/contact/", "desktop"): GONE}
+    assert website_check.main() == 0
+    assert site.runs == [["/", "/contact/"], ["/contact/"]]
+    assert capsys.readouterr().out == "The website version bbbbbbbb is live. All 2 pages passed the check at both sizes.\n"
+    assert json.loads(site.record.read_text()) == {"checked": NEW}
+
+
 def test_a_failed_run_is_told_once_and_tried_again(site, capsys, monkeypatch):
     def broken(command, **_):
         raise subprocess.CalledProcessError(255, command)

@@ -56,7 +56,7 @@ def _measure(alias: str, pages: list[str]) -> dict:
 
 
 def _low(scores: dict) -> str:
-    if "kb" not in scores:
+    if scores.get("kb") is None:
         return "no result"
     low = [f"{name} {scores.get(key)}" for key, name in GOALS.items() if scores.get(key) != 100]
     return ", ".join(low + ([f"{scores['kb']} KB"] if scores["kb"] > MAX_KB else []))
