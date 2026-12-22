@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -37,19 +38,21 @@ _FINISHED_PLANNING_TASK = (
     "project_id = ? AND task_kind = 'work' AND status = 'done' AND assignee = ?"
 )
 
-# The names the platform's own writers store: the attach tools and the build
-# machine's artifact tool (``agent``), a completion for its artifacts
-# (``kanban_complete``), the owner rules for a rule file (``raphael``) and the
-# ``hermes`` command in a planner's run (its profile). A file may also name
-# nobody. The owner cannot be listed instead: the command and the dashboard
-# store any name, such as the active profile or the one given as ``--author``.
-_PLATFORM_UPLOADERS = ("agent", "kanban_complete", "raphael", PLANNING_ROLE, "")
+# The labels the platform writes for a worker of a planning task. On a file: the
+# attach tools and the build machine's artifact tool (``agent``), a completion
+# for its artifacts (``kanban_complete``) and the ``hermes`` command in the
+# planner's run (its profile). On a comment: the comment tool (that profile too).
+# The stored label alone decides, with two accepted limits: a text the owner
+# stores under the planner's name is served, and a planner's file with another
+# label is left out.
+_PLANNER_FILE_LABELS = ("agent", "kanban_complete", PLANNING_ROLE)
+_PLANNER_COMMENT_LABEL = PLANNING_ROLE
 # A copy names its source on its row. Hermes before that column named it only
 # in the ``attached`` event.
 _PLANNER_FILES_SQL = (
     "SELECT a.stored_path FROM task_attachments a WHERE a.task_id = ? "
     "AND (LOWER(a.filename) LIKE '%.md' OR LOWER(a.filename) LIKE '%.txt') "
-    "AND COALESCE(a.uploaded_by, '') IN (?, ?, ?, ?, ?) "
+    f"AND a.uploaded_by IN ({', '.join('?' * len(_PLANNER_FILE_LABELS))}) "
     "AND a.source_attachment_id IS NULL AND NOT EXISTS ("
     "SELECT 1 FROM task_events e WHERE e.task_id = a.task_id AND e.kind = 'attached' "
     "AND json_extract(e.payload, '$.attachment_id') = a.id "
@@ -59,13 +62,33 @@ _PLANNER_FILES_SQL = (
 
 # A host path starts where no path is open yet: a letter, a digit or a dot
 # before its slash makes it the inside of a repository path or of a link. Only
-# marks such as Markdown's ``**`` (kept, group 1), a flag such as ``-v`` or an
+# marks such as Markdown's ``**`` (kept, group 2), a flag such as ``-v`` or an
 # escaped line break may stand there. It ends at a space, a quote or a list
 # separator, without the punctuation of the sentence around it. A ``<name>``
 # right after a separator stands for a part of the path.
+#
+# Such a letter is Latin, Greek or Cyrillic, or its accent, but not the signs
+# × and ÷ among them. In many other scripts a host path may stand right behind
+# a letter: they put no space between words, or they join small words to the
+# next or the last one. There only a whole folder name between two slashes, the
+# first one behind a name, is the inside of a path (kept, group 1). It holds no
+# dot, because the text behind ``docs/a.md`` is a sentence and not a folder.
+#
+# Limits: a quoted path with a space inside is removed only up to the space
+# (accepted by the owner). A first folder such as ``計画/etc/x.md`` is removed,
+# because it cannot be told from a sentence. A sentence right behind a folder,
+# as in ``src/appは/home/x``, stays whole, because it looks like a folder name.
 _PLACEHOLDER = r"(?<=[\\/_\-])<[^\s<>\\/]+>"
+# Many scripts write a vowel sign or an accent as a character of its own, and so
+# does macOS. ``\w`` matches none of these Unicode marks. One wide range instead
+# would also hold the Arabic comma and the danda, which end a name.
+_NAME = r"\w\-" + "".join(
+    char for char in map(chr, range(0x300, 0x10000)) if unicodedata.category(char).startswith("M")
+)
 _HOST_PATH = re.compile(
-    r"(?:(?<![A-Za-z0-9_.\-/\\)\]}*@%+$~#])|(?<=\\[nrt]))"
+    rf"((?<=[{_NAME}.]/)[{_NAME}]+/)|"
+    r"(?:(?<![A-Za-z0-9_.\-/\\)\]}*@%+$~#"
+    r"\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u052f\u1e00-\u1fff])|(?<=\\[nrt]))"
     r"(-[A-Za-z]|[_\-)\]}*@%+$~#]*?)"
     r"(?:~(?:[A-Za-z_][A-Za-z0-9_.\-]*)?[\\/]"
     r"|[\\/]+(?:home|root|var|etc|opt|srv|mnt|Users)(?![A-Za-z0-9_\-]|\.[A-Za-z0-9_]))"
@@ -95,7 +118,7 @@ def read_planning_results(project_id: str, board: str, requested: list[str]) -> 
         if task is not None:
             texts = _stored_texts(conn, task)
             files = [str(row["stored_path"]) for row in conn.execute(
-                _PLANNER_FILES_SQL, (task["id"], *_PLATFORM_UPLOADERS),
+                _PLANNER_FILES_SQL, (task["id"], *_PLANNER_FILE_LABELS),
             )]
     except sqlite3.Error as exc:
         raise OwnerWorkspaceError(
@@ -144,7 +167,7 @@ def _stored_texts(conn: sqlite3.Connection, task: sqlite3.Row) -> list[tuple[str
         *(
             ("comment", comment.body)
             for comment in kanban_db.list_comments(conn, task["id"])
-            if comment.author == PLANNING_ROLE
+            if comment.author == _PLANNER_COMMENT_LABEL
         ),
     ]
     return [(kind, text) for kind, text in texts if text]
@@ -203,4 +226,5 @@ def _clean(text: str) -> str:
     )
     if redacted(text) != text:
         return _REMOVED
-    return _TASK_ID.sub("[task id]", _HOST_PATH.sub(rf"\g<1>{_REMOVED}", text))
+    text = _HOST_PATH.sub(lambda found: found[1] or found[2] + _REMOVED, text)
+    return _TASK_ID.sub("[task id]", text)

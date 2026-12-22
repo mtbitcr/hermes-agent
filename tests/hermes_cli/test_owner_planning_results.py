@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -116,6 +117,12 @@ def _uploaders(project: dict, task_id: str) -> list[str | None]:
     """The stored uploader of each file of the task, oldest first."""
     with _board(project) as conn:
         return [item.uploaded_by for item in kanban_db.list_attachments(conn, task_id)]
+
+
+def _authors(project: dict, task_id: str) -> list[str]:
+    """The stored author of each comment of the task, oldest first."""
+    with _board(project) as conn:
+        return [item.author for item in kanban_db.list_comments(conn, task_id)]
 
 
 def _hermes(*argv: str) -> None:
@@ -412,18 +419,20 @@ async def test_every_other_input_form_gives_null_without_an_error(project):
 # ---------------------------------------------------------------------------
 
 
-def _owner_types(line: str, home: Path) -> None:
-    """Run one line of the owner on a default install: no variable names a home or a profile."""
+def _owner_types(home: Path, *lines: str) -> None:
+    """Run the lines of the owner on a default install: no variable names a home or a profile."""
     (home / ".hermes").symlink_to(get_hermes_home())
     (home / ".hermes" / "profiles" / "work").mkdir(parents=True)
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("HOME", str(home))
         for name in ("HERMES_HOME", "HERMES_PROFILE", "HERMES_PROFILE_NAME"):
             patch.delenv(name, raising=False)
-        if line.startswith("/kanban "):
-            assert "Attached" in kanban.run_slash(line.removeprefix("/kanban "))
-        else:
-            _hermes(*shlex.split(line)[1:])
+        for line in lines:
+            if line.startswith("/kanban "):
+                said = kanban.run_slash(line.removeprefix("/kanban "))
+                assert "Attached" in said or "Comment added" in said, said
+            else:
+                _hermes(*shlex.split(line)[1:])
 
 
 @pytest.mark.asyncio
@@ -434,6 +443,8 @@ def _owner_types(line: str, home: Path) -> None:
     pytest.param("/kanban --board {board} attach {task} {file}", "default", id="chat-command"),
     *(pytest.param(None, name, id=ascii(name)) for name in (
         "owner", "dashboard", "user", "0", "-1", " ", "Agent", "agent\x00", "Åsa 計画",
+        # The file of an owner rule, and a file that names nobody.
+        "raphael", "", None,
     )),
 ])
 async def test_an_owner_upload_is_not_served(project, tmp_path, line, uploader):
@@ -446,7 +457,7 @@ async def test_an_owner_upload_is_not_served(project, tmp_path, line, uploader):
     else:
         file = tmp_path / "input.md"
         file.write_text(text, encoding="utf-8")
-        _owner_types(line.format(board=project["board"], task=task_id, file=file), tmp_path)
+        _owner_types(tmp_path, line.format(board=project["board"], task=task_id, file=file))
     assert _uploaders(project, task_id) == ["agent", uploader]
     [body] = await _bodies(project, _query(task_id))
     assert b"Text the owner uploaded" not in body
@@ -492,12 +503,77 @@ async def test_a_planner_file_is_served_whichever_platform_writer_stored_it(proj
         kanban_tools._handle_complete({
             "summary": "The drafts are attached.", "artifacts": [str(workspace / "artifact.md")],
         })
-    _attach(project, task_id, "rule.md", "From the owner rules", by="raphael")
-    assert _uploaders(project, task_id) == ["agent", _PLANNER, "kanban_complete", "raphael"]
+    assert _uploaders(project, task_id) == ["agent", _PLANNER, "kanban_complete"]
     assert await _parts(project, task_id) == [
-        _part("summary", "The drafts are attached."), _part("file", "From the owner rules"),
-        _part("file", "From the completion"), _part("file", "From the command"),
-        _part("file", "From the attach tool"),
+        _part("summary", "The drafts are attached."), _part("file", "From the completion"),
+        _part("file", "From the command"), _part("file", "From the attach tool"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_comment_of_the_planner_is_served(project):
+    task_id = _task(project, status="ready", completed_at=None)
+    with _planner_run(project, task_id):
+        kanban_tools._handle_comment({"task_id": task_id, "body": "From the comment tool"})
+        kanban_tools._handle_complete({"summary": "The plan is ready."})
+    assert _authors(project, task_id) == [_PLANNER]
+    assert await _parts(project, task_id) == [
+        _part("summary", "The plan is ready."), _part("comment", "From the comment tool"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("line", "author"), [
+    pytest.param("hermes kanban --board {board} comment {task} {text}", "default", id="plain"),
+    pytest.param("hermes kanban --board {board} comment {task} {text} --author anna", "anna", id="author"),
+    pytest.param("/kanban --board {board} comment {task} {text}", "default", id="chat-command"),
+    *(pytest.param(None, name, id=ascii(name)) for name in (
+        "agent", "worker", "raphael", "dashboard", "Raphael-Planner", "Åsa 計画",
+        "0", "-1", "", " ", "raphael-planner\x00",
+    )),
+])
+async def test_a_comment_of_the_owner_is_not_served(project, tmp_path, line, author):
+    task_id = _task(project, summary="The plan is ready.")
+    with _board(project) as conn:
+        kanban_db.add_comment(conn, task_id, _PLANNER, "The planner's comment")
+        if line is None:
+            comment_id = kanban_db.add_comment(conn, task_id, "someone", "Text the owner wrote")
+    if line is None:
+        # The kernel trims a name and refuses an empty one, an older row may hold either.
+        _execute(project, "UPDATE task_comments SET author = ? WHERE id = ?", author, comment_id)
+    else:
+        text = shlex.quote("Text the owner wrote")
+        _owner_types(tmp_path, line.format(board=project["board"], task=task_id, text=text))
+    assert sorted(_authors(project, task_id)) == sorted([_PLANNER, author])
+    [body] = await _bodies(project, _query(task_id))
+    assert b"Text the owner wrote" not in body
+    assert await _parts(project, task_id) == [
+        _part("summary", "The plan is ready."), _part("comment", "The planner's comment"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_stored_label_alone_decides_who_wrote_a_text(project, tmp_path):
+    # Two accepted limits: the owner may write under the planner's name, and a
+    # planner's file with another label is left out.
+    task_id = _task(project, status="ready", completed_at=None)
+    with _planner_run(project, task_id) as workspace:
+        (workspace / "draft.md").write_text("A draft of the planner", encoding="utf-8")
+        _hermes("kanban", "attach", task_id, str(workspace / "draft.md"), "--author", "draft-bot")
+        kanban_tools._handle_complete({"summary": "The plan is ready."})
+    file = tmp_path / "input.md"
+    file.write_text("A file of the owner", encoding="utf-8")
+    command = f"hermes kanban --board {project['board']}"
+    _owner_types(
+        tmp_path,
+        f"{command} attach {task_id} {file} --author {_PLANNER}",
+        f"{command} comment {task_id} 'A comment of the owner' --author {_PLANNER}",
+    )
+    assert _uploaders(project, task_id) == ["draft-bot", _PLANNER]
+    assert _authors(project, task_id) == [_PLANNER]
+    assert await _parts(project, task_id) == [
+        _part("summary", "The plan is ready."), _part("comment", "A comment of the owner"),
+        _part("file", "A file of the owner"),
     ]
 
 
@@ -528,12 +604,10 @@ async def test_a_copy_of_another_attachment_is_not_served(project):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("uploader", [None, ""])
-async def test_a_file_stored_without_an_uploader_or_type_is_served(project, uploader):
+async def test_a_file_stored_without_a_content_type_is_served(project):
     task_id = _task(project)
-    attachment_id = _attach(project, task_id, "draft.md", "The draft", by=uploader)
+    attachment_id = _attach(project, task_id, "draft.md", "The draft")
     _execute(project, "UPDATE task_attachments SET content_type = NULL, size = 0 WHERE id = ?", attachment_id)
-    assert _uploaders(project, task_id) == [uploader]
     assert await _parts(project, task_id) == [_part("file", "The draft")]
 
 
@@ -705,6 +779,31 @@ async def test_every_form_of_a_host_path_is_removed_and_a_repository_path_is_kep
             "/homepage /options/x /etc.d/x /var-log/x /usr/bin/env /v1/projects",
             "about ~5 minutes, ~~struck~~, ~3/4 done, a ~ b, draft~/x",
         )},
+        # The same with letters that are not ASCII, each also in the form macOS writes: a letter and its accent.
+        **{line: line for form in ("NFC", "NFD") for line in (unicodedata.normalize(form, path) for path in (
+            "src/план/home/page.tsx", "src/café/etc/guide.md", "café/etc/guide.md",
+            "https://example.com/café/home/x", "Büro/etc/Straße/home/x.md", "план/home/x",
+            "docs/計画/etc/x.md", "docs/2026計画/etc/x.md", "docs/計/画/etc/x.md",
+            "docs/がいど/etc/x.md", "docs/계획/etc/x.md",
+            # Here the vowel signs and accents are characters of their own in both forms.
+            "docs/योजना/etc/x.md", "docs/แผนที่/etc/x.md", "docs/خُطّة/etc/x.md",
+        ))},
+        # Without spaces between words a host path stands directly behind a letter.
+        "設定は/home/anna/x": f"設定は{_MARK}",
+        "設定は**/home/anna/x**": f"設定は**{_MARK}**",
+        "Docker設定は/home/anna/x": f"Docker設定は{_MARK}",
+        "docs/a.mdと/home/anna/x": f"docs/a.mdと{_MARK}",
+        "docs/a.md、/home/anna/x": f"docs/a.md、{_MARK}",
+        "docs/計画、/home/anna/x": f"docs/計画、{_MARK}",
+        "//設定は/home/anna/x": f"//設定は{_MARK}",
+        # So it does behind a sign: the times sign, the Arabic comma, the danda and a vowel sign.
+        "3×/home/anna/x": f"3×{_MARK}",
+        "docs/x،/home/anna/x": f"docs/x،{_MARK}",
+        "docs/योजना।/home/anna/x": f"docs/योजना।{_MARK}",
+        "योजना/home/anna/x": f"योजना{_MARK}",
+        # Accepted: a first folder looks like such a sentence, and a quoted path ends at its space.
+        "計画/etc/x.md": f"計画{_MARK}",
+        '"/Users/Anna Lee/plan.md"': f'"{_MARK} Lee/plan.md"',
     }
     task_id = _task(project)
     _attach(project, task_id, "draft.md", "\n".join(lines))
