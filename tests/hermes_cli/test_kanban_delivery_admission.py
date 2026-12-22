@@ -1167,6 +1167,108 @@ def test_delivery_in_flight_from_before_admission_settles_first(exact, host):
     assert f"delivery/{second}" in [p["ref"] for p in host.pulls.values()]
 
 
+@pytest.mark.parametrize("fate, granted", [("archived", True), ("replaced", True), ("sent", False)],
+                         ids=["archived", "replaced", "sent"])
+def test_finished_delivery_in_flight_does_not_block_admission(exact, host, fate, granted):
+    """A delivery published before admission was on, that nothing settles any more, is not in flight and does not hold
+    the next one back: its source card is archived (its pull request is never read again), or it is a clean update with
+    no pull request, parked with head_moved, whose delivery moved to a replacement card (the owner decision of
+    2026-11-04). The next delivery gets the slot and its pull request. One whose merge may have been sent still
+    settles first, though its card is archived."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    _setting(root, "true")
+    db = root / "kanban.db"
+    first, _ = _approved(kb, repo, "first")
+    _registered(db, first, repo)
+    _tick(kb, host, db, "default")
+    assert [p["ref"] for p in host.pulls.values()] == [f"delivery/{first}"]
+    if fate in ("archived", "sent"):
+        _raw(db, "UPDATE tasks SET status = 'archived' WHERE id = ?", first)
+    if fate == "sent":
+        _raw(db, "UPDATE kanban_deliveries SET pull_request_state = 'auto_merge_unknown' WHERE source_task_id = ?",
+             first)
+    if fate == "replaced":
+        [published] = _raw(db, "SELECT * FROM kanban_deliveries WHERE source_task_id = ?", first)
+        moved = "e" * 40  # the head the clean update names; its row never published
+        _raw(db, "UPDATE kanban_deliveries SET pull_request_state = 'replaced' WHERE id = ?", published["id"])
+        _raw(db, "INSERT INTO kanban_deliveries (source_task_id, source_head, approval_run_id, created_at, "
+             "publish_refusal) SELECT source_task_id, ?, approval_run_id, created_at, 'head_moved' "
+             "FROM kanban_deliveries WHERE id = ?", moved, published["id"])
+        conn = kb.connect(db_path=db)
+        try:
+            with kb.write_txn(conn):
+                kb._append_event(conn, first, "delivery_updated", {
+                    "delivery_id": published["id"], "head": published["pull_request_head"],
+                    "pull_request_number": published["pull_request_number"], "update_head": moved, "clean": True})
+        finally:
+            conn.close()
+    _admission(root, REPO)
+    second, _ = _approved(kb, repo, "second")
+    _registered(db, second, repo)
+    _tick(kb, host, db, "default")
+    if granted:
+        assert _slots_of(admission) == [(second, "active", "granted")]
+        assert f"delivery/{second}" in [p["ref"] for p in host.pulls.values()]
+    else:
+        assert _slots_of(admission) == [(second, "queued", None)]
+        assert [p["ref"] for p in host.pulls.values()] == [f"delivery/{first}"]
+
+
+def test_blocked_source_card_keeps_its_delivery_in_flight(exact, host):
+    """Only an archived source card frees a delivery published before admission was on: one whose card is on an owner
+    hold settles once the card is done again, and until then it holds the next delivery back."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    _setting(root, "true")
+    db = root / "kanban.db"
+    first, _ = _approved(kb, repo, "first")
+    _registered(db, first, repo)
+    _tick(kb, host, db, "default")
+    _raw(db, "UPDATE tasks SET status = 'blocked' WHERE id = ?", first)
+    _admission(root, REPO)
+    second, _ = _approved(kb, repo, "second")
+    _registered(db, second, repo)
+    _tick(kb, host, db, "default")
+    assert _slots_of(admission) == [(second, "queued", None)]
+    assert [p["ref"] for p in host.pulls.values()] == [f"delivery/{first}"]
+
+
+def test_unreadable_unfinished_delivery_read_leaves_the_repository_unresolved(exact, host, monkeypatch):
+    """Whether an unpublished row's source card has an unfinished delivery is read for that card on the board's open
+    connection; a read that fails leaves the repository unresolved, as the scan's other reads do, so nothing is
+    registered or granted. Read again, the row takes its slot, and the scan wrote nothing to the board."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    _admission(root, REPO)
+    db = root / "kanban.db"
+    tid, head = _approved(kb, repo, "solo")
+    _registered(db, tid, repo)
+    real, asked = kd.unfinished_delivery_task_ids, []
+
+    def unreadable(conn, task_ids):
+        asked.append((conn.execute("SELECT 1").fetchone()[0], set(task_ids)))  # asked on a connection that is open
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(kd, "unfinished_delivery_task_ids", unreadable)
+    with pytest.raises(admission.Unresolved):
+        admission._scan(REPO.lower())
+    assert asked == [(1, {tid})]
+    _tick(kb, host, db, "default")
+    assert _ledger(root) == [] and _pull_of(host, tid) is None
+    monkeypatch.setattr(kd, "unfinished_delivery_task_ids", real)
+    tables = [row["name"] for row in _raw(db, "SELECT name FROM sqlite_master WHERE type = 'table'")]
+    before = [_raw(db, f"SELECT * FROM {name}") for name in tables]
+    eligible, flying = admission._scan(REPO.lower())
+    assert [row["source_task_id"] for _, row in eligible] == [tid] and flying == []
+    assert [_raw(db, f"SELECT * FROM {name}") for name in tables] == before
+    _tick(kb, host, db, "default")
+    assert _pull_of(host, tid) is not None
+
+
 def test_paused_board_parks_and_resumes_at_the_tail(exact, host, monkeypatch, tmp_path):
     """A pause of the holder's board parks it (typed, its generation advanced, so its old generation cannot pass a
     guard) and lets the next delivery run; once the pause is cleared, the parked delivery re-enters at the tail."""
