@@ -52,9 +52,9 @@ _WAITING = {
 _DUE_HOLD = " Raphael is starting no new work for now, so the release can start soon after you accept."
 _RELEASE_HOLD = " The release starts once the work that was already running has ended. No new work starts meanwhile."
 _TIERS = {
-    0: "Tier 0, low risk: the release goes forward once.",
-    1: "Tier 1, medium risk: the release goes forward once.",
-    2: "Tier 2, high risk: the release goes forward, rehearses the way back, then goes forward again.",
+    0: "Tier 0, low risk.",
+    1: "Tier 1, medium risk.",
+    2: "Tier 2, high risk.",
 }
 _STATES = {
     "accepted": "Accepted. Its release has not begun.",
@@ -92,6 +92,14 @@ _PARTS_BEFORE = {
     (True, True): "These changes update Raphael's platform first, then your Raphael app."
     " If either part fails, both go back.",
 }
+# What the waiting batch says each part will do, before Accept. Only the platform's movement follows the tier
+# (tiers 0 and 1 go forward once; tier 2 and any other tier rehearse the way back); the app's does not.
+_PLATFORM_MOVES = {
+    False: "goes forward once.",
+    True: "goes forward, rehearses the way back, then goes forward again.",
+}
+_APP_MOVES = "restarts once, is checked, rehearses the way back, and goes forward again."
+_NO_PARTS = "Raphael could not read which parts this release updates."
 _PARTS_AFTER = {
     (True, False): "Raphael's platform now runs these changes.",
     (False, True): "Your Raphael app now runs these changes.",
@@ -346,8 +354,20 @@ def _waiting(batch: dict[str, Any], held: Optional[str] = None) -> dict[str, Any
         "digest": batch["digest"],
         "actions": ["accept"] if batch["state"] == "deferred" else ["accept", "defer"],
         "parts": _part_titles(batch),
-        "parts_sentence": _PARTS_BEFORE.get(_has_parts(batch), ""),
+        "parts_sentence": _waiting_parts_sentence(batch),
     }
+
+
+def _waiting_parts_sentence(batch: dict[str, Any]) -> str:
+    """What happens to each part of a waiting batch, true for the parts it has (the release object keeps
+    ``_PARTS_BEFORE``)."""
+    platform_moves = _PLATFORM_MOVES[batch["tier"] not in (0, 1)]
+    return {
+        (True, False): f"These changes update Raphael's platform. The release {platform_moves}",
+        (False, True): f"These changes update your Raphael app. It {_APP_MOVES}",
+        (True, True): "These changes update Raphael's platform first, then your Raphael app."
+        f" The platform {platform_moves} The app {_APP_MOVES} If either part fails, both go back.",
+    }.get(_has_parts(batch), _NO_PARTS)
 
 
 def _release(
