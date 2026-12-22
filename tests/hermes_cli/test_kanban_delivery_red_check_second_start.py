@@ -52,7 +52,8 @@ def _delivery(root, **settings) -> None:
 @pytest.fixture
 def scene(red, exact, monkeypatch):
     """The red check tests' world, where GitHub also answers main and has a git origin. Run 77 is complete and always
-    the run of the head pull request 41 is at, which shows its base and its size: the cause reader names a cause."""
+    the run of the head pull request 41 is at, which shows its base and its size: the cause reader names a cause.
+    Pull request 42, of a builder's fix, shows only that it targets main."""
     from hermes_cli import kanban_delivery_github as transport
 
     kb, root, repo, gh = red
@@ -64,6 +65,8 @@ def scene(red, exact, monkeypatch):
         status, value, *more = inner(method, target, authorization, payload)
         if (method, urlsplit(target).path) == ("GET", f"/repos/{REPO}/pulls/41"):
             value = {**value, "base": {"ref": "main", "sha": gh["main"]}, "changed_files": 1, "mergeable": True}
+        if (method, urlsplit(target).path) == ("GET", f"/repos/{REPO}/pulls/42"):
+            value = {**value, "base": {"ref": "main"}}
         return status, value, *more
 
     monkeypatch.setattr(transport, "_exchange", exchange)
@@ -633,6 +636,60 @@ def test_the_settings_count_at_the_write_as_their_readers_answer_them(scene, mon
         assert _second_starts(kb, tid) == [head] and len(_updated(kb, tid)) == 1
     else:
         assert _not_sent(scene, tid) and _ledger(kb, tid) == [(head, 41, head, "open", None, None)]
+
+
+# --- a pull request that does not target main -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("check", ["failure", "success"], ids=["still_red", "green"])
+@pytest.mark.parametrize("shown", [
+    {"base": {"ref": "release"}}, {}, {"base": {"sha": "b" * 40}}, {"base": None}, {"base": {"ref": ""}},
+    {"base": {"ref": 0}}, {"base": {"ref": "mainā"}}, {"base": {"ref": "main\0"}},
+], ids=["another_branch", "missing", "no_name", "null", "empty", "number", "multibyte", "nul"])
+def test_a_pull_request_that_does_not_target_main_stores_nothing_and_goes_on_once_it_targets_main_again(
+        scene, monkeypatch, shown, check):
+    """GitHub shows the pull request with another base, or none, from the second start's read of it on and all through
+    the next pass, in the list of open ones too. With main restored, a pass goes on with the check as it then is."""
+    from hermes_cli import kanban_delivery_github as transport
+
+    kb, root, repo, gh = scene
+    tid, head, main = _red_head(scene, monkeypatch)
+    rows, events, branch = _stored(scene, tid)
+    kept = (rows, [*events, *((tid, "delivery_review_waiting", code) for code in RED)], branch)
+    inner, asked, off_main = transport._exchange, [], []
+
+    def exchange(method, target, authorization, payload=None):  # over _on_github's, which answers the list itself
+        asked.append((method, urlsplit(target).path))
+        status, value, *more = inner(method, target, authorization, payload)
+        if off_main and asked[-1] in (("GET", f"/repos/{REPO}/pulls"), ("GET", f"/repos/{REPO}/pulls/41")):
+            for pull in value if isinstance(value, list) else [value]:
+                del pull["base"]
+                pull.update(shown)
+        return status, value, *more
+
+    monkeypatch.setattr(transport, "_exchange", exchange)
+    _as_the_pull_request_is_read_again(scene, tid, lambda: off_main.append(True))
+
+    for _ in range(2):
+        _tick(kb)
+        assert _ledger(kb, tid) == [(head, 41, head, "open", None, None)]
+        assert _not_sent(scene, tid) and _stored(scene, tid) == kept and branch == head
+        assert asked[-2:] == [  # each pass ends at the second start's two reads: no request follows them
+            ("GET", f"/repos/{REPO}/git/ref/heads/main"), ("GET", f"/repos/{REPO}/pulls/41")]
+    off_main.clear()
+    gh["check"] = ("completed", check)
+
+    _tick(kb)
+
+    if check == "success":
+        cards = _cards(kb)
+        assert cards and all(f":{head}:" in card["idempotency_key"] for card in cards) and _not_sent(scene, tid)
+        assert _ledger(kb, tid) == [(head, 41, head, "review_cards_created", None, None)]
+    else:
+        [updated] = _updated(kb, tid)
+        update = updated["update_head"]
+        assert _second_starts(kb, tid) == [head] and _parents(repo, update) == [head, main]
+        assert _ledger(kb, tid) == [(head, 41, head, "updated", None, None), (update, 41, update, "open", None, None)]
+        assert _git(gh["bare"], "rev-parse", f"refs/heads/delivery/{tid}") == update
 
 
 # --- the record of a second start -------------------------------------------------------------------------------------

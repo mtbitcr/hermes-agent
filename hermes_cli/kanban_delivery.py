@@ -1236,18 +1236,21 @@ def _closed_outside(db_path: Path, row: dict, merged: bool) -> Optional[str]:
     return _CLOSED_OUTSIDE
 
 
-def _review_pull(db_path: Path, github, repository: str, row: dict, seen: Optional[list] = None) -> tuple:
+def _review_pull(db_path: Path, github, repository: str, row: dict, seen: Optional[list] = None,
+                 target: Optional[str] = None) -> tuple:
     """A review or arm pass's read of the row's pull request, or the merge step's of a row only a close outside
     ends (card C5), through the fenced pull endpoint: ``(open at H, the state stored)``. GitHub's pull request
     object with the row's own number, state closed and a boolean merged marks the row closed outside
-    (:func:`_closed_outside`); any other answer stores nothing. The base the read shows is added to ``seen``."""
+    (:func:`_closed_outside`); any other answer stores nothing. The base the read shows is added to ``seen``. With
+    ``target``, the pull request counts as open at H only when the read shows that branch as its target."""
     pull = _pull(github, repository, row)
     if seen is not None and isinstance(pull.get("base"), dict) and "sha" in pull["base"]:
         seen.append(pull["base"]["sha"])
     if (pull.get("number"), pull.get("state")) == (row["pull_request_number"], "closed") and type(
             pull.get("merged")) is bool:  # closed outside the delivery step: final, never read again
         return False, _closed_outside(db_path, row, pull["merged"])
-    return _open_at_head(github, repository, row, pull), None
+    base = pull["base"].get("ref") if isinstance(pull.get("base"), dict) else None
+    return target in (None, base) and _open_at_head(github, repository, row, pull), None
 
 
 def _review_base(db_path: Path, github, repository: str, row: dict, read: tuple) -> tuple:
@@ -1297,7 +1300,8 @@ def _second_start(db_path: Path, github, repository: str, row: dict, read: tuple
     state stored)``: it goes back once a second start or a return of that approved head is recorded, on whichever head
     of its update chain the row is, and for a head the update step makes no clean update of: it would send that one
     back naming no failed test, or refuse it on each pass. The transaction that stores the record reads the settings
-    again: with an opt-in withdrawn by then nothing is stored, and a later pass acts on the settings of its own time."""
+    again: with an opt-in withdrawn by then nothing is stored, and a later pass acts on the settings of its own time.
+    An open pull request not shown to target main stores nothing either, and a later pass reads it again."""
     from hermes_cli.kanban_delivery_update import _approved_base
 
     if outside_cause_settings() != "act" or not exact_base_settings():
@@ -1317,7 +1321,7 @@ def _second_start(db_path: Path, github, repository: str, row: dict, read: tuple
         return False, None
     if main != start and base_allows_merge(workdir, start, main, head):
         return True, None  # nor of a head that holds a later main than the one its approved change starts at
-    at_head, stored = _review_pull(db_path, github, repository, row)
+    at_head, stored = _review_pull(db_path, github, repository, row, target=_PULL_REQUEST_BASE)
     if not at_head:
         return False, stored
     with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
