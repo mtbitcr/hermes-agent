@@ -40,6 +40,11 @@ With the same setting, :func:`review_step` reads main before any check of a publ
 reads it: when main is neither the reviewed base nor in the head, it makes no review card and records
 the row base_moved, so the update step brings the head up to date before any test wait or review.
 
+With the same setting and ``kanban.delivery.outside_cause`` act, :func:`review_step` does not return the work at an
+approved head's first red required check: it records the row base_moved (:func:`_second_start`), also when main has
+not moved, and the head the update step makes has its checks started by GitHub. The second red check returns the work
+as above.
+
 With the same setting, :func:`arm_step` merges only on the base review saw: under one merge lock per
 repository, a file under the kanban root that every board and process shares, it reads main (an answer
 naming another ref than main is no read), merges when main is the reviewed base or is already in the
@@ -126,9 +131,9 @@ def exact_base_settings() -> bool:
 
 
 def outside_cause_settings() -> str:
-    """``kanban.delivery.outside_cause``: ``record`` or ``act`` (``act`` records as ``record`` does, in this
-    card) makes a red, missing or doubled required check's cause recorded; ``off`` unless exactly one of those
-    two words, and on any doubt."""
+    """``kanban.delivery.outside_cause``: ``record`` or ``act`` makes a red, missing or doubled required check's
+    cause recorded, and ``act`` with exact_base also starts an approved head's red checks a second time
+    (:func:`_second_start`); ``off`` unless exactly one of those two words, and on any doubt."""
     try:
         from hermes_cli.config import load_config
 
@@ -1272,6 +1277,60 @@ def _review_base(db_path: Path, github, repository: str, row: dict, read: tuple)
     return False, _BASE_MOVED
 
 
+def _started_again(conn: sqlite3.Connection, source: str, approved: Optional[str]) -> bool:
+    """A delivery_base_moved event of the source card names ``approved`` in red_check_second_start, the one record of
+    its second start (:func:`_second_start`), which a pass at any later update head and in a new process finds."""
+    for (payload,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? "
+                                   "AND kind = 'delivery_base_moved'", (source,)):
+        with contextlib.suppress(ValueError, TypeError):
+            record = json.loads(payload)
+            if isinstance(record, dict) and record.get("red_check_second_start") == approved:
+                return True
+    return False
+
+
+def _second_start(db_path: Path, github, repository: str, row: dict, read: tuple) -> tuple:
+    """With ``kanban.delivery.outside_cause`` act and exact_base on, the first red required check of an approved head
+    does not go to its builder: main and the pull request are read again, and the row gets the base_moved record of
+    :func:`_review_base`, also when main has not moved, with the approved head in red_check_second_start. The update
+    step then makes a new head, on which GitHub starts the checks by itself. ``(the work goes back as today, the
+    state stored)``: it goes back once a second start or a return of that approved head is recorded, on whichever head
+    of its update chain the row is, and for a head the update step makes no clean update of: it would send that one
+    back naming no failed test, or refuse it on each pass."""
+    from hermes_cli.kanban_delivery_update import _approved_base
+
+    if outside_cause_settings() != "act" or not exact_base_settings():
+        return True, None
+    source, head, approved = row["source_task_id"], row["pull_request_head"], _sha(read[2])
+    with kb.connect_closing(db_path=db_path) as conn:
+        if _started_again(conn, source, approved) or any(
+                _delivers(conn, source, read, record["head"])
+                for record in _recorded(conn, source, "red_check_returned")):
+            return True, None
+        reviewed_base, workdir = _reviewed(conn, source, head)
+        start = _approved_base(conn, source, reviewed_base) if reviewed_base else None
+        if start is None or not kb.get_task(conn, source).owned_paths:
+            return True, None  # the update step makes no clean update of a change with no known start or owned path
+    main = _branch_head(github, _PULL_REQUEST_BASE, named=True)
+    if main is None:
+        return False, None
+    if main != start and base_allows_merge(workdir, start, main, head):
+        return True, None  # nor of a head that holds a later main than the one its approved change starts at
+    at_head, stored = _review_pull(db_path, github, repository, row)
+    if not at_head:
+        return False, stored
+    with kb.connect_closing(db_path=db_path) as conn, kb.write_txn(conn):
+        if not delivery_settings() or not _unchanged(conn, row, read):
+            return False, None  # the row or its source card changed while GitHub was read: nothing is stored
+        if _reworking(conn, source, head):
+            return True, None  # H's work is back with its builder already: this is not its first red check
+        conn.execute("UPDATE kanban_deliveries SET pull_request_state = ? WHERE id = ?", (_BASE_MOVED, row["id"]))
+        kb._append_event(conn, source, f"delivery_{_BASE_MOVED}", _outcome(
+            row, repository=repository, reviewed_base=reviewed_base, observed_main=main, cards=[],
+            red_check_second_start=approved))
+    return False, _BASE_MOVED
+
+
 def review_step(db_path: Path) -> None:
     """Card 2 on the board whose file is ``db_path``: each published head whose CI is
     green gets its review cards; one whose CI still runs or is red waits, and a later
@@ -1306,9 +1365,10 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
     red or wait, but a cancelled one waits while GitHub shows any workflow run of H not
     completed (a close and reopen cancels H's older CI run before its newer run makes the
     check again); a red decision's waiting record holds the id and conclusion of each red
-    required check run, as those requests answered them, before the work is returned. An
+    required check run, as those requests answered them, before the work is returned or,
+    with outside_cause act, H's checks start a second time (:func:`_second_start`). An
     open row whose pull request any read of this
-    pass (:func:`_review_pull`: the first, the one after CI, the one before a
+    pass (:func:`_review_pull`: the first, the one after CI, the one before a second start or a
     return) shows closed, merged or not, is marked closed outside, and nothing more is read,
     recorded or sent. Card A: with exact_base, main is read after the first pull request read
     and before any check of H (:func:`_review_base`). Returns the state or the red outcome stored, if any."""
@@ -1401,6 +1461,9 @@ def _review_delivery(db_path: Path, row: dict, reviewer: str, route: dict) -> Op
             read = _source_read(conn, source)  # the record just written moved the source card's revision
         if cause is not None:
             read = _record_cause_alone(db_path, row, read, cause)  # after the legacy record, apart from it
+        returns, stored = _second_start(db_path, github, repository, row, read)
+        if not returns:
+            return stored  # the checks start a second time, or main, the pull request or the evidence ended the pass
         return _return_red_check(db_path, row, read, github, repository, {
             run["id"]: (name, run.get("conclusion")) for name, (run,) in named.items()
             if run.get("conclusion") != "success"})
@@ -1793,8 +1856,9 @@ _PENDING, _ARMED, _ARM_REFUSED, _ARM_UNKNOWN = (
     "auto_merge_pending", "auto_merge_armed", "auto_merge_refused", "auto_merge_unknown")
 _ARM_HELD = (_PENDING, _ARMED, _ARM_UNKNOWN)
 _REPLACED, _CLOSE_REFUSED = "replaced", "close_refused"
-# Card 2 (kanban.delivery.exact_base): main is neither the reviewed base nor in H, so nothing was sent; the
-# row waits for part 3. The merge lock is waited for this long, then the next pass tries again.
+# Card 2 (kanban.delivery.exact_base): main is neither the reviewed base nor in H, so nothing was sent, or H's red
+# checks start a second time (:func:`_second_start`); the row waits for part 3. The merge lock is waited for this
+# long, then the next pass tries again.
 _BASE_MOVED = "base_moved"
 # Card 3: a base_moved row whose update card, its builder's, carries the change on current main now, to its own
 # review. Final; its pull request closes once the update is published (:func:`_replaced`).
