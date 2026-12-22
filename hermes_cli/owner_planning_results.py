@@ -29,6 +29,8 @@ PLANNING_RESULTS_CAPABILITY = "planning_results_v1"
 _MAX_TASKS = 200
 # For all parts of one result together, counted after cleaning.
 _MAX_CHARACTERS = 60_000
+# Also for all parts together, but counted before cleaning: it bounds the work.
+_MAX_CHARACTERS_TO_CLEAN = 240_000
 _REMOVED = "[removed]"
 
 # The list and the one result share this filter, so no request can name a
@@ -158,13 +160,20 @@ def _stored_texts(conn: sqlite3.Connection, task: sqlite3.Row) -> list[tuple[str
 
 
 def _parts(texts: list[tuple[str, str]], files: Iterable[str], root: Path) -> list[dict]:
-    """Clean every text, then let the parts share the limit in their order."""
+    """Clean every text that fits the amount, then let the parts share the limit in their order."""
     parts: list[dict] = []
     room = _MAX_CHARACTERS
+    amount = _MAX_CHARACTERS_TO_CLEAN
     for kind, stored in [*texts, *(("file", path) for path in files)]:
         if kind == "file":
             # Without room the text would be cut to nothing, so the file stays unread.
-            stored = _read_file(stored, root) if room else None
+            # Behind a part that did not fit the amount it would not be served either.
+            stored = _read_file(stored, root) if room and amount >= 0 else None
+        amount -= len(stored or "")
+        if amount < 0:
+            # A key may show only in the whole text, so no piece of the text is cleaned
+            # and served. The amount stays below zero: no later part is served either.
+            stored = None
         text = "" if stored is None else _clean(stored)
         parts.append({
             "kind": kind, "text": text[:room], "cut": stored is None or len(text) > room,

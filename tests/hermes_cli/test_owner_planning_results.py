@@ -937,6 +937,58 @@ async def test_the_limit_counts_cleaned_text_and_never_cuts_into_a_key(project):
     assert await _parts(project, task_id) == [_part("file", (head + _MARK)[:_LIMIT], cut=True)]
 
 
+@pytest.mark.asyncio
+async def test_a_text_above_the_cleaning_limit_is_neither_cleaned_nor_served(project, monkeypatch):
+    cleaned = []
+    real_clean = planning._clean
+    monkeypatch.setattr(planning, "_clean", lambda text: (cleaned.append(text), real_clean(text))[1])
+    # One character too many. The cleaning would leave only the word, so the limit of the
+    # answer cuts nothing here. The short parts behind it would still fit.
+    task_id = _task(project, result="Result".rjust(240_001, "\x00"))
+    with _board(project) as conn:
+        kanban_db.add_comment(conn, task_id, _PLANNER, "A short comment")
+    _attach(project, task_id, "draft.md", "A short draft")
+    assert await _parts(project, task_id) == [
+        _part("result", "", cut=True), _part("comment", "", cut=True), _part("file", "", cut=True),
+    ]
+    assert not cleaned
+
+
+@pytest.mark.asyncio
+async def test_the_parts_share_the_cleaning_limit_until_one_does_not_fit(project, monkeypatch):
+    cleaned = []
+    real_clean = planning._clean
+    monkeypatch.setattr(planning, "_clean", lambda text: (cleaned.append(text), real_clean(text))[1])
+    # The cleaning leaves only the word of each text, so the limit of the answer cuts nothing here.
+    summary, result, comment, draft = (
+        word.rjust(60_000, "\u200b") for word in ("Summary", "Result", "Comment", "Draft")
+    )
+    task_id = _task(project, summary=summary, result=result)
+    with _board(project) as conn:
+        kanban_db.add_comment(conn, task_id, _PLANNER, comment)
+    # The first file has no text to serve, so it uses nothing. The last one is empty, so it still fits.
+    _attach(project, task_id, "latin-1.md", "å".encode("latin-1"), at=5000)
+    _attach(project, task_id, "draft.md", draft, at=4000)
+    _attach(project, task_id, "empty.md", "", at=1000)
+    served = [
+        _part("summary", "Summary"), _part("result", "Result"), _part("comment", "Comment"),
+        _part("file", "", cut=True), _part("file", "Draft"),
+    ]
+    assert await _parts(project, task_id) == [*served, _part("file", "")]
+    assert sum(map(len, cleaned)) == 240_000
+
+    _attach(project, task_id, "longer.md", "Longer", at=3000)
+    _attach(project, task_id, "short.md", "Short", at=2000)
+    # The longer text fits neither into a rest of nothing nor into one of five characters.
+    # The short one would fit into the five and the empty one into both, but they stand
+    # behind a part that did not fit.
+    for rest in (0, 5):
+        cleaned.clear()
+        _execute(project, "UPDATE tasks SET result = ? WHERE id = ?", result[rest:], task_id)
+        assert await _parts(project, task_id) == [*served, *[_part("file", "", cut=True)] * 3]
+        assert sum(map(len, cleaned)) == 240_000 - rest
+
+
 # ---------------------------------------------------------------------------
 # Data, not instructions; read, never write
 # ---------------------------------------------------------------------------
