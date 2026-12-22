@@ -22,6 +22,7 @@ import contextlib
 import functools
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -38,8 +39,7 @@ MODEL_UPDATE_CAPABILITY = "model_update_v1"
 
 _log = logging.getLogger(__name__)
 
-# The owner's fixed texts. None names a model or a provider.
-TITLE = "A newer version of an AI model is ready for part of your team."
+# The owner's texts. None names a model or a provider.
 REASON = (
     "Raphael checked that your account can use it, that it works with Raphael, "
     "and that it did one sample piece of work correctly. Update uses it for new "
@@ -92,19 +92,159 @@ def parse_subject(kind: Any, subject: Any) -> Optional[ModelUpdate]:
     return ModelUpdate(*parts[1:])
 
 
+# The plain names of the owner app's Settings page, pinned equal to release_cmd._ROLE_NAMES by a test.
+# That module loads the whole release system, so it is copied here and never imported.
+_ROLE_NAMES = {
+    "default": "Raphael CEO",
+    "raphael-planner": "Planning and architecture",
+    "raphael-business": "Business operations",
+    "raphael-designer": "Product design",
+    "raphael-claude-worker": "Software engineering",
+    "raphael-builder": "Delivery and infrastructure",
+    "raphael-verifier": "Independent verification",
+}
+_VERSION_PART = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+_TITLE_MAX = 240
+_PREFIX_TEXT = "A newer AI model version"
+
+
+def _version(model: str) -> str:
+    """The version parts of a model id joined with full stops, or "" when it has no plain number.
+
+    No plain number: no version part, a part of more than three digits (a date), or
+    more than three parts, which keeps the title within its limit.
+    """
+    numbers = [number for part in model.split("-") if _VERSION_PART.fullmatch(part) for number in part.split(".")]
+    if not numbers or len(numbers) > 3 or any(len(number) > 3 for number in numbers):
+        return ""
+    return ".".join(numbers)
+
+
+def _in_policy_order(roles: Any) -> list[str]:
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    order = {role: place for place, role in enumerate(model_policy.admitted_profile_ids())}
+    return sorted(roles, key=lambda role: (order.get(role, len(order)), role))
+
+
+def _role_list(roles: list[str]) -> str:
+    """Friendly names in the given order; a role with none is counted, never shown by its id."""
+    named = [_ROLE_NAMES[role] for role in roles if role in _ROLE_NAMES]
+    other = len(roles) - len(named)
+    if other == 1:
+        named.append("another team role")
+    elif other:
+        named.append(f"{other} other team roles")
+    return ", ".join(named)
+
+
+def _demanding_roles(update: ModelUpdate, main: list[str]) -> list[str]:
+    """Live roles outside ``main`` on the offer's provider whose most demanding work runs the earlier version now.
+
+    A role that the policy gives no new work (``resolve_task_assignment`` raises ValueError)
+    is left out; any other error propagates.
+    """
+    from hermes_cli.profiles import get_profile_dir
+    from hermes_constants import assert_named_profile_home_live
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    found = []
+    for profile in model_policy.admitted_profile_ids():
+        if profile in main:
+            continue
+        try:
+            assert_named_profile_home_live(get_profile_dir(profile))
+        except FileNotFoundError:
+            continue
+        if _strict_route(profile)[0] != update.provider:
+            continue
+        try:
+            deep = model_policy.resolve_task_assignment(profile, "deep")
+        except ValueError:
+            continue
+        if (deep.provider, deep.model) == (update.provider, update.from_model):
+            found.append(profile)
+    return found
+
+
+def _read_roles(update: ModelUpdate) -> tuple[list[str], list[str]]:
+    """``(main roles, roles with only their most demanding work moved)``; raises when either is unreadable."""
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    model_policy.read_model_updates()  # An unreadable record is unreadable roles.
+    main = _in_policy_order(roles_on(update.provider, update.from_model))
+    if not main or update.practice:
+        return main, []
+    return main, _in_policy_order(_demanding_roles(update, main))
+
+
+def _card_text(update: ModelUpdate) -> tuple[str, str]:
+    """``(title, reason)`` of one card, from the roles as they are now."""
+    old, new = _version(update.from_model), _version(update.to_model)
+    versions = f" ({new} instead of {old})" if old and new else ""
+    try:
+        main, demanding = _read_roles(update)
+    except Exception:
+        _log.debug("the roles of a model update could not be read", exc_info=True)
+        main, demanding = None, []
+    if update.practice:
+        if not main:
+            return "This is a practice model update. It changes no team role.", PRACTICE
+        return f"This is a practice model update for: {_role_list(main)}. It changes no team role.", PRACTICE
+    if main is None:
+        return (
+            f"{_PREFIX_TEXT}{versions} is ready, but its team roles cannot be shown now.",
+            "Raphael could not read which team roles this update changes. " + REASON,
+        )
+    if not main:
+        return (
+            f"{_PREFIX_TEXT}{versions} was offered, but it is not the main version of any team role now.",
+            "Update changes nothing now, because no team role has the earlier version as its main version.",
+        )
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    if set(model_policy.admitted_profile_ids()) <= set(main):
+        title = f"{_PREFIX_TEXT}{versions} is ready for your whole team."
+    else:
+        title = f"{_PREFIX_TEXT}{versions} is ready for: {_role_list(main)}."
+    if not demanding:
+        return title, REASON
+    return title, f"{REASON} It also changes the most demanding work of: {_role_list(demanding)}."
+
+
 def feed_item(decision_ref: str, kind: Any, subject: Any) -> Optional[dict]:
     """The ``model_update`` item of one pending suggestion, or None."""
     update = parse_subject(kind, subject)
     if update is None:
         return None
+    title, reason = _card_text(update)
     return {
         "decision_ref": decision_ref,
         "kind": "model_update",
-        "title": TITLE,
-        "reason": PRACTICE if update.practice else REASON,
+        "title": title,
+        "reason": reason,
         "actions": list(_ACTIONS),
         "practice": update.practice,
     }
+
+
+def number_equal_titles(decisions: list[dict]) -> None:
+    """Number model update items that share a title, "(Offer 1 of 2)", in decision key order.
+
+    The number is for reading only. A title that would pass its limit with the number stays as it is.
+    """
+    groups: dict[str, list[dict]] = {}
+    for item in decisions:
+        if item.get("kind") == "model_update":
+            groups.setdefault(item["title"], []).append(item)
+    for title, items in groups.items():
+        if len(items) < 2:
+            continue
+        items.sort(key=lambda item: str(item["decision_ref"]))
+        for place, item in enumerate(items, 1):
+            numbered = f"{title} (Offer {place} of {len(items)})"
+            if len(numbered) <= _TITLE_MAX:
+                item["title"] = numbered
 
 
 def model_available(provider: str, model: str) -> bool:
