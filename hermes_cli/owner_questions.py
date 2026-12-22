@@ -29,6 +29,11 @@ finds each such card that still waits, and :func:`decision_questions` serves
 it as the one question whether Raphael should continue it, with a fixed text
 and one fixed choice (card P5). A worker cannot declare that stop: it is not
 one of :data:`STOPS`.
+
+Nor is the stop of a review finding, which :func:`declare_review_finding`
+alone records (card 3a): the question is one finding, and the platform makes
+its two to four choices from it. Nothing takes the owner's answer in before
+card 3b, so :func:`accept_answer` allows none.
 """
 
 from __future__ import annotations
@@ -91,6 +96,17 @@ ANSWER_AUTHOR = "owner"
 BRIEF_STOP = "stopped_briefly"
 BRIEF_TEXT = "This work stopped for a short-lived reason. Should Raphael continue it?"
 BRIEF_CHOICES = ({"n": 1, "sentence": "Continue the work."},)
+# The stop of one review finding (card 3a). It stays out of STOPS: a worker's tool hands its stop name straight to
+# ``declare_owner_question``, which must refuse this one.
+FINDING_STOP = "review_finding"
+# The choices about a finding by kind, in the order the owner reads them: each opening takes the part of its kind, and
+# the stop takes none. The kinds are those of ``owner_rules``, by which card 3b stores the answer.
+FINDING_CHOICES = {
+    "limit": "Accept it as a limit: ",
+    "repair": "Repair it once more: ",
+    "stop": "Stop this work and release nothing.",
+    "scope": "Change what this work covers: ",
+}
 # The most cards one query reads, as the kernel's ``task_owner_waits`` batches its own reads.
 _BATCH = 500
 
@@ -415,6 +431,135 @@ def declare_owner_question(
     )
 
 
+def _finding_declaration(finding: Any, parts: Any) -> dict:
+    """The declaration payload of one review finding, with its choices made from *parts*.
+
+    A declaration is written and checked again by this one rule, so a
+    recorded choice that the finding's own parts do not make is never served.
+    ``parts`` and ``kinds`` stay private to the platform: the first lets a
+    reader make the choices again, and by the second card 3b knows the kind
+    of choice *n*, ``kinds[n - 1]``, although an absent part moves the numbers.
+    """
+    finding = _plain_text(finding, "the finding", limit=MAX_QUESTION_LENGTH, sentence=False)
+    # An owner rule holds the finding on one line (``owner_rules.compose_owner_rule``), so card 3b could not store more.
+    if finding.splitlines() != [finding]:
+        raise ValueError("the finding must be one line")
+    if not isinstance(parts, dict) or "repair" not in parts or not set(parts) <= {"limit", "repair", "scope"}:
+        raise ValueError('the parts of a finding are "repair" and, only where they apply, "limit" and "scope"')
+    kinds = [kind for kind in FINDING_CHOICES if kind == "stop" or kind in parts]
+    choices = []
+    for n, kind in enumerate(kinds, start=1):
+        sentence = FINDING_CHOICES[kind]
+        if kind in parts:
+            sentence += _plain_text(parts[kind], f"the {kind} part", limit=MAX_CHOICE_LENGTH, sentence=True)
+        choices.append({
+            "n": n,
+            "sentence": _plain_text(sentence, f"the sentence of choice {n}", limit=MAX_CHOICE_LENGTH, sentence=True),
+        })
+    return {
+        "object": OBJECT,
+        "schema_version": SCHEMA_VERSION,
+        "stop": FINDING_STOP,
+        "question": finding,
+        "choices": choices,
+        "words": "optional",
+        "parts": {kind: parts[kind] for kind in kinds if kind in parts},
+        "kinds": kinds,
+    }
+
+
+def _findings_handed_back(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Whether a reviewer delivered findings back on *task_id* at least once.
+
+    The kernel's history keeps a delivery whatever its fields hold, and it
+    raises on a record it cannot read as one. Neither shows that findings
+    were delivered, so a delivery counts only with fields its writer could
+    have written. A store that cannot be read raises.
+    """
+    from hermes_cli import kanban_db
+
+    def is_text(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    try:
+        history = kanban_db._review_findings_history(conn, task_id)
+    except (TypeError, ValueError, RecursionError):
+        return False
+    return any(
+        delivery["fingerprints"] and all(is_text(each) for each in delivery["fingerprints"])
+        and is_text(delivery["candidate_digest"])
+        and type(delivery["attachment_id"]) is int and 1 <= delivery["attachment_id"] <= 2**63 - 1
+        for delivery in history
+    )
+
+
+def declare_review_finding(
+    conn: sqlite3.Connection,
+    task_id: str,
+    finding: Any,
+    parts: Any,
+    *,
+    board: str,
+    expected_run_id: int,
+) -> None:
+    """Record one review finding as the question on *task_id* and hold the card for the owner (card 3a).
+
+    For the run that holds the card now, when it was claimed from review, or
+    when a reviewer delivered findings back on this card before it. Internal:
+    no worker tool reaches it. One question is one finding, so that the
+    owner's answer is about that finding alone; a second finding is asked
+    after the first is answered.
+
+    *parts* holds the words the choices are made from. ``repair`` is required.
+    The run gives ``limit`` only when the finding can be accepted, and
+    ``scope`` only when the repair needs another owned path, permission or
+    cost. It decides both from the finding: the platform checks the text of a
+    part and does not interpret what it means.
+
+    The claim, the handback and the run are checked inside the write that
+    records the finding, so no takeover can come between a check and the
+    hold. A refusal raises ``ValueError``, and a read or a write that fails
+    raises its own error; both leave nothing written and nothing fired.
+    ``kanban_task_blocked`` fires once the transaction committed, as for
+    :func:`declare_owner_question`.
+    """
+    from hermes_cli import kanban_db
+
+    if type(expected_run_id) is not int or expected_run_id < 1:
+        raise ValueError(
+            "the worker's run id is required: the whole number of at least 1 "
+            "its dispatcher gave it"
+        )
+    payload = _finding_declaration(finding, parts)
+    with kanban_db.write_txn(conn):
+        if not (
+            kanban_db.run_claimed_from_review(conn, task_id, expected_run_id)
+            or _findings_handed_back(conn, task_id)
+        ):
+            raise ValueError(
+                f"task {task_id!r} cannot ask about a review finding: this run is not a "
+                "review, and no review delivered findings back on the card"
+            )
+        kanban_db._append_event(conn, task_id, DECLARED_EVENT, payload)
+        blocked = kanban_db._block_task_within_txn(
+            conn, task_id, reason=payload["question"], kind="needs_input",
+            expected_run_id=expected_run_id,
+        )
+        if blocked is None:
+            raise ValueError(
+                f"task {task_id!r} cannot wait for the owner's answer: it is not "
+                "running, or this run is not its current run"
+            )
+    kanban_db._fire_kanban_lifecycle_hook(
+        "kanban_task_blocked",
+        task_id,
+        board=board,
+        assignee=blocked["assignee"],
+        run_id=blocked["run_id"],
+        reason=payload["question"],
+    )
+
+
 def stop_at_review_limit(conn: sqlite3.Connection, task_id: str, reason: Any) -> None:
     """Hold *task_id* for the owner at its third review return since the owner's last answer.
 
@@ -528,21 +673,26 @@ def _served_declaration(payload: Any) -> dict | None:
     blobs and base as :func:`_files_keys` takes them, after the six keys and in
     the order it was declared in, and with its schema version and its choice
     numbers as whole numbers: ``true`` and ``1.0`` are equal to 1 but are not
-    1. Git is not asked: the check was made once, when it was declared.
+    1. Git is not asked: the check was made once, when it was declared. A
+    review finding (card 3a) passes as strictly, and only when its choices and
+    their kinds are those :func:`_finding_declaration` makes from its parts.
     """
     if not isinstance(payload, dict) or payload.get("object") != OBJECT:
         return None
     try:
-        checked = _declaration(
-            payload.get("stop"), payload.get("question"), payload.get("choices"),
-            payload.get("words"), payload.get("path"), payload.get("blob"), payload.get("base"),
-            payload.get("paths"), payload.get("blobs"),
-        )
+        if payload.get("stop") == FINDING_STOP:
+            checked = _finding_declaration(payload.get("question"), payload.get("parts"))
+        else:
+            checked = _declaration(
+                payload.get("stop"), payload.get("question"), payload.get("choices"),
+                payload.get("words"), payload.get("path"), payload.get("blob"), payload.get("base"),
+                payload.get("paths"), payload.get("blobs"),
+            )
     except ValueError:
         return None
     if checked != payload:
         return None
-    if checked["stop"] in ("test_file", "files") and (
+    if checked["stop"] in ("test_file", "files", FINDING_STOP) and (
         list(checked) != list(payload)
         or type(payload["schema_version"]) is not int
         or any(type(choice["n"]) is not int for choice in payload["choices"])
@@ -666,10 +816,11 @@ def decision_questions(
     the caller already found to hold no missing named input and no design
     options. A card that waits on the owner now (``task_owner_waits``) and
     whose current declaration passes S2 and S3 again is served as that
-    declaration; a test file stop (card F2) and a files stop are served as an
-    ordinary question: the stop ``question``, its question, its fixed
-    choices, optional words, and nothing of its paths, blobs or base. A card whose
-    current declaration fails them is left out, and its item stays today's.
+    declaration; a test file stop (card F2), a files stop and a review finding
+    (card 3a) are served as an ordinary question: the stop ``question``, its
+    question, its choices, optional words, and nothing of its paths, blobs,
+    base, parts or kinds. A card whose current declaration fails them is left
+    out, and its item stays today's.
     A card with no current declaration is a plain stop (S4): the question is
     the text ``owner_stop_reason`` gives, there are no choices and the
     owner's words are required. A card that stopped
@@ -722,8 +873,10 @@ def decision_questions(
             if payload is None:
                 continue
             stop, text = payload["stop"], payload["question"]
-            if stop in ("test_file", "files"):
-                stop = "question"  # the owner sees an ordinary question; the paths, blobs and base stay unserved (card F2)
+            if stop in ("test_file", "files", FINDING_STOP):
+                # The owner sees an ordinary question; the paths, blobs and base (card F2) and the parts and kinds
+                # of a finding (card 3a) stay unserved.
+                stop = "question"
             choices, words = payload["choices"], payload["words"]
         else:
             stop, text = "plain", owner_stop_reason(wait["reason"])
@@ -844,6 +997,10 @@ def accept_answer(
     comment ends with :data:`FILES_NOT_ALLOWED_LINE` and the card is resumed.
     An answer with no choice, or with words alone, matches neither: it returns
     "not_waiting".
+
+    An answer to a review finding (card 3a) is "not_allowed" whatever its
+    form: nothing acts on it before card 3b, and a recorded answer would end
+    the owner's question and resume the card as if something had.
     """
     from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
@@ -881,6 +1038,8 @@ def accept_answer(
             # A files stop is answered by one of its two choices: the owner's words alone match none of them.
             if (choice is not None or stop_name == "files") and chosen is None:
                 return "not_waiting"
+            if stop_name == FINDING_STOP:
+                return "not_allowed"  # nothing acts on the answer to a finding before card 3b
             # The form of the answer: the owner's words when the question requires them, else a choice.
             if (words if question["words"] == "required" else choice) is None:
                 return "not_allowed"

@@ -885,7 +885,10 @@ def _scan(repository: str) -> tuple:
     """Every authorized board's rows of ``repository``: the eligible unpublished ones and the published ones in
     flight. Raises :class:`Unresolved` when a board cannot be read, so no slot is granted on a partial view. c8c7c371:
     the unpublished clean update of a published delivery the ledger does not hold (in flight from before admission)
-    is that delivery in flight, its pull request open until the update moves it on."""
+    is that delivery in flight, its pull request open until the update moves it on. A published row whose source card
+    is archived is not in flight, as nothing settles it (the review pass reads a pull request only while its source
+    card is done) and it would hold every later delivery back for good; one whose merge may have been sent
+    (``_SENT``) still settles first."""
     eligible, flying = [], []
     with _ledger() as conn:
         held = {(entry["board"], entry["source_task_id"]) for entry in _entries(conn, repository)
@@ -907,7 +910,8 @@ def _scan(repository: str) -> tuple:
                         and row["source_status"] == "done" and _SHA.fullmatch(row["source_head"] or "")
                         and paused(board, row) is None and _approved(board, row)):
                     eligible.append((board, row))
-            elif row["pull_request_state"] in _IN_FLIGHT:
+            elif row["pull_request_state"] in _IN_FLIGHT and (
+                    row["source_status"] != "archived" or row["pull_request_state"] in _SENT):
                 flying.append((board, row))
     return eligible, flying
 
@@ -915,11 +919,15 @@ def _scan(repository: str) -> tuple:
 def _continued(path: Path, row: dict) -> Optional[int]:
     """c8c7c371: the pull request an unpublished row moves on: the kernel's clean update record of the row's head
     (delivery_updated, clean, naming it the updated head) names a published row of the same source card with that pull
-    request. None for any other row. Raises :class:`Unresolved` when the board cannot be read."""
+    request. None for any other row, and for one whose source card has no unfinished delivery (the owner decision of
+    2026-11-04: a row parked with head_moved is finished once its delivery moved to a replacement card, and no later
+    pass moves it on). Raises :class:`Unresolved` when the board cannot be read."""
     from hermes_cli import kanban_delivery as kd
 
     try:
         with kb.connect_closing(db_path=path) as conn:
+            if not kd.unfinished_delivery_task_ids(conn, [row["source_task_id"]]):
+                return None
             record = kd._clean_record(conn, row["source_task_id"], row["source_head"])
             if not isinstance(record, dict) or record.get("clean") is not True:
                 return None
