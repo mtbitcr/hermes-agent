@@ -50,7 +50,7 @@ from hermes_cli import (
     release_guards, release_host_actions, release_job_script, release_ledger, release_owner_app_build,
     release_owner_app_cleanup, release_owner_app_guards, release_owner_app_page_check,
     release_owner_app_runner, release_owner_app_source, release_runner, release_unit,
-    release_owner_app_rehearsal, release_owner_app_after,
+    release_owner_app_rehearsal, release_owner_app_after, owner_write_watch,
 )
 from hermes_cli.config import (
     DEFAULT_CONFIG,
@@ -557,7 +557,7 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
             else:
                 outcome = _app_part(batch_id, app, host)
         else:
-            outcome, job_script = _platform_part(inputs, host, token)
+            outcome, job_script, readbacks = _platform_part(inputs, host, token)
             if outcome == "released" and app is not None:  # under the platform part's pause
                 part = _app_part(batch_id, app, host)
                 if part in ("refused", "restored"):
@@ -569,6 +569,10 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
         _tell_owner(f"Release {batch_id} {_OUTCOMES[outcome]}.{paused}")
         if merges and outcome == "released" and (line := _route_line(batch_id, actions.planned_routes)):
             _tell_owner(line)
+        # Gone back because a route did not prove itself: the route, the role and the verdict
+        # word, never a path or a key (plan 2.6).
+        if merges and outcome == "restored" and (line := release_runner.route_not_proven(readbacks)):
+            _tell_owner(f"{line} Nothing was changed.")
     # S-A: lift only the release's own pause, the one with its token, unless the outcome failed;
     # an owner's pause stays. One written between the token's read and the removal goes with it,
     # by design: the owner page then shows the platform running, and the owner can pause again.
@@ -607,10 +611,11 @@ def _release(inputs: tuple[Any, ...], host: _Host, token: str) -> int:
 
 def _platform_part(
     inputs: tuple[Any, ...], host: _Host, token: str
-) -> tuple[str, release_job_script.JobScriptMove | None]:
+) -> tuple[str, release_job_script.JobScriptMove | None, Sequence[release_runner.Readback]]:
     """The platform part of a run, the steps of before card 9: from the fetch of NEW to the
     platform runner's result, under the release's own pause once published; returns its outcome,
-    and the job script move the runner was given, which a take-back is given too (card 10)."""
+    the job script move the runner was given, which a take-back is given too (card 10), and the
+    runner's readbacks."""
     batch, merges, pins, reader, actions, settings, _app = inputs
     reason = f"release {batch['batch_id']}"
     refusals, result, job_script = [], None, None
@@ -626,6 +631,11 @@ def _platform_part(
             actions.planned_routes = _snapshot_plan(
                 get_default_hermes_root(), settings, reader, pins
             )
+            # The routes readback asks the local listener, at the address the owner write
+            # watch's rule reads, here before the units stop: unknown, a plan that adds a route
+            # refuses.
+            if release_runner.adds_routes(actions.planned_routes):
+                actions.listener_base = owner_write_watch._listener_base()
             # The batch's job script move, bound to NEW and checked before any pause: an
             # invalid or mismatched one refuses here, with nothing changed.
             job_script = _job_script(get_default_hermes_root(), settings, reader, pins)
@@ -666,7 +676,7 @@ def _platform_part(
             print(f"The release failed after the cutover ({result.error}).")
             for error in result.restore_errors:
                 print(f"    Going back, a step failed too: {error}")
-    return outcome, job_script
+    return outcome, job_script, () if result is None else result.readbacks
 
 
 def _app_part(batch_id: int, app: _OwnerApp, host: _Host) -> str:
@@ -1462,6 +1472,11 @@ def _platform_recovery(
             f" ({type(error).__name__}: {error})."
         )
         return "failed", host, None
+    if saved and release_runner.adds_routes(actions.planned_routes):
+        try:  # before any unit stops; unknown, no route proves itself, so NEW is not kept
+            actions.listener_base = owner_write_watch._listener_base()
+        except Exception as error:
+            print(f"The local listener's address is unknown ({type(error).__name__}: {error}).")
     # The trees decide the batch's job script move. A move needs the default snapshot root, as its
     # release did, and its own record, where it stopped.
     try:
