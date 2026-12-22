@@ -23,7 +23,7 @@ SKILL = (
     / "SKILL.md"
 )
 
-ORIGINAL_SHA256 = "a0489c31f4ea2f9fb873b9729b9d4804b29e752c40373e80e506311464441a77"
+ORIGINAL_SHA256 = "9249dbaa187c7394350c43505f522bf33bedcf1ca76cf894f16458730a7ae3d8"
 
 ADDITION_A = (
     '- Add "Before the handover, write `/workspace/task/POINT_TABLE.md`: each numbered '
@@ -175,7 +175,7 @@ PLANNER_SKILL = (
 )
 
 PLANNER_ORIGINAL_SHA256 = (
-    "5ca31625220e5d09b4d65798fff47ee55f49b5dab794400d2b182d6b82716ce8"
+    "eb4b66f166057e23858d36de83bb459272f41086849da50662fe2050873ef2ff"
 )
 
 EDGES_SECTION_LINES = (
@@ -234,3 +234,22 @@ def test_planner_skill_changed_only_by_the_edges_section():
         hashlib.sha256(remainder.encode("utf-8")).hexdigest()
         == PLANNER_ORIGINAL_SHA256
     )
+
+
+def test_both_skills_install_the_new_tool_version_and_start_it_in_the_accepted_form():
+    install = "npm install -g @anthropic-ai/claude-code@2.1.354"
+    tool_list = '--allowed-tools "Bash,Read,Edit,Write,Glob,Grep,TodoWrite"'
+    setting = (
+        "with `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1`, so that a flagged request "
+        "never moves to another model, and `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` "
+        "in its environment:"
+    )
+    for path in (SKILL, PLANNER_SKILL):
+        text = path.read_bytes().decode("utf-8")
+        assert text.count(install) == 1, path
+        assert "2.1.280" not in text, path
+        assert text.count(tool_list) == 1, path
+        assert "--allowed-tools Bash" not in text, path
+        assert text.count("--allowed-tools") == 1, path
+        assert text.count("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1") == 1, path
+        assert text.count(setting) == 1, path
