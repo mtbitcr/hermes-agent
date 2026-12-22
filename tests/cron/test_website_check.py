@@ -21,7 +21,7 @@ def site(tmp_path, monkeypatch):
     class Site:
         version, runs, answers, record = NEW, [], {}, tmp_path / "cron" / "website_check.json"
 
-        def read(self, path):
+        def read(self, path, whole=False):
             if self.version is None:
                 raise OSError("the site does not answer")
             return {"/version.json": json.dumps({"commit": self.version}),
@@ -108,7 +108,7 @@ def test_a_site_that_is_down_is_told_once_for_each_failure(site, capsys):
 
 def _home(monkeypatch, site, html):
     original = site.read
-    monkeypatch.setattr(website_check, "_read", lambda path: html if path == "/" else original(path))
+    monkeypatch.setattr(website_check, "_read", lambda path, whole=False: html if path == "/" else original(path))
 
 
 def test_only_plain_page_addresses_reach_the_remote_command(site, monkeypatch):
@@ -144,7 +144,7 @@ def test_a_home_page_without_links_is_checked_alone(site, capsys, monkeypatch, h
     '{"commit": "' + "\\u0663" * 40 + '"}'])
 def test_a_version_file_that_is_not_a_version_counts_as_a_failure(site, capsys, monkeypatch, answer):
     original = site.read
-    monkeypatch.setattr(website_check, "_read", lambda path: answer if path == "/version.json" else original(path))
+    monkeypatch.setattr(website_check, "_read", lambda path, whole=False: answer if path == "/version.json" else original(path))
     website_check.main()
     website_check.main()
     assert capsys.readouterr().out == "The check of the live website could not run. It tries again each hour.\n"
@@ -154,7 +154,7 @@ def test_a_version_file_that_is_not_a_version_counts_as_a_failure(site, capsys, 
 def test_a_home_page_that_cannot_be_read_counts_as_a_failure(site, capsys, monkeypatch):
     original = site.read
 
-    def read(path):
+    def read(path, whole=False):
         if path == "/":
             raise OSError("reset")
         return original(path)
@@ -166,9 +166,9 @@ def test_a_home_page_that_cannot_be_read_counts_as_a_failure(site, capsys, monke
 
 
 class _Answer(io.BytesIO):
-    def __init__(self, data, length=None):
+    def __init__(self, data, status=200):
         super().__init__(data)
-        self.headers = {} if length is None else {"Content-Length": str(length)}
+        self.status = status
 
     def __enter__(self):
         return self
@@ -296,39 +296,84 @@ def test_a_record_that_cannot_be_written_stops_loudly_and_is_tried_again(site, c
     assert capsys.readouterr().out == "" and len(site.runs) == 2
 
 
-def _web(monkeypatch, home, length=None):
+def _web(monkeypatch, home, status=200):
     def urlopen(request, timeout):
         if request.full_url.endswith("/version.json"):
             return _Answer(json.dumps({"commit": NEW}).encode())
-        return _Answer(home, length)
+        if isinstance(home, Exception):
+            raise home
+        return _Answer(home, status)
 
     monkeypatch.setattr(website_check.urllib.request, "urlopen", urlopen)
 
 
-@pytest.mark.parametrize("home, length", [
-    (b'<a href="/contact/"', 1000), (b"", 5), ("é".encode()[:1], 2), (b"x" * 2_000_001, None),
-    (b"x" * 2_000_001, 2_000_001), (b'<a href="/contact/">', 5), (b"x", "abc"), (b"x", -1)])
-def test_a_home_page_that_is_cut_off_or_too_big_leaves_the_version_unchecked_and_is_tried_again(
-        site, capsys, monkeypatch, home, length):
+def _failed_then_recovered(site, capsys, monkeypatch, home, status=200, error="ValueError"):
     site.record.parent.mkdir()
     site.record.write_text(json.dumps({"checked": OLD}))
     monkeypatch.setattr(website_check, "_read", REAL_READ)
-    _web(monkeypatch, home, length)
+    _web(monkeypatch, home, status)
     website_check.main()
     assert capsys.readouterr().out == "The check of the live website could not run. It tries again each hour.\n"
-    assert site.runs == [] and json.loads(site.record.read_text()) == {"checked": OLD, "failed": "ValueError"}
-    _web(monkeypatch, b'<a href="/contact/">', 20)
+    assert site.runs == [] and json.loads(site.record.read_text()) == {"checked": OLD, "failed": error}
+    _web(monkeypatch, b'<a href="/contact/"></html>')
     website_check.main()
     assert "All 2 pages passed" in capsys.readouterr().out and site.runs == [["/", "/contact/"]]
     assert json.loads(site.record.read_text()) == {"checked": NEW}
 
 
-@pytest.mark.parametrize("home, length", [
-    (b"x" * 2_000_000, None), (b"x" * 2_000_000, 2_000_000), ("é\x00٣".encode(), len("é\x00٣".encode())), (b"", 0),
-    (b"abc", None)])
-def test_read_takes_a_whole_body_up_to_the_limit(monkeypatch, home, length):
-    monkeypatch.setattr(website_check.urllib.request, "urlopen", lambda request, timeout: _Answer(home, length))
-    assert website_check._read("/") == home.decode()
+@pytest.mark.parametrize("home", [
+    b'<a href="/contact/"></html>', b'<a href="/contact/"></html>\n', b'<a href="/contact/"></html> \t\r\n\n ',
+    '<a href="/contact/">é\x00٣</html>\u3000'.encode()])
+def test_a_whole_home_page_is_accepted_and_its_links_are_checked(site, capsys, monkeypatch, home):
+    monkeypatch.setattr(website_check, "_read", REAL_READ)
+    _web(monkeypatch, home)
+    website_check.main()
+    assert "All 2 pages passed" in capsys.readouterr().out and site.runs == [["/", "/contact/"]]
+    assert json.loads(site.record.read_text()) == {"checked": NEW}
+
+
+@pytest.mark.parametrize("home", [
+    b'<a href="/contact/"', b'<a href="/contact/">', b'<a href="/contact/"></htm', b"", b"   \n", b"</html>x",
+    b"</html>\x00", b"</html></html", b"<a href=\"/contact/\"></html></a>"])
+def test_a_home_page_that_does_not_end_with_html_leaves_the_version_unchecked_and_is_tried_again(
+        site, capsys, monkeypatch, home):
+    _failed_then_recovered(site, capsys, monkeypatch, home)
+
+
+@pytest.mark.parametrize("status", [204, 206, 203, 0, -1])
+def test_a_home_page_with_a_status_other_than_200_leaves_the_version_unchecked_and_is_tried_again(
+        site, capsys, monkeypatch, status):
+    _failed_then_recovered(site, capsys, monkeypatch, b'<a href="/contact/"></html>', status)
+
+
+def test_a_home_page_that_the_hosting_refuses_leaves_the_version_unchecked_and_is_tried_again(
+        site, capsys, monkeypatch):
+    refused = website_check.urllib.error.HTTPError(website_check.SITE + "/", 503, "down", {}, None)
+    _failed_then_recovered(site, capsys, monkeypatch, refused, error="HTTPError")
+
+
+@pytest.mark.parametrize("home", [
+    b"x" * 2_000_001, b"x" * 2_000_000 + b"</html>", b"<html>" + b"x" * 2_000_001 + b"</html>"],
+    ids=["no-end", "end-past-the-limit", "whole-but-big"])
+def test_a_home_page_over_the_limit_leaves_the_version_unchecked_and_is_tried_again(site, capsys, monkeypatch, home):
+    _failed_then_recovered(site, capsys, monkeypatch, home)
+
+
+def test_read_takes_a_whole_page_up_to_the_limit_and_the_version_file_needs_no_html_end(monkeypatch):
+    page = b"x" * (2_000_000 - 7) + b"</html>"
+    for body, whole in ((page, True), ("é\x00٣</html>\n".encode(), True), (b"abc", False), (b"", False),
+                        (b"x" * 2_000_000, False)):
+        monkeypatch.setattr(website_check.urllib.request, "urlopen", lambda request, timeout, b=body: _Answer(b))
+        assert website_check._read("/", whole=whole) == body.decode()
+
+
+@pytest.mark.parametrize("body, status", [(b"", 200), (b"abc", 200), (b"x" * 2_000_001, 200), (b"</html>", 206),
+                                          (b"</html>", 204), (b"</html>\x00", 200)],
+                         ids=["empty", "short", "big", "206", "204", "nul"])
+def test_read_of_a_page_that_is_not_whole_raises(monkeypatch, body, status):
+    monkeypatch.setattr(website_check.urllib.request, "urlopen", lambda request, timeout: _Answer(body, status))
+    with pytest.raises(ValueError):
+        website_check._read("/", whole=True)
 
 
 def test_a_report_that_is_missing_after_the_immediate_retry_counts_as_a_failure_and_is_tried_again(

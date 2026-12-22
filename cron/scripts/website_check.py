@@ -40,15 +40,18 @@ done; done
 """ % SITE
 
 
-def _read(path: str) -> str:
+def _read(path: str, whole: bool = False) -> str:
     # The hosting answers 403 to the default name of urllib.
     request = urllib.request.Request(SITE + path, headers={"User-Agent": "website-check"})
     with urllib.request.urlopen(request, timeout=20) as answer:
         body = answer.read(MAX_BYTES + 1)
-        length = answer.headers.get("Content-Length")
-        if len(body) > MAX_BYTES or (length is not None and int(length) != len(body)):
-            raise ValueError("the answer is cut off or too big")
-        return body.decode("utf-8")
+        if len(body) > MAX_BYTES:
+            raise ValueError("the answer is too big")
+        text = body.decode("utf-8")
+        # Whole: status 200, ends in </html>. Accepted limit: partial ranges, several length fields, early end after it.
+        if whole and (answer.status != 200 or not text.rstrip().endswith("</html>")):
+            raise ValueError("the home page is not whole")
+        return text
 
 
 def _measure(alias: str, pages: list[str]) -> dict:
@@ -68,7 +71,7 @@ def _low(scores: dict) -> str:
 
 
 def _report(version: str) -> str:
-    pages = sorted({"/", *re.findall(r'href="(/(?:[a-z0-9-]+/)+)"', _read("/"))})
+    pages = sorted({"/", *re.findall(r'href="(/(?:[a-z0-9-]+/)+)"', _read("/", whole=True))})
     alias, _ = _runner_route(get_hermes_home())
     rows = _measure(alias, pages)
     again = sorted({page for (page, _), scores in rows.items() if scores is None or _low(scores)})
