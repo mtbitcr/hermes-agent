@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -1772,7 +1773,7 @@ JOB_OWN_FILES = {"home/cron", "home/cron/server_cleanup.lock", "home/cron/server
 
 
 @pytest.fixture
-def pycache(tmp_path):
+def bare_pycache(tmp_path):
     """An empty folder of the test for PYTHONPYCACHEPREFIX: Python then writes every bytecode file there, and a child
     that writes none leaves it empty. It exists before the test takes its first snapshot of `tmp_path`."""
     folder = tmp_path / "pycache-prefix"
@@ -1780,9 +1781,91 @@ def pycache(tmp_path):
     return folder
 
 
+# A child that starts with an empty bytecode folder compiles all of its ~700 modules from source, which is most of the time
+# of a run. The tests of the job in the scheduler and the launchers start their child with a private COPY of one template
+# instead: the compiled modules the job imports, made once per session by a real run of the script, except the CANARIES.
+# A child that writes bytecode then writes those files, and `written_under` shows them; everything else of the copy it must
+# leave as it is. Each canary shows one thing: `decimal`, a standard library module that the script imports before its
+# `sys.dont_write_bytecode` line, shows a missing `-B`; `hermes_cli.server_cleanup_worktrees`, imported right after that
+# line, shows a guard that is missing or undone in the script after its guard line; `hermes_cli.config_backups`, imported
+# lazily inside the run, shows a guard undone before that lazy import; `hermes_cli.server_cleanup_room`, the last module
+# that the run imports, shows a guard undone at any earlier point and left off.
+CANARIES = (
+    "decimal",
+    "hermes_cli.server_cleanup_worktrees",
+    "hermes_cli.config_backups",
+    "hermes_cli.server_cleanup_room",
+)
+BYTECODE_TEMPLATE_BUILDER = """\
+import importlib.util, py_compile, runpy, sys
+sys.argv = sys.argv[1:]
+try:
+    runpy.run_path(sys.argv[0], run_name="__main__")
+except SystemExit:
+    pass
+sys.dont_write_bytecode = False
+for module in list(sys.modules.values()):
+    origin = getattr(module, "__file__", None)
+    if origin and origin.endswith(".py"):
+        py_compile.compile(origin, cfile=importlib.util.cache_from_source(origin), doraise=True)
+"""
+SEEDED = {}
+
+
+def listing(folder):
+    """Every file and folder below `folder` by path: the size and modification time of a file, None for a folder."""
+    seen = {}
+    for path in folder.rglob("*"):
+        info = path.stat()
+        seen[path.relative_to(folder).as_posix()] = (info.st_size, info.st_mtime_ns) if path.is_file() else None
+    return seen
+
+
+@pytest.fixture(scope="session")
+def bytecode_template(tmp_path_factory):
+    root = tmp_path_factory.mktemp("bytecode-template")
+    template = root / "prefix"
+    template.mkdir()
+    home = make_platform_home(root, backups=True, journeys=True)
+    bindir, _ = fake_ssh(root)
+    env = {
+        **job_env(home, bindir),
+        "PYTHONPATH": os.pathsep.join([str(account_site(root)), str(REPO)]),
+        "PYTHONPYCACHEPREFIX": str(template),
+    }
+    made = subprocess.run(
+        [sys.executable, "-c", BYTECODE_TEMPLATE_BUILDER, SCRIPT_ARGUMENT],
+        env=env,
+        cwd=REPO,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+    )
+    assert made.returncode == 0, made.stderr
+    for canary in CANARIES:
+        origin = importlib.util.find_spec(canary).origin
+        mirrored = template / str(Path(origin).parent).lstrip("/") / f"{Path(origin).stem}.{sys.implementation.cache_tag}.pyc"
+        assert mirrored.is_file(), f"the template has no bytecode of {canary}, a module that shows a child writing bytecode"
+        mirrored.unlink()
+    return template
+
+
+@pytest.fixture
+def pycache(tmp_path, bytecode_template):
+    """The private folder of the test for PYTHONPYCACHEPREFIX: a copy of the template, which exists before the test takes
+    its first snapshot of `tmp_path`. A child that writes no bytecode leaves it as it is (`written_under` is empty)."""
+    folder = tmp_path / "pycache-prefix"
+    shutil.copytree(bytecode_template, folder)
+    SEEDED[folder] = listing(folder)
+    return folder
+
+
 def written_under(folder):
-    """Every file and folder below `folder`, by path."""
-    return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*"))
+    """Every file and folder below `folder`, by path, that is not there as it was when the test got the folder."""
+    seeded = SEEDED.get(folder, {})
+    return sorted(name for name, state in listing(folder).items() if name not in seeded or seeded[name] != state)
 
 
 def snapshot(root):
@@ -2001,17 +2084,17 @@ def same_output(expected, text):
 @pytest.mark.parametrize("config", ["valid", "unreadable"])
 @pytest.mark.parametrize("how", sorted(EARLY_EXITS))
 def test_a_cold_early_exit_leaves_the_environment_and_the_home_unchanged_and_writes_no_bytecode(
-    tmp_path, pycache, how, config
+    tmp_path, bare_pycache, how, config
 ):
     with contextlib.ExitStack() as stack:
         cold, home, argv, (code, out, err) = prepare_early_exit(tmp_path, how, config, stack)
         before = cold_snapshot(cold, home)
-        run = cold_run(cold, home, *argv, pycache=pycache)
+        run = cold_run(cold, home, *argv, pycache=bare_pycache)
         after = cold_snapshot(cold, home)
     assert run.code == code and run.err == err and same_output(out, run.out)
     assert new_bytecode(before, after) == []
     assert differences(before, after) == []
-    assert written_under(pycache) == []
+    assert written_under(bare_pycache) == []
     assert not any(part in run.out + run.err for part in POISON_PARTS[:4])
 
 
@@ -2124,13 +2207,13 @@ def release_overlap(tmp_path, pycache, flags=WRAPPER_FLAGS):
     return run, before, after, log.read_text(encoding="utf-8").splitlines(), home
 
 
-def test_a_cold_ordinary_run_while_the_release_lock_is_held_changes_only_the_jobs_own_files(tmp_path, pycache):
-    run, before, after, calls, home = release_overlap(tmp_path, pycache)
+def test_a_cold_ordinary_run_while_the_release_lock_is_held_changes_only_the_jobs_own_files(tmp_path, bare_pycache):
+    run, before, after, calls, home = release_overlap(tmp_path, bare_pycache)
     assert (run.code, run.err) == (0, "")
     assert G8_MEASURED.search(run.out) is not None
     assert_the_other_steps_ran(run, calls, tmp_path, PRUNE_GAIN)
     assert new_bytecode(before, after) == []
-    assert written_under(pycache) == []
+    assert written_under(bare_pycache) == []
     changes = differences(before, after)
     assert [change for change in changes if not (change[0] == "+" and change[1:] in JOB_OWN_FILES)] == []
     assert "+home/cron/server_cleanup.lock" in changes
@@ -2140,21 +2223,21 @@ def test_a_cold_ordinary_run_while_the_release_lock_is_held_changes_only_the_job
 
 @pytest.mark.parametrize("launch", ["an invalid argument", "an ordinary run while the release lock is held"])
 def test_the_same_cold_launch_without_the_flag_writes_start_up_bytecode_into_the_environment_only(
-    tmp_path, pycache, launch
+    tmp_path, bare_pycache, launch
 ):
     if launch == "an invalid argument":
         with contextlib.ExitStack() as stack:
             cold, home, argv, _ = prepare_early_exit(tmp_path, "one argument", "valid", stack)
-            run = cold_run(cold, home, *argv, flags=(), pycache=pycache)
+            run = cold_run(cold, home, *argv, flags=(), pycache=bare_pycache)
         assert (run.code, run.out, run.err) == (2, "", USAGE)
     else:
-        run, _, _, _, _ = release_overlap(tmp_path, pycache, flags=())
+        run, _, _, _, _ = release_overlap(tmp_path, bare_pycache, flags=())
         assert (run.code, run.err) == (0, "")
     def mirror(folder):
         return str(folder).lstrip("/") + "/"  # the prefix mirrors the path of each source file
 
     environment, working, checkout = mirror(tmp_path / "cold-environment"), mirror(tmp_path), mirror(REPO)
-    written = [name for name in written_under(pycache) if (pycache / name).is_file()]
+    written = [name for name in written_under(bare_pycache) if (bare_pycache / name).is_file()]
     assert any(name.startswith(environment) and name.endswith("/_virtualenv." + sys.implementation.cache_tag + ".pyc") for name in written)
     # the standard library modules that the script imports before its flag line are written too: the prefix starts empty
     beside = [name for name in written if name.startswith(checkout) or (name.startswith(working) and not name.startswith(environment))]

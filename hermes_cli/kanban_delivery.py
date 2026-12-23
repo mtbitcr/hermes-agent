@@ -1715,6 +1715,28 @@ def _builder_route(conn: sqlite3.Connection, source: str, builder: Optional[str]
     return {"provider_override": provider, "model_override": model, "reasoning_effort": effort}
 
 
+def _locked_route(builder: Optional[str], route: dict) -> tuple:
+    """The lock ``builder`` gets on ``route``, and None. Refused on a model that owner-approved updates moved this
+    role, provider and tier off, ``route`` takes the present model: the lock on that, and the event that records the
+    change. With no proof of that, or that lock refused too, raises the refusal of the model as stored."""
+    def lock(model: Optional[str]) -> str:
+        return kb.mint_policy_lock(builder, route["provider_override"], model, route["reasoning_effort"],
+                                   route["execution_tier"])
+
+    stored = route["model_override"]
+    try:
+        return lock(stored), None
+    except ValueError:
+        present = kb._model_policy().model_after_approved_updates(
+            builder, route["provider_override"], stored, route["execution_tier"])
+        if present is not None:
+            with contextlib.suppress(ValueError):  # the record changed since: the card keeps the model as stored
+                sealed = lock(present)
+                route["model_override"] = present
+                return sealed, {"from": stored, "to": present, "source": "approved_model_update"}
+        raise
+
+
 def _copy_owner_added_files(conn: sqlite3.Connection, source: str, item: str) -> None:
     """Copy each owned_path_added event of ``source`` to ``item`` in id order, by SQL, stored payload as it is."""
     from hermes_cli.kanban_added_test_file import OWNED_PATH_ADDED_EVENT_KIND
@@ -1730,7 +1752,8 @@ def _copy_owner_added_files(conn: sqlite3.Connection, source: str, item: str) ->
 def _continuation(conn: sqlite3.Connection, db_path: Path, row: dict, body: str, branch: Optional[tuple]) -> dict:
     """H's one continuation card, for a review or a red check return: a task_links child of the source for
     its builder, with its owned paths, tiers, route and review requirement, the route the builder's own where the
-    receipt of its latest run of the source records one (:func:`_builder_route`), titled through owner_title and
+    receipt of its latest run of the source records one (:func:`_builder_route`), on the present model where
+    owner-approved updates replaced the route's (:func:`_locked_route`), titled through owner_title and
     recorded under the identity of the source, H and "continuation". Owner rule 3: a recorded one is used for
     its lifetime, and one not done or archived gets ``body`` as one comment. A new card is made in the source
     card's project, which anchors it under the project's primary folder, on ``branch``, the folder and branch
@@ -1757,7 +1780,7 @@ def _continuation(conn: sqlite3.Connection, db_path: Path, row: dict, body: str,
     found = _run_git(root, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}")
     if found is None or found.returncode != 0 or _sha(found.stdout.decode()) != head:
         raise PublishRefused("branch_not_at_head", f"{name} is not at {head} in the write transaction")
-    lock = parked = None
+    lock = parked = repin = None
     # Owner rule 1: the source card's tier and its builder's route, else the source's own, locked for the builder;
     # unadmitted, the card parks. Owner rule 3 of round 3: its owner_receipt_bound too, and that route as it is:
     # locked, the card keeps that route's effort with that lock, which the pin of a new card would move. When a
@@ -1765,8 +1788,7 @@ def _continuation(conn: sqlite3.Connection, db_path: Path, row: dict, body: str,
     # a manual card: it keeps that tier and route as stored, which create_task would strip or refuse, and, governed
     # by nothing else, the source's lock, which binds no route with no tier.
     try:
-        lock = kb.mint_policy_lock(implementer, route["provider_override"], route["model_override"],
-                                   route["reasoning_effort"], route["execution_tier"])
+        lock, repin = _locked_route(implementer, route)
     except ValueError as error:
         parked = str(error) if kb.task_is_policy_governed(governed) else None
     item = kb.create_task(
@@ -1790,6 +1812,8 @@ def _continuation(conn: sqlite3.Connection, db_path: Path, row: dict, body: str,
         kb._pause_unpinnable_task(conn, item, parked)  # as the readiness guard parks a card it cannot lock
     else:
         kb.authorize_executable_transition(conn, item)  # its route lock, or none for a manual source's card
+    if repin:
+        kb._append_event(conn, item, "model_route_repinned", repin)
     kb._append_event(conn, source, "review_followup_recorded",
                      {"followup_task_id": item, "implementer": implementer, "identity": identity})
     return {"rework": item, **({"parked": parked} if parked else {})}
