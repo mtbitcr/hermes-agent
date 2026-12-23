@@ -692,6 +692,19 @@ try:
 except Exception:
     pass  # best-effort — don't crash the CLI if logging setup fails
 
+# The journal above puts the role settings of a cut model update back; its record and its suggestion
+# are settled here, after the redaction flag is bridged and the log is open.
+try:
+    from hermes_cli.owner_model_update_recovery import recover_at_start
+
+    recover_at_start()
+except Exception:
+    import logging as _logging
+
+    _logging.getLogger(__name__).exception(
+        "a model update that was cut off could not be settled; the next start, Update or Undo tries again"
+    )
+
 # Apply IPv4 preference before any HTTP client is created.
 if _FORCE_IPV4_EARLY:
     try:
