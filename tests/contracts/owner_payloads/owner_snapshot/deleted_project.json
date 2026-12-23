@@ -15,7 +15,7 @@
           "triage": 0
         },
         "name": "RP",
-        "project_id": "p_9669536a",
+        "project_id": "p_30b7ec04",
         "slug": "rp1",
         "total": 0
       },
@@ -57,7 +57,7 @@
         "archived": false,
         "board": "rp1",
         "description": null,
-        "id": "p_9669536a",
+        "id": "p_30b7ec04",
         "name": "RP",
         "slug": "rp1"
       },
@@ -76,7 +76,7 @@
         "phase": "done",
         "receipt_id": "contract1",
         "restorable": true,
-        "retained_copy_id": "d2e8c6f6e2b1a68c44a28aa7b291e3e5"
+        "retained_copy_id": "bd5293f9465da9accc5560b384237a70"
       },
       "runs": [],
       "steward": {
@@ -115,7 +115,7 @@
           "phase": "done",
           "receipt_id": "contract1",
           "restorable": true,
-          "retained_copy_id": "d2e8c6f6e2b1a68c44a28aa7b291e3e5"
+          "retained_copy_id": "bd5293f9465da9accc5560b384237a70"
         },
         "schema_version": 2,
         "stale_candidates": [],

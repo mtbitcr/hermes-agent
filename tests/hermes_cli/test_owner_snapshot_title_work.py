@@ -39,9 +39,14 @@ def _cards(project: dict, count: int, *, status: str, age_days: int, title: str,
         with kanban_db.write_txn(conn):
             for index, task_id in enumerate(ids):
                 at = _NOW - age_days * _DAY + index
+                # A card in triage needs attention only when its work began and came back: an idea is no problem.
                 conn.execute(
-                    "UPDATE tasks SET status = ?, block_kind = ?, created_at = ?, completed_at = ? WHERE id = ?",
-                    (status, block_kind, at, at if status == "done" else None, task_id),
+                    "UPDATE tasks SET status = ?, block_kind = ?, created_at = ?, started_at = ?, completed_at = ? "
+                    "WHERE id = ?",
+                    (
+                        status, block_kind, at, at if status == "triage" else None, at if status == "done" else None,
+                        task_id,
+                    ),
                 )
     return ids
 

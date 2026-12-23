@@ -10,7 +10,7 @@ only to the root profile's Telegram home chat and only through the gateway's exi
 adapter; a file lock in the root Hermes home keeps a second gateway process from sending too. The
 record of the waits already told (``owner_heads_up.json``, beside ``owner_channel_pause.json``)
 outlives restarts, so no wait is told twice. A wait is keyed by its Project, its card and the
-``blocked`` event that started it, so a new wait after an answer gets one new message; the ids stay
+``blocked`` or ``gave_up`` event that started it, so a new wait after an answer gets one new message; the ids stay
 in that local file and never appear in a message. A wait that starts inside an owner channel pause
 window, or is found while paused, is recorded "paused" and never sent, not even after the resume,
 as the kanban notifier drops a card notice. A tick tries at most MAX_PER_TICK sends, oldest wait
@@ -42,7 +42,7 @@ from typing import Any, Optional
 from gateway import owner_channel_pause
 from gateway.config import Platform
 from gateway.status import _release_file_lock, _try_acquire_file_lock
-from hermes_cli import kanban_db, owner_design_choices, owner_workspace
+from hermes_cli import kanban_db, owner_design_choices, owner_questions, owner_workspace
 from hermes_cli.config import cfg_get, load_config
 from hermes_constants import get_default_hermes_root
 from utils import atomic_json_write
@@ -65,8 +65,7 @@ _QUESTION_LINES = (
     "Please answer on Decisions in the app.",
 )
 _CANDIDATES = (
-    "SELECT id FROM tasks WHERE project_id = ? AND task_kind = 'work' AND status = 'blocked' "
-    "AND block_kind IN ('needs_input','capability')"
+    "SELECT id FROM tasks WHERE project_id = ? AND task_kind = 'work' AND status = 'blocked'"
 )
 
 
@@ -181,7 +180,7 @@ class _Reads:
             raise self.failed[0]
 
 
-def _board_waits(project: dict) -> list[_Wait]:
+def _board_waits(project: dict, task: Optional[str] = None) -> list[_Wait]:
     """Every card of ``project`` waiting for the owner now, read from its board without writing.
 
     Raises when any read of the board fails, also a read the kernel's helpers answer as no waits.
@@ -189,18 +188,30 @@ def _board_waits(project: dict) -> list[_Wait]:
     board = str(project["board"])
     folder = kanban_db.kanban_home() if board == kanban_db.DEFAULT_BOARD else kanban_db.board_dir(board)
     project_id = str(project["project_id"])
-    conn = owner_workspace._open_read_only_sqlite(folder / "kanban.db", label="kanban.db")
+    path = folder / "kanban.db"
+    if task is None:
+        conn = owner_workspace._open_read_only_sqlite(path, label="kanban.db")
+    else:
+        # A busy board can wait for the next tick. Do not queue behind a writer.
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)
+        conn.row_factory = sqlite3.Row
     try:
         # One read transaction, so every query sees the same snapshot of the board. task_owner_waits
         # answers {} when a read fails: here that would pass for a board with no waits and let the prune
         # forget waits already told, and inside decision_design_options for a design wait without options,
         # told as a question. So both helpers read through _Reads, and a read error it kept fails the board.
         conn.execute("BEGIN")
-        candidates = [str(row[0]) for row in conn.execute(_CANDIDATES, (project_id,))]
+        query = _CANDIDATES if task is None else _CANDIDATES + " AND id = ?"
+        params = (project_id,) if task is None else (project_id, task)
+        candidates = [str(row[0]) for row in conn.execute(query, params)]
+        if not candidates:
+            return []
         reads = _Reads(conn)
         waits = kanban_db.task_owner_waits(reads, candidates)
         reads.check()
-        if not waits:
+        # A brief stop waits for the owner too: no part of Raphael continues it.
+        brief = owner_questions.brief_stops(conn, candidates, "default")
+        if not waits and not brief:
             return []
         options = owner_design_choices.decision_design_options(reads, list(waits))
         reads.check()
@@ -208,7 +219,7 @@ def _board_waits(project: dict) -> list[_Wait]:
         starts = {
             str(task_id): int(event_id)
             for task_id, event_id in conn.execute(
-                "SELECT task_id, MAX(id) FROM task_events WHERE kind = 'blocked' "
+                "SELECT task_id, MAX(id) FROM task_events WHERE kind IN ('blocked', 'gave_up') "
                 f"AND task_id IN ({placeholders}) GROUP BY task_id",
                 list(waits),
             )
@@ -229,6 +240,17 @@ def _board_waits(project: dict) -> list[_Wait]:
             design=task_id in options,
         )
         for task_id, wait in waits.items()
+    ] + [
+        _Wait(
+            project_id=project_id,
+            project_name=str(project["name"]),
+            task_id=task_id,
+            blocked_event_id=stop["event_id"],
+            since=stop["since"],
+            question=owner_questions.BRIEF_TEXT,
+            design=False,
+        )
+        for task_id, stop in brief.items()
     ]
 
 
@@ -256,6 +278,14 @@ def _waiting() -> tuple[list[_Wait], set[str]]:
             continue
         read.add(project_id)
     return waits, read
+
+
+def _current_wait(wait: _Wait) -> Optional[_Wait]:
+    ctx = owner_workspace.OwnerContext(actor="default", profile="default", session="")
+    for project in owner_workspace.list_committed_projects(ctx):
+        if str(project["project_id"]) == wait.project_id and not project["archived"]:
+            return next((w for w in _board_waits(project, wait.task_id) if w.key == wait.key), None)
+    return None
 
 
 def _text(wait: _Wait) -> str:
@@ -308,11 +338,24 @@ async def tick(runner) -> int:
                     elif calls >= MAX_PER_TICK:
                         continue
                     else:
+                        # Another send can take long enough for the owner to answer.
+                        # Limit each read to one second of the 30-second watcher interval.
+                        try:
+                            current = await asyncio.wait_for(asyncio.to_thread(_current_wait, wait), timeout=1)
+                        except Exception as exc:
+                            logger.debug("Owner heads-up could not confirm a wait: %s", exc)
+                            continue
+                        if current is None:
+                            continue
+                        if owner_channel_pause.drops_notice(Platform.TELEGRAM, chat, current.since):
+                            told[wait.key] = _entry("paused", attempts)
+                            _write_record(record, told)
+                            continue
                         calls += 1
                         told[wait.key] = _entry("sending", attempts)
                         _write_record(record, told)
                         try:
-                            result = await adapter.send(chat, _text(wait))
+                            result = await adapter.send(chat, _text(current))
                         except Exception as exc:
                             logger.warning("Owner heads-up send raised; it is not tried again: %s", exc)
                             told[wait.key] = _entry("unknown", attempts)

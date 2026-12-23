@@ -228,7 +228,7 @@ def test_a_question_sends_one_heads_up(root, heads_up, project, telegram, runner
     assert abs(entry["at"] - time.time()) < 60
 
 
-def test_a_capability_stop_sends_one_and_a_loose_card_or_a_transient_block_sends_nothing(
+def test_every_stop_that_only_the_owner_ends_sends_one_and_a_loose_card_sends_nothing(
     root, heads_up, project, telegram, runner,
 ):
     _waiting(project, "Connect the shop", reason="Raphael needs access to the shop account.", kind="capability")
@@ -237,10 +237,32 @@ def test_a_capability_stop_sends_one_and_a_loose_card_or_a_transient_block_sends
         _block(conn, loose)
         brief = kb.create_task(conn, title="Retry the upload", assignee="writer", project_id=project["project_id"])
         _block(conn, brief, reason="The network dropped for a moment.", kind="transient")
+        gone = kb.create_task(conn, title="Send the invite", assignee="writer", project_id=project["project_id"])
+        assert kb.claim_task(conn, gone) is not None
+        kb._record_spawn_failure(conn, gone, "spawn failed: /srv/x", failure_limit=1)
+        (gave_up,) = conn.execute(
+            "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind = 'gave_up'", (gone,),
+        ).fetchone()
+
+    assert _tick(heads_up, runner) == 3
+
+    assert sorted(_questions(telegram)) == sorted([
+        "Raphael needs access to the shop account.",
+        "This work stopped for a short-lived reason. Should Raphael continue it?",
+        kb.GAVE_UP_OWNER_REASON,
+    ])
+    assert _states(root)[f"{project['project_id']}:{gone}:{gave_up}"] == "sent"
+    assert _tick(heads_up, runner) == 0
+
+
+def test_a_brief_stop_alone_is_told_once(root, heads_up, project, telegram, runner):
+    task = _waiting(project, reason="The network dropped for a moment.", kind="transient")
 
     assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == ["This work stopped for a short-lived reason. Should Raphael continue it?"]
+    assert _states(root) == {_key(project, task): "sent"}
 
-    assert _questions(telegram) == ["Raphael needs access to the shop account."]
+    assert _tick(heads_up, runner) == 0
 
 
 def test_every_wait_found_at_the_first_start_gets_its_own_heads_up_once(root, heads_up, project, telegram, runner):
@@ -836,3 +858,55 @@ def test_the_gateway_starts_the_watcher_supervised():
     runner._start_spawn_background_watchers()
 
     assert spawned["owner_heads_up_watcher"] == runner._owner_heads_up_watcher
+
+
+def test_a_stop_answered_during_an_earlier_send_is_skipped(heads_up, owner, project, telegram, runner, monkeypatch):
+    from gateway.platforms.api_server_owner_answers import _answer
+
+    _waiting(project)
+    with _board(project) as conn:
+        task = kb.create_task(conn, title="Send the invite", assignee="writer", project_id=project["project_id"])
+        for _ in range(2):
+            assert kb.claim_task(conn, task) is not None
+            kb._record_spawn_failure(conn, task, "No run", failure_limit=2)
+    item = next(i for i in ow.list_owner_decisions(owner, owner_answer=True)["data"] if i["title"] == "Send the invite")
+    send = telegram.send
+    outcomes = []
+
+    async def answer_during_send(*args):
+        if not outcomes:
+            outcomes.append(_answer(owner, item["decision_ref"], item["question"]["stop_ref"], 1, None))
+        return await send(*args)
+
+    monkeypatch.setattr(telegram, "send", answer_during_send)
+    sent = _tick(heads_up, runner)
+    assert outcomes == ["resumed"]
+    assert sent == 1
+    assert _questions(telegram) == [REASON]
+    assert _tick(heads_up, runner) == 0
+
+
+@pytest.mark.parametrize("slow", [False, True])
+def test_one_unreadable_stop_does_not_hold_the_next(heads_up, project, telegram, runner, monkeypatch, slow):
+    _waiting(project)
+    _waiting(project, "Another task", reason="Which photo?")
+    read = ow._open_read_only_sqlite
+    calls = 0
+
+    def unreliable(path, *, label):
+        nonlocal calls
+        if label == "projects.db":
+            calls += 1
+            if calls == 2:
+                if slow:
+                    import time
+                    time.sleep(2)
+                else:
+                    raise OSError("board unavailable")
+        return read(path, label=label)
+
+    monkeypatch.setattr(ow, "_open_read_only_sqlite", unreliable)
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == ["Which photo?"]
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == ["Which photo?", REASON]
