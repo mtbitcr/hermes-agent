@@ -1237,6 +1237,28 @@ def _apply_model_updates(
     return route, frozenset(reached - {model})
 
 
+def model_after_approved_updates(
+    assignee: Any, provider: Any, model: Any, execution_tier: Any
+) -> Optional[str]:
+    """Return the present model of a route that updates moved off ``model``.
+
+    None unless the approved update record proves it for this exact role,
+    provider and tier. So also when one of them is missing or not admitted, when
+    the record cannot be read, and on a task-only route, which no update moves.
+    """
+    assignee, provider, model, _, tier = _normalized_lock_parts(
+        assignee, provider, model, None, execution_tier
+    )
+    if (assignee, provider, tier) in _TASK_ONLY_ROUTES:
+        return None
+    try:
+        route = _matrix_task_assignment(assignee, provider, tier)
+    except ValueError:
+        return None
+    present, updated_from = _apply_model_updates(route, _model_updates())
+    return present.model if model in updated_from else None
+
+
 def _matrix_routes():
     """Routes that the role-wide model update flow manages."""
     yield from _ASSIGNMENTS.values()
