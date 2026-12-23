@@ -134,6 +134,13 @@ def _untracked_insertions(cwd: str, rel: str) -> int:
         return 0
 
 
+def _revision_arg(ref: str) -> str:
+    """A version name from a request; git would read one that starts with ``-`` as an option."""
+    if ref.startswith("-"):
+        raise RuntimeError(f"Invalid revision: {ref} (a version name must not start with '-')")
+    return ref
+
+
 def _branch_base(cwd: str) -> str | None:
     """Merge-base with the remote default branch for "all branch changes"."""
     head = _origin_head_abbrev(cwd)
@@ -246,6 +253,7 @@ def _review_result(cwd: str, files: list[dict], base: str | None) -> dict:
 
 def review_list(cwd: str, scope: str, base_ref: str | None) -> dict:
     """Changed files for a scope. Mirrors the Electron reviewList shapes."""
+    _revision_arg(base_ref or "")  # for every scope, so the answer to a bad name never depends on it
     if not _is_dir(cwd):
         return {"files": [], "base": None}
     if scope in ("branch", "lastTurn"):
@@ -286,6 +294,7 @@ def _all_add_diff(cwd: str, file_path: str) -> str:
 
 
 def review_diff(cwd: str, file_path: str, scope: str, base_ref: str | None, staged: bool) -> str:
+    _revision_arg(base_ref or "")  # for every scope, as in review_list
     if not _is_dir(cwd):
         return ""
     if scope == "branch":
@@ -330,7 +339,7 @@ def review_revert(cwd: str, file_path: str | None) -> dict:
 
 
 def review_rev_parse(cwd: str, ref: str | None) -> str | None:
-    return _git_line(cwd, ["rev-parse", ref or "HEAD"]) or None
+    return _git_line(cwd, ["rev-parse", _revision_arg(ref or "HEAD")]) or None
 
 
 def _has_staged(raw: str) -> bool:
@@ -592,7 +601,8 @@ def _worktree_for_existing(root: str, raw_name: str) -> dict:
     # a remote gateway serves this mirror, so the desktop's convert-a-branch flow must behave identically.
     # #81724)
     remote = _remote_of_ref(root, requested)
-    existing = requested.split("/", 1)[1] if remote else requested
+    # A remote branch can be named like an option, and ``git fetch`` below gets its short name alone.
+    existing = _revision_arg(requested.split("/", 1)[1] if remote else requested)
     if not remote and existing == _default_branch(root):
         _git_ok(root, ["switch", existing])
         return {"path": root, "branch": existing, "repoRoot": root}
@@ -608,9 +618,14 @@ def _worktree_for_existing(root: str, raw_name: str) -> dict:
 
 
 def worktree_add(cwd: str, options: dict) -> dict:
+    options = options or {}
+    # ``git fetch`` below gets the part after ``origin/`` alone, so that part must not look like an option.
+    base_name = str(options.get("base") or "").removeprefix("origin/")
+    # Before _ensure_repo, which can turn a plain folder into a repository.
+    for name in (options.get("existingBranch"), options.get("branch"), base_name):
+        _revision_arg(str(name or ""))
     _ensure_repo(cwd)
     root = _main_root(cwd)
-    options = options or {}
     if options.get("existingBranch"):
         return _worktree_for_existing(root, options["existingBranch"])
 
@@ -674,7 +689,8 @@ def branch_list(cwd: str) -> list[dict]:
 
 
 def branch_switch(cwd: str, branch: str) -> dict:
-    target = _sanitize_branch(branch)
+    # Checked before the cleaning, which would silently turn "-other" into "other".
+    target = _sanitize_branch(_revision_arg(branch))
     if not target:
         raise RuntimeError("Branch name is required.")
     _git_ok(cwd, ["switch", target])
