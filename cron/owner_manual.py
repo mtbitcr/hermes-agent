@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import re
 import sqlite3
 from contextlib import ExitStack
@@ -16,6 +18,8 @@ from typing import Any, Callable, Optional
 from cron import executions, jobs
 from hermes_constants import get_hermes_home
 from utils import atomic_write_text
+
+logger = logging.getLogger(__name__)
 
 _JOB_ID = re.compile(r"[0-9a-f]{12}")
 _REQUEST_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -178,14 +182,50 @@ def _replay(digest: str) -> Optional[dict]:
     return _receipt(record) if record is not None else None
 
 
+def _deliver(
+    job: dict, success: bool, response: str, detail: Optional[str], adapters: Any, loop: Any,
+) -> str:
+    """Hand the result to the scheduled run's own delivery, once; return its delivery outcome.
+
+    The content and silence rules are those of ``scheduler._run_one_job_body``. A delivery
+    problem never changes the run's result and is never tried again; its text can name the
+    chat, so only the outcome is kept.
+    """
+    from cron import scheduler
+
+    try:
+        content = response if success else (
+            scheduler._summarize_cron_failure_for_delivery(job, detail)
+            + scheduler._failure_streak_nudge(job)
+        )
+        if not content.strip() or (success and scheduler._is_cron_silence_response(content)):
+            return "suppressed"
+        # Read the receiver first: after the hand-over nothing may mark a sent result as failed.
+        receiver = scheduler._normalize_deliver_value(job.get("deliver", "local"))
+        unresolved = receiver == "origin" and not scheduler._resolve_delivery_targets(job)
+        error = scheduler._deliver_result(job, content, adapters=adapters, loop=loop)
+    except (Exception, asyncio.CancelledError) as exc:  # a standalone send can raise the latter
+        logger.error(
+            "Job '%s': delivery of the manual run failed (%s)", job["id"], type(exc).__name__,
+        )
+        return "failed"
+    if error:
+        logger.error("Job '%s': the result of the manual run was not delivered", job["id"])
+        return "failed"
+    if unresolved:
+        return "not_configured"
+    return "suppressed" if receiver == "local" else "delivered"
+
+
 def owner_run_now(
     grant: OwnerRunNowGrant, *, owner_key: str, profile: str, job_id: str,
-    request_id: str, mode: str = "start",
+    request_id: str, mode: str = "start", adapters: Any = None, loop: Any = None,
 ) -> Optional[dict]:
     """Run synchronously in the owning profile or read that exact request's receipt.
 
     The caller must pass the authenticated owner and the server's grant. Call this
     function from a worker that the gateway can track from admission to completion.
+    ``adapters`` and ``loop`` are the gateway's live connections for the delivery.
     """
     from agent.estop import is_engaged
     from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
@@ -255,16 +295,22 @@ def owner_run_now(
             try:
                 scope = set_secret_scope(build_profile_secret_scope(grant.home))
                 try:
-                    success, output, _, _ = scheduler.run_job(job)
+                    success, output, response, detail = scheduler.run_job(job)
                 finally:
                     reset_secret_scope(scope)
                 error = None if success else "The manual script failed."
-            except Exception:
+            except Exception as exc:
                 success, output, error = False, "", "The manual script did not finish."
+                response, detail = "", str(exc) or type(exc).__name__
             finally:
                 _script_limits.reset(token)
             if launch.refused:
                 success, output, error = False, "", _NOT_LAUNCHED
+                delivery = "suppressed"  # nothing ran, so there is nothing to report
+            else:
+                # Still under the worker's lock with a live receipt: a second start is busy and a
+                # due slot waits. A crash from here on leaves the receipt unknown, never a resend.
+                delivery = _deliver(job, success, response, detail, adapters, loop)
 
             # Admission refuses this live receipt before it takes the worker's lock, so this
             # check finds only a surviving child, even if this fence is unavailable.
@@ -279,7 +325,9 @@ def owner_run_now(
                         atomic_write_text(artifact, output, create_mode=0o600)
                     except OSError:
                         success, error = False, "The manual run output could not be saved."
-                finished = executions.finish_execution(execution_id, success=success, error=error)
+                finished = executions.finish_execution(
+                    execution_id, success=success, error=error, delivery_outcome=delivery,
+                )
                 return _receipt(finished or running)
     except (OSError, sqlite3.Error):
         # The caller can recover from an ambiguous failure by checking the same key.

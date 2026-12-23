@@ -6187,7 +6187,7 @@ def _project_steward_snapshot(
     cutoff = now - lookback_days * 86_400
     items = [
         {
-            "title": owner_title(row["title"]),
+            "title": row["title"],
             "status": str(row["status"]),
             "created_at": int(row["created_at"]),
             "started_at": row["started_at"],
@@ -6299,14 +6299,14 @@ def _project_steward_snapshot(
 
     progress = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "completed_at": _owner_timestamp(item["completed_at"]),
         }
         for item in _bounded(progress_rows)
     ]
     needs_attention = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": _OWNER_STATE_LABELS[item["status"]],
             "reason": _OWNER_BLOCK_REASONS.get(
                 str(item["block_kind"] or ""), "Reason not recorded"
@@ -6316,7 +6316,7 @@ def _project_steward_snapshot(
     ]
     decisions_needed = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": "Waiting for your answer",
         }
         for item in _bounded(decision_rows)
@@ -6333,7 +6333,7 @@ def _project_steward_snapshot(
     # Done work is active only while its delivery is unfinished.
     active_work = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": "Being delivered" if item["status"] == "done"
             else _OWNER_STATE_LABELS[item["status"]],
         }
@@ -6341,7 +6341,7 @@ def _project_steward_snapshot(
     ]
     stale_candidates = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": _OWNER_STATE_LABELS.get(item["status"], "Needs attention"),
             "age_days": max(
                 0, (now - int(item["started_at"] or item["created_at"])) // 86_400
