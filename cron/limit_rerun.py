@@ -107,6 +107,18 @@ def _outside_program(route: Dict[str, Any]) -> bool:
             or any(str(address or "").strip().lower().startswith(("acp://", "acp+tcp://")) for address in addresses))
 
 
+def watch(agent: Any) -> None:
+    """Note every tool of this run when it starts: a repair of the conversation can take its call out again."""
+    earlier, started = getattr(agent, "tool_start_callback", None), []
+
+    def start(call_id: str, name: str, args: Any) -> None:
+        started.append({"tool_calls": [{"function": {"name": name, "arguments": args}}]})
+        if earlier:
+            earlier(call_id, name, args)
+
+    agent._started_tools, agent.tool_start_callback = started, start
+
+
 def _only_read(agent: Any, result: Dict[str, Any]) -> bool:
     """Whether the run surely used nothing but known read tools. Some calls never reach the messages (an
     outside program answers for the model) or leave them again (a shortened or repaired conversation)."""
@@ -125,6 +137,9 @@ def _only_read(agent: Any, result: Dict[str, Any]) -> bool:
                 asked.append(summary)
         # A settings file that is broken is read as the defaults, so it does not raise.
         if any(map(_outside_program, asked)) or get_active_config_parse_failure():
+            return False
+        # A call without an id leaves the messages again, and one that the agent gave up on can still start.
+        if agent._tool_worker_threads or _read_rounds(agent._started_tools) is None:
             return False
         rounds = _read_rounds(result["messages"])
         # Every answer before the one that met the limit was one API call, so a removed one leaves a gap.

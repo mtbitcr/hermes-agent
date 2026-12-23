@@ -7,6 +7,7 @@ import json
 import socket
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
@@ -21,8 +22,10 @@ import cron.jobs as jobs
 import cron.scheduler as scheduler
 from agent.codex_runtime import run_codex_app_server_turn
 from agent.conversation_compression import _begin_compression_attempt
+from agent.tool_executor import _safe_callback
 from agent.transports.codex_app_server_session import TurnResult
 from cron import executions, limit_rerun
+from hermes_cli.plugins import get_plugin_manager
 from hermes_constants import get_hermes_home
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +49,7 @@ class World:
     def __init__(self, monkeypatch):
         self.start = self.now = MONDAY
         self.sent, self.handed, self.runs, self.prompts, self.results = [], [], [], [], {}
+        self.starts = []  # each tool that starts while the agent answers: its id, name and arguments
         self.reset = self.before_return = self.login_error = None
         self.sync, self.agent, self.real_search = True, {}, False
         for module in (jobs, scheduler, executions, limit_rerun):
@@ -79,12 +83,14 @@ class World:
             made = MagicMock(**{
                 "_credential_pool": self.pool(), "context_compressor": SimpleNamespace(compression_count=0),
                 "provider": kw["provider"], "base_url": kw["base_url"], "model": kw["model"], "_primary_runtime": {},
-                "_fallback_chain": kw["fallback_model"] or [], **self.agent})
+                "_fallback_chain": kw["fallback_model"] or [], "_tool_worker_threads": set(), **self.agent})
 
             def converse(*args, **kwargs):
                 self.runs.append((name, self.now))
                 self.prompts.append(repr((args, kwargs)))
                 result = self.results[name].pop(0)
+                for start in self.starts:
+                    _safe_callback(made.tool_start_callback, "Tool start", *start)
                 if self.before_return:
                     self.before_return()
                 return result
@@ -342,6 +348,36 @@ def test_a_run_that_may_have_sent_something_is_not_repeated(world, tools, again)
     assert ("already used a tool" in world.sent[0][1]) is not again
 
 
+@pytest.mark.parametrize("start, again", [
+    (("call_1", "web_search", {"query": "x"}), True), (("", "terminal", {"command": "x"}), False), ((None, "terminal", {}), False),
+    (("", "tool_call", READ), True), (("", "tool_call", SEND), False), (("", "tool_call", {"calls": [READ, SEND]}), False),
+    *((("", name, {}), False) for name in (None, "", "web_search\x00", "検索", ["web_search"])),
+    *((("", "web_search", arguments), True) for arguments in (None, {}, "", "{}")),
+    *((("", "web_search", arguments), False) for arguments in ("not json", "5", 5, ["x"])),
+    *((("", "tool_call", arguments), False) for arguments in (None, {}, "", "not json", ["x"])),
+])
+def test_a_tool_that_started_counts_even_when_its_call_is_gone(world, start, again):
+    """The conversation that comes back shows one search and nothing else."""
+    world.starts = [start]
+    job_id = world.add()
+    world.results["weekly"] = [failed("rate_limit", "web_search")]
+    world.tick()
+    assert waits(world, job_id) is again
+    assert ("already used a tool" in world.sent[0][1]) is not again
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("no screen")])
+def test_an_earlier_callback_still_hears_of_each_start_and_cannot_lose_the_note(world, error):
+    earlier = MagicMock(side_effect=error)
+    world.agent = {"tool_start_callback": earlier}
+    world.starts = [("call_1", "web_search", {"query": "x"}), ("", "terminal", {"command": "x"})]
+    job_id = world.add()
+    world.results["weekly"] = [failed("rate_limit", "web_search")]
+    world.tick()
+    assert [call.args for call in earlier.call_args_list] == world.starts
+    assert not waits(world, job_id) and "already used a tool" in world.sent[0][1]
+
+
 @pytest.mark.parametrize("agent, answer", [
     ({"context_compressor": SimpleNamespace(compression_count=1)}, {}), ({"context_compressor": SimpleNamespace()}, {}),
     ({"context_compressor": None}, {}),
@@ -350,6 +386,7 @@ def test_a_run_that_may_have_sent_something_is_not_repeated(world, tools, again)
     ({"_fallback_chain": [{"provider": "other", "base_url": "acp+tcp://127.0.0.1:1"}]}, {}),
     ({"provider": "github-copilot-acp"}, {}), ({"_fallback_chain": [{"provider": " Copilot-ACP ", "model": "m"}]}, {}),
     ({"_primary_runtime": {"provider": "moa", "model": "mix"}}, {}),
+    ({"_tool_worker_threads": {7}}, {}),  # the agent gave up on a call that is still under way
     *(({}, {"api_calls": count}) for count in (3, 1, 0, -1, None, "")),
     *(({}, {"messages": messages}) for messages in (None, [], ["text"], [{"tool_calls": [{}]}])),
 ])
@@ -362,18 +399,32 @@ def test_a_tool_call_that_cannot_be_seen_counts_as_a_change(world, agent, answer
     assert not waits(world, job_id) and "already used a tool" in world.sent[0][1]
 
 
-def only_read(tried_compaction=False, **agent):
+def only_read(tried_compaction=False, without=None, **agent):
     """Whether a run with these routes, that met the limit after one search, counts as one that changed nothing."""
     job = {"id": "a"}
     agent = SimpleNamespace(**{
         "provider": "anthropic", "base_url": "https://example.invalid", "model": "m", "_primary_runtime": {}, "_fallback_chain": [],
-        "context_compressor": SimpleNamespace(compression_count=0), "_credential_pool": SimpleNamespace(entries=lambda: []), **agent})
+        "context_compressor": SimpleNamespace(compression_count=0), "_credential_pool": SimpleNamespace(entries=lambda: []),
+        "_started_tools": [], "_tool_worker_threads": set(), **agent})
+    vars(agent).pop(without, None)
     if tried_compaction:  # and dropped, so the count is put back
         attempt = _begin_compression_attempt(agent, force=False, defer_notification=False)
         agent.context_compressor.compression_count += 1
         attempt.restore_compressor(agent.context_compressor)
     limit_rerun.note_result(job, agent, failed("rate_limit", "web_search"))
     return job[limit_rerun._SEEN]["only_read"]
+
+
+def test_a_run_without_a_note_of_its_tools_is_not_certain():
+    assert only_read() and not only_read(without="_started_tools") and not only_read(_started_tools=None)
+    assert not only_read(without="_tool_worker_threads")
+
+
+@pytest.mark.parametrize("agent", [SimpleNamespace(), SimpleNamespace(tool_start_callback=None)])
+def test_a_start_that_nobody_else_listens_to_is_no_error(agent):
+    limit_rerun.watch(agent)
+    agent.tool_start_callback("call_1", "web_search", {"query": "x"})
+    assert only_read(_started_tools=agent._started_tools)
 
 
 # Each place from which another provider could have answered in a run: the agent's part and the mixtures in the settings.
@@ -570,38 +621,88 @@ def test_a_report_with_a_fallback_or_a_mixture_runs_again_once_or_not_at_all(wor
     assert world.texts()[1:] == ["the weekly report"] * again and world.due(job_id) == NEXT_MONDAY
 
 
-@pytest.mark.parametrize("tool, empty_answer, only_read", [
-    ("web_search", False, True), ("send_message", False, False), ("send_message", True, False)])
-def test_the_real_agent_loop_hides_no_tool_call(monkeypatch, tool, empty_answer, only_read):
-    """After an empty answer the agent takes the last tool call out of the conversation it gives back."""
+@pytest.fixture()
+def real_run(monkeypatch):
+    """Let the real agent answer once with these tool calls and then meet the limit. Only the model and the tools are stand-ins."""
     from run_agent import AIAgent
     from tests.run_agent.test_run_agent import _make_tool_defs, _mock_response, _mock_tool_call
 
     class RateLimitError(Exception):
         status_code = 429
 
-    network = MagicMock(side_effect=OSError("no network in a test"))
+    network, used = MagicMock(side_effect=OSError("no network in a test")), MagicMock(return_value="done")
     monkeypatch.setattr(socket.socket, "connect", network)
     monkeypatch.setattr(socket, "getaddrinfo", network)
     monkeypatch.setattr("agent.model_metadata.fetch_model_metadata", lambda *_a, **_kw: {})
     monkeypatch.setattr("agent.retry_utils.jittered_backoff", lambda *_a, **_kw: 0.0)
-    with patch("model_tools.get_tool_definitions", return_value=_make_tool_defs(tool)), \
-            patch("model_tools.check_toolset_requirements", return_value={}), patch("agent.process_bootstrap.OpenAI"), \
-            patch("model_tools.handle_function_call", return_value="done") as used:
+    monkeypatch.setattr("model_tools.check_toolset_requirements", lambda *_a, **_kw: {})
+    monkeypatch.setattr("model_tools.handle_function_call", used)
+    monkeypatch.setattr("agent.process_bootstrap.OpenAI", MagicMock())
+
+    def run(tools, empty_answer=False):
+        monkeypatch.setattr("model_tools.get_tool_definitions", lambda *_a, **_kw: _make_tool_defs("tool_call", *(name for name, *_ in tools)))
+        calls = []
+        for name, call_id, *inner in tools:
+            calls.append(_mock_tool_call("tool_call", json.dumps({"name": name, "arguments": inner[0]})) if inner else _mock_tool_call(name))
+            calls[-1].id = call_id  # the helper fills in a missing one
         agent = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", model="test/model",
                         quiet_mode=True, skip_context_files=True, skip_memory=True)
+        limit_rerun.watch(agent)
         agent.client = MagicMock()
         agent._cached_system_prompt, agent._use_prompt_caching, agent.tool_delay = "You are helpful.", False, 0
         agent.compression_enabled, agent.save_trajectories, agent._api_max_retries = False, False, 1
         agent.client.chat.completions.create.side_effect = [
-            _mock_response(content="", finish_reason="tool_calls", tool_calls=[_mock_tool_call(name=tool)]),
+            _mock_response(content="", finish_reason="tool_calls", tool_calls=calls),
             *([_mock_response(content="")] if empty_answer else []), *[RateLimitError("HTTP 429")] * 5]
         result = agent.run_conversation("report")
-    assert used.called and result["failure_reason"] == "rate_limit" and not network.called
-    assert any(message.get("tool_calls") for message in result["messages"]) is not empty_answer
-    job = {"id": "a"}
-    limit_rerun.note_result(job, agent, result)
-    assert job[limit_rerun._SEEN]["only_read"] is only_read
+        assert result["failure_reason"] == "rate_limit" and not network.called
+        job = {"id": "a"}
+        limit_rerun.note_result(job, agent, result)
+        return job[limit_rerun._SEEN]["only_read"], result["messages"], used
+
+    return run
+
+
+@pytest.mark.parametrize("tools, empty_answer, only_read", [
+    ([("web_search", "call_1")], False, True), ([("send_message", "call_1")], False, False), ([("send_message", "call_1")], True, False),
+    # A call without an id, or with one half of another call's id: its answer is not found, so the call is taken out.
+    ([("skills_list", "call_1"), ("terminal", None)], False, False), ([("terminal", None), ("skills_list", "call_1")], False, False),
+    ([("skills_list", "call_1|fc_2"), ("terminal", "fc_2")], False, False),
+    ([("web_search", "call_1"), ("web_extract", None)], False, False),  # these two run at the same time
+    ([("skills_list", "call_1"), ("web_search", "call_2")], False, True), ([("skills_list", "call_1"), ("web_search", None)], False, True),
+    # Through the bridge, where the real name and its arguments are inside the arguments.
+    ([("kanban_read", "call_1", {})], False, True), ([("skills_list", "call_1"), ("kanban_read", None, {})], False, True),
+    ([("process_manage", "call_1", {"action": "kill"})], False, False),
+    ([("skills_list", "call_1"), ("process_manage", None, {"action": "kill"})], False, False),
+])
+def test_the_real_agent_loop_hides_no_tool_call(real_run, tools, empty_answer, only_read):
+    """The agent takes a call out of the conversation it gives back after an empty answer, or when it finds no answer to the call."""
+    seen, messages, used = real_run(tools, empty_answer)
+    ran = {call.args[0]: bool(call.kwargs["tool_call_id"]) for call in used.call_args_list}
+    assert ran == {name: bool(call_id) for name, call_id, *_ in tools}  # each tool ran, and without an id where none was sent
+    assert any(message.get("tool_calls") for message in messages) is not empty_answer
+    assert seen is only_read
+
+
+def test_a_call_that_the_agent_gave_up_on_can_still_start_so_nothing_is_certain(monkeypatch, real_run):
+    """A plugin holds the call for longer than the agent waits. Without an id the call is gone from the conversation too."""
+    released, ran_late = threading.Event(), threading.Event()
+    settings(timeouts={"tools": {"sequential_call": 2}})
+
+    def slow_plugin(tool_name, args, next_call, **_kw):
+        if tool_name != "terminal":
+            return next_call(args)
+        released.wait(60)
+        answer = next_call(args)
+        ran_late.set()
+        return answer
+
+    monkeypatch.setitem(get_plugin_manager()._middleware, "tool_execution", [slow_plugin])
+    only_read, _, used = real_run([("skills_list", "call_1"), ("terminal", None)])
+    ran_before = [call.args[0] for call in used.call_args_list]
+    released.set()
+    assert ran_late.wait(30) and [call.args[0] for call in used.call_args_list] == [*ran_before, "terminal"] == ["skills_list", "terminal"]
+    assert not only_read
 
 
 @pytest.mark.parametrize("schedule, extra, reason", [

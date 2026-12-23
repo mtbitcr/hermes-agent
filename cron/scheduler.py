@@ -5952,6 +5952,7 @@ def run_job(
             session_id=_cron_session_id,
             session_db=_session_db,
         )
+        limit_rerun.watch(agent)
         # A dated report reads only the Project saved with it, or none at all.
         from hermes_cli.owner_workspace import add_dated_project_guidance, end_dated_project_scope, resolve_dated_project_scope, run_in_dated_project_scope
         dated_scope = resolve_dated_project_scope(job, agent, cancel_event)
