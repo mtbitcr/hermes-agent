@@ -1774,8 +1774,9 @@ def _open_review_task(
     from tools.budget_config import DEFAULT_BUDGET
 
     try:
-        # kanban_show quotes the body and repeats it in worker_context. Both copies must fit without file tools.
-        input_cap = int(DEFAULT_BUDGET.resolve_threshold("kanban_show")) // 4
+        # A review card shows up to the turn budget (tool_executor).
+        # Quoting at most doubles the record; the rest is spare.
+        input_cap = DEFAULT_BUDGET.turn_budget * 3 // 8
         frozen = build_review_input(project, _cursors(state), state["last_reviewed_at"], max_bytes=input_cap)
     except ReviewInputTooLarge:
         # Owner rule of 2026-11-11, point 3: no review starts, the earlier texts and classification stay, no failure

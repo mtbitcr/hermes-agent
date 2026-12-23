@@ -324,7 +324,7 @@ async def test_a_project_whose_input_an_earlier_tick_refused_shows_the_explanati
     # The newest brief holds more open items than a review input fits, so each review of the Project is refused.
     open_items = [
         {"item": f"t_open_{index:04d}_" + "x" * 80, "class": "still actionable", "evidence": [], "event_revision": 0}
-        for index in range(400)
+        for index in range(1_200)
     ]
     with projects_db.connect_closing() as registry_conn:
         projects_db.write_project_review_brief(
