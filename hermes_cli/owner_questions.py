@@ -32,8 +32,7 @@ one of :data:`STOPS`.
 
 Nor is the stop of a review finding, which :func:`declare_review_finding`
 alone records (card 3a): the question is one finding, and the platform makes
-its two to four choices from it. Nothing takes the owner's answer in before
-card 3b, so :func:`accept_answer` allows none.
+its two to four choices from it. The answer also stores an owner rule (card 3b).
 """
 
 from __future__ import annotations
@@ -43,6 +42,7 @@ import json
 import sqlite3
 import time
 import unicodedata
+from types import SimpleNamespace
 from typing import Any
 
 from hermes_cli.owner_text import check_owner_text
@@ -96,7 +96,7 @@ ANSWER_AUTHOR = "owner"
 BRIEF_STOP = "stopped_briefly"
 BRIEF_TEXT = "This work stopped for a short-lived reason. Should Raphael continue it?"
 BRIEF_CHOICES = ({"n": 1, "sentence": "Continue the work."},)
-# The stop of one review finding (card 3a). It stays out of STOPS: a worker's tool hands its stop name straight to
+# The stop of one review finding (card 3a). It stays out of STOPS: a worker's tool hands any other stop name to
 # ``declare_owner_question``, which must refuse this one.
 FINDING_STOP = "review_finding"
 # The choices about a finding by kind, in the order the owner reads them: each opening takes the part of its kind, and
@@ -107,6 +107,7 @@ FINDING_CHOICES = {
     "stop": "Stop this work and release nothing.",
     "scope": "Change what this work covers: ",
 }
+_KEPT_KINDS = ("stop", "scope")  # an answer of these kinds keeps the card blocked (card 3b)
 # The most cards one query reads, as the kernel's ``task_owner_waits`` batches its own reads.
 _BATCH = 500
 
@@ -506,7 +507,7 @@ def declare_review_finding(
 
     For the run that holds the card now, when it was claimed from review, or
     when a reviewer delivered findings back on this card before it. Internal:
-    no worker tool reaches it. One question is one finding, so that the
+    only ``kanban_ask_owner`` reaches it. One question is one finding, so that the
     owner's answer is about that finding alone; a second finding is asked
     after the first is answered.
 
@@ -830,7 +831,7 @@ def decision_questions(
     before. Each carries its ``stop_ref`` (S6), made from ``ctx.profile`` and
     the id of the card's newest ``blocked`` event. A card whose ``stop_ref``
     names a stop the owner has answered (:func:`accept_answer`, card P3;
-    :func:`_answered`) is left out too, and its item stays today's. Batched,
+    :func:`_answered`) is left out too, and its item, if it keeps one, stays today's. Batched,
     and read from one snapshot, as :func:`current_questions` is.
     """
     from hermes_cli import kanban_db
@@ -904,7 +905,7 @@ def decision_questions(
 
 
 class _NothingAdded(Exception):
-    """The path could not be added: the transaction of the answer rolls back and the answer is "not_waiting"."""
+    """Nothing was added: the transaction of the answer rolls back. Its argument is the result, else "not_waiting"."""
 
 
 def _recorded_scope(conn: sqlite3.Connection, task_id: str, stop_event_id: int) -> list[str] | None:
@@ -943,6 +944,60 @@ def _recorded_scope(conn: sqlite3.Connection, task_id: str, stop_event_id: int) 
         except ValueError:
             raise _NothingAdded from None
     return None
+
+
+def kept_finding_filter() -> str:
+    """SQL for a query of ``tasks``: omit each card that a stop or a scope answer to a finding keeps blocked (card 3b).
+
+    The answer's rule is the record. A later stop, resume or move shows the item again, as does an unreadable record.
+    """
+    from hermes_cli import kanban_db
+
+    moves = (*kanban_db._STOP_TRANSITION_EVENT_KINDS, *kanban_db._STOP_SUPERSEDING_EVENT_KINDS)
+    return (
+        " AND NOT EXISTS (SELECT 1 FROM task_events AS rule WHERE rule.task_id = tasks.id "
+        "AND rule.kind = 'owner_rule_added' AND CASE WHEN json_valid(rule.payload) "
+        f"THEN json_extract(rule.payload, '$.kind') IN {_KEPT_KINDS} END "
+        "AND NOT EXISTS (SELECT 1 FROM task_events AS later WHERE later.task_id = rule.task_id "
+        f"AND later.id > rule.id AND later.kind IN {moves}))"
+    )
+
+
+def _add_finding_rule(
+    conn: sqlite3.Connection, task_id: str, question: dict, choice: int, kinds: list[str], words: str | None, now: int,
+) -> tuple[str, bool]:
+    """Store the rule of the answer to a finding; give the comment's last line, and if the card stays blocked (card 3b).
+
+    Words that no rule can hold are "not_allowed" before any write; whatever else fails raises, so nothing is saved.
+    """
+    from hermes_cli.owner_rules import compose_owner_rule, record_owner_rule  # it imports this module's text checks
+
+    kind, text, chosen = kinds[choice - 1], question["text"], question["choices"][choice - 1]["sentence"]
+    try:
+        compose_owner_rule(1, kind, text, chosen, words, added_at=now)
+    except ValueError:
+        raise _NothingAdded("not_allowed") from None
+    stop = question["stop_ref"]
+    rule = record_owner_rule(conn, task_id, stop_ref=stop, kind=kind, finding=text, choice=chosen, words=words, now=now)
+    return f"Raphael added owner rule {rule['number']} to this work.", kind in _KEPT_KINDS
+
+
+def _checked_lookups(conn: sqlite3.Connection, task_id: str) -> tuple[Any, tuple[int, dict] | None]:
+    """What the lookups of an answer read through, and the current declaration, itself a checked read (card 3b).
+
+    The kernel takes a failed read for a card that waits on nothing, so a checked read raises what it does not catch.
+    """
+    def execute(*statement):
+        try:
+            rows = conn.execute(*statement).fetchall()
+        except sqlite3.Error as failed:
+            raise RuntimeError("a lookup of the owner's answer failed") from failed
+        return SimpleNamespace(fetchall=lambda: rows)
+
+    checked = SimpleNamespace(execute=execute, in_transaction=conn.in_transaction)
+    declared = current_questions(checked, [task_id]).get(task_id)
+    finding = declared is not None and isinstance(declared[1], dict) and declared[1].get("stop") == FINDING_STOP
+    return checked if finding else conn, declared  # the other stops keep their results
 
 
 def accept_answer(
@@ -998,9 +1053,9 @@ def accept_answer(
     An answer with no choice, or with words alone, matches neither: it returns
     "not_waiting".
 
-    An answer to a review finding (card 3a) is "not_allowed" whatever its
-    form: nothing acts on it before card 3b, and a recorded answer would end
-    the owner's question and resume the card as if something had.
+    The answer to a review finding is its choice, with or without one line of words (card 3b). It also stores one owner
+    rule, whose number ends the comment. A limit or a repair resumes the card. A stop or a scope keeps it blocked, off
+    the Decisions list, and returns "recorded". A failed lookup for it, or of any declaration, raises: nothing is saved.
     """
     from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
@@ -1010,12 +1065,12 @@ def accept_answer(
     now = int(time.time())
     try:
         with kanban_db.write_txn(conn):
-            if decision_missing_inputs(conn, [task_id]).get(task_id) or decision_design_options(conn, [task_id]):
+            reads, declared = _checked_lookups(conn, task_id)
+            if decision_missing_inputs(reads, [task_id]).get(task_id) or decision_design_options(reads, [task_id]):
                 return "not_waiting"
-            question = decision_questions(conn, [task_id], owner).get(task_id)
+            question = decision_questions(reads, [task_id], owner).get(task_id)
             if question is None or question["stop_ref"] != stop_ref:
                 return "not_waiting"
-            declared = current_questions(conn, [task_id]).get(task_id)
             stop_name = declared[1].get("stop") if declared is not None else None
             if stop_name in ("test_file", "files"):
                 recorded = _recorded_scope(conn, task_id, declared[0])
@@ -1038,13 +1093,13 @@ def accept_answer(
             # A files stop is answered by one of its two choices: the owner's words alone match none of them.
             if (choice is not None or stop_name == "files") and chosen is None:
                 return "not_waiting"
-            if stop_name == FINDING_STOP:
-                return "not_allowed"  # nothing acts on the answer to a finding before card 3b
             # The form of the answer: the owner's words when the question requires them, else a choice.
             if (words if question["words"] == "required" else choice) is None:
                 return "not_allowed"
             last, refused = None, False
-            if stop_name == "files" and choice == 2:
+            if stop_name == FINDING_STOP:
+                last, refused = _add_finding_rule(conn, task_id, question, choice, declared[1]["kinds"], words, now)
+            elif stop_name == "files" and choice == 2:
                 last = FILES_NOT_ALLOWED_LINE
             elif stop_name == "files":
                 paths, blobs, base = declared[1]["paths"], declared[1]["blobs"], declared[1]["base"]
@@ -1110,6 +1165,6 @@ def accept_answer(
             if refused:
                 return "recorded"
             resumed = kanban_db._unblock_task_within_txn(conn, task_id, now)
-    except _NothingAdded:
-        return "not_waiting"
+    except _NothingAdded as nothing:
+        return next(iter(nothing.args), "not_waiting")
     return "resumed" if resumed else "recorded"

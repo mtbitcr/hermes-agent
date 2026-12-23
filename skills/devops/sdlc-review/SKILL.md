@@ -108,7 +108,7 @@ For non-code work:
 
 #### Approve
 
-Approve only when the acceptance criteria are satisfied and the evidence is sufficient. Call:
+Approve when the acceptance criteria are satisfied and no finding remains; a Reviewer contract in your task context says what counts as a finding. Call:
 
 ```text
 kanban_complete(

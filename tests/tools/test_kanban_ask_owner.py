@@ -692,7 +692,7 @@ def test_the_schema_names_the_five_parameters_and_no_other():
     assert schema["name"] == TOOL
     parameters = schema["parameters"]
     properties = parameters["properties"]
-    assert set(properties) == {"question", "choices", "words", "stop", "path", "paths"}
+    assert set(properties) == {"question", "choices", "words", "stop", "path", "paths", "parts"}
     assert "task_id" not in properties and "board" not in properties
     assert set(parameters["required"]) == {"question", "choices", "words"}
     assert properties["question"]["type"] == "string"
@@ -702,6 +702,10 @@ def test_the_schema_names_the_five_parameters_and_no_other():
     assert set(entry["required"]) == {"n", "sentence"}
     assert all(value in properties["words"]["description"] for value in WORDS)
     assert all(value in properties["stop"]["description"] for value in STOPS)
+    parts = properties["parts"]
+    assert (parts["type"], parts["required"], parts["additionalProperties"]) == ("object", ["repair"], False)
+    kinds = {name: part["type"] for name, part in parts["properties"].items()}
+    assert kinds == {"repair": "string", "limit": "string", "scope": "string"}
 
 
 def test_the_schema_tells_the_worker_the_rules_of_the_owner():
@@ -714,6 +718,9 @@ def test_the_schema_tells_the_worker_the_rules_of_the_owner():
         f"at most {MAX_CHOICES} choices",
         f"one line of at most {MAX_CHOICE_LENGTH} characters",
         "review_limit", "review round limit", "summary of the corrections",
+        "or when a finding needs the owner's word, a reviewer uses the stop review_finding",
+        "one finding per question", "a builder uses it only after a reviewer delivered findings back on its card",
+        "earlier fixed form of a review round limit, use the stop review_limit", "only with the stop review_finding",
         "held for the owner", "end the turn",
     ):
         assert phrase in text, phrase
@@ -872,7 +879,7 @@ def test_the_tool_gives_the_path_through_and_a_refusal_comes_back_plain(worker, 
 
     schema = _schema()
     properties = schema["parameters"]["properties"]
-    assert properties["stop"]["enum"] == ["question", "review_limit", "test_file", "files"]
+    assert properties["stop"]["enum"] == ["question", "review_limit", "test_file", "files", "review_finding"]
     assert properties["stop"]["description"] == (
         "'question' (the default, when you leave it out) is your own question. "
         "'review_limit' is for a review round limit: give the summary of the "

@@ -2206,7 +2206,8 @@ def test_the_schema_offers_paths_as_a_list_of_strings():
     from tools.kanban_tools_schemas import KANBAN_ASK_OWNER_SCHEMA
 
     properties = KANBAN_ASK_OWNER_SCHEMA["parameters"]["properties"]
-    assert properties["stop"]["enum"] == list(oq.STOPS) == ["question", "review_limit", "test_file", "files"]
+    assert properties["stop"]["enum"] == [*oq.STOPS, "review_finding"]
+    assert list(oq.STOPS) == ["question", "review_limit", "test_file", "files"]
     assert (properties["paths"]["type"], properties["paths"]["items"]) == ("array", {"type": "string"})
     assert "only with the stop files" in properties["paths"]["description"].lower()
     assert KANBAN_ASK_OWNER_SCHEMA["parameters"]["required"] == ["question", "choices", "words"]
