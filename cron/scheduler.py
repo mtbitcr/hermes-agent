@@ -4645,6 +4645,8 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
             kwargs["explicit_base_url"] = job.get("base_url")
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
+        if limit_rerun.login_only_waits(job, exc, requested):
+            return None  # nothing is wrong with the configuration; the run itself reports the limit
         return (
             f"provider credential missing: {exc}. "
             "Set the provider API key in .env (or `hermes setup`), or pin a "

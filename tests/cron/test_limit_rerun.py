@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,12 +44,13 @@ class World:
         self.start = self.now = MONDAY
         self.sent, self.handed, self.runs, self.prompts, self.results = [], [], [], [], {}
         self.reset = self.before_return = self.login_error = None
-        self.sync, self.agent = True, {}
+        self.sync, self.agent, self.real_search = True, {}, False
         for module in (jobs, scheduler, executions, limit_rerun):
             monkeypatch.setattr(module, "_hermes_now", lambda: self.now)
         monkeypatch.setattr(time, "time", lambda: self.now.timestamp())
         monkeypatch.setattr(scheduler, "_deliver_result", self.deliver)
-        monkeypatch.setattr(scheduler, "_preflight_job_config", lambda *_a: None)  # no platform login here
+        # No platform login here. The rest of the check before the run, with its search for a login, is the real one.
+        monkeypatch.setattr(scheduler, "_preflight_check_delivery", lambda *_a: None)
 
     def deliver(self, job, content, **_kw):
         self.sent.append((job["name"], content))
@@ -89,8 +90,9 @@ class World:
             return made
 
         runtime = {"api_key": "k", "base_url": "https://example.invalid", "provider": "anthropic", "api_mode": "x"}
+        search = patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=runtime, side_effect=self.login_error)
         with patch("run_agent.AIAgent", side_effect=agent), patch("hermes_state.SessionDB", return_value=MagicMock()), \
-                patch("hermes_cli.runtime_provider.resolve_runtime_provider", return_value=runtime, side_effect=self.login_error):
+                nullcontext() if self.real_search else search:
             yield
 
     def tick(self, at=None):
@@ -138,6 +140,29 @@ def limited(world, *results, **extra):
 
 def waits(world, job_id):
     return limit_rerun.FIELD in world.row(job_id)
+
+
+def switch(on):
+    return lambda job_id: jobs.update_job(job_id, {"enabled": on})
+
+
+def timetable(expr):
+    return lambda job_id: jobs.update_job(job_id, {"schedule": expr})
+
+
+def then(*changes):
+    """One change of the owner after the other."""
+    return lambda job_id: [change(job_id) for change in changes]
+
+
+def next_run_gets_its_own(world, job_id):
+    """The next regular run counts as a start by the timetable: when it meets a limit, it has an extra run of its own."""
+    start, before = world.due(job_id), len(world.runs)
+    world.results["weekly"], world.before_return, world.reset = [LIMIT, OK], None, start + timedelta(hours=2)
+    world.tick(start + timedelta(seconds=30))
+    assert waits(world, job_id) and world.due(job_id) == start + timedelta(hours=2, minutes=5)
+    world.tick(start + timedelta(hours=3))
+    assert len(world.runs) == before + 2 and world.texts()[-1] == "the weekly report" and not waits(world, job_id)
 
 
 def test_report_runs_again_once_after_the_limit_and_is_sent_once(world):
@@ -368,15 +393,93 @@ def test_a_report_without_an_extra_run_says_why(world, schedule, extra, reason):
     assert f"It is not tried again, {reason}." in world.sent[0][1]
 
 
-@pytest.mark.parametrize("pause", [jobs.pause_job, lambda i: jobs.update_job(i, {"enabled": False})])
-def test_pause_ends_the_wait(world, pause):
+@pytest.mark.parametrize("pause, resume", [
+    (jobs.pause_job, jobs.resume_job), (switch(False), jobs.resume_job), (switch(False), switch(True))])
+@pytest.mark.parametrize("back_after", [1, 4])  # hours: before and after the time of the extra run
+def test_pause_ends_the_wait(world, pause, resume, back_after):
     job_id = limited(world)
     assert waits(world, job_id)
     pause(job_id)
-    world.tick(MONDAY + timedelta(hours=4))
-    jobs.resume_job(job_id)
-    world.tick(MONDAY + timedelta(hours=5))
+    assert world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
+    world.tick(MONDAY + timedelta(hours=back_after))
+    resume(job_id)
+    assert world.due(job_id) == NEXT_MONDAY
+    for hour in (4, 5):
+        world.tick(MONDAY + timedelta(hours=hour))
     assert len(world.runs) == 1 and world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
+    next_run_gets_its_own(world, job_id)
+
+
+def test_a_report_switched_off_and_on_does_not_run_early(world):
+    job_id = limited(world, OK)
+    then(switch(False), switch(True))(job_id)
+    world.tick(MONDAY + timedelta(hours=4))
+    assert len(world.runs) == 1
+
+
+@pytest.mark.parametrize("change, start", [
+    ({"enabled": False, "next_run_at": "2026-12-24T07:00:00+00:00"}, datetime(2026, 12, 24, 7, tzinfo=timezone.utc)),
+    ({"enabled": False, "schedule": "0 9 * * 3"}, datetime(2026, 12, 23, 9, tzinfo=timezone.utc)),
+])
+def test_an_edit_that_ends_the_wait_keeps_the_start_it_sets(world, change, start):
+    job_id = limited(world)
+    jobs.update_job(job_id, change)
+    assert world.due(job_id) == start and not waits(world, job_id)
+
+
+@pytest.mark.parametrize("schedule", ["5 10 * * *", "2026-12-21T10:05:00+00:00"])
+def test_a_new_timetable_may_start_exactly_when_the_extra_run_would_have(world, schedule):
+    world.reset = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+    job_id = limited(world, OK)
+    extra = world.row(job_id)["next_run_at"]
+    timetable(schedule)(job_id)
+    assert world.row(job_id)["next_run_at"] == extra and not waits(world, job_id)
+    world.tick(MONDAY + timedelta(hours=3, minutes=5))
+    assert len(world.runs) == 2 and world.texts()[-1] == "the weekly report"
+
+
+@pytest.mark.parametrize("regular", [{}, *({"regular": value} for value in (
+    None, "", 0, -1, [], "soon", "週\x00", "2026-12-28T07:00:00"))])  # the last one has no time zone
+def test_a_damaged_regular_time_is_never_made_the_next_start(world, regular):
+    job_id = world.add()
+    extra = (MONDAY + timedelta(hours=3)).isoformat()
+    world.edit_row(job_id, next_run_at=extra, **{jobs._SCHEDULE_STAMP: None, limit_rerun.FIELD: {
+        "at": extra, "deadline": (MONDAY + timedelta(days=1)).isoformat(), **regular}})
+    switch(False)(job_id)
+    assert world.row(job_id)["next_run_at"] == extra and not waits(world, job_id)
+
+
+@pytest.mark.parametrize("stamp", [{}, *({jobs._SCHEDULE_STAMP: value} for value in (
+    None, "", 0, -1, [], "soon", "週\x00"))])
+def test_a_damaged_stamp_does_not_keep_the_extra_time(world, stamp):
+    job_id = limited(world)
+    row = world.row(job_id)
+    row.pop(jobs._SCHEDULE_STAMP)
+    jobs.save_jobs([{**row, **stamp}])
+    switch(False)(job_id)
+    row = world.row(job_id)
+    assert world.due(job_id) == NEXT_MONDAY and row[jobs._SCHEDULE_STAMP] == row["next_run_at"] and not waits(world, job_id)
+
+
+@pytest.mark.parametrize("during_the_run", [False, True])
+def test_a_pause_that_cannot_be_saved_changes_nothing(world, during_the_run):
+    job_id = world.add()
+    world.results["weekly"], world.reset = [LIMIT, OK], MONDAY + timedelta(hours=3)
+
+    def pause():
+        with patch.object(jobs, "atomic_replace", side_effect=OSError("no space left on device")) as full_disk, \
+                pytest.raises(OSError):
+            jobs.pause_job(job_id)
+        assert full_disk.called
+
+    world.before_return = pause if during_the_run else None
+    world.tick()
+    world.before_return = None
+    if not during_the_run:
+        pause()
+    assert waits(world, job_id) and world.due(job_id) == MONDAY + timedelta(hours=3, minutes=5)
+    world.tick(MONDAY + timedelta(hours=4))
+    assert len(world.runs) == 2 and world.texts()[1] == "the weekly report"
 
 
 def test_new_timetable_ends_the_wait(world):
@@ -420,6 +523,9 @@ def test_delete_ends_the_wait(world):
     (jobs.pause_job, 1), (jobs.remove_job, 0),  # a deleted report sends nothing any more
     (lambda i: jobs.update_job(i, {"schedule": "0 9 * * 3"}), 1),
     (lambda i: jobs.update_job(i, {"schedule": "0 7 28 * *"}), 1),  # the 28th is a Monday: the same next start
+    # Each of these leaves the job as it was before the run.
+    (then(jobs.pause_job, jobs.resume_job), 1), (then(switch(False), switch(True)), 1),
+    (then(timetable("0 9 * * 3"), timetable("0 7 * * 1")), 1),
 ])
 def test_change_during_the_failing_run_wins(world, change, messages):
     job_id = world.add()
@@ -431,6 +537,108 @@ def test_change_during_the_failing_run_wins(world, change, messages):
         "paused or deleted, or its timetable was changed, while it ran."] * messages
     world.tick(MONDAY + timedelta(hours=7))
     assert len(world.runs) == 1
+    if messages:
+        if not jobs.is_job_runnable(world.row(job_id)):
+            jobs.resume_job(job_id)
+        next_run_gets_its_own(world, job_id)
+
+
+@pytest.mark.parametrize("later", [
+    jobs.resume_job, jobs.trigger_job, lambda i: jobs.update_job(i, {"prompt": "a better report"}), timetable("0 7 * * 1")])
+@pytest.mark.parametrize("paused_before", [True, False])
+def test_only_a_pause_or_a_new_timetable_refuses_the_extra_run(world, later, paused_before):
+    """A later change of another kind does not take the refusal back, and alone it refuses nothing."""
+    job_id = world.add()
+    world.results["weekly"], world.reset = [LIMIT], MONDAY + timedelta(hours=3)
+    change = then(jobs.pause_job, jobs.resume_job, later) if paused_before else later
+    world.before_return = lambda: change(job_id)
+    world.tick()
+    assert ("because it was paused or deleted" in world.texts()[0]) is paused_before
+    assert waits(world, job_id) is not paused_before
+
+
+def test_a_pause_while_the_message_goes_out_wins_too(world, monkeypatch):
+    job_id = world.add()
+
+    def deliver(*args, **kwargs):
+        then(jobs.pause_job, jobs.resume_job)(job_id)
+        world.deliver(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "_deliver_result", deliver)
+    world.results["weekly"] = [LIMIT]
+    world.tick()
+    assert len(world.sent) == 1 and world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
+
+
+def test_a_change_during_the_extra_run_starts_no_third_run(world):
+    job_id = limited(world, LIMIT)
+    world.before_return = lambda: then(jobs.pause_job, jobs.resume_job)(job_id)
+    for hour in (4, 8, 30):
+        world.tick(MONDAY + timedelta(hours=hour))
+    assert len(world.runs) == 2 and world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
+    next_run_gets_its_own(world, job_id)
+
+
+def test_a_refusal_ends_with_its_own_run(world):
+    job_id = world.add()
+    assert [j["id"] for j in jobs.get_due_jobs()] == [job_id]
+    assert jobs.claim_job_for_fire(job_id)
+    then(jobs.pause_job, jobs.resume_job)(job_id)
+    world.restart()  # the platform stops in the middle of that run, so nothing books it
+    next_run_gets_its_own(world, job_id)
+
+
+@pytest.mark.parametrize("owner", ["機械\x00:1", "-1", "0"])
+def test_a_refusal_names_the_claim_of_its_run(world, owner):
+    job_id = world.add()
+    world.edit_row(job_id, fire_claim={"at": MONDAY.isoformat(), "by": owner})
+    then(jobs.pause_job, jobs.resume_job)(job_id)
+    for run, again in ((owner, False), ("another run", True)):
+        row = world.row(job_id)
+        limit_rerun.arm(row, planned(row, owner=run), jobs._SCHEDULE_STAMP)
+        assert (limit_rerun.FIELD in row) is again and (row["next_run_at"] == planned(row)["at"]) is again
+
+
+@pytest.mark.parametrize("claim", [None, "text", 0, -1, [], {}, {"by": None}, {"by": ""}])
+def test_a_pause_without_a_run_leaves_no_refusal(world, claim):
+    job_id = world.add()
+    world.edit_row(job_id, fire_claim=claim)
+    then(jobs.pause_job, jobs.resume_job)(job_id)
+    assert not waits(world, job_id) and world.due(job_id) == NEXT_MONDAY
+
+
+def planned(row, **more):
+    """What a failed run hands to its booking; the reviewed version did so without an owner."""
+    return {"at": (MONDAY + timedelta(hours=3)).isoformat(), "deadline": (MONDAY + timedelta(days=1)).isoformat(),
+            "regular": NEXT_MONDAY.isoformat(), "schedule": row["schedule"], **more}
+
+
+@pytest.mark.parametrize("handed_over", [{}, {"owner": None}])
+@pytest.mark.parametrize("note", [{}, *({limit_rerun.FIELD: value} for value in (
+    None, {}, {"refused": None}, {"refused": ""}, {"refused": 0}, {"refused": "another run"}))])
+def test_a_run_without_a_claim_matches_no_refusal(world, handed_over, note):
+    job_id = world.add()
+    world.edit_row(job_id, next_run_at=NEXT_MONDAY.isoformat(), **note)
+    row = world.row(job_id)
+    limit_rerun.arm(row, planned(row, **handed_over), jobs._SCHEDULE_STAMP)
+    assert row["next_run_at"] == planned(row)["at"]
+    assert row[limit_rerun.FIELD] == {key: planned(row)[key] for key in ("at", "deadline", "regular")}
+
+
+def test_a_run_that_does_not_know_its_claim_still_gets_its_extra_run(world, monkeypatch):
+    real = limit_rerun.decide
+    monkeypatch.setattr(limit_rerun, "decide", lambda job: real({k: v for k, v in job.items() if k != "fire_claim"}))
+    assert waits(world, limited(world))
+
+
+def test_a_refusal_alone_has_no_other_effect(world):
+    job_id = world.add()
+    world.edit_row(job_id, next_run_at=None, **{limit_rerun.FIELD: {"refused": "another run"}})
+    row = world.row(job_id)
+    assert limit_rerun.missed(row, MONDAY) is None and not limit_rerun.is_extra_run(row)
+    assert limit_rerun.FIELD not in json.dumps([jobs.get_job(job_id), *jobs.list_jobs(include_disabled=True)])
+    timetable("0 7 * * 1")(job_id)  # an edit form sends the unchanged timetable: the job gets the start it did not have
+    assert world.row(job_id)["next_run_at"] == NEXT_MONDAY.isoformat()
 
 
 def test_a_job_list_that_cannot_be_read_at_that_moment_changes_nothing(world, monkeypatch):
@@ -498,16 +706,28 @@ def test_late_regular_start_gets_an_extra_run(world):
     assert world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
 
 
-def test_two_reports_wait_for_the_same_limit(world):
-    first, second = world.add("weekly"), world.add("other")
-    world.results.update(weekly=[LIMIT, OK], other=[LIMIT, OK])
+@pytest.mark.parametrize("no_login_left", [False, True])
+def test_two_reports_wait_for_the_same_limit(world, no_login_left):
+    """Both meet the limit themselves, or the second starts later and finds no login, because the first one used it up."""
+    login = {"provider": "anthropic", "model": "test-model"} if no_login_left else {}
+    first = world.add("weekly", **login)
+    second = world.add("other", "1 7 * * 1" if no_login_left else "0 7 * * 1", **login)
+    world.results.update(weekly=[LIMIT, OK], other=[OK] if no_login_left else [LIMIT, OK])
     world.reset = MONDAY + timedelta(hours=3)
+    if no_login_left:
+        world.real_search = True
+        save_logins((None, None))
+        world.before_return = lambda: save_logins(("exhausted", "rate_limit"))
     world.tick()
+    world.before_return = None
+    world.tick(MONDAY + timedelta(minutes=1))
     assert waits(world, first) and waits(world, second)
+    assert sum("It runs again one time on Monday 21 December, 10:05" in text for text in world.texts()) == 2
     world.tick(MONDAY + timedelta(hours=4))
     world.tick(MONDAY + timedelta(hours=5))
-    assert sorted(name for name, _ in world.runs) == ["other", "other", "weekly", "weekly"]
+    assert sorted(name for name, _ in world.runs) == ["other"] * (1 if no_login_left else 2) + ["weekly", "weekly"]
     assert sorted(n for n, text in world.sent if text == "the weekly report") == ["other", "weekly"]
+    assert len(world.sent) == 4 and not waits(world, first) and not waits(world, second)
 
 
 @pytest.mark.parametrize("reason, error", [
@@ -590,6 +810,7 @@ def test_restart_during_the_extra_run_starts_no_third_run(world):
 
 @pytest.mark.parametrize("marker", [
     None, "", "text", 0, -1, [], {}, {"at": 5}, {"at": "soon", "deadline": "soon", "regular": "soon"},
+    {"refused": None}, {"refused": -1}, {"refused": ["text"]}, {"refused": "週\x00"},
     {"at": "2026-12-21T07:00:00+00:00", "deadline": "2026-12-21T06:00:00", "regular": "週\x00"}])
 def test_a_damaged_marker_never_stops_the_scheduler(world, marker):
     job_id = world.add()
@@ -601,13 +822,13 @@ def test_a_damaged_marker_never_stops_the_scheduler(world, marker):
     assert len(world.runs) == 2 and world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
 
 
-def save_logins(*logins):
+def save_logins(*logins, reset=MONDAY + timedelta(hours=3)):
     from hermes_cli.auth import write_credential_pool
 
     write_credential_pool("anthropic", [
         {"id": f"login{n}", "label": f"login{n}", "auth_type": "api_key", "priority": n, "source": "manual",
          "access_token": f"sk-ant-api03-test{n}", "last_status": status, "last_status_at": MONDAY.timestamp(),
-         "last_error_code": 429, "last_error_reset_at": (MONDAY + timedelta(hours=3)).timestamp(), "failure_reason": reason}
+         "last_error_code": 429, "last_error_reset_at": reset.timestamp(), "failure_reason": reason}
         for n, (status, reason) in enumerate(logins)])
 
 
@@ -615,11 +836,12 @@ def save_logins(*logins):
     [("exhausted", "rate_limit")], [("exhausted", "upstream_rate_limit"), ("exhausted", "rate_limit")],
     [("exhausted", "rate_limit"), ("dead", "auth")],
 ])
-def test_no_login_left_because_of_the_limit(world, logins):
+@pytest.mark.parametrize("real_search", [False, True])
+def test_no_login_left_because_of_the_limit(world, logins, real_search):
     from hermes_cli.auth import AuthError
 
     save_logins(*logins)
-    world.login_error = AuthError("No Anthropic credentials found")
+    world.login_error, world.real_search = AuthError("No Anthropic credentials found"), real_search
     job_id = world.add(provider="anthropic", model="test-model")
     world.results["weekly"] = [OK]
     world.tick()
@@ -644,6 +866,83 @@ def test_the_real_login_search_finds_none_while_all_wait_for_the_limit(world):
     assert job[limit_rerun._SEEN] == {"reset": (MONDAY + timedelta(hours=3)).timestamp(), "only_read": True}
 
 
+@pytest.mark.parametrize("config", [
+    {"model": {"provider": "anthropic", "default": "test-model"}},
+    {"model": {"default": "test-model"}, "cron": {"model_provider": "anthropic"}},
+])
+def test_the_provider_from_the_configuration_gets_the_same_extra_run(world, config):
+    (get_hermes_home() / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+    save_logins(("exhausted", "rate_limit"))
+    world.real_search = True
+    job_id = world.add()
+    world.results["weekly"] = [OK]
+    world.tick()
+    assert not world.runs and waits(world, job_id) and world.due(job_id) == MONDAY + timedelta(hours=3, minutes=5)
+    world.tick(MONDAY + timedelta(hours=4))
+    assert len(world.runs) == 1 and world.texts()[1:] == ["the weekly report"]
+
+
+def test_an_extra_run_that_finds_no_login_is_the_last_one(world):
+    save_logins((None, None))
+    world.real_search = True
+    job_id = limited(world, provider="anthropic", model="test-model")
+    assert waits(world, job_id)
+    save_logins(("exhausted", "rate_limit"), reset=MONDAY + timedelta(hours=9))
+    for hour in (4, 10, 20, 40):
+        world.tick(MONDAY + timedelta(hours=hour))
+    assert len(world.runs) == 1 and world.texts()[1:] == [
+        "⚠️ 'weekly' did not finish: the second try also reached the AI provider's usage limit. There is no further try. "
+        "The next regular run is on Monday 28 December, 07:00."]
+    assert world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
+
+
+def test_a_job_that_starts_often_is_blocked_and_reported_once(world):
+    """No second try fits before its next regular start, so a long limit must not bring one message for each start."""
+    save_logins(("exhausted", "rate_limit"))
+    world.real_search = True
+    job_id = world.add(schedule="*/10 * * * *", provider="anthropic", model="test-model")
+    for start in range(3):
+        world.tick(MONDAY + timedelta(minutes=10 * start))
+        assert world.row(job_id)["last_status"] == "blocked_config" and not waits(world, job_id)
+    assert len(world.sent) == 1 and "blocked by configuration validation" in world.texts()[0]
+    world.results["weekly"] = [OK]
+    world.tick(MONDAY + timedelta(hours=3, minutes=10))
+    assert world.texts()[1:] == ["the weekly report"]
+
+
+@pytest.mark.parametrize("before_the_next_start, blocked", [(3601, False), (3600, True), (1, True)])
+def test_the_check_before_the_run_steps_aside_only_where_a_second_try_could_fit(world, before_the_next_start, blocked):
+    save_logins(("exhausted", "rate_limit"), reset=NEXT_MONDAY + timedelta(hours=3))
+    world.real_search = True
+    job_id = world.add(provider="anthropic", model="test-model")
+    world.now = NEXT_MONDAY - timedelta(seconds=before_the_next_start)
+    world.run_now(job_id)
+    assert (world.row(job_id)["last_status"] == "blocked_config") is blocked
+    assert ("usage limit was reached" in world.texts()[0]) is not blocked
+
+
+def test_the_check_before_the_run_steps_aside_for_a_job_without_a_next_start(world):
+    save_logins(("exhausted", "rate_limit"))
+    world.real_search = True
+    job_id = world.add(schedule="2026-12-21T07:00:00+00:00", provider="anthropic", model="test-model")
+    world.tick()
+    assert world.row(job_id)["last_status"] == "error" and not waits(world, job_id)
+    assert "usage limit was reached. It is not tried again, because it does not come back at a fixed clock time." in world.texts()[0]
+
+
+@pytest.mark.parametrize("schedule, blocked", [
+    ({"kind": "cron", "expr": "0 7 * * 1"}, False), ({"kind": "interval", "minutes": 10080}, False),
+    (None, False), ({}, False), ("text", False), ({"kind": "cron", "expr": ""}, False),  # no next start at all
+    *(({"kind": "interval", "minutes": minutes}, True) for minutes in (60, 0, -1, "", 10 ** 12)),
+    ({"kind": "cron", "expr": "週\x00"}, True),
+])
+def test_the_check_before_the_run_only_asks(world, schedule, blocked):
+    save_logins(("exhausted", "rate_limit"))
+    job = {"id": "a", "provider": "anthropic", "schedule": schedule}
+    assert (scheduler._preflight_check_provider_key(job, {}) is not None) is blocked
+    assert job == {"id": "a", "provider": "anthropic", "schedule": schedule}
+
+
 @pytest.mark.parametrize("logins", [
     [], [(None, None)], [("dead", "auth")], [("exhausted", "billing")], [("exhausted", None)], [("exhausted", "")],
     [("exhausted", "rate_limit"), (None, None)], [("exhausted", "rate_limit"), ("exhausted", "auth")], "cannot be read",
@@ -660,6 +959,15 @@ def test_a_missing_or_wrong_login_behaves_as_today(world, monkeypatch, logins):
     world.tick()
     assert not waits(world, job_id) and world.due(job_id) == NEXT_MONDAY
     assert len(world.sent) == 1 and "usage limit was reached" not in world.texts()[0]
+    for start in (MONDAY, NEXT_MONDAY):  # the second blocked start stays silent
+        world.tick(start)
+        assert not world.runs and world.row(job_id)["last_status"] == "blocked_config"
+        assert world.texts() == [
+            "⛔ Cron 'weekly' blocked by configuration validation (no LLM call was made): provider credential missing: No "
+            "Anthropic credentials found, rate limit 429. Set the provider API key in .env (or `hermes setup`), or pin a "
+            f"working provider via `hermes cron edit {job_id} --provider <p>`. This alert is sent once; the job stays blocked "
+            "until the configuration is fixed."]
+    assert world.due(job_id) == NEXT_MONDAY + timedelta(days=7)
 
 
 def test_another_error_before_the_first_call_behaves_as_today(world):
@@ -745,3 +1053,22 @@ def test_booking_written_later_still_keeps_the_extra_run(world, monkeypatch):
     assert waits(world, job_id)
     world.tick(MONDAY + timedelta(hours=4))
     assert len(world.runs) == 2 and [t for _, t in world.sent].count("the weekly report") == 1
+
+
+def test_a_pause_before_the_later_booking_wins_too(world, monkeypatch):
+    real, calls = jobs.save_jobs, []
+
+    def busy_once(rows, *args, **kwargs):
+        if any(row.get("last_status") for row in rows) and not calls:
+            calls.append(1)
+            raise jobs._SaveDeferred("the job store is busy")
+        return real(rows, *args, **kwargs)
+
+    monkeypatch.setattr(jobs, "save_jobs", busy_once)
+    job_id = limited(world)
+    assert calls and world.row(job_id).get("last_status") is None
+    then(jobs.pause_job, jobs.resume_job)(job_id)
+    world.tick(MONDAY + timedelta(minutes=1))
+    assert world.row(job_id)["last_status"] == "error" and not waits(world, job_id)
+    world.tick(MONDAY + timedelta(hours=4))
+    assert len(world.runs) == 1 and world.due(job_id) == NEXT_MONDAY

@@ -18,7 +18,8 @@ from hermes_time import now as _hermes_now
 
 logger = logging.getLogger(__name__)
 
-FIELD = "limit_rerun"  # the marker in the saved row: {"at", "deadline", "regular"}
+FIELD = "limit_rerun"  # in the saved row: the waiting extra run {"at", "deadline", "regular"}, or {_REFUSED}
+_REFUSED = "refused"  # the claim whose run may not plan an extra run
 _SEEN = "_provider_limit"  # what run_job saw, on the run's own copy of the job; ``decide`` takes it off again
 _REASONS = frozenset({"rate_limit", "upstream_rate_limit"})
 # Real seconds, so a change of the clocks during the wait moves nothing.
@@ -98,22 +99,43 @@ def note_result(job: Dict[str, Any], agent: Any, result: Dict[str, Any]) -> None
     job[_SEEN] = {"reset": reset, "only_read": _only_read(agent, result)}
 
 
-def note_no_login(job: Dict[str, Any], error: BaseException, requested: Optional[str]) -> None:
-    """The same for a run that found no usable login before its first call because all of them wait for
-    a limit already met: that surfaces as a missing or rate-limited login, not as a limit."""
+def _login_wait(error: BaseException, requested: Optional[str]) -> tuple:
+    """``_pool_reset`` for a search that found no usable login. When all of them wait for a limit already
+    met, that surfaces as a missing or rate-limited login, not as a limit."""
     from hermes_cli.auth import AuthError
 
     if not isinstance(error, AuthError):
-        return
+        return False, None
     try:
         from agent.credential_pool import load_pool
         from hermes_cli.runtime_provider import resolve_requested_provider
 
-        limited, reset = _pool_reset(load_pool(resolve_requested_provider(requested)))
-    except Exception:
-        return
+        return _pool_reset(load_pool(resolve_requested_provider(requested)))
+    except Exception:  # logins that cannot be read are not surely waiting
+        return False, None
+
+
+def note_no_login(job: Dict[str, Any], error: BaseException, requested: Optional[str]) -> None:
+    """The same as ``note_result`` for a run that found no usable login before its first call."""
+    limited, reset = _login_wait(error, requested)
     if limited:
         job[_SEEN] = {"reset": reset, "only_read": True}
+
+
+def login_only_waits(job: Dict[str, Any], error: BaseException, requested: Optional[str]) -> bool:
+    """For the check before a run, which only asks: whether to leave this error to the run itself, whose
+    own search then reports the limit. Only where a second try could fit before the next regular start:
+    any other job stays blocked, with one message and not one for each start while the limit lasts."""
+    from cron.jobs import compute_next_run
+
+    now = _hermes_now()
+    try:
+        regular_at = compute_next_run(job.get("schedule"), now.isoformat())
+        if regular_at and _moment(regular_at).timestamp() - now.timestamp() <= _BEFORE_REGULAR:
+            return False
+    except Exception:  # a timetable that cannot be read
+        return False
+    return _login_wait(error, requested)[0]
 
 
 def _moment(value: Any) -> Optional[datetime]:
@@ -129,6 +151,12 @@ def _marker(job: Dict[str, Any]) -> Dict[str, Any]:
     return marker if isinstance(marker, dict) else {}  # a damaged row must not stop the due scan
 
 
+def _refuses(row: Dict[str, Any], owner: Optional[str]) -> bool:
+    """Whether the job was paused or its timetable changed during this claim's run, even if that was taken
+    back since. A run without a claim has no name, and that must not match a missing note."""
+    return owner is not None and _marker(row).get(_REFUSED) == owner
+
+
 def is_extra_run(job: Dict[str, Any]) -> bool:
     """Whether this claimed run took the place of the waiting extra run: any start before the next
     regular time does, by the timetable or by hand."""
@@ -140,7 +168,7 @@ def is_extra_run(job: Dict[str, Any]) -> bool:
 def decide(job: Dict[str, Any]) -> tuple:
     """``(rerun, message)`` for a failed run: what ``arm`` needs to plan the extra run, or None, and the
     owner's message, or None when no provider limit ended the run and its failure stays as it is."""
-    from cron.jobs import claimed_occurrence, compute_next_run, is_job_runnable, load_jobs
+    from cron.jobs import _fire_claim_owner, claimed_occurrence, compute_next_run, is_job_runnable, load_jobs
 
     seen = job.pop(_SEEN, None)  # before the message goes out: a delivery that waits saves the whole job
     if not seen:
@@ -159,7 +187,8 @@ def decide(job: Dict[str, Any]) -> tuple:
         row = next((row for row in load_jobs() if row.get("id") == job.get("id")), None)
     except Exception:  # cannot be read now; ``arm`` looks at the saved row again
         row = job
-    if row is None or not is_job_runnable(row) or row.get("schedule") != schedule:
+    owner = _fire_claim_owner(job.get("fire_claim"))
+    if row is None or not is_job_runnable(row) or row.get("schedule") != schedule or _refuses(row, owner):
         return None, f"{head} It is not tried again, because it was paused or deleted, or its timetable was changed, while it ran."
     if is_extra_run(job):
         return None, f"⚠️ '{name}' did not finish: the second try also reached the AI provider's usage limit. There is no further try.{tail}"
@@ -182,7 +211,8 @@ def decide(job: Dict[str, Any]) -> tuple:
     if at > deadline:
         return None, f"{head} It is not tried again before the next regular run.{tail}"
     at, deadline = (datetime.fromtimestamp(seconds, now.tzinfo) for seconds in (at, deadline))
-    rerun = {"at": at.isoformat(), "deadline": deadline.isoformat(), "regular": regular_at, "schedule": schedule}
+    rerun = {"at": at.isoformat(), "deadline": deadline.isoformat(), "regular": regular_at, "schedule": schedule,
+             "owner": owner}
     why = "" if reset else " The provider did not say when the limit ends."
     return rerun, f"{head}{why} It runs again one time on {says(at)}, or not at all if that is not possible by {says(deadline)}.{tail}"
 
@@ -190,24 +220,38 @@ def decide(job: Dict[str, Any]) -> tuple:
 def arm(job: Dict[str, Any], rerun: Optional[Dict[str, Any]], stamp: str) -> None:
     """Under the job store's lock, after a run's booking: drop the old marker, then move the next start
     to the extra run, unless the owner paused the job or changed its timetable during the run. Another
-    timetable can have the same next start, so the timetable itself is compared too."""
+    timetable can have the same next start, so the timetable itself is compared too. ``rerun`` names the
+    run's claim, because the booking has already cleared it in the row."""
     from cron.jobs import is_job_runnable
 
+    refused = _refuses(job, (rerun or {}).get("owner"))
     job.pop(FIELD, None)
-    if rerun and is_job_runnable(job) and job.get("schedule") == rerun["schedule"] and job.get("next_run_at") == rerun["regular"]:
+    if (rerun and not refused and is_job_runnable(job) and job.get("schedule") == rerun["schedule"]
+            and job.get("next_run_at") == rerun["regular"]):
         job[FIELD] = {key: rerun[key] for key in ("at", "deadline", "regular")}
         job["next_run_at"], job[stamp] = rerun["at"], None  # not a timetable start
 
 
 def edited(before: Dict[str, Any], after: Dict[str, Any], updates: Dict[str, Any], stamp: str) -> None:
-    """In the save of an owner's edit: a new timetable, a pause or a resume ends the wait. An edit form
-    also sends the timetable that did not change; that alone must not move the start."""
-    from cron.jobs import is_job_runnable
+    """In the save of an owner's edit: a new timetable, a pause or a resume ends the wait, and the next
+    start goes back to the regular one, unless the edit set a start itself. A new timetable or a pause
+    during a run also leaves a note for that run, which a later resume keeps. An edit form also sends the
+    timetable that did not change; that alone must not move the start."""
+    from cron.jobs import _fire_claim_owner, _schedule_next_run, is_job_runnable
 
-    if after.get("schedule") != before.get("schedule") or not is_job_runnable(after) or updates.get(stamp):
+    marker = _marker(before)
+    at = marker.get("at")
+    stopped = after.get("schedule") != before.get("schedule") or not is_job_runnable(after)
+    if stopped or updates.get(stamp):
+        refused = (_fire_claim_owner(before.get("fire_claim")) if stopped else None) or marker.get(_REFUSED)
         after.pop(FIELD, None)
-    elif "schedule" in updates and FIELD in after and before.get("next_run_at") == _marker(before).get("at"):
-        after["next_run_at"], after[stamp] = before["next_run_at"], before.get(stamp)
+        if refused:
+            after[FIELD] = {_REFUSED: refused}
+        # A start that the edit set has another stamp, even at the very moment of the extra run.
+        if at and after.get("next_run_at") == at and after.get(stamp) == before.get(stamp) and _moment(marker.get("regular")):
+            _schedule_next_run(after, marker["regular"])
+    elif "schedule" in updates and at and before.get("next_run_at") == at:
+        after["next_run_at"], after[stamp] = at, before.get(stamp)
 
 
 def missed(job: Dict[str, Any], now: datetime) -> Optional[str]:
