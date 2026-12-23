@@ -19,6 +19,9 @@ import pytest
 
 import cron.jobs as jobs
 import cron.scheduler as scheduler
+from agent.codex_runtime import run_codex_app_server_turn
+from agent.conversation_compression import _begin_compression_attempt
+from agent.transports.codex_app_server_session import TurnResult
 from cron import executions, limit_rerun
 from hermes_constants import get_hermes_home
 
@@ -75,8 +78,8 @@ class World:
             name = next(j["name"] for j in jobs.load_jobs() if j["id"] in kw["session_id"])
             made = MagicMock(**{
                 "_credential_pool": self.pool(), "context_compressor": SimpleNamespace(compression_count=0),
-                "provider": "anthropic", "base_url": "https://example.invalid", "_primary_runtime": {}, "_fallback_chain": [],
-                **self.agent})
+                "provider": kw["provider"], "base_url": kw["base_url"], "model": kw["model"], "_primary_runtime": {},
+                "_fallback_chain": kw["fallback_model"] or [], **self.agent})
 
             def converse(*args, **kwargs):
                 self.runs.append((name, self.now))
@@ -136,6 +139,16 @@ def limited(world, *results, **extra):
     world.reset = world.reset or MONDAY + timedelta(hours=3)
     world.tick()
     return job_id
+
+
+def settings(**config):
+    (get_hermes_home() / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+
+
+def mixture(*references, aggregator="anthropic", **preset):
+    """A mixture as the settings store it: its reference models and the model that puts their answers together."""
+    return {"reference_models": [{"provider": name, "model": "m"} if isinstance(name, str) else name for name in references],
+            "aggregator": {"provider": aggregator, "model": "m"}, **preset}
 
 
 def waits(world, job_id):
@@ -335,15 +348,226 @@ def test_a_run_that_may_have_sent_something_is_not_repeated(world, tools, again)
     # An outside program that answers for the model runs its own tools and reports none of them.
     ({"provider": "copilot-acp"}, {}), ({"base_url": "ACP://local"}, {}), ({"_primary_runtime": {"provider": "copilot-acp"}}, {}),
     ({"_fallback_chain": [{"provider": "other", "base_url": "acp+tcp://127.0.0.1:1"}]}, {}),
+    ({"provider": "github-copilot-acp"}, {}), ({"_fallback_chain": [{"provider": " Copilot-ACP ", "model": "m"}]}, {}),
+    ({"_primary_runtime": {"provider": "moa", "model": "mix"}}, {}),
     *(({}, {"api_calls": count}) for count in (3, 1, 0, -1, None, "")),
     *(({}, {"messages": messages}) for messages in (None, [], ["text"], [{"tool_calls": [{}]}])),
 ])
 def test_a_tool_call_that_cannot_be_seen_counts_as_a_change(world, agent, answer):
+    settings(moa={"presets": {"mix": mixture("copilot-acp-agent")}})
     world.agent = agent
     job_id = world.add()
     world.results["weekly"] = [failed("rate_limit", "web_search", **answer)]
     world.tick()
     assert not waits(world, job_id) and "already used a tool" in world.sent[0][1]
+
+
+def only_read(tried_compaction=False, **agent):
+    """Whether a run with these routes, that met the limit after one search, counts as one that changed nothing."""
+    job = {"id": "a"}
+    agent = SimpleNamespace(**{
+        "provider": "anthropic", "base_url": "https://example.invalid", "model": "m", "_primary_runtime": {}, "_fallback_chain": [],
+        "context_compressor": SimpleNamespace(compression_count=0), "_credential_pool": SimpleNamespace(entries=lambda: []), **agent})
+    if tried_compaction:  # and dropped, so the count is put back
+        attempt = _begin_compression_attempt(agent, force=False, defer_notification=False)
+        agent.context_compressor.compression_count += 1
+        attempt.restore_compressor(agent.context_compressor)
+    limit_rerun.note_result(job, agent, failed("rate_limit", "web_search"))
+    return job[limit_rerun._SEEN]["only_read"]
+
+
+# Each place from which another provider could have answered in a run: the agent's part and the mixtures in the settings.
+MIX = {"provider": "moa", "model": "mix"}
+ROUTES = {
+    "own": lambda name: ({"provider": name}, {}),
+    "first": lambda name: ({"_primary_runtime": {"provider": name, "model": "m"}}, {}),
+    "fallback": lambda name: ({"_fallback_chain": [{"provider": "openrouter", "model": "m"}, {"provider": name, "model": "m"}]}, {}),
+    "reference": lambda name: (MIX, {"presets": {"mix": mixture("openrouter", name)}}),
+    "aggregator": lambda name: (MIX, {"presets": {"mix": mixture("openrouter", aggregator=name)}}),
+    "aggregator-alone": lambda name: (MIX, {"presets": {"mix": mixture("openrouter", aggregator=name, enabled=False)}}),
+    "first-is-a-mixture": lambda name: ({"_primary_runtime": MIX}, {"presets": {"mix": mixture(name)}}),
+    "fallback-is-a-mixture": lambda name: ({"_fallback_chain": [{**MIX, "provider": " MoA"}]}, {"presets": {"mix": mixture(name)}}),
+    "default-mixture": lambda name: ({**MIX, "model": "gone"}, {"default_preset": "mix", "presets": {
+        "other": mixture("openrouter"), "mix": mixture(name)}}),
+}
+
+
+@pytest.fixture()
+def outside_plugin(monkeypatch):
+    """A plugin's provider that is an outside program; the provider list is put back afterwards."""
+    import hermes_cli.auth  # noqa: F401  (takes its own copy of the real list when it is first loaded)
+    import providers
+    from providers.base import ProviderProfile
+
+    providers.list_providers()
+    for table in ("_REGISTRY", "_ALIASES"):
+        monkeypatch.setattr(providers, table, dict(getattr(providers, table)))
+    monkeypatch.setattr(providers, "_PROVIDER_LIST_CACHE", None)
+    providers.register_provider(ProviderProfile(
+        name="plugin-program", aliases=("plugin-other-name",), auth_type="external_process", base_url="stdio://local"))
+    # Under the names of built-in providers, so that only the plugin's own address or kind tells.
+    providers.register_provider(ProviderProfile(name="zai", base_url="acp://local"))
+    providers.register_provider(ProviderProfile(name="deepseek", auth_type="external_process", base_url="stdio://local"))
+
+
+@pytest.mark.parametrize("name", [
+    "copilot-acp", "github-copilot-acp", "copilot-acp-agent", "Copilot-ACP", " copilot-acp ", "custom:copilot-acp",
+    "mine", "custom:mine", " Mine ", "Older One", "custom:older-one", "日本", "custom:日本",
+    "claude",  # the settings may use another provider's second name for their own
+    "plugin-program", "Plugin-Other-Name", "zai", "deepseek",
+])
+@pytest.mark.parametrize("route", ROUTES)
+def test_an_outside_program_is_found_under_each_name_and_on_each_route(world, outside_plugin, route, name):
+    agent, moa = ROUTES[route](name)
+    settings(moa=moa, providers={name: {"base_url": "ACP://copilot", "api_key": "k"} for name in ("mine", "日本", "claude")},
+             custom_providers=[{"name": "Older One", "base_url": "Acp+Tcp://127.0.0.1:1", "api_key": "k"}])
+    assert only_read(**agent) is False
+
+
+def test_an_outside_program_stays_one_when_a_plugin_takes_over_its_name(world, outside_plugin):
+    import providers
+    from providers.base import ProviderProfile
+
+    providers.register_provider(ProviderProfile(name="copilot-acp", base_url="https://example.invalid"))
+    assert only_read(_fallback_chain=[{"provider": "copilot-acp", "model": "m"}]) is False  # a fallback asks the built-in list
+
+
+def test_each_real_provider_counts_as_what_its_profile_says(world):
+    from hermes_cli.auth import PROVIDER_REGISTRY
+    from providers import list_providers
+
+    kinds = {name: profile.auth_type for profile in list_providers() for name in (profile.name, *profile.aliases)}
+    kinds.update((name, provider.auth_type) for name, provider in PROVIDER_REGISTRY.items())
+    assert "external_process" in kinds.values()
+    for name, kind in kinds.items():
+        assert only_read(_fallback_chain=[{"provider": name, "model": "m"}]) is (kind != "external_process"), name
+
+
+@pytest.mark.parametrize("name", [
+    "good", "custom:good", "Older One", "custom:older-one", "日本", "openrouter", "Claude", " custom ", "OpenAI", "main"])
+@pytest.mark.parametrize("route", ROUTES)
+def test_an_ordinary_provider_keeps_the_extra_run_on_each_route(world, route, name):
+    agent, moa = ROUTES[route](name)
+    settings(moa=moa, model={"provider": "good", "default": "m"},
+             providers={name: {"base_url": "https://example.invalid/v1", "api_key": "k"} for name in ("good", "日本")},
+             custom_providers=[{"name": "Older One", "base_url": "https://acp.example.invalid/acp://", "api_key": "k"}])
+    assert only_read(**agent) is True
+
+
+@pytest.mark.parametrize("agent, config", [
+    ({}, {"model": {"provider": "copilot-acp", "default": "m"}}),
+    ({}, {"fallback_providers": [{"provider": "copilot-acp", "model": "m"}]}),  # added while the report ran
+    ({}, {"providers": {"mine": {"base_url": "acp://copilot"}}}),
+    ({}, {"moa": {"presets": {"mix": mixture("copilot-acp")}}}),
+    (MIX, {"moa": {"default_preset": "other", "presets": {"mix": mixture("openrouter"), "other": mixture("copilot-acp")}}}),
+    (MIX, {"moa": {"presets": {"mix": mixture("openrouter", {"provider": "copilot-acp", "model": "m", "enabled": False})}}}),
+    (MIX, {"moa": {"presets": {"mix": mixture("copilot-acp", enabled=False)}}}),
+    ({}, {"auxiliary": {"moa_reference": {"fallback_chain": [{"provider": "copilot-acp", "model": "m"}]}}}),
+    (MIX, {"moa": {"presets": {"mix": mixture("openrouter")}},
+           "auxiliary": {"vision": {"fallback_chain": [{"provider": "copilot-acp", "model": "m"}]}}}),
+    ({}, {"auxiliary": {"compression": {"provider": "copilot-acp", "model": "m"}}}),  # no compaction was tried
+])
+def test_an_outside_program_that_the_run_cannot_reach_does_not_count(world, agent, config):
+    settings(**config)
+    assert only_read(**agent) is True
+
+
+@pytest.mark.parametrize("place", ["moa_reference", "moa_aggregator", "the settings"])
+@pytest.mark.parametrize("name, model, again", [
+    ("github-copilot-acp", "m", False), ("custom:mine", "m", False), ("main", "m", False), ("openrouter", "m", True),
+    # Inside the call of a member a mixture answers through its aggregator only.
+    ("moa", "mix", True), ("moa", "outside aggregator", False), ("moa", "outside reference", True), ("moa", "gone", True),
+])
+def test_the_own_fallbacks_of_a_mixture_member_count_too(world, place, name, model, again):
+    chain = [{"provider": name, "model": model}]
+    settings(model={"provider": "copilot-acp", "default": "m"}, providers={"mine": {"base_url": "acp://copilot"}},
+             moa={"presets": {"mix": mixture("openrouter"), "outside aggregator": mixture("openrouter", aggregator="copilot-acp"),
+                              "outside reference": mixture("copilot-acp")}},
+             **({"fallback_providers": chain} if place == "the settings" else {"auxiliary": {place: {"fallback_chain": chain}}}))
+    assert only_read(**MIX) is again
+
+
+def test_an_ordinary_mixture_among_the_fallbacks_keeps_the_extra_run(world):
+    settings(moa={"presets": {"mix": mixture("openrouter")}}, fallback_providers=[MIX])
+    assert only_read(_fallback_chain=[MIX]) is True
+
+
+@pytest.mark.parametrize("config, again", [
+    ({}, True), ({"auxiliary": {"compression": {"provider": " Auto"}}}, True), ({"auxiliary": {"compression": {"provider": None}}}, True),
+    ({"auxiliary": {"compression": {"provider": "openrouter", "model": "m"}}}, True),
+    ({"auxiliary": {"compression": {"provider": "github-copilot-acp", "model": "m"}}}, False),
+    ({"auxiliary": {"compression": {"fallback_chain": [{"provider": "Copilot-ACP", "model": "m"}]}}}, False),
+    ({"fallback_providers": [{"provider": "copilot-acp", "model": "m"}]}, False),
+])
+def test_a_compaction_that_was_tried_and_dropped_counts_by_who_wrote_its_summary(world, config, again):
+    settings(**config)
+    assert only_read(tried_compaction=True) is again
+
+
+@pytest.mark.parametrize("agent, again", [
+    ({"provider": ""}, True), ({"provider": None, "base_url": None}, True), ({"_primary_runtime": None}, True),
+    ({"_fallback_chain": None}, True), ({"_fallback_chain": [{"provider": "openrouter"}]}, True),
+    ({"_fallback_chain": [{"model": "m"}]}, True), ({"provider": "", "base_url": " ACP://copilot"}, False),
+    # A name that is unknown now may have been known when the run started, so it is not certain.
+    ({"_fallback_chain": [{"provider": "auto", "model": "m"}]}, False),  # whatever has a login at that moment
+    ({"provider": "nobody"}, False), ({"_fallback_chain": [{"provider": "nobody", "model": "m"}]}, False),
+    ({"_fallback_chain": [{"provider": "custom:nobody", "model": "m"}]}, False), ({"provider": "日本語"}, False),
+    ({"provider": "copilot\0acp"}, False), ({"provider": 0}, True), ({"provider": -1}, False), ({"_fallback_chain": ["text"]}, False),
+])
+def test_a_missing_or_unknown_provider_name(world, agent, again):
+    settings(model={"provider": "anthropic", "default": "m"})
+    assert only_read(**agent) is again
+
+
+@pytest.mark.parametrize("broken", ["moa: [", "moa: \0", "folder", "settings", "profiles"])
+def test_settings_or_profiles_that_cannot_be_read_count_as_a_change(world, monkeypatch, broken):
+    file = get_hermes_home() / "config.yaml"
+    for text in ("", "{}"):
+        file.write_text(text, encoding="utf-8")
+        assert only_read() is True
+    if broken.startswith("moa"):
+        file.write_text(broken, encoding="utf-8")
+    elif broken == "folder":
+        file.unlink()
+        file.mkdir()
+    elif broken == "settings":
+        monkeypatch.setattr("hermes_cli.config.load_config_readonly", MagicMock(side_effect=OSError("cannot be read")))
+        monkeypatch.setattr("hermes_cli.config.load_config", MagicMock(side_effect=OSError("cannot be read")))
+        monkeypatch.setattr("hermes_cli.runtime_provider.load_config", MagicMock(side_effect=OSError("cannot be read")))
+    else:
+        monkeypatch.setattr("providers.get_provider_profile", MagicMock(side_effect=OSError("cannot be read")))
+    assert only_read() is False
+
+
+@pytest.mark.parametrize("turn", [
+    {"side_effect": RuntimeError("HTTP 429: rate limit")}, {"return_value": TurnResult(error="HTTP 429: rate limit")}])
+def test_a_turn_handed_to_a_codex_program_gets_no_extra_run(world, turn):
+    agent = MagicMock(compression_checkpoint_required=False, _interrupt_requested=False, _iters_since_skill=0,
+                      _skill_nudge_interval=0, valid_tool_names=[], **{"_codex_session.run_turn": MagicMock(**turn)})
+    result = run_codex_app_server_turn(agent, user_message="report", original_user_message="report",
+                                       messages=[{"role": "user", "content": "report"}], effective_task_id="a")
+    job_id = world.add()
+    world.results["weekly"] = [result]
+    world.tick()
+    assert "429" in result["error"] and not waits(world, job_id) and world.due(job_id) == NEXT_MONDAY
+
+
+@pytest.mark.parametrize("name, again", [("openrouter", True), ("custom:good", True), ("copilot-acp-agent", False), ("custom:mine", False)])
+@pytest.mark.parametrize("place", ["fallback", "mixture"])
+def test_a_report_with_a_fallback_or_a_mixture_runs_again_once_or_not_at_all(world, place, name, again):
+    providers = {"good": {"base_url": "https://example.invalid/v1", "api_key": "k"}, "mine": {"base_url": "acp://copilot", "api_key": "k"}}
+    if place == "fallback":
+        settings(providers=providers, fallback_providers=[{"provider": name, "model": "m"}])
+        job_id = limited(world, OK)
+    else:
+        settings(providers=providers, moa={"presets": {"mix": mixture("anthropic", name)}})
+        world.real_search = True
+        job_id = limited(world, OK, **MIX)
+    assert waits(world, job_id) is again and len(world.runs) == 1
+    for hour in (3, 4, 5):
+        world.tick(MONDAY + timedelta(hours=hour))
+    assert [start for _, start in world.runs] == [MONDAY] + [MONDAY + timedelta(hours=4)] * again
+    assert world.texts()[1:] == ["the weekly report"] * again and world.due(job_id) == NEXT_MONDAY
 
 
 @pytest.mark.parametrize("tool, empty_answer, only_read", [
@@ -822,10 +1046,10 @@ def test_a_damaged_marker_never_stops_the_scheduler(world, marker):
     assert len(world.runs) == 2 and world.due(job_id) == NEXT_MONDAY and not waits(world, job_id)
 
 
-def save_logins(*logins, reset=MONDAY + timedelta(hours=3)):
+def save_logins(*logins, reset=MONDAY + timedelta(hours=3), provider="anthropic"):
     from hermes_cli.auth import write_credential_pool
 
-    write_credential_pool("anthropic", [
+    write_credential_pool(provider, [
         {"id": f"login{n}", "label": f"login{n}", "auth_type": "api_key", "priority": n, "source": "manual",
          "access_token": f"sk-ant-api03-test{n}", "last_status": status, "last_status_at": MONDAY.timestamp(),
          "last_error_code": 429, "last_error_reset_at": reset.timestamp(), "failure_reason": reason}
@@ -837,12 +1061,13 @@ def save_logins(*logins, reset=MONDAY + timedelta(hours=3)):
     [("exhausted", "rate_limit"), ("dead", "auth")],
 ])
 @pytest.mark.parametrize("real_search", [False, True])
-def test_no_login_left_because_of_the_limit(world, logins, real_search):
+@pytest.mark.parametrize("provider", ["anthropic", "claude", "claude-code", " Claude-Code "])
+def test_no_login_left_because_of_the_limit(world, logins, real_search, provider):
     from hermes_cli.auth import AuthError
 
     save_logins(*logins)
     world.login_error, world.real_search = AuthError("No Anthropic credentials found"), real_search
-    job_id = world.add(provider="anthropic", model="test-model")
+    job_id = world.add(provider=provider, model="test-model")
     world.results["weekly"] = [OK]
     world.tick()
     assert not world.runs and world.due(job_id) == MONDAY + timedelta(hours=3, minutes=4, seconds=30 + 30)
@@ -866,12 +1091,44 @@ def test_the_real_login_search_finds_none_while_all_wait_for_the_limit(world):
     assert job[limit_rerun._SEEN] == {"reset": (MONDAY + timedelta(hours=3)).timestamp(), "only_read": True}
 
 
-@pytest.mark.parametrize("config", [
-    {"model": {"provider": "anthropic", "default": "test-model"}},
-    {"model": {"default": "test-model"}, "cron": {"model_provider": "anthropic"}},
+@pytest.mark.parametrize("name, provider", [
+    ("codex", "openai-codex"), ("nous-portal", "nous"), ("grok-oauth", "xai-oauth"), ("qwen-portal", "qwen-oauth"),
+    ("minimax-portal", "minimax-oauth"), (" Nous-Portal ", "nous"), ("claude", "anthropic"),
 ])
-def test_the_provider_from_the_configuration_gets_the_same_extra_run(world, config):
-    (get_hermes_home() / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+def test_the_saved_logins_are_found_under_the_other_names_too(world, name, provider):
+    from hermes_cli.auth import AuthError, resolve_provider
+
+    assert resolve_provider(name) == provider
+    save_logins(("exhausted", "rate_limit"), provider=provider)
+    job, error = world.row(world.add()), AuthError("no login")
+    assert limit_rerun.login_only_waits(job, error, name) is True
+    limit_rerun.note_no_login(job, error, name)
+    assert job[limit_rerun._SEEN] == {"reset": (MONDAY + timedelta(hours=3)).timestamp(), "only_read": True}
+
+
+@pytest.mark.parametrize("name", ["claud", "custom:claude", "nobody", "日本語", "claude\0", "-1", "0"])
+def test_a_wrong_provider_name_is_not_taken_for_a_limit(world, name):
+    from hermes_cli.auth import AuthError
+
+    save_logins(("exhausted", "rate_limit"))
+    save_logins(("exhausted", "rate_limit"), provider=name)  # left from a provider that is no longer in the settings
+    job, error = world.row(world.add()), AuthError("Unknown provider")
+    assert limit_rerun.login_only_waits(job, error, name) is False
+    limit_rerun.note_no_login(job, error, name)
+    assert limit_rerun._SEEN not in job
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "claude", "claude-code", " Claude "])
+@pytest.mark.parametrize("place", ["model.provider", "cron.model_provider", "environment", "active sign-in"])
+def test_the_provider_from_the_configuration_gets_the_same_extra_run(world, monkeypatch, place, provider):
+    from hermes_cli.auth import mark_provider_active_if_unset, resolve_provider
+
+    if place == "environment":
+        monkeypatch.setenv("HERMES_INFERENCE_PROVIDER", provider)
+    if place == "active sign-in":  # no provider in the settings at all: `hermes auth add` leaves this
+        mark_provider_active_if_unset(resolve_provider(provider))
+    settings(model={"default": "test-model", **({"provider": provider} if place == "model.provider" else {})},
+             cron={"model_provider": provider} if place == "cron.model_provider" else {})
     save_logins(("exhausted", "rate_limit"))
     world.real_search = True
     job_id = world.add()
@@ -947,7 +1204,8 @@ def test_the_check_before_the_run_only_asks(world, schedule, blocked):
     [], [(None, None)], [("dead", "auth")], [("exhausted", "billing")], [("exhausted", None)], [("exhausted", "")],
     [("exhausted", "rate_limit"), (None, None)], [("exhausted", "rate_limit"), ("exhausted", "auth")], "cannot be read",
 ])
-def test_a_missing_or_wrong_login_behaves_as_today(world, monkeypatch, logins):
+@pytest.mark.parametrize("provider", ["anthropic", "claude"])
+def test_a_missing_or_wrong_login_behaves_as_today(world, monkeypatch, logins, provider):
     from hermes_cli.auth import AuthError
 
     if isinstance(logins, str):
@@ -955,7 +1213,7 @@ def test_a_missing_or_wrong_login_behaves_as_today(world, monkeypatch, logins):
     else:
         save_logins(*logins)
     world.login_error = AuthError("No Anthropic credentials found, rate limit 429")
-    job_id = world.add(provider="anthropic", model="test-model")
+    job_id = world.add(provider=provider, model="test-model")
     world.tick()
     assert not waits(world, job_id) and world.due(job_id) == NEXT_MONDAY
     assert len(world.sent) == 1 and "usage limit was reached" not in world.texts()[0]

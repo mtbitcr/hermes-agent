@@ -56,14 +56,75 @@ def _read_rounds(messages: Any) -> Optional[int]:
     return rounds
 
 
+def _call_fallbacks(task: str, config: Dict[str, Any]) -> list:
+    """The fallbacks of a model call that does not go through the run's own client: those of its task, and the
+    main ones as they are in the settings now."""
+    from agent.auxiliary_client import _get_auxiliary_task_config
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    return [*get_fallback_chain(config), *(_get_auxiliary_task_config(task).get("fallback_chain") or ())]
+
+
+def _asked(route: Dict[str, Any], config: Dict[str, Any]) -> list:
+    """The routes that can answer for this one: itself, or for a mixture its members and, because each member
+    is called on its own, the fallbacks of that call. An unknown mixture means the default one, as in the run."""
+    from agent.auxiliary_client import _normalize_aux_provider
+    from hermes_cli.moa_config import normalize_moa_config
+
+    if _normalize_aux_provider(str(route.get("provider") or "")) != "moa":
+        return [route]
+    moa = normalize_moa_config(config.get("moa"))
+    mixture = moa["presets"].get(route.get("model")) or moa["presets"][moa["default_preset"]]
+    references = [slot for slot in mixture["reference_models"] if mixture["enabled"] and slot.get("enabled", True)]
+    tasks = ["moa_aggregator", "moa_reference"] if references else ["moa_aggregator"]
+    return [mixture["aggregator"], *references, *(entry for task in tasks for entry in _call_fallbacks(task, config))]
+
+
+def _outside_program(route: Dict[str, Any]) -> bool:
+    """Whether the provider of a route is an outside program, by everything that its name leads to: the login
+    search, a fallback and the run's own client each look it up in another way. A name that nothing knows
+    raises: it may have been in the settings when the run started."""
+    from agent.auxiliary_client import _AUX_DIRECT_API_BASE_URLS, _normalize_aux_provider, _resolve_moa_aggregator
+    from hermes_cli.auth import resolve_provider
+    from hermes_cli.runtime_provider_backends import _is_external_process_provider
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+    from providers import get_provider_profile
+
+    name = str(route.get("provider") or "").strip().lower()
+    if name and _normalize_aux_provider(name) == "moa":  # the fallback of a member: only its aggregator is asked
+        name = str(_resolve_moa_aggregator(route.get("model"))[0] or "").strip().lower()
+    names = {name, _normalize_aux_provider(name)} if name else set()
+    if "auto" in names:  # whatever has a login at that moment
+        return True
+    found = [entry for entry in map(_get_named_custom_provider, names) if entry]
+    if names and not found and name not in _AUX_DIRECT_API_BASE_URLS:
+        names.add(resolve_provider(_normalize_aux_provider(name)))
+    profiles = [profile for profile in map(get_provider_profile, names) if profile]
+    addresses = [route.get("base_url"), *(entry.get("base_url") for entry in found),
+                 *(profile.base_url for profile in profiles)]
+    return (any(map(_is_external_process_provider, names))
+            or any(profile.auth_type == "external_process" for profile in profiles)
+            or any(str(address or "").strip().lower().startswith(("acp://", "acp+tcp://")) for address in addresses))
+
+
 def _only_read(agent: Any, result: Dict[str, Any]) -> bool:
     """Whether the run surely used nothing but known read tools. Some calls never reach the messages (an
     outside program answers for the model) or leave them again (a shortened or repaired conversation)."""
     try:
-        runtimes = [{"provider": getattr(agent, "provider", None), "base_url": getattr(agent, "base_url", None)},
-                    getattr(agent, "_primary_runtime", None) or {}, *(getattr(agent, "_fallback_chain", None) or ())]
-        if any(runtime.get("provider") == "copilot-acp"
-               or str(runtime.get("base_url")).lower().startswith(("acp://", "acp+tcp://")) for runtime in runtimes):
+        from agent.auxiliary_client import _get_auxiliary_task_config, _normalize_aux_provider
+        from hermes_cli.config import get_active_config_parse_failure, load_config
+
+        config = load_config()
+        routes = [{part: getattr(agent, part, None) for part in ("provider", "base_url", "model")},
+                  getattr(agent, "_primary_runtime", None) or {}, *(getattr(agent, "_fallback_chain", None) or ())]
+        asked = [part for route in routes for part in _asked(route, config)]
+        if getattr(agent, "_last_compression_attempt_recorded", False):  # one that was dropped is not in the count
+            asked += _call_fallbacks("compression", config)
+            summary = _get_auxiliary_task_config("compression")
+            if _normalize_aux_provider(summary.get("provider")) != "auto":  # that is the run's own provider
+                asked.append(summary)
+        # A settings file that is broken is read as the defaults, so it does not raise.
+        if any(map(_outside_program, asked)) or get_active_config_parse_failure():
             return False
         rounds = _read_rounds(result["messages"])
         # Every answer before the one that met the limit was one API call, so a removed one leaves a gap.
@@ -102,7 +163,7 @@ def note_result(job: Dict[str, Any], agent: Any, result: Dict[str, Any]) -> None
 def _login_wait(error: BaseException, requested: Optional[str]) -> tuple:
     """``_pool_reset`` for a search that found no usable login. When all of them wait for a limit already
     met, that surfaces as a missing or rate-limited login, not as a limit."""
-    from hermes_cli.auth import AuthError
+    from hermes_cli.auth import AuthError, resolve_provider
 
     if not isinstance(error, AuthError):
         return False, None
@@ -110,7 +171,7 @@ def _login_wait(error: BaseException, requested: Optional[str]) -> tuple:
         from agent.credential_pool import load_pool
         from hermes_cli.runtime_provider import resolve_requested_provider
 
-        return _pool_reset(load_pool(resolve_requested_provider(requested)))
+        return _pool_reset(load_pool(resolve_provider(resolve_requested_provider(requested))))
     except Exception:  # logins that cannot be read are not surely waiting
         return False, None
 
