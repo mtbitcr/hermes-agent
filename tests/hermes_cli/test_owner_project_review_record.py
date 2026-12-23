@@ -321,9 +321,13 @@ def test_an_oversize_record_is_cut_at_the_total_cap_in_the_stated_order(root, mo
     assert not any(cut["reason"] == "total_cap" for cut in full["cuts"])
     order = list(record.CUT_ORDER)
     assert order.index("attachments") < order.index("comments") < order.index("tasks")
+    present = [source for source in order if full["sources"].get(source)]
 
-    seen_partial = set()
-    for cap in range(full["size"] - 1, 4_000, -347):
+    def size(result, source):
+        return sum(len(record._data_line(item)) for item in result["sources"][source])
+
+    seen_partial, seen_empty = set(), set()
+    for cap in range(full["size"] - 1, 1_200, -347):
         monkeypatch.setattr(record, "TOTAL_INPUT_CAP_BYTES", cap)
         result = record.build_review_input(project, START, None)
         text = result["text"]
@@ -337,18 +341,21 @@ def test_an_oversize_record_is_cut_at_the_total_cap_in_the_stated_order(root, mo
             line = record.cut_line(cut)
             assert line in outside
             assert cut["shown"] < cut["total"]
-        # Stated order: a source is cut only when every source before it in CUT_ORDER is empty.
+        # Stated order: the biggest source goes first, so the comments shrink to the size of the attachments before
+        # those are cut. A source is empty only when one item of each is too much, and then every source before it is.
         sources = [cut["source"] for cut in capped]
         assert sources == sorted(sources, key=order.index)
-        for earlier in order[: order.index(sources[-1])]:
-            assert result["sources"].get(earlier, []) == [] or earlier == "project"
-        for cut in capped[:-1]:
-            assert cut["shown"] == 0
-        seen_partial.add(sources[-1])
+        assert "attachments" not in sources or size(result, "comments") <= size(full, "attachments")
+        empty = [source for source in present if not result["sources"][source]]
+        assert empty == present[:len(empty)]
+        assert not empty or all(len(result["sources"][source]) <= 1 for source in present)
+        seen_partial.update(cut["source"] for cut in capped if cut["shown"])
+        seen_empty.update(empty)
         # Within comments, the oldest go first: what remains is the newest, newest first.
         kept = [item["text"][:10] for item in result["sources"]["comments"]]
         assert kept == [f"Comment {n:02d}" for n in range(29, 29 - len(kept), -1)]
     assert {"attachments", "comments"} <= seen_partial
+    assert {"attachments", "comments"} <= seen_empty
 
 
 def test_the_cut_line_itself_is_inside_the_cap(root, monkeypatch):
@@ -998,7 +1005,7 @@ _KINDS = ("limit", "partial_text", "removed_text", "total_cap", "not_available")
 # The source and reason each reduction kind leaves in the cut list.
 _KIND_CUTS = {
     "limit": ("earlier_reviews", "limit"), "partial_text": ("comments", "partial_text"),
-    "removed_text": ("conversation", "removed_text"), "total_cap": ("automations", "total_cap"),
+    "removed_text": ("conversation", "removed_text"), "total_cap": ("project", "total_cap"),
     "not_available": ("automations", "not_available"),
 }
 _SMALL_CAP = 1_500
@@ -1059,6 +1066,11 @@ def test_every_combination_of_reductions_is_reported(root, monkeypatch, kinds):
         assert record.cut_line(cut) in outside, cut
     # No notice of an earlier pass is lost: the cap only adds its own.
     assert [cut for cut in result["cuts"] if cut["reason"] != "total_cap"] == uncapped["cuts"]
+    # Only the cap adds the line with the number of included items of each source that has some.
+    included = ", ".join(f"{source.replace('_', ' ')} {len(result['sources'][source])}"
+                         for source in record._SOURCES if uncapped["sources"].get(source))
+    assert [line for line in outside if line.startswith("Records included: ")] == (
+        [f"Records included: {included}."] if "total_cap" in kinds else [])
     _unknown_is_never_a_number(result)
     _unknown_is_never_a_number(uncapped)
     # The result check reads the stored brief's cut note out of this text: it must keep the notice of every kind.
@@ -1135,6 +1147,15 @@ def test_review_finding_2_the_total_cap_keeps_the_unavailable_automation_notice(
     monkeypatch.setattr(record, "TOTAL_INPUT_CAP_BYTES", _SMALL_CAP)
 
     result = record.build_review_input(project, START, None)
+
+    # The description goes, and one item of each source fits: the readable job stays.
+    assert result["size"] == len(result["text"].encode("utf-8")) <= _SMALL_CAP
+    assert [item["name"] for item in result["sources"]["automations"]] == ["Helper note"]
+    assert [cut["reason"] for cut in result["cuts"] if cut["source"] == "automations"] == ["not_available"]
+    assert "Not available: automations." in result["text"]
+
+    # One byte less is too little for one item of each source: the automations go, and their notice stays.
+    result = record.build_review_input(project, START, None, max_bytes=result["size"] - 1)
 
     assert result["size"] == len(result["text"].encode("utf-8")) <= _SMALL_CAP
     assert result["sources"]["automations"] == []
@@ -1542,9 +1563,12 @@ def test_a_restored_card_that_the_limit_counted_is_counted_once_in_the_cumulativ
 
     result = record.build_review_input(project, START, None, max_bytes=7_650)
 
-    assert len(result["sources"]["tasks"]) == 29
-    assert _cut(result, "tasks", "total_cap") == {"source": "tasks", "shown": 29, "total": 103, "reason": "total_cap"}
-    assert "Left out: 74 of 103 tasks." in result["text"]
+    # The restored card stays, because its suggestion has no closure; the other cards are the newest ones.
+    assert len(result["sources"]["tasks"]) == 13
+    assert result["sources"]["tasks"][-1]["id"] == card
+    assert result["sources"]["tasks"][:-1] == full["sources"]["tasks"][1:13]
+    assert _cut(result, "tasks", "total_cap") == {"source": "tasks", "shown": 13, "total": 103, "reason": "total_cap"}
+    assert "Left out: 90 of 103 tasks." in result["text"]
     assert _cut(result, "tasks", "limit") == limit
 
 

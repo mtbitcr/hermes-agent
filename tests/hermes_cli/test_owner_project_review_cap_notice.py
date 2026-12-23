@@ -149,7 +149,7 @@ def _oversized_history(root, project):
     """A last review with more open items than a review input holds: each review of the Project is refused."""
     items = [
         {'item': f't_open_{index:04d}_' + 'x' * 80, 'class': 'still actionable', 'evidence': [], 'event_revision': 0}
-        for index in range(400)
+        for index in range(1_200)
     ]
     with projects_db.connect_closing(root / 'projects.db') as registry:
         projects_db.write_project_review_brief(

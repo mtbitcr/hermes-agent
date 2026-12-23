@@ -43,6 +43,8 @@ def repo(tmp_path):
     root = tmp_path / "repo"
     root.mkdir()
     _git(root, "init", "-q")
+    # git commit would start automatic maintenance, whose lock file can come or go between two snapshots.
+    _git(root, "config", "maintenance.auto", "false")
     (root / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
     _git(root, "add", "a.txt")
     _git(root, "commit", "-q", "-m", "base")
