@@ -1267,19 +1267,17 @@ def test_a_crash_after_the_closure_commit_replays_once_from_two_gateways_and_kee
 
 
 def _capped_project(root, monkeypatch, *, closed=True, clipped=True):
-    """A Project whose one suggestion the total input cap leaves out among 120 open cards."""
+    """A Project whose one suggestion the total input cap leaves out, with a cap below one record of each kind."""
     project = _project(root)
     monkeypatch.setattr(time, "time", lambda: NOW)
     with _board(project) as board:
         pair = _delivered_pair(board, project.id)
         closure = _close(board, *pair) if closed else None
-        if clipped:
-            with kb.write_txn(board):
-                for index in range(120):
-                    kb.create_task(board, title=f"Prepare the detailed meeting followup section number {index}",
-                                   project_id=project.id)
     _config(root, project, closure=True)
-    assert review.review_tick(NOW) == 1
+    with monkeypatch.context() as small:
+        if clipped:
+            small.setattr(records, "TOTAL_INPUT_CAP_BYTES", 1_000)
+        assert review.review_tick(NOW) == 1
     task_id = _open_review(root, project)
     with kb.connect_closing(kb.kanban_db_path(board="project-summaries"), board="project-summaries") as reviews:
         sources, _ = review._frozen_sources(kb.get_task(reviews, task_id).body)
@@ -1289,7 +1287,7 @@ def _capped_project(root, monkeypatch, *, closed=True, clipped=True):
 
 def _capped_payload(pair, *, clipped, closed):
     payload = _payload([])
-    payload["brief"]["what_changed"] = "Book the room has been completed and the followup work is ready."
+    payload["brief"]["what_changed"] = "Book a room has been completed and the followup work is ready."
     if not clipped:
         payload["classification"] = [{"item": pair[0], "class": "superseded" if closed else "still actionable",
                                       "evidence": [f"suggestions:{pair[0]}"]}]
