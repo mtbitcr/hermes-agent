@@ -35,6 +35,7 @@ except ImportError:  # pragma: no cover - non-Windows
     msvcrt = None
 from datetime import datetime, timedelta
 from pathlib import Path
+from cron import limit_rerun
 from hermes_constants import get_hermes_home
 from typing import Optional, Dict, List, Any, Set, Tuple, Union, Collection
 
@@ -635,6 +636,7 @@ def _normalize_job_record(job: Dict[str, Any]) -> Dict[str, Any]:
     normalized = _apply_skill_fields(job)
     normalized.pop(_HAND_MARK, None)  # internal: the due scan and the fire claim read it from storage
     normalized.pop(_SCHEDULE_STAMP, None)  # internal, the same way
+    normalized.pop(limit_rerun.FIELD, None)  # internal, the same way
     job_id = _coerce_job_text(normalized.get("id"), "unknown")
     prompt = _coerce_job_text(normalized.get("prompt"))
     normalized["id"] = job_id
@@ -2656,6 +2658,7 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                     )
                 _schedule_next_run(updated, next_run)
 
+            limit_rerun.edited(job, updated, updates, _SCHEDULE_STAMP)  # a new timetable or a pause ends the wait
             jobs[i] = updated
             save_jobs(jobs)
             return _normalize_job_record(jobs[i])
@@ -2958,6 +2961,7 @@ def mark_job_run(
     status: Optional[str] = None,
     *,
     expected_fire_owner: Optional[str] = None,
+    rerun: Optional[Dict[str, Any]] = None,
 ) -> bool:
     with _fire_job_lock(job_id) as acquired:
         if not acquired:
@@ -2969,6 +2973,7 @@ def mark_job_run(
             delivery_error,
             status=status,
             expected_fire_owner=expected_fire_owner,
+            rerun=rerun,
         )
 
 
@@ -3031,6 +3036,7 @@ def _mark_job_run_locked(
     *,
     status: Optional[str] = None,
     expected_fire_owner: Optional[str] = None,
+    rerun: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """
     Mark a job as having been run.
@@ -3132,6 +3138,7 @@ def _mark_job_run_locked(
                 
                 # Compute next run
                 _schedule_next_run(job, compute_next_run(job["schedule"], now))
+                limit_rerun.arm(job, None if success else rerun, _SCHEDULE_STAMP)
 
                 # If no next run, decide whether this is terminal completion
                 # (one-shot) or a transient failure (recurring schedule couldn't
@@ -3882,6 +3889,13 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                         continue  # a fresh claim is held by an in-flight run
                 except (KeyError, ValueError, TypeError):
                     pass  # malformed claim → fall through and (re)claim
+
+            regular = limit_rerun.missed(job, now)
+            if regular:  # back to the timetable, also when that start has passed by now
+                for row in (job, *(rj for rj in raw_jobs if rj.get("id") == job["id"])):
+                    _schedule_next_run(row, regular)
+                    row.pop(limit_rerun.FIELD, None)
+                needs_save = True
 
             next_run = job.get("next_run_at")
             if not next_run:
