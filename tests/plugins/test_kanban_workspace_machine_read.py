@@ -659,7 +659,7 @@ def test_attachment_metadata_is_sanitized(workspace_surface):
         conn.execute(
             "UPDATE task_attachments SET filename = ?, content_type = ? "
             "WHERE id = ?",
-            ("../../unsafe\n.txt", "text/html\r\nX-Injected: yes", s["attachment_id"]),
+            ("../../unsafe\nfür.txt", "text/html\r\nX-Injected: yes", s["attachment_id"]),
         )
         conn.commit()
     finally:
@@ -672,7 +672,7 @@ def test_attachment_metadata_is_sanitized(workspace_surface):
     )
     assert metadata.status_code == 200
     item = metadata.json()["attachments"][0]
-    assert item["filename"] == "unsafe_.txt"
+    assert item["filename"] == "unsafe_für.txt"
     assert item["media_type"] == "application/octet-stream"
 
     download = _get(
@@ -683,8 +683,10 @@ def test_attachment_metadata_is_sanitized(workspace_surface):
     assert download.status_code == 200
     assert download.headers["content-type"] == "application/octet-stream"
     assert download.headers["content-disposition"] == (
-        'attachment; filename="unsafe_.txt"'
+        'attachment; filename="unsafe_f_r.txt"'
     )
+    # The dashboard route sends the English form only.
+    assert "x-file-name" not in download.headers
 
 
 @pytest.mark.parametrize(
