@@ -96,6 +96,17 @@ def _task(board: str, project: dict, title: str, **fields) -> str:
         )
 
 
+def _transient_stopped_task(board: str, project: dict, title: str) -> None:
+    """Work that a passing fault stopped: a problem that Raphael handles, no question to the owner."""
+    task_id = _task(board, project, title)
+    with contextlib.closing(kanban_db.connect(board=board)) as conn:
+        assert kanban_db.claim_task(conn, task_id) is not None
+        assert kanban_db.block_task(
+            conn, task_id, reason="the print service does not answer", kind="transient",
+            expected_run_id=kanban_db.get_task(conn, task_id).current_run_id,
+        )
+
+
 def _tasks(example: dict) -> list[dict]:
     return [
         task for column in example["body"]["data"]["columns"] for task in column["tasks"]
@@ -119,6 +130,7 @@ async def test_the_snapshot_examples_carry_every_task_state_and_capability(
     # The breaker trips on every ready or review card, so this comes next.
     _gave_up_task(board, project["project_id"], "Print the workshop handouts")
     _capability_stopped_task(board, project["project_id"], "Connect the payment provider")
+    _transient_stopped_task(board, project, "Order the name tags")
     drafted = _task(board, project, "Draft the workshop agenda", risk_tier=0)
     with contextlib.closing(kanban_db.connect(board=board)) as conn:
         with kanban_db.write_txn(conn):
@@ -203,8 +215,7 @@ async def test_the_steward_examples_carry_every_steward_state(
     )}
     for name in ("working", "attention", "waiting", "waiting for checks"):
         kanban_db.write_board_dispatch_state(projects[name]["board"], dispatch_enabled=True)
-    _gave_up_task(projects["attention"]["board"], projects["attention"]["project_id"],
-                  "Print the handouts")
+    _transient_stopped_task(projects["attention"]["board"], projects["attention"], "Print the handouts")
     for name in ("working", "complete", "paused", "finishing", "waiting for checks"):
         _task(projects[name]["board"], projects[name], "Draft the agenda")
     with contextlib.closing(kanban_db.connect(board=projects["complete"]["board"])) as conn:

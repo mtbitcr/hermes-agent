@@ -1102,7 +1102,7 @@ async def test_p5_a_brief_stop_a_person_resumed_first_is_refused_and_nothing_cha
 
 
 @pytest.mark.asyncio
-async def test_p5_c_a_card_the_kernel_gave_up_on_is_not_listed_and_takes_no_answer(owner):
+async def test_p5_c_a_card_the_breaker_gave_up_on_is_a_new_stop_and_takes_no_answer_to_the_old_one(owner):
     project = _project(owner, "Sign up Website")
     card = _brief_card(project)
     with contextlib.closing(kb.connect(board=card.board)) as conn:
@@ -1116,12 +1116,37 @@ async def test_p5_c_a_card_the_kernel_gave_up_on_is_not_listed_and_takes_no_answ
         _status, _raw, feed = await _feed(client, "owner_answer_v1")
         late = await _answer(client, ref, _continue(stop_ref))
 
-    # Still blocked as transient, with a blocked event: only its newest stop event, gave_up, ends the stop.
+    # Still blocked as transient, with a blocked event: its newest stop event, gave_up, is the stop that asks now.
     assert (held["status"], held["block_kind"]) == ("blocked", "transient")
     assert _with_question(feed, "stopped_briefly") == []
-    assert [entry for entry in feed["data"] if entry["title"] == card.title] == []
+    (listed,) = [entry for entry in feed["data"] if entry["title"] == card.title]
+    assert (listed["question"]["stop"], listed["question"]["text"]) == ("gave_up", kb.GAVE_UP_OWNER_REASON)
+    assert listed["question"]["stop_ref"] != stop_ref
     _assert_refused(late, 404, _NOT_WAITING, "decision_not_found")
     assert _observed(card) == held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_kind", [None, "transient"])
+async def test_the_answer_try_again_resumes_a_card_the_breaker_gave_up_on(owner, block_kind):
+    project = _project(owner, "Sign up Website")
+    card = _brief_card(project)
+    with contextlib.closing(kb.connect(board=card.board)) as conn:
+        assert kb.unblock_task(conn, card.task_id) is True
+        assert kb.claim_task(conn, card.task_id) is not None
+        kb._record_spawn_failure(conn, card.task_id, "spawn failed", failure_limit=1)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET block_kind = ? WHERE id = ?", (block_kind, card.task_id))
+
+    async with TestClient(TestServer(_app())) as client:
+        item = await _listed(client, card)
+        taken = await _answer(client, item["decision_ref"], _continue(item["question"]["stop_ref"]))
+        _status, _raw, feed = await _feed(client, "owner_answer_v1")
+
+    assert item["question"]["stop"] == "gave_up"
+    assert taken == _answered(item["decision_ref"], item["question"]["stop_ref"], 1, True)
+    assert _observed(card)["status"] == "ready"
+    assert [entry for entry in feed["data"] if entry["title"] == card.title] == []
 
 
 @pytest.mark.asyncio
