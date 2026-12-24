@@ -8436,29 +8436,75 @@ def test_a_removal_that_still_runs_grants_nothing(exact, host, monkeypatch, tmp_
     _goes_on(host, facts, caplog)
 
 
-@pytest.mark.parametrize("restore", ["broken off", "refused"])
-def test_a_restore_that_did_not_finish_grants_nothing(exact, host, monkeypatch, tmp_path, caplog, restore):
-    """beta's restore died before the store was back, or was refused because the kept copy was changed: the registry
-    still calls beta archived and its removal is still done, but that is no finished deletion any more, so the first
+def test_a_restore_refused_at_its_first_check_lets_the_queue_go_on(exact, host, monkeypatch, tmp_path, caplog):
+    """beta's restore is refused at its first check, once for a write-ahead log in the kept copy and once for the lock
+    file of a process that had opened the store before the deletion. A restore writes nothing live before that check has
+    passed and is recorded, so beta is still deleted and the queue goes on after each refusal. Once a restore is not
+    refused, beta takes part again."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, store = facts["kb"], facts["dbs"]["beta"]
+    record = _delete_project(kb, "beta")
+    log = kb.reversible_retained_path("beta", record.removal_id) / "kanban.db-wal"
+    assert not log.exists()
+    log.write_bytes(b"\0")
+    assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
+    _goes_on(host, facts, caplog)
+    log.unlink()
+    with kb._dispatch_tick_lock(store, wait_seconds=0, fail_open=False) as held:
+        assert held
+    [lock] = store.parent.iterdir()
+    assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
+    _goes_on(host, facts, caplog)
+    refused = kb.get_removal_phase_record("beta").journal()["items"][len(record.journal()["items"]):]
+    assert [(item["step"], item["ok"]) for item in refused] == [(kb.RESTORE_JOURNAL_VALIDATED, False)] * 2
+    lock.unlink()
+    store.parent.rmdir()
+    _restore_project(kb, "beta")
+    assert admission._boards() == ["default", "alpha", "beta"]
+    _resume_project(kb, "beta")
+    _tick(kb, host, facts["dbs"]["alpha"], "alpha")
+    assert _queue(facts["root"]) == [("alpha", "active"), ("beta", "queued")]
+
+
+def test_a_restore_that_did_not_finish_grants_nothing(exact, host, monkeypatch, tmp_path, caplog):
+    """beta's restore died after its first check had passed and was recorded, the next one was refused at that check, and
+    the one after it found the disk full. The registry still calls beta archived and its removal is still done, but
+    something live may have been written since the first of them, so that is no finished deletion any more and the first
     Project's change gets no place. Once a restore finishes, it does."""
     facts = _two_deliveries(exact, monkeypatch, tmp_path)
     kb = facts["kb"]
     record = _delete_project(kb, "beta")
-    if restore == "broken off":
-        def killed(*args, **kwargs):
-            raise KeyboardInterrupt
-        with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
-            patched.setattr(kb, "_restore_install_store", killed)
-            kb.restore_retained_board("beta", removal_id=record.removal_id)
-    else:
-        extra = kb.reversible_retained_path("beta", record.removal_id) / "extra"
-        extra.write_text("changed", encoding="utf-8")
+    log = kb.reversible_retained_path("beta", record.removal_id) / "kanban.db-wal"
+
+    def killed(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    def still_closed(step, ok):
+        left = kb.get_removal_phase_record("beta")
+        assert kb.get_register_entry("beta").lifecycle is kb.BoardLifecycle.ARCHIVED
+        assert not facts["dbs"]["beta"].exists()
+        assert (left.phase, left.mode, left.outcome) == (record.phase, record.mode, record.outcome)
+        last = left.journal()["items"][-1]
+        assert (last["step"], last["ok"]) == (step, ok)
+        assert _grants_nothing(host, facts, caplog) == _no_store("beta")
+
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(kb, "_restore_install_store", killed)
+        kb.restore_retained_board("beta", removal_id=record.removal_id)
+    still_closed(kb.RESTORE_JOURNAL_VALIDATED, True)
+    log.write_bytes(b"\0")
+    assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
+    still_closed(kb.RESTORE_JOURNAL_VALIDATED, False)
+    log.unlink()
+    with monkeypatch.context() as patched:
+        patched.setattr(kb, "_restore_install_store", full)
         assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
-        extra.unlink()
-    left = kb.get_removal_phase_record("beta")
-    assert kb.get_register_entry("beta").lifecycle is kb.BoardLifecycle.ARCHIVED and not facts["dbs"]["beta"].exists()
-    assert (left.phase, left.mode, left.outcome) == (record.phase, record.mode, record.outcome)
-    assert _grants_nothing(host, facts, caplog) == _no_store("beta")
+    still_closed(kb.RESTORE_JOURNAL_INSTALLED, False)
     _restore_project(kb, "beta")
     _goes_on(host, facts, caplog)
 
@@ -8549,7 +8595,8 @@ def test_a_registered_name_that_is_not_its_own_is_no_deleted_project(exact, host
 def test_a_removal_that_does_not_say_what_it_did_is_no_proof(exact, host, monkeypatch, tmp_path, caplog):
     """beta is deleted, and the two texts of its record that say what the deletion did and whether a restore began are
     missing (as in a record of an earlier version), cut, no JSON, of another shape, or say something else, up to one
-    step of a restore more: no proof, and no pass breaks on them."""
+    step of a restore more: no proof, and no pass breaks on them. One such step is no damage, in the exact form the
+    kernel writes and with no other step of a restore: the refused first check, before which nothing live is written."""
     facts = _two_deliveries(exact, monkeypatch, tmp_path)
     kb = facts["kb"]
     record = _delete_project(kb, "beta")
@@ -8565,6 +8612,8 @@ def test_a_removal_that_does_not_say_what_it_did_is_no_proof(exact, host, monkey
     [kept] = [item for item in items if item["action"] == kb.APPLY_JOURNAL_RETAINED_ARCHIVED]
     others = [item for item in items if item is not kept]
     failed = {"action": kb.APPLY_JOURNAL_FAILURE, "ok": False, "identity": "beta", "reason": "no", "detail": {}}
+    first = kb.RESTORE_JOURNAL_VALIDATED
+    refused = failed | {"step": first}
     journals = unread | {name: json.dumps(journal | {"items": value}) for name, value in {
         "no items": None, "items of no list": {}, "zero items": [], "an item that is none": [*items, None],
         "an item that is a text": [*items, "é"], "the kept copy not named": others,
@@ -8574,7 +8623,15 @@ def test_a_removal_that_does_not_say_what_it_did_is_no_proof(exact, host, monkey
         "another board's copy": [*others, kept | {"identity": kept["identity"].replace("beta-", "bêta-")}],
         "a NUL in the copy's name": [*others, kept | {"identity": kept["identity"] + "\0"}],
         **{f"{step} done": [*items, kept | {"action": step, "step": step}] for step in kb.RESTORE_JOURNAL_ACTIONS},
-        **{f"{step} failed": [*items, failed | {"step": step}] for step in kb.RESTORE_JOURNAL_ACTIONS},
+        **{f"{step} failed": [*items, failed | {"step": step}] for step in kb.RESTORE_JOURNAL_ACTIONS if step != first},
+        "first check passed, then refused": [*items, kept | {"action": first, "step": first}, refused],
+        "first check refused and ok": [*items, refused | {"ok": True}],
+        "first check refused, action of a restore": [*items, refused | {"action": first}],
+        "action of a restore, step of the deletion": [*items, kept | {"action": kb.RESTORE_JOURNAL_COMPLETED}],
+        **{f"first check refused, {field} {value!r}": [*items, refused | {field: value}]
+           for field in ("action", "step", "ok") for value in (None, "", 0, -1, "é", f"{refused[field]}\0")},
+        **{f"first check refused, no {field}": [*items, {key: refused[key] for key in refused if key != field}]
+           for field in ("action", "step", "ok")},
     }.items()} | {"a NUL behind it": json.dumps(journal) + "\0"}
     statement = "UPDATE board_removal_phase SET {} = ? WHERE board_name = 'beta'"
     damages = {f"{column}: {name}": (statement.format(column), text)
@@ -8584,7 +8641,8 @@ def test_a_removal_that_does_not_say_what_it_did_is_no_proof(exact, host, monkey
     assert _under_each(host, facts, caplog, damages) == dict.fromkeys(damages, _no_store("beta"))
     assert _ledger(facts["root"]) == []
     _raw(kb.register_db_path(), "UPDATE board_removal_phase SET apply_journal = ? WHERE board_name = 'beta'",
-         json.dumps(journal | {"items": [failed | {"step": kept["action"]}, *items]}))  # the deletion's own, retried
+         # a step of the deletion's own, retried, and a restore refused at its first check
+         json.dumps(journal | {"items": [failed | {"step": kept["action"]}, *items, refused]}))
     _goes_on(host, facts, caplog)
 
 

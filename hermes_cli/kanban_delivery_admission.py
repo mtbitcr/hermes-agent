@@ -357,9 +357,10 @@ def _boards() -> list:
 def _deleted(name: str, epoch: int) -> bool:
     """Whether the board ``name``, registered archived at ``epoch``, was deleted so that it can be undone: nothing is at
     its store's place, and its own removal record proves that this deletion finished. The phase alone is no proof: a
-    restore that runs, broke off or was refused leaves it at done and shows only in the record's journal, which it
-    writes before anything live. A journal that cannot be read reads as empty, so it must name the retained copy as
-    well. An error is no proof."""
+    restore leaves it at done and shows only in the record's journal. It writes nothing live before its first check has
+    passed and is recorded there, so one that was refused at that check leaves the proof standing; any other step that
+    is not the deletion's own takes it away. A journal that cannot be read reads as empty, so it must name the retained
+    copy as well. An error is no proof."""
     try:
         store = kb.board_dir(name) / "kanban.db"
         if store.parent.is_symlink():
@@ -373,12 +374,16 @@ def _deleted(name: str, epoch: int) -> bool:
         if record is None or (record.board_name, record.epoch) != (name, epoch):
             return False
         copies = kb.journalled_apply_identities(record, action=kb.APPLY_JOURNAL_RETAINED_ARCHIVED)
+        own = (*kb.APPLY_JOURNAL_SUCCESS_ACTIONS, kb.APPLY_JOURNAL_RETAINED_COPY, kb.APPLY_JOURNAL_RETAINED_ARCHIVED)
         return (record.mode is kb.RemovalMode.REVERSIBLE and record.phase is kb.RemovalPhase.DONE
                 and record.outcome == "archived"
                 and kb.applied_mode_content_marker(record).get("state") == kb.APPLIED_MODE_CONTENT_APPLIED
                 # by its name: the process that deleted may spell the root another way than this one
                 and kb.reversible_retained_path(name, record.removal_id).name in {Path(copy).name for copy in copies}
-                and kb.restore_status(record) is None)
+                # every step but the deletion's own is judged, so that a damaged one is not passed over
+                and all(item.get("action") == kb.APPLY_JOURNAL_FAILURE and item.get("ok") is False
+                        and item.get("step") == kb.RESTORE_JOURNAL_VALIDATED for item in record.journal()["items"]
+                        if item.get("step") not in own or item.get("action") in kb.RESTORE_JOURNAL_ACTIONS))
     except Exception:
         return False
 
