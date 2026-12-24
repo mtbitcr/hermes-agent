@@ -98,6 +98,10 @@ def test_one_to_five_named_inputs_are_accepted(inputs):
         pytest.param(_named("v1.2"), id="dot"),
         pytest.param(_named("claude opus"), id="model-name-rewritten"),
         pytest.param(_named("deadbeef"), id="hex-word-rewritten"),
+        pytest.param(_named("order 12345678"), id="order-number"),
+        pytest.param(_named("amazon"), id="provider-alias"),
+        pytest.param(_named("deadbee1"), id="commit-id"),
+        pytest.param(_named("sk-" + "a" * 16), id="secret"),
         pytest.param(_named("price list", kind="pdf"), id="unknown-type"),
         pytest.param(_named("price list", kind="CSV"), id="type-not-lowercase"),
         pytest.param({"name": "price list", "type": "csv"}, id="object-not-list"),
@@ -129,9 +133,9 @@ def test_a_malformed_inputs_field_is_refused(inputs):
 
 
 def test_the_refused_names_are_the_ones_the_owner_text_policy_rewrites():
-    # Guards the two policy cases above: they are refused because
+    # Guards the policy cases above: they are refused because
     # check_owner_text rewrites them, not because of the character rule.
-    for name in ("claude opus", "deadbeef"):
+    for name in ("claude opus", "deadbee1", "sk-" + "a" * 16):
         assert check_owner_text(name, "title") != name
     for entry in _FIVE:
         assert check_owner_text(entry["name"], "title") == entry["name"]

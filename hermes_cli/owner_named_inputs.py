@@ -67,8 +67,7 @@ def parse_named_inputs(value: Any) -> list[dict]:
 
     *value* is the ``inputs`` field as stated; its absence is the caller's
     "no inputs". Every entry is exactly a ``name`` and a ``type``. A name must
-    also read as plain words: one that ``check_owner_text`` would rewrite as a
-    title (an id, a hex word, a model name) is refused. Two inputs on one task
+    also pass the original prose rules for ids, hex words and model names. Two inputs on one task
     may not have the same name, whatever their types, nor derive the same
     file: "price list" and "price-list" are refused as two csv inputs and
     accepted as a txt and a json one.
@@ -86,7 +85,8 @@ def parse_named_inputs(value: Any) -> list[dict]:
             not isinstance(name, str)
             or len(name) > MAX_NAME_LENGTH
             or not _NAME.fullmatch(name)
-            or check_owner_text(name, "title") != name
+            # For this ASCII alphabet, prose has the original title rules.
+            or check_owner_text(name, "planner_prose") != name
         ):
             raise ValueError(
                 f"an input name must be 1 to {MAX_NAME_LENGTH} lowercase letters, "
