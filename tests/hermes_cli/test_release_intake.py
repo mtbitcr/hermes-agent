@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from hermes_cli import release_intake, release_ledger
+from hermes_cli import kanban_delivery_owner_policy, release_intake, release_ledger
 from tests.hermes_cli.test_kanban_delivery import (  # noqa: F401  (board is a fixture)
     IMPLEMENTER, _become, _git, _spawned_worker_env, _write_config, board,
 )
@@ -23,6 +23,8 @@ from tests.hermes_cli.test_kanban_delivery_publish_step import _approved, _event
 from tests.hermes_cli.test_kanban_delivery_review_cards import (  # noqa: F401  (world is a fixture)
     _published, _raw, _ready, _state, world,
 )
+
+WEBSITE = "mtbitcr/raphael-first-project"
 
 
 @pytest.fixture
@@ -359,13 +361,13 @@ def test_an_owner_app_merge_the_store_cannot_take_raises_and_writes_nothing(boar
 @pytest.mark.parametrize("repository", [
     "", "mtbitcr/Raphael-workspace", " " + ELSEWHERE, ELSEWHERE + " ", ELSEWHERE + "\n", ELSEWHERE + ".git",
     ELSEWHERE + "\x00", "mtbitcr/r\u0430phael-workspace", "other/raphael-workspace", "mtbitcr/raphael-mobile",
-    ELSEWHERE.encode(), None,
+    ELSEWHERE.encode(), None, WEBSITE,
 ], ids=["empty", "letter_case", "leading_space", "trailing_space", "trailing_newline", "dot_git", "trailing_nul",
-        "cyrillic_a", "other_owner", "other_repository", "bytes", "none"])
+        "cyrillic_a", "other_owner", "other_repository", "bytes", "none", "website"])
 @pytest.mark.parametrize("waiting", [False, True], ids=["no_batch", "waiting_batch"])
 def test_a_merge_of_another_repository_still_writes_nothing(board, waiting, repository):
-    """A merge of any repository but the platform, the owner app and the website answers not recorded, with no
-    member and no batch, and writes nothing: no file under the root changes or appears, the batch a platform
+    """A merge of any repository but the platform and the owner app, the website's included, answers not recorded,
+    with no member and no batch, and writes nothing: no file under the root changes or appears, the batch a platform
     change waits in included. The owner app's name is compared byte for byte, so its near misses (empty, another
     letter case, white space around it, a .git suffix, a trailing NUL, a look-alike letter, its bytes, None) are
     other repositories too."""
@@ -453,6 +455,71 @@ def test_a_platform_merge_is_recorded_as_before_beside_an_owner_app_merge_under_
         (REPO, gh["merges"][41], True), (ELSEWHERE, gh["merges"][44], True)]
     assert [path for path in root.rglob("*") if "release" in path.name] == [root / "kanban" / "release_ledger.db"]
     assert (_state(kb, head, other_db), _state(kb, app_head, root_db)) == ("merged", "merged")
+
+
+def test_a_website_merge_ends_merged_and_an_old_website_record_stays_as_it_is(merged):
+    """The website is in the owner's delivery list, and the website record of the previous version, with the one
+    merge it kept, is on disk. A merged website change ends merged with one delivery_merged event that says not
+    recorded, and the same merge seen again, its row's merged state lost, says so too. The old file stays the same
+    byte for byte, and the release record beside it opens and takes the next platform merge as its only member."""
+    kb, root, repo, gh = merged
+    db, old = kb.kanban_db_path(), root / "kanban" / "release_website_ledger.db"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    raw = sqlite3.connect(old)
+    raw.executescript("""
+        CREATE TABLE website_merges (
+            merge_commit TEXT NOT NULL PRIMARY KEY CHECK (length(merge_commit) = 40),
+            position INTEGER NOT NULL UNIQUE CHECK (position > 0),
+            state TEXT NOT NULL CHECK (state IN ('waiting', 'superseded')),
+            pull_request INTEGER NOT NULL CHECK (pull_request BETWEEN 1 AND 1000000000),
+            reviewed_base TEXT NOT NULL CHECK (length(reviewed_base) = 40),
+            reviewed_head TEXT NOT NULL CHECK (length(reviewed_head) = 40),
+            reviewed_tree TEXT NOT NULL CHECK (length(reviewed_tree) = 40),
+            delivery_approval_ref TEXT, review_ref TEXT,
+            base_branch TEXT NOT NULL CHECK (base_branch = 'main'));
+        CREATE UNIQUE INDEX website_one_waiting ON website_merges (state) WHERE state = 'waiting';
+        CREATE TABLE website_log (
+            position INTEGER PRIMARY KEY, merge_commit TEXT NOT NULL UNIQUE REFERENCES website_merges (merge_commit),
+            operation TEXT NOT NULL UNIQUE, state TEXT NOT NULL CHECK (state IN ('recorded', 'verified')),
+            entry TEXT NOT NULL);
+        CREATE UNIQUE INDEX website_one_open ON website_log (state) WHERE state = 'recorded';
+    """)  # as the previous version created them
+    raw.execute("INSERT INTO website_merges VALUES (?, 1, 'waiting', 43, ?, ?, ?, NULL, NULL, 'main')",
+                ("9" * 40, "a" * 40, "b" * 40, "c" * 40))
+    raw.commit()
+    raw.close()
+    written = old.read_bytes()
+    listed = kanban_delivery_owner_policy.record_confirmed_entry(
+        WEBSITE, ["quality"], kanban_delivery_owner_policy.entry_digest(WEBSITE, ["quality"]))
+    assert listed.allowed, listed
+    base = _git(repo, "rev-parse", "main")
+    site, head = _approved(kb, repo, "site")
+    _published_as(db, gh, site, head, 44, WEBSITE)
+    gh["head"] = head  # the table's own pull request 41, which this test does not use
+    _raw(db, "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'delivery_bound', ?, 0)",
+         site, json.dumps({"source_task_id": site, "head": head, "base_commit": base}))
+    arm = "UPDATE kanban_deliveries SET pull_request_state = 'auto_merge_armed' WHERE source_head = ?"
+    _raw(db, arm, head)
+    gh["merges"][44] = merge = _merge(repo, head)
+
+    _tick(kb)
+    _tick(kb)
+
+    assert _state(kb, head) == "merged"
+    assert [(p["repository"], p["merge_commit"], p["recorded"]) for kind, p in _events(kb, site)
+            if kind == "delivery_merged"] == [(WEBSITE, merge, False)]
+    _raw(db, arm, head)
+
+    _tick(kb)
+
+    assert _state(kb, head) == "merged"
+    assert [p["recorded"] for kind, p in _events(kb, site) if kind == "delivery_merged"] == [False, False]
+    assert _store(root) == []
+    answer = release_intake.record_merged_change(
+        repository=REPO, number=7, merge_commit="5" * 40, reviewed_base="6" * 40, reviewed_head="7" * 40,
+        reviewed_tree="8" * 40, tier=1, card_id="t_next", title="build next", board="default")
+    assert (answer["recorded"], [m["merge_commit"] for m in _store(root)]) == (True, ["5" * 40])
+    assert old.read_bytes() == written
 
 
 _READ = ("GET", f"/repos/{REPO}/pulls/41")  # one read of pull request 41
