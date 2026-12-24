@@ -816,6 +816,50 @@ def test_an_idea_in_triage_is_no_problem_but_work_that_came_back_there_is_one(ow
     assert steward()["execution"]["state"] == "needs_attention"
 
 
+def _with_an_idea(owner, **dispatch) -> dict:
+    """A Project that holds one idea and nothing else, with its board's dispatch state as *dispatch* sets it."""
+    project = _project(owner, "Placeholder ideas")
+    with kanban_db.connect_closing(board=project["board"]) as conn:
+        _card(conn, project, "Offer placeholder vouchers", triage=True)
+    kanban_db.write_board_dispatch_state(project["board"], **dispatch)
+    return project
+
+
+def _execution(owner, project: dict) -> dict:
+    return ow.read_project_snapshot(owner, project["slug"], owner_waiting=True)["steward"]["execution"]
+
+
+@pytest.mark.parametrize("dispatch_enabled", [True, False])
+def test_a_project_with_only_an_idea_waits_for_an_approval(owner, dispatch_enabled):
+    project = _with_an_idea(owner, dispatch_enabled=dispatch_enabled)
+
+    assert _execution(owner, project) == {
+        "state": "waiting_for_approval",
+        "summary": "Raphael is waiting for an approved milestone before starting work.",
+        "paused": False,
+    }
+
+
+def test_a_project_with_only_an_idea_keeps_the_text_of_the_owners_pause(owner):
+    project = _with_an_idea(owner, dispatch_enabled=False, dispatch_paused_by_owner=True)
+
+    assert _execution(owner, project) == {
+        "state": "paused", "summary": "Raphael is paused and will not start new work.", "paused": True,
+    }
+
+
+def test_an_idea_beside_finished_work_leaves_the_project_complete(owner):
+    project = _with_an_idea(owner, dispatch_enabled=True)
+    with kanban_db.connect_closing(board=project["board"]) as conn:
+        finished = _card(conn, project, "Book the placeholder venue")
+        assert kanban_db.claim_task(conn, finished) is not None
+        assert kanban_db.complete_task(conn, finished, summary="booked") is True
+
+    assert _execution(owner, project) == {
+        "state": "complete", "summary": "The approved work is complete.", "paused": False,
+    }
+
+
 def test_a_worker_pinned_to_its_board_reads_every_projects_waits(
     tmp_path, monkeypatch,
 ):

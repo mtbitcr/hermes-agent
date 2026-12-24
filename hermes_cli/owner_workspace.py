@@ -5990,7 +5990,8 @@ def project_steward_snapshot(
     The execution state reads ``working`` only while live work remains.
     Parked work, and todo work whose every unfinished parent is itself
     dormant, cannot move on its own: when only such work remains, the state
-    is ``waiting_for_approval``.
+    is ``waiting_for_approval``. With ``owner_waiting``, a Project that holds
+    only ideas, with nothing done, reads the same.
 
     Done work whose delivery is unfinished (card C5) is live active work,
     listed as "Being delivered", so the state never reads ``complete`` while
@@ -6368,9 +6369,15 @@ def _project_steward_snapshot(
         if paused_by_owner:
             execution_state = "paused"
             execution_summary = "Raphael is paused and will not start new work."
-        else:
+        elif open_count < len(items):
             execution_state = "complete"
             execution_summary = "The approved work is complete."
+        else:
+            # Only ideas that were never planned: nothing was approved or done.
+            execution_state = "waiting_for_approval"
+            execution_summary = (
+                "Raphael is waiting for an approved milestone before starting work."
+            )
     elif not dispatch_allowed:
         if paused_by_owner and running_now:
             execution_state = "paused"

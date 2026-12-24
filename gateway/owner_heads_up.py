@@ -42,7 +42,9 @@ from typing import Any, Optional
 from gateway import owner_channel_pause
 from gateway.config import Platform
 from gateway.status import _release_file_lock, _try_acquire_file_lock
-from hermes_cli import kanban_db, owner_design_choices, owner_questions, owner_workspace
+from hermes_cli import (
+    kanban_db, kanban_delivery_admission, owner_design_choices, owner_questions, owner_workspace,
+)
 from hermes_cli.config import cfg_get, load_config
 from hermes_constants import get_default_hermes_root
 from utils import atomic_json_write
@@ -209,8 +211,13 @@ def _board_waits(project: dict, task: Optional[str] = None) -> list[_Wait]:
         reads = _Reads(conn)
         waits = kanban_db.task_owner_waits(reads, candidates)
         reads.check()
-        # A brief stop waits for the owner too: no part of Raphael continues it.
-        brief = owner_questions.brief_stops(conn, candidates, "default")
+        # A brief stop waits for the owner too: no part of Raphael continues it. Only a review that the merge
+        # queue put on hold is left out: the queue releases it itself, and an answer would not help it.
+        brief = {
+            task_id: stop
+            for task_id, stop in owner_questions.brief_stops(conn, candidates, "default").items()
+            if not kanban_delivery_admission._on_hold(conn, task_id)
+        }
         if not waits and not brief:
             return []
         options = owner_design_choices.decision_design_options(reads, list(waits))
@@ -223,6 +230,19 @@ def _board_waits(project: dict, task: Optional[str] = None) -> list[_Wait]:
                 f"AND task_id IN ({placeholders}) GROUP BY task_id",
                 list(waits),
             )
+        }
+        # Some answers keep the card blocked, so its stop is still listed here while Decisions asks nothing
+        # more. A pause that follows an answer has a new blocked event, so it is still told.
+        answered = {
+            json.loads(payload)["stop_ref"]
+            for (payload,) in conn.execute(
+                f"SELECT payload FROM task_events WHERE kind = ? AND task_id IN ({placeholders})",
+                [owner_questions.ANSWERED_EVENT, *waits],
+            )
+        }
+        waits = {
+            task_id: wait for task_id, wait in waits.items()
+            if owner_questions._stop_ref("default", task_id, starts[task_id]) not in answered
         }
     finally:
         conn.close()

@@ -29,7 +29,10 @@ from gateway import owner_channel_pause
 from gateway.config import Platform
 from gateway.platforms.base import SendResult
 from gateway.status import _release_file_lock, _try_acquire_file_lock
-from hermes_cli import kanban_db as kb, owner_design_choices as odc, owner_workspace as ow, projects_db
+from hermes_cli import (
+    kanban_db as kb, kanban_delivery_admission as admission, owner_design_choices as odc, owner_questions as oq,
+    owner_workspace as ow, projects_db,
+)
 
 HOME_CHAT = "5550000000001"
 PROJECT = "Garden journal"
@@ -910,3 +913,352 @@ def test_one_unreadable_stop_does_not_hold_the_next(heads_up, project, telegram,
     assert _questions(telegram) == ["Which photo?"]
     assert _tick(heads_up, runner) == 1
     assert _questions(telegram) == ["Which photo?", REASON]
+
+
+# --- a stop the owner has answered, and a review the merge queue holds --------------------------------
+
+FINDING = "The sign up form loses the last entry of a list."
+FINDING_TITLE = "Check the sign up form"
+FINDING_PARTS = {
+    "limit": "a list of one entry cannot be saved.",
+    "repair": "count the last entry and add one test.",
+    "scope": "the list page changes too.",
+}
+KEEPS_BLOCKED = {"stop": 3, "scope": 4}  # the choices of that finding that keep its card blocked, by their number
+FILE_TITLE = "Add the sign up check"
+REVIEW_TITLE = "Review the invite"
+SHORT_REASON = "The mailbox does not answer."
+
+
+def _finding(project):
+    """A card whose reviewer asked the owner about a finding, through the real declaration."""
+    with _board(project) as conn:
+        task_id = kb.create_task(conn, title=FINDING_TITLE, assignee="writer", project_id=project["project_id"])
+        built = kb.claim_task(conn, task_id)
+        assert built is not None
+        assert kb.request_review(
+            conn, task_id, summary="ready", reviewer="reviewer", expected_run_id=built.current_run_id,
+        )
+        review = kb.claim_review_task(conn, task_id)
+        assert review is not None
+        oq.declare_review_finding(
+            conn, task_id, FINDING, dict(FINDING_PARTS), board=project["board"], expected_run_id=review.current_run_id,
+        )
+    return task_id
+
+
+def _asks_for_a_file(project, stop):
+    """A card that asked the owner to add a file to its scope.
+
+    A test file is declared by the real call, with its read of git answered here. A declaration of files needs a card
+    that came back from review in a real repository, so that stop is written the way the call writes it.
+    """
+    from hermes_cli import kanban_added_test_file
+
+    question, blob, base = "May this work also add one check of the sign up form?", "ab" * 20, "c0ffee" + "0" * 34
+    with _board(project) as conn:
+        task_id = kb.create_task(
+            conn, title=FILE_TITLE, assignee="writer", project_id=project["project_id"],
+            owned_paths=["hermes_cli/sign_up_form.py"], workspace_kind="worktree", workspace_path="/work/tree",
+        )
+        claimed = kb.claim_task(conn, task_id)
+        assert claimed is not None
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET base_commit = ?, workspace_path = '/work/tree' WHERE id = ?", (base, task_id))
+        if stop == "test_file":
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(kanban_added_test_file, "_git_read_base_entry", lambda *_args, **_kwargs: ("100644", blob))
+                oq.declare_owner_question(
+                    conn, task_id, stop, question, None, None, path="tests/hermes_cli/test_sign_up_form.py",
+                    board=project["board"], expected_run_id=claimed.current_run_id,
+                )
+        else:
+            with kb.write_txn(conn):
+                kb._append_event(conn, task_id, oq.DECLARED_EVENT, oq._declaration(
+                    stop, question, None, None, base=base, paths=["hermes_cli/sign_up_list.py"], blobs=[blob],
+                ))
+                assert kb._block_task_within_txn(
+                    conn, task_id, reason=question, kind="needs_input", expected_run_id=claimed.current_run_id,
+                )
+    return task_id
+
+
+def _held_review(project, why="the slot is parked"):
+    """A review card that no run has started, put on hold by the merge queue's own call."""
+    row = {"id": "delivery-1", "pull_request_head": "c0ffee" + "0" * 34}
+    with _board(project) as conn:
+        source = kb.create_task(conn, title="Build the invite", assignee="writer", project_id=project["project_id"])
+        task_id = kb.create_task(conn, title=REVIEW_TITLE, assignee="reviewer", project_id=project["project_id"])
+        with kb.write_txn(conn):
+            kb._append_event(conn, source, "delivery_review_cards_created", {
+                "delivery_id": row["id"], "head": row["pull_request_head"], "cards": [task_id],
+            })
+    admission._hold_reviews({"board": project["board"]}, {**row, "source_task_id": source}, why)
+    with _board(project) as conn:
+        assert admission._on_hold(conn, task_id)
+        assert kb.get_task(conn, task_id).block_kind == "transient"
+    return task_id
+
+
+def _reply(owner, title, choice, words=None):
+    """Answer the question that Decisions shows for the card ``title``, through the real answer route."""
+    from gateway.platforms.api_server_owner_answers import _answer
+
+    item = next(i for i in ow.list_owner_decisions(owner, owner_answer=True)["data"] if i["title"] == title)
+    return _answer(owner, item["decision_ref"], item["question"]["stop_ref"], choice, words)
+
+
+def _still_listed(project, task_id):
+    """The card is blocked and the kernel still lists its stop, so nothing but the answer can keep it quiet."""
+    with _board(project) as conn:
+        return kb.get_task(conn, task_id).status == "blocked" and task_id in kb.task_owner_waits(conn, [task_id])
+
+
+@pytest.mark.parametrize("words", [None, "Да, так и сделаем 🛑"])
+@pytest.mark.parametrize("choice", KEEPS_BLOCKED.values(), ids=KEEPS_BLOCKED)
+def test_a_finding_answered_with_a_choice_that_keeps_it_blocked_sends_nothing(
+    heads_up, owner, project, telegram, runner, choice, words,
+):
+    task = _finding(project)
+    assert _reply(owner, FINDING_TITLE, choice, words) == "recorded"
+    assert _still_listed(project, task)
+
+    assert _tick(heads_up, runner) == 0
+    assert _tick(heads_up, runner) == 0
+    assert telegram.sent == []
+
+
+@pytest.mark.parametrize("choice", KEEPS_BLOCKED.values(), ids=KEEPS_BLOCKED)
+def test_a_finding_answered_during_an_earlier_send_with_a_choice_that_keeps_it_blocked_is_skipped(
+    root, heads_up, owner, project, telegram, runner, monkeypatch, choice,
+):
+    earlier = _waiting(project)
+    task = _finding(project)
+    send = telegram.send
+    outcomes = []
+
+    async def answer_during_send(*args):
+        if not outcomes:
+            outcomes.append(_reply(owner, FINDING_TITLE, choice))
+        return await send(*args)
+
+    monkeypatch.setattr(telegram, "send", answer_during_send)
+    assert _tick(heads_up, runner) == 1
+    assert outcomes == ["recorded"]
+    assert _still_listed(project, task)
+    assert _tick(heads_up, runner) == 0
+    assert _questions(telegram) == [REASON]
+    assert _states(root) == {_key(project, earlier): "sent"}
+
+
+def test_a_finding_without_an_answer_is_told_once(root, heads_up, project, telegram, runner):
+    task = _finding(project)
+
+    assert _tick(heads_up, runner) == 1
+    assert _tick(heads_up, runner) == 0
+    assert _questions(telegram) == [FINDING]
+    assert _states(root) == {_key(project, task): "sent"}
+
+
+def test_a_pause_for_a_new_route_approval_after_an_answer_is_told(root, heads_up, owner, project, telegram, runner):
+    task = _waiting(project)
+    asked = _key(project, task)
+    with _board(project) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET model_policy_lock = 'not-a-real-lock' WHERE id = ?", (task,))
+    assert _reply(owner, TITLE, None, "Blue, please.") == "recorded"
+    paused = _key(project, task)
+    assert paused != asked
+
+    assert _tick(heads_up, runner) == 1
+    assert _tick(heads_up, runner) == 0
+    assert _questions(telegram) == [ow.owner_stop_reason(kb._UNPINNABLE_BLOCK_REASON)]
+    assert _states(root) == {paused: "sent"}
+
+
+@pytest.mark.parametrize("stop", ["test_file", "files"])
+def test_a_yes_to_a_file_that_the_check_refuses_sends_nothing(
+    root, heads_up, owner, project, telegram, runner, stop,
+):
+    task = _asks_for_a_file(project, stop)
+    # The check refuses the test file because this open card, with no scope of its own, holds every file. It refuses
+    # the added files because their card did not come back from review.
+    other = _waiting(project)
+    assert _reply(owner, FILE_TITLE, 1) == "recorded"
+    assert _still_listed(project, task)
+
+    assert _tick(heads_up, runner) == 1
+    assert _tick(heads_up, runner) == 0
+    assert _questions(telegram) == [REASON]
+    assert _states(root) == {_key(project, other): "sent"}
+
+
+@pytest.mark.parametrize("why", ["the slot is parked", "", "очередь ждёт 🚦\x00 дальше"])
+def test_a_review_the_merge_queue_holds_sends_nothing_beside_a_short_stop_that_is_told(
+    root, heads_up, project, telegram, runner, why,
+):
+    _held_review(project, why)
+    short = _waiting(project, reason=SHORT_REASON, kind="transient")
+
+    assert _tick(heads_up, runner) == 1
+    assert _tick(heads_up, runner) == 0
+    assert _questions(telegram) == [oq.BRIEF_TEXT]
+    assert _states(root) == {_key(project, short): "sent"}
+
+
+@pytest.mark.parametrize("reason", [
+    None, "", "почта не отвечает 📪\x00 совсем", f"It is no {admission._HELD}",
+])
+def test_a_short_stop_is_told_whatever_its_own_reason_says(root, heads_up, project, telegram, runner, reason):
+    task = _waiting(project, reason=reason, kind="transient")
+
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == [oq.BRIEF_TEXT]
+    assert _states(root) == {_key(project, task): "sent"}
+
+
+def test_a_review_the_queue_released_that_stops_briefly_for_its_own_reason_is_told(
+    root, heads_up, project, telegram, runner,
+):
+    task = _held_review(project)
+    assert _tick(heads_up, runner) == 0
+    with _board(project) as conn:
+        assert kb.unblock_task(conn, task)  # what the queue's release does
+        # The kernel moves a second short stop in a row to triage, so another stop comes between the two.
+        _block(conn, task, kind="capability")
+        assert kb.unblock_task(conn, task)
+        _block(conn, task, reason=SHORT_REASON, kind="transient")
+        assert kb.get_task(conn, task).status == "blocked"
+
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == [oq.BRIEF_TEXT]
+    assert _states(root) == {_key(project, task): "sent"}
+
+
+def test_a_failed_read_of_the_answers_skips_the_board_and_keeps_its_told_keys(
+    root, heads_up, project, telegram, runner, monkeypatch,
+):
+    told = _waiting(project)
+    assert _tick(heads_up, runner) == 1
+    later = _waiting(project, "Another task", reason="Which photo?")
+    real = ow._open_read_only_sqlite
+    failed = []
+
+    class _Board:
+        """The real board connection, except that the read of the owner's answers fails."""
+
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, *args):
+            if args and oq.ANSWERED_EVENT in args[0]:
+                failed.append(sql)
+                raise sqlite3.OperationalError("disk I/O error")
+            return self.conn.execute(sql, *args)
+
+    def answers_fail(path, *, label):
+        conn = real(path, label=label)
+        return _Board(conn) if Path(path).name == "kanban.db" else conn
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ow, "_open_read_only_sqlite", answers_fail)
+        assert _tick(heads_up, runner) == 0
+    assert len(failed) == 1
+    assert _questions(telegram) == [REASON]
+    assert _states(root) == {_key(project, told): "sent"}
+
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == [REASON, "Which photo?"]
+    assert _states(root) == {_key(project, told): "sent", _key(project, later): "sent"}
+
+
+def test_a_failed_second_read_of_the_answers_leaves_the_stop_for_the_next_round(
+    heads_up, project, telegram, runner, monkeypatch,
+):
+    _waiting(project)
+    real = sqlite3.connect
+    failed = []
+
+    class _Board(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if args and oq.ANSWERED_EVENT in args[0]:
+                failed.append(sql)
+                raise sqlite3.OperationalError("disk I/O error")
+            return super().execute(sql, *args)
+
+    def second_look_fails(*args, **kwargs):
+        # Only the look right before a message opens the board without waiting for a writer.
+        return real(*args, **kwargs, **({"factory": _Board} if kwargs.get("timeout") == 0 else {}))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sqlite3, "connect", second_look_fails)
+        assert _tick(heads_up, runner) == 0
+    assert len(failed) == 1
+    assert telegram.sent == []
+
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == [REASON]
+
+
+def test_a_failed_read_of_a_hold_skips_the_board_and_the_next_round_works(
+    heads_up, project, telegram, runner, monkeypatch,
+):
+    _held_review(project)
+    _waiting(project)
+
+    def unreadable(_conn, _task_id):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(admission, "_on_hold", unreadable)
+        assert _tick(heads_up, runner) == 0
+    assert telegram.sent == []
+
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == [REASON]
+
+
+@pytest.mark.parametrize("payload", [None, {}])
+def test_an_answer_record_that_names_no_stop_skips_the_board(heads_up, project, telegram, runner, payload):
+    task = _waiting(project)
+    with _board(project) as conn, kb.write_txn(conn):
+        kb._append_event(conn, task, oq.ANSWERED_EVENT, payload)
+
+    assert _tick(heads_up, runner) == 0
+    assert telegram.sent == []
+
+
+def test_an_answer_that_could_not_be_saved_leaves_the_finding_to_tell(
+    root, heads_up, owner, project, telegram, runner, monkeypatch,
+):
+    task = _finding(project)
+
+    def full(*_args, **_kwargs):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kb, "add_comment", full)  # the last write of the answer, after its record
+        with pytest.raises(sqlite3.OperationalError):
+            _reply(owner, FINDING_TITLE, KEEPS_BLOCKED["stop"])
+
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == [FINDING]
+    assert _states(root) == {_key(project, task): "sent"}
+
+
+@pytest.mark.parametrize("entry", [
+    {"state": "failed", "attempts": 1, "at": 1}, {"state": "sent", "attempts": 1, "at": 1},
+])
+def test_a_record_of_the_previous_version_sends_nothing_for_an_answered_stop_or_a_held_review(
+    root, heads_up, owner, project, telegram, runner, entry,
+):
+    answered, held = _finding(project), _held_review(project)
+    assert _reply(owner, FINDING_TITLE, KEEPS_BLOCKED["stop"]) == "recorded"
+    keys = [_key(project, answered), _key(project, held)]
+    _record(root).write_text(json.dumps({"told": {key: entry for key in keys}}), encoding="utf-8")
+
+    assert _tick(heads_up, runner) == 0
+    assert telegram.sent == []
+    assert _told(root) == {}
