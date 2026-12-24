@@ -27,10 +27,13 @@ _WORKTREE = Path(__file__).resolve().parents[2]
 if str(_WORKTREE) not in sys.path:
     sys.path.insert(0, str(_WORKTREE))
 
+import hermes_state_wal
 from hermes_cli import kanban_db as kb
+from hermes_cli.backup import create_pre_update_backup
 from tests.hermes_cli._kanban_fence_support import (
     add_linked_work_area, cli, create_fenced_board, git, make_git_repo,
     read_only, ready_task, record_git_receipt, register_row, start_removal,
+    permanent_confirmation,
 )
 
 _CHILD = Path(__file__).parent / "_kanban_removal_crash_child.py"
@@ -547,3 +550,222 @@ def test_a_board_that_is_present_is_never_written_over(fence_home):
     assert kb.restore_status(
         kb.get_removal_phase_record(slug)
     )["state"] == kb.RESTORE_STATE_REFUSED
+
+
+# ---------------------------------------------------------------------------
+# 5. A full backup between the removal and the restore: the two files it
+#    leaves beside a recorded store are not foreign, everything else is
+# ---------------------------------------------------------------------------
+
+def _backed_up(slug: str, monkeypatch) -> dict:
+    """:func:`_archived`, then one REAL full backup of the whole home.
+
+    Hermes keeps a new store out of WAL on a SQLite with the WAL-reset bug,
+    and a backup then leaves nothing beside it. So the gate gives the answer
+    of a fixed SQLite, and the store is in WAL. The two files themselves are
+    never made here: the backup has to leave them, or the case stops.
+    """
+    monkeypatch.setattr(
+        hermes_state_wal, "is_sqlite_wal_reset_vulnerable",
+        lambda version_info=None: False,
+    )
+    case = _archived(slug)
+    before = {path.name for path in case["retained"].iterdir()}
+
+    assert create_pre_update_backup(Path(os.environ["HERMES_HOME"])) is not None
+
+    left = {
+        path.name: path.stat().st_size for path in case["retained"].iterdir()
+        if path.name not in before
+    }
+    assert set(left) == {"kanban.db-shm", "kanban.db-wal"}, left
+    assert left["kanban.db-wal"] == 0
+    return case
+
+
+def test_a_restore_after_a_full_backup_gives_the_same_tasks_back(
+    fence_home, monkeypatch
+):
+    """A nightly backup does not cost the owner the way back."""
+    case = _backed_up("backup-restore", monkeypatch)
+    slug = case["slug"]
+
+    result = kb.restore_retained_board(slug, removal_id=case["removal_id"])
+
+    assert result.success, result.message
+    assert result.state == kb.RESTORE_STATE_RESTORED
+    assert case["task"] in case["tasks"]
+    assert _tasks(kb.kanban_db_path(board=slug)) == case["tasks"]
+    # The two files came along with the copy; the store still opens to write.
+    resumed = kb.resume_restored_board(slug)
+    assert resumed.success, resumed.message
+
+
+def test_a_permanent_deletion_after_a_full_backup_works(fence_home, monkeypatch):
+    """The archived board is brought back and then destroyed for good."""
+    case = _backed_up("backup-permanent", monkeypatch)
+    slug = case["slug"]
+
+    continued = kb.continue_archived_removal_as_permanent(slug)
+
+    assert continued.success, continued.message
+    assert not continued.already_done
+    assert not case["retained"].exists()
+
+    removed = kb.remove_board_fenced(
+        slug, mode=kb.RemovalMode.PERMANENT,
+        permanent_confirmation=permanent_confirmation(slug),
+    )
+
+    assert removed.success, removed.message
+    assert register_row(slug)["lifecycle"] == kb.BoardLifecycle.HARD_REMOVED.value
+    assert not kb.board_dir(slug).exists()
+
+
+def test_a_wal_file_with_one_byte_is_still_refused(fence_home):
+    """A WAL with content can hold writes the removal never recorded."""
+    case = _archived("backup-wal-content")
+    slug = case["slug"]
+    (case["retained"] / "kanban.db-wal").write_bytes(b"\0")
+
+    result = kb.restore_retained_board(slug, removal_id=case["removal_id"])
+
+    assert result.success is False
+    assert result.state == kb.RESTORE_STATE_REFUSED
+    assert "TAMPERED: 1 file(s)" in result.message
+    assert "(first: kanban.db-wal)" in result.message
+    assert not kb.board_dir(slug).exists()
+    assert register_row(slug)["lifecycle"] == kb.BoardLifecycle.ARCHIVED.value
+
+
+@pytest.mark.parametrize("foreign", [
+    pytest.param(("stray.db", "stray.db-shm", "stray.db-wal"),
+                 id="store-not-recorded"),
+    pytest.param(("elsewhere/kanban.db-shm", "elsewhere/kanban.db-wal"),
+                 id="not-in-the-folder-of-its-store"),
+    pytest.param(("board.json-shm", "board.json-wal"),
+                 id="recorded-file-is-not-a-store"),
+])
+def test_an_empty_file_beside_no_recorded_store_is_still_refused(
+    fence_home, foreign
+):
+    """The name alone clears nothing: every one of these files counts."""
+    case = _archived("backup-no-store")
+    for relative in foreign:
+        path = case["retained"] / relative
+        path.parent.mkdir(exist_ok=True)
+        path.touch()
+
+    result = kb.restore_retained_board(case["slug"])
+
+    assert result.success is False
+    assert f"TAMPERED: {len(foreign)} file(s)" in result.message
+    assert f"(first: {foreign[0]})" in result.message
+    assert not kb.board_dir(case["slug"]).exists()
+
+
+@pytest.mark.parametrize("foreign", ["smuggled.txt", "kanban.db-journal"])
+def test_another_file_beside_the_two_is_refused_and_counted_alone(
+    fence_home, monkeypatch, foreign
+):
+    """The refusal names the foreign file, not what the backup left."""
+    case = _backed_up("backup-foreign", monkeypatch)
+    (case["retained"] / foreign).write_text("extra", encoding="utf-8")
+
+    result = kb.restore_retained_board(case["slug"])
+
+    assert result.success is False
+    assert "TAMPERED: 1 file(s)" in result.message
+    assert f"(first: {foreign})" in result.message
+    assert not kb.board_dir(case["slug"]).exists()
+
+
+@pytest.mark.parametrize("spoil, needle", [
+    pytest.param(lambda store: store.unlink(),
+                 "INCOMPLETE: kanban.db is recorded", id="missing"),
+    pytest.param(lambda store: store.write_bytes(store.read_bytes() + b"X"),
+                 "TAMPERED: kanban.db is", id="size"),
+    pytest.param(lambda store: store.write_bytes(store.read_bytes()[:-1] + b"X"),
+                 "TAMPERED: the content of kanban.db is", id="content"),
+])
+def test_a_spoiled_store_beside_the_two_files_is_still_refused(
+    fence_home, monkeypatch, spoil, needle
+):
+    """Clearing the two files clears nothing about the store they belong to."""
+    case = _backed_up("backup-spoiled", monkeypatch)
+    spoil(case["retained"] / "kanban.db")
+
+    result = kb.restore_retained_board(case["slug"])
+
+    assert result.success is False
+    assert needle in result.message
+    assert not kb.board_dir(case["slug"]).exists()
+
+
+def test_a_wal_file_whose_size_cannot_be_read_is_refused(fence_home, monkeypatch):
+    """A failed size read never lets the file pass.
+
+    The read fails for real: the ``-wal`` goes away after the set was listed,
+    as it does when another process opens the copy to write and closes it.
+    """
+    case = _backed_up("backup-wal-unreadable", monkeypatch)
+    wal = case["retained"] / "kanban.db-wal"
+    read_digest = kb._file_digest
+
+    def digest_while_the_wal_goes_away(path):
+        wal.unlink(missing_ok=True)
+        return read_digest(path)
+
+    monkeypatch.setattr(kb, "_file_digest", digest_while_the_wal_goes_away)
+
+    result = kb.restore_retained_board(case["slug"])
+
+    assert result.success is False
+    assert "the retained set cannot be read" in result.message
+    assert str(wal) in result.message
+    assert not kb.board_dir(case["slug"]).exists()
+
+
+def test_a_refusal_the_previous_version_recorded_does_not_block_the_restore(
+    fence_home, monkeypatch
+):
+    """An owner whose restore was refused over the two files gets it now."""
+    case = _backed_up("backup-refused-before", monkeypatch)
+    slug = case["slug"]
+    with monkeypatch.context() as previous:
+        # The rule before the change: whatever is not recorded is foreign.
+        previous.setattr(
+            kb, "_foreign_files",
+            lambda root, present, recorded: sorted(present - recorded),
+            raising=False,
+        )
+        refused = kb.restore_retained_board(slug)
+    assert "TAMPERED: 2 file(s)" in refused.message
+    assert kb.RESTORE_JOURNAL_VALIDATED in _steps(slug, ok=False)
+
+    result = kb.restore_retained_board(slug)
+
+    assert result.success, result.message
+    assert _tasks(kb.kanban_db_path(board=slug)) == case["tasks"]
+
+
+def test_a_recorded_store_is_matched_by_its_full_multibyte_path(fence_home):
+    """A store in a sub folder, its name not ASCII, clears its own two files."""
+    kept = fence_home / "retained" / "kept"
+    store = kept / "Anhänge" / "Übersicht 日本語.db"
+    store.parent.mkdir(parents=True)
+    conn = sqlite3.connect(store)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE kept (id TEXT)")
+    conn.close()
+    manifest, reason = kb.retained_set_manifest(kept)
+    assert manifest is not None and manifest["count"] == 1, reason
+
+    assert create_pre_update_backup(fence_home) is not None
+    assert {path.name for path in store.parent.iterdir()} == {
+        store.name, f"{store.name}-shm", f"{store.name}-wal"
+    }
+
+    valid, reason, _ = kb.validate_retained_set(kept, manifest)
+
+    assert valid, reason

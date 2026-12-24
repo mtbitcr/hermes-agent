@@ -129,6 +129,7 @@ from hermes_cli.sqlite_util import (
     InitLockUnavailable,
     add_column_if_missing as _add_column_if_missing,
     cross_process_init_lock as _shared_cross_process_init_lock,
+    foreign_files as _foreign_files,
 )
 from toolsets import get_toolset_names
 
@@ -13137,9 +13138,9 @@ def validate_retained_set(
 
     The complete set — board database, files and metadata — is compared
     against the sizes and digests recorded when §7.3 left the copy. A
-    missing file, a changed size, a changed digest, or a file the manifest
-    does not name all refuse, each with a plain reason. Nothing live is
-    touched here: this function only reads.
+    missing file, a changed size, a changed digest, or a foreign file (what
+    counts as one: ``sqlite_util.foreign_files``) all refuse, each with a
+    plain reason. Nothing live is touched here: this function only reads.
     """
     detail: dict = {"retained": str(retained)}
     if not isinstance(manifest, dict) or not isinstance(
@@ -13183,8 +13184,7 @@ def validate_retained_set(
                     "retained set recorded for it"
                 ), detail
             checked += 1
-        extra = sorted(present - set(recorded))
-        if extra:
+        if extra := _foreign_files(retained, present, set(recorded)):
             return False, (
                 f"TAMPERED: {len(extra)} file(s) the retained set does not "
                 f"record are present in it (first: {extra[0]})"
@@ -13194,7 +13194,7 @@ def validate_retained_set(
     detail["files_validated"] = checked
     return True, (
         f"the retained set at {retained} is complete: {checked} file(s) "
-        "match the recorded sizes and digests, and nothing else is present"
+        "match the recorded sizes and digests, and no foreign file is present"
     ), detail
 
 
