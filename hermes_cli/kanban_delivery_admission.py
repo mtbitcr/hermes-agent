@@ -329,26 +329,58 @@ def board_store(board) -> Optional[Path]:
 
 def _boards() -> list:
     """The participating boards, from the root registry (never from directories): the default board when its store
-    exists, and every registered live board. Raises :class:`Unresolved` when the registry cannot be read, or a
-    registered board is in a lifecycle this version does not settle, has a name that is not its own, or has no
-    readable store: no slot is granted on a view that can miss a participating delivery."""
+    exists, and every registered live board. An archived board whose finished deletion is proved takes no part
+    (:func:`_deleted`). Raises :class:`Unresolved` when the registry cannot be read, or a registered board is in a
+    lifecycle this version does not settle, has a name that is not its own, or has no readable store: no slot is
+    granted on a view that can miss a participating delivery."""
     names = [kb.DEFAULT_BOARD] if (kb.kanban_home() / "kanban.db").is_file() else []
     try:
         with contextlib.closing(kb._register_connect()) as conn:
             kb._ensure_register_initialized(conn)
-            registered = [(row["board_name"], row["lifecycle"]) for row in conn.execute(
-                "SELECT board_name, lifecycle FROM board_register ORDER BY board_name")]
+            registered = [(row["board_name"], row["lifecycle"], row["epoch"]) for row in conn.execute(
+                "SELECT board_name, lifecycle, epoch FROM board_register ORDER BY board_name")]
     except (sqlite3.Error, OSError, ValueError) as error:
         raise Unresolved(f"the board registry cannot be read: {type(error).__name__}") from None
-    for name, lifecycle in registered:
+    for name, lifecycle, epoch in registered:
         if lifecycle == kb.BoardLifecycle.HARD_REMOVED.value or name == kb.DEFAULT_BOARD:
             continue  # its store is gone by the registry's own record; default is read above
         if lifecycle not in (kb.BoardLifecycle.LIVE.value, kb.BoardLifecycle.ARCHIVED.value):
             raise Unresolved(f"board {name!r} is registered {lifecycle}, which grants nothing")
         if board_store(name) is None:
+            if lifecycle == kb.BoardLifecycle.ARCHIVED.value and _deleted(name, epoch):
+                continue  # deleted in the app: its store is gone by its own removal record
             raise Unresolved(f"board {name!r} is registered but its store cannot be found or is not its own")
         names.append(name)
     return names
+
+
+def _deleted(name: str, epoch: int) -> bool:
+    """Whether the board ``name``, registered archived at ``epoch``, was deleted so that it can be undone: nothing is at
+    its store's place, and its own removal record proves that this deletion finished. The phase alone is no proof: a
+    restore that runs, broke off or was refused leaves it at done and shows only in the record's journal, which it
+    writes before anything live. A journal that cannot be read reads as empty, so it must name the retained copy as
+    well. An error is no proof."""
+    try:
+        store = kb.board_dir(name) / "kanban.db"
+        if store.parent.is_symlink():
+            return False  # a link that leads nowhere would read as no store
+        try:
+            store.lstat()
+            return False
+        except FileNotFoundError:
+            pass  # the one answer that says nothing is there
+        record = kb.get_removal_phase_record(name)
+        if record is None or (record.board_name, record.epoch) != (name, epoch):
+            return False
+        copies = kb.journalled_apply_identities(record, action=kb.APPLY_JOURNAL_RETAINED_ARCHIVED)
+        return (record.mode is kb.RemovalMode.REVERSIBLE and record.phase is kb.RemovalPhase.DONE
+                and record.outcome == "archived"
+                and kb.applied_mode_content_marker(record).get("state") == kb.APPLIED_MODE_CONTENT_APPLIED
+                # by its name: the process that deleted may spell the root another way than this one
+                and kb.reversible_retained_path(name, record.removal_id).name in {Path(copy).name for copy in copies}
+                and kb.restore_status(record) is None)
+    except Exception:
+        return False
 
 
 def _rows(path: Path) -> list:
