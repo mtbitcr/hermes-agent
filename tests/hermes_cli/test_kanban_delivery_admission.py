@@ -4478,12 +4478,13 @@ def _deadline_soon(monkeypatch, entry: dict) -> tuple:
     return until, clock
 
 
-def _dispatch(kb, db: Path, spawned: list, conn=None) -> None:
-    """One dispatcher pass of the default board whose spawn callback only records what it is called with."""
+def _dispatch(kb, db: Path, spawned: list, conn=None, **limits) -> None:
+    """One dispatcher pass of the default board whose spawn callback only records what it is called with. ``limits``
+    are the dispatcher's own limits on running workers (``max_in_progress``); none unless a test gives one."""
     own = conn is None
     conn = kb.connect(db_path=db) if own else conn
     try:
-        kb.dispatch_once(conn, board="default", spawn_fn=lambda *args, **kwargs: spawned.append(args))
+        kb.dispatch_once(conn, board="default", spawn_fn=lambda *args, **kwargs: spawned.append(args), **limits)
     finally:
         if own:
             conn.close()
@@ -5899,6 +5900,104 @@ def test_review_fence_source_removal_rolls_back_when_its_binding_fails(exact, ho
     asked, spawned = _asked(monkeypatch), []
     _dispatch(kb, db, spawned)
     assert [task.id for task, *_ in spawned] == [card["id"]] and asked == []
+
+
+# --- the review of the change that holds the merge place starts first ------------------------------------------------
+
+
+def _older(kb, db: Path, card: dict, step: int, seconds: int) -> str:
+    """A plain card (``_plain``) created ``seconds`` before the review card."""
+    plain = _plain(kb, db, card, step)
+    _raw(db, "UPDATE tasks SET created_at = ? WHERE id = ?", card["created_at"] - seconds, plain)
+    return plain
+
+
+def _started(spawned: list, names: dict) -> list:
+    """The launched cards in the order of their launch, by the names the test gives them."""
+    return [names[task.id] for task, *_ in spawned]
+
+
+def test_review_fence_starts_the_holders_review_before_an_older_card(exact, host, monkeypatch):
+    """2026-12-23: the review of the change that held the merge place waited 95 minutes behind older cards, and the
+    place ended 17 minutes before the approval. The holder's review card is ready, a plain card of the same priority
+    is older, so it stands first in the ready read, and one worker may run on the host. The first pass starts the
+    review, on admission's own yes, and the older card stays ready with no run. The review ends, and the next pass,
+    with that place free again, starts the older card."""
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    older = _older(kb, db, card, 0, 60)
+    assert [row["id"] for row in _raw(db, _MAIN_READY)] == [older, card["id"]]
+    names, asked, spawned = {card["id"]: "review", older: "older"}, _asked(monkeypatch), []
+    _dispatch(kb, db, spawned, max_in_progress=1)
+    assert _started(spawned, names) == ["review"]
+    assert asked == [(card["id"], True)]
+    assert _card_row(db, older) == [("ready", None, None)] and _runs(db, older) == []
+    _finish_reviews(kb, host, db, number, head, [{"card": card["id"], "run_id": spawned[0][0].current_run_id}])
+    _dispatch(kb, db, spawned, max_in_progress=1)
+    assert _started(spawned, names) == ["review", "older"]
+    assert _card_row(db, older)[0][0] == "running" and [run["ended_at"] for run in _runs(db, older)] == [None]
+
+
+def test_review_fence_keeps_the_order_of_the_cards_behind_the_holders_review(exact, host, monkeypatch):
+    """Only the review moves. Four plain cards are ready with it: one above its priority and the newest of them, two
+    of its priority, the younger one made first, and one below it and the oldest. One pass starts the review and
+    then these cards in the order the ready read lists them: priority first, then age."""
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    names = {card["id"]: "review"}
+    for name, step, seconds in (("low", -1, 300), ("younger", 0, 60), ("older", 0, 120), ("high", 1, 10)):
+        names[_older(kb, db, card, step, seconds)] = name
+    assert [names[row["id"]] for row in _raw(db, _MAIN_READY)] == ["high", "older", "younger", "review", "low"]
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert _started(spawned, names) == ["review", "high", "older", "younger", "low"]
+    assert asked == [(card["id"], True)]  # the plain cards are outside the fence
+
+
+def test_review_fence_refused_review_leaves_the_free_place_to_an_older_card(exact, host, monkeypatch):
+    """The first in the pass has no right to start: the holder is past its progress deadline, so the queue refuses
+    its review. With one free place the review stays ready with no run and is left as it was, and the older plain
+    card starts in the same pass. The one question shows that the review came first: the pass ends with the start of
+    the older card, so a review behind it is not asked."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    older = _older(kb, db, card, 0, 60)
+    _past_deadline(entry)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    names, before = {card["id"]: "review", older: "older"}, _card_state(db, card["id"])
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned, max_in_progress=1)
+    assert _started(spawned, names) == ["older"]
+    assert _card_row(db, card["id"]) == [("ready", None, None)] and _runs(db, card["id"]) == []
+    assert _card_state(db, card["id"]) == before
+    assert asked == [(card["id"], False)]
+
+
+def test_review_fence_unread_review_cards_start_in_the_order_of_the_ready_read(exact, host, monkeypatch):
+    """The read that tells the review cards apart raises: the fence then names every ready card, so no card moves
+    before another. The review starts between the plain card above it and the one below it, as the ready read lists
+    them, and each card is asked inside its own claim."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    high, low = _plain(kb, db, card, 1), _plain(kb, db, card, -1)
+    fenced = admission.fenced_reviews
+
+    class Failing:
+        def execute(self, *args):
+            raise sqlite3.OperationalError("the board cannot be read")
+    monkeypatch.setattr(admission, "fenced_reviews", lambda conn, ready_rows=(): fenced(Failing(), ready_rows))
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert _started(spawned, {high: "high", card["id"]: "review", low: "low"}) == ["high", "review", "low"]
+    assert asked == [(high, True), (card["id"], True), (low, True)]
 
 
 # --- card 4877: the pause race at the grant --------------------------------------------------------------------------

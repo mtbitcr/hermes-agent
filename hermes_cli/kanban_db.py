@@ -37031,6 +37031,7 @@ def _dispatch_once_locked(
     # claimed only if admission says it may start, asked inside its claim (under its lock); a claimed one runs on.
     from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
     fenced = admission.fenced_reviews(conn, ready_rows)
+    ready_rows.sort(key=lambda row: row["id"] not in fenced)  # stable: the fenced reviews first, the rest as read
     # Per-profile concurrency cap (#21582): when set, track how many
     # workers each assignee already has in flight, and refuse to spawn
     # when this would push that assignee past the cap. Prevents
