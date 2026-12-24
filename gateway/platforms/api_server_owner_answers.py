@@ -143,8 +143,8 @@ def _answer(owner: ow.OwnerContext, ref: str, stop_ref: str, choice: Optional[in
 def _waiting_card(owner: ow.OwnerContext, ref: str) -> Optional[tuple[str, Path, str]]:
     """Resolve *ref* through the owner's own Decisions list to a card stopped for the owner right now.
 
-    Built as ``_waiting_card`` of ``api_server_owner_inputs`` is built, with one difference: the card is held with the
-    block kind ``needs_input``, ``capability`` or ``transient`` (a card that stopped briefly, card P5). Reads the cards
+    Built as ``_waiting_card`` of ``api_server_owner_inputs`` is built, with one difference: the card is held with any
+    block kind, since work the breaker gave up on may have none; ``accept_answer`` reads the stop itself. Reads the cards
     ``list_owner_decisions`` lists, in the same Project scope, and recomputes their keys, so a key is never reversed
     and a native id, a suggestion or a key minted for another owner never matches. Returns ``(board, its kanban.db,
     task id)`` or ``None``, and never writes.
@@ -161,7 +161,7 @@ def _waiting_card(owner: ow.OwnerContext, ref: str) -> Optional[tuple[str, Path,
         try:
             rows = conn.execute(
                 "SELECT id FROM tasks WHERE project_id = ? AND task_kind = 'work' "
-                "AND status = 'blocked' AND block_kind IN ('needs_input', 'capability', 'transient')",
+                "AND status = 'blocked'",
                 (project_id,),
             ).fetchall()
         finally:

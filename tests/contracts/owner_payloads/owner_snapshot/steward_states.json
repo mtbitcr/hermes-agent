@@ -192,7 +192,7 @@
     "lookback_days": 7,
     "needs_attention": [
       {
-        "reason": "Reason not recorded",
+        "reason": "A temporary problem needs another attempt",
         "state": "Blocked",
         "title": "Print the handouts"
       }

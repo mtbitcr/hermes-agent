@@ -29068,6 +29068,8 @@ STOPPED_WORK_GAVE_UP = "gave_up"
 STOPPED_WORK_CAPABILITY = "capability"
 STOPPED_WORK_NONE = "none"
 OWNER_RETRY_EVENT_KIND = "owner_retry"
+# What the owner reads about work that the breaker stopped.
+GAVE_UP_OWNER_REASON = "Raphael tried this work several times and it stopped each time. Should Raphael try it again?"
 
 # The status-transitioning events that SUPERSEDE an older stop. Each one is a
 # deliberate transition someone else authored — an owner compare-and-swap move
@@ -29257,17 +29259,19 @@ def task_owner_waits(
     """Return each task that is waiting on the owner NOW, keyed by task id.
 
     A task waits on the owner exactly when it is ``blocked``, its newest
-    block-transitioning event is a ``blocked`` event that no
+    block-transitioning event is one that no
     :data:`_STOP_SUPERSEDING_EVENT_KINDS` event has superseded (compared by
-    event id), and that block asked the owner: ``block_kind`` is
-    ``needs_input`` or ``capability``. The capability case is decided by
-    :func:`_stopped_work_kind` itself and ``needs_input`` by the same rule, so
-    this can never disagree with :func:`task_stopped_work_states` or the owner
-    retry. A breaker stop (``gave_up``) never counts.
+    event id), and nothing but the owner moves it on: the event is a
+    ``blocked`` event and ``block_kind`` is ``needs_input`` or ``capability``,
+    or the breaker stopped the work (``gave_up``), which no part of Raphael
+    starts again. The last two are decided by :func:`_stopped_work_kind`
+    itself and ``needs_input`` by the same rule, so this can never disagree
+    with :func:`task_stopped_work_states` or the owner retry.
 
-    Each entry is ``{"kind": "needs_input" | "capability", "since":
-    <created_at of that blocked event>, "reason": <its payload reason or
-    None>}``; every other task is absent.
+    Each entry is ``{"kind": "needs_input" | "capability" | "gave_up",
+    "since": <created_at of that event>, "reason": <its payload reason or
+    None; for ``gave_up`` always :data:`GAVE_UP_OWNER_REASON`>}``; every other
+    task is absent.
 
     Batched and read-only: at most three queries per 500 ids, never one per
     task, and no writes, so it runs on a read-only connection. A read that
@@ -29281,8 +29285,7 @@ def task_owner_waits(
             placeholders = ",".join("?" for _ in chunk)
             task_rows = conn.execute(
                 "SELECT id, status, block_kind FROM tasks "
-                f"WHERE id IN ({placeholders}) AND status = 'blocked' "
-                "AND block_kind IN ('needs_input', 'capability')",
+                f"WHERE id IN ({placeholders}) AND status = 'blocked'",
                 chunk,
             ).fetchall()
             if not task_rows:
@@ -29318,29 +29321,25 @@ def task_owner_waits(
                     continue
                 stop_event_id = int(stop["id"])
                 superseding = latest_superseding.get(task_id)
-                if row["block_kind"] == STOPPED_WORK_CAPABILITY:
-                    waiting = _stopped_work_kind(
-                        status=row["status"],
-                        block_kind=row["block_kind"],
-                        stop_kind=stop["kind"],
-                        stop_event_id=stop_event_id,
-                        superseding_event_id=superseding,
-                    ) == STOPPED_WORK_CAPABILITY
-                else:
-                    waiting = (
-                        row["status"] == "blocked"
-                        and stop["kind"] == "blocked"
-                        and not (superseding is not None and superseding > stop_event_id)
-                    )
-                if not waiting:
+                kind = _stopped_work_kind(
+                    status=row["status"], block_kind=row["block_kind"], stop_kind=stop["kind"],
+                    stop_event_id=stop_event_id, superseding_event_id=superseding,
+                )
+                if kind is None and row["block_kind"] == "needs_input" and stop["kind"] == "blocked" and (
+                    superseding is None or superseding <= stop_event_id
+                ):
+                    kind = "needs_input"
+                if kind is None:
                     continue
                 try:
                     payload = json.loads(stop["payload"]) if stop["payload"] else {}
                 except (TypeError, ValueError):
                     payload = {}
                 reason = payload.get("reason") if isinstance(payload, dict) else None
+                if kind == STOPPED_WORK_GAVE_UP:  # its payload holds the error of a run, which is not for the owner
+                    reason = GAVE_UP_OWNER_REASON
                 waits[task_id] = {
-                    "kind": str(row["block_kind"]),
+                    "kind": kind,
                     "since": int(stop["created_at"]),
                     "reason": reason if isinstance(reason, str) else None,
                 }

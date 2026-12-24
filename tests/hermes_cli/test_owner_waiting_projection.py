@@ -375,7 +375,10 @@ def test_a_capability_stop_is_an_owner_decision_with_its_cleaned_reason(owner):
     assert set(decisions) == {
         "Book the placeholder room", "Deploy the placeholder page",
         "Read the placeholder settings", "Resume the placeholder import",
+        "Retry the placeholder upload",
     }
+    # Nothing but the owner starts work again that the breaker gave up on, and its error is not for the owner.
+    assert decisions["Retry the placeholder upload"]["reason"] == kanban_db.GAVE_UP_OWNER_REASON
     assert {(item["authority"], item["kind"]) for item in decisions.values()} == {
         ("task", "owner_input"),
     }
@@ -398,11 +401,8 @@ def test_a_capability_stop_is_an_owner_decision_with_its_cleaned_reason(owner):
         "paused": False,
     }
     assert {item["title"] for item in steward["decisions_needed"]} == set(decisions)
-    # Only the breaker stop stays under attention.
-    assert [item["title"] for item in steward["needs_attention"]] == [
-        "Retry the placeholder upload",
-    ]
-    assert steward["counts"]["needs_attention"] == 1
+    assert steward["needs_attention"] == []
+    assert steward["counts"]["needs_attention"] == 0
 
     # The helper itself: bounded, cleaned, and never showing private detail.
     assert ow.owner_stop_reason(reason) == reason
@@ -787,6 +787,79 @@ def test_without_the_capability_every_output_keeps_todays_shape_and_selection(ow
     }
 
 
+def test_an_idea_in_triage_is_no_problem_but_work_that_came_back_there_is_one(owner):
+    project = _project(owner, "Placeholder ideas")
+    with kanban_db.connect_closing(board=project["board"]) as conn:
+        _card(conn, project, "Offer placeholder vouchers", triage=True)
+        _card(conn, project, "Book the placeholder venue")
+
+    def steward() -> dict:
+        return ow.read_project_snapshot(owner, project["slug"], owner_waiting=True)["steward"]
+
+    assert steward()["needs_attention"] == []
+    assert steward()["execution"]["state"] == "working"
+
+    with kanban_db.connect_closing(board=project["board"]) as conn:
+        looping = _stopped(
+            conn, project, "Reconnect the placeholder mailbox", kind="transient",
+            reason="The placeholder mailbox does not answer.",
+        )
+        assert kanban_db.unblock_task(conn, looping)
+        assert kanban_db.claim_task(conn, looping) is not None
+        assert kanban_db.block_task(
+            conn, looping, reason="The placeholder mailbox does not answer.", kind="transient",
+            expected_run_id=kanban_db.get_task(conn, looping).current_run_id,
+        )
+        assert kanban_db.get_task(conn, looping).status == "triage"
+
+    assert [item["title"] for item in steward()["needs_attention"]] == ["Reconnect the placeholder mailbox"]
+    assert steward()["execution"]["state"] == "needs_attention"
+
+
+def _with_an_idea(owner, **dispatch) -> dict:
+    """A Project that holds one idea and nothing else, with its board's dispatch state as *dispatch* sets it."""
+    project = _project(owner, "Placeholder ideas")
+    with kanban_db.connect_closing(board=project["board"]) as conn:
+        _card(conn, project, "Offer placeholder vouchers", triage=True)
+    kanban_db.write_board_dispatch_state(project["board"], **dispatch)
+    return project
+
+
+def _execution(owner, project: dict) -> dict:
+    return ow.read_project_snapshot(owner, project["slug"], owner_waiting=True)["steward"]["execution"]
+
+
+@pytest.mark.parametrize("dispatch_enabled", [True, False])
+def test_a_project_with_only_an_idea_waits_for_an_approval(owner, dispatch_enabled):
+    project = _with_an_idea(owner, dispatch_enabled=dispatch_enabled)
+
+    assert _execution(owner, project) == {
+        "state": "waiting_for_approval",
+        "summary": "Raphael is waiting for an approved milestone before starting work.",
+        "paused": False,
+    }
+
+
+def test_a_project_with_only_an_idea_keeps_the_text_of_the_owners_pause(owner):
+    project = _with_an_idea(owner, dispatch_enabled=False, dispatch_paused_by_owner=True)
+
+    assert _execution(owner, project) == {
+        "state": "paused", "summary": "Raphael is paused and will not start new work.", "paused": True,
+    }
+
+
+def test_an_idea_beside_finished_work_leaves_the_project_complete(owner):
+    project = _with_an_idea(owner, dispatch_enabled=True)
+    with kanban_db.connect_closing(board=project["board"]) as conn:
+        finished = _card(conn, project, "Book the placeholder venue")
+        assert kanban_db.claim_task(conn, finished) is not None
+        assert kanban_db.complete_task(conn, finished, summary="booked") is True
+
+    assert _execution(owner, project) == {
+        "state": "complete", "summary": "The approved work is complete.", "paused": False,
+    }
+
+
 def test_a_worker_pinned_to_its_board_reads_every_projects_waits(
     tmp_path, monkeypatch,
 ):
@@ -861,10 +934,11 @@ def test_a_worker_pinned_to_its_board_reads_every_projects_waits(
             expected[project["slug"]] = conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks WHERE project_id = ? "
                 "AND task_kind = 'work' AND status = 'blocked' "
-                "AND block_kind IN ('needs_input', 'capability')",
+                "AND (block_kind IN ('needs_input', 'capability') "
+                "OR id IN (SELECT task_id FROM task_events WHERE kind = 'gave_up'))",
                 (project["project_id"],),
             ).fetchone()["n"]
-    assert expected == {first["slug"]: 1, second["slug"]: 2}
+    assert expected == {first["slug"]: 1, second["slug"]: 3}
     for slug, count in expected.items():
         assert sum(
             item["project_slug"] == slug and item["kind"] == "owner_input"
@@ -872,9 +946,7 @@ def test_a_worker_pinned_to_its_board_reads_every_projects_waits(
         ) == count
         assert len(stewards[slug]["decisions_needed"]) == count
         assert stewards[slug]["execution"]["state"] == "waiting_for_you"
-    assert [item["title"] for item in stewards[second["slug"]]["needs_attention"]] == [
-        "Retry the placeholder upload",
-    ]
+    assert stewards[second["slug"]]["needs_attention"] == []
 
     # Pinned to one board, the worker still reaches the root.
     assert kanban_db.kanban_home() == root

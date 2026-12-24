@@ -224,13 +224,16 @@ profile-aware via `get_hermes_home()`. Browse logs with `hermes logs [--follow] 
 
 Every former god file is a **facade** (public entry points + the names other packages import)
 plus **siblings** `<stem>_<topic>.py` in the same directory, each owning one topic. Largest
-families: `hermes_state.py` (21), `gateway/run.py` (15), `tools/mcp_tool.py` (15),
-`hermes_cli/kanban.py` (14), `hermes_cli/web_server.py` (13 + 24 routers), `hermes_cli/auth.py`
-(12), `tools/browser_tool.py` (11), `cli.py` (12 `hermes_cli/cli_*_mixin.py`), `run_agent.py`
-(`agent/turn_*.py`, `agent_init.py`, `conversation_loop.py`).
+families: `hermes_cli/kanban_*.py`, `hermes_state_*.py`, `gateway/run_*.py`, `tools/mcp_tool_*.py`,
+`hermes_cli/web_server_*.py` with `hermes_cli/web_routers/`, `hermes_cli/cli_*_mixin.py`, and
+`agent/turn_*.py` with `agent_init.py` and `conversation_loop.py` for `run_agent.py`.
 
 - **Find code by topic, not by facade:** `grep -rn "def name" <dir>/<stem>_*.py`. Reading the
   facade first is the expensive way (`evals/codebase_navigability/`).
+- **Some siblings do not run in this fork.** `tests/fork_freeze/dormant_modules.json` lists them. A
+  change there passes its own tests and changes nothing in the product. The live dispatcher is in
+  `hermes_cli/kanban_db.py`, not in `kanban_db_dispatch.py`; the live loops of the gateway are in
+  `gateway/kanban_watchers.py`, not in `kanban_watchers_dispatcher.py` or `kanban_watchers_notifier.py`.
 - **Siblings may import each other and late-import the facade** inside functions. A facade
   never imports a sibling at module level *and* gets imported by that sibling at module level.
 - **Patch where production reads.** Siblings often do `from <facade> import name` inside the
@@ -239,9 +242,9 @@ families: `hermes_state.py` (21), `gateway/run.py` (15), `tools/mcp_tool.py` (15
   (blind repointing to defining modules broke 130+ tests).
 - **Compat pointers are OFF LIMITS in-tree.** Old import paths kept alive for external plugins
   (`PLUGIN-COMPAT` blocks, `COMPAT_MANIFEST.md`, `compat_manifest.json`) must not be used by
-  in-tree code or tests; `scripts/check_compat_pointers.py` runs in CI, and
-  `-W error::hermes_cli.plugin_compat.HermesPluginCompatWarning` catches them in the suite.
-  They are removed 2026-09-14 by reverting one commit. Import from the defining module.
+  in-tree code or tests; `scripts/check_compat_pointers.py` runs in CI. The default test run does
+  not make the warning fatal; add `-W error::hermes_cli.plugin_compat.HermesPluginCompatWarning`
+  for that. This fork still holds the blocks. Import from the defining module.
 - **Don't recreate god files.** A file passing ~2,000 lines or a function passing ~300 lines /
   cyclomatic complexity 30 is the signal to split along `<stem>_<topic>` FIRST, in its own
   commit. New behaviour goes in a new or topical sibling — never appended to a facade.
@@ -1086,9 +1089,10 @@ on a 16+ core developer machine with API keys set diverges from CI in ways
 that have caused multiple "works locally, fails in CI" incidents (and the reverse).
 
 ```bash
-scripts/run_tests.sh                                    # full suite
+scripts/run_tests.sh                                    # default suite, without integration, e2e and docker
+scripts/run_tests.sh --include-integration              # those three folders too
 scripts/run_tests.sh tests/gateway/                     # one directory
-scripts/run_tests.sh tests/agent/test_foo.py -k test_x  # runner is file-granular; -k narrows
+scripts/run_tests.sh tests/agent/test_account_usage.py -k NAME  # runner is file-granular; -k narrows
 scripts/run_tests.sh -v --tb=long                       # pytest flags pass through
 ```
 
@@ -1176,7 +1180,7 @@ extract, not to regex around it.
 | Area | Read | Covers |
 |---|---|---|
 | `run_agent.py`, `agent/` | `agent/AGENTS.md` | AIAgent + mixins, turn phases, caching integrity, message-flow invariants, compression, model/aux resolution |
-| `cli.py`, `hermes_cli/`, `main.py` | `hermes_cli/AGENTS.md` | CLI mixins, `_SLASH_DISPATCH`, slash registry, config system + loaders, skins, `hermes update` pipeline, profiles / multiplex |
+| `cli.py`, `hermes_cli/` | `hermes_cli/AGENTS.md` | CLI mixins, `_SLASH_DISPATCH`, slash registry, config system + loaders, skins, `hermes update` pipeline, profiles / multiplex |
 | `gateway/` | `gateway/AGENTS.md` | Adapters, two message guards, streaming contract, background notifications, gateway vs desktop lifecycle, token locks, scoped secrets |
 | `tools/`, `toolsets.py`, `model_tools.py` | `tools/AGENTS.md` | Adding tools, registry, toolsets, delegation, cross-tool references, backends |
 | `plugins/`, `hermes_cli/plugins*.py` | `plugins/AGENTS.md` | Plugin kinds, native compat contract, in-tree policy, Sep-2026 compat window |

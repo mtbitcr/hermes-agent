@@ -61,7 +61,7 @@ from hermes_constants import (
 )
 from registration_lifecycle import replacement_coordinator
 from utils import env_var_enabled, fast_safe_load
-from hermes_cli.config import cfg_get, load_config_readonly
+from hermes_cli.config import _ROUTE_LOCKS_HELD, cfg_get, load_config_readonly
 from hermes_cli.middleware import OBSERVER_SCHEMA_VERSION, VALID_MIDDLEWARE
 from hermes_cli.plugin_capabilities import (  # noqa: F401 — re-exported
     CAPABILITY_REGISTRY,
@@ -5835,9 +5835,15 @@ def _delivery_manager() -> PluginManager:
 
     ``getattr`` with a ``True`` default so test doubles that monkeypatch
     ``get_plugin_manager()`` with a bare namespace are invoked untouched.
+
+    Inside a role save (``_ROUTE_LOCKS_HELD``) the load is neither started nor
+    awaited: the save holds ``_CONFIG_LOCK``, which a load in another thread
+    needs while it holds ``_discovery_lock``, so the two could wait for each
+    other for good. Plugins that are not loaded yet miss the notices of that
+    save; the first call outside a role save loads them.
     """
     manager = get_plugin_manager()
-    if not getattr(manager, "_discovered", True):
+    if not getattr(manager, "_discovered", True) and not _ROUTE_LOCKS_HELD.get():
         _join_background_discovery()
         manager.discover_and_load()
     return manager
