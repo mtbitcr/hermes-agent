@@ -231,3 +231,22 @@ def write_txn(conn: sqlite3.Connection):
         raise
     else:
         conn.execute("COMMIT")
+
+
+def foreign_files(root: Path, present: set[str], recorded: set[str]) -> list[str]:
+    """The files in *present* that *recorded* does not account for, sorted.
+
+    Both hold paths relative to *root*. A recorded store (a ``.db`` file, the
+    rule the full backup opens stores by) also accounts for its ``-shm`` and
+    its empty ``-wal``: a read-only open of a WAL store creates both, cannot
+    remove them on close, and leaves no data in either. A ``-wal`` with content
+    stays foreign, because the next open could replay it into the store. An
+    ``OSError`` from the size read goes to the caller: a file whose size nobody
+    could read must never pass.
+    """
+    stores = {path for path in recorded if Path(path).suffix == ".db"}
+    foreign = present - recorded - {f"{store}-shm" for store in stores}
+    for wal in foreign & {f"{store}-wal" for store in stores}:
+        if (root / wal).stat().st_size == 0:
+            foreign.remove(wal)
+    return sorted(foreign)
