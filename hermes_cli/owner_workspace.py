@@ -2957,10 +2957,28 @@ _OWNER_UNKNOWN_COST = {
 }
 
 
+def shown_file_name(raw: str) -> str:
+    """The name of a stored file as the owner reads it: every printable character stays, so two names that differ in an
+    ordinary sign stay different. A quote, a slash and each invisible or control character becomes ``_``, because they
+    end a header value or a path. An HTTP header takes ASCII only: use :func:`header_file_name` there."""
+    name = raw or ""
+    # Old rows can contain a path. Never expose its parent directories.
+    if name.startswith(("/", "./", "../")):
+        name = Path(name).name
+    shown = "".join(
+        char if char.isprintable() and char not in "\"/\\\u034f\u115f\u1160\u2800\u3164\uffa0" else "_"
+        for char in name
+    )
+    return shown if shown.strip(" .") else "attachment"
+
+
+def header_file_name(shown: str) -> str:
+    """*shown* for ``filename="..."`` of a Content-Disposition header: every character outside a small ASCII set is ``_``."""
+    return re.sub(r"[^A-Za-z0-9._ -]", "_", shown)
+
+
 def _owner_project_attachment_projection(row: sqlite3.Row) -> dict:
-    filename = re.sub(
-        r"[^A-Za-z0-9._ -]", "_", Path(str(row["filename"] or "attachment")).name
-    ).strip() or "attachment"
+    filename = shown_file_name(str(row["filename"] or ""))
     media_type = str(row["content_type"] or "").strip()
     if not _OWNER_PROJECT_MEDIA_TYPE_RE.fullmatch(media_type):
         media_type = "application/octet-stream"

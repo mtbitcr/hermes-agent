@@ -67,6 +67,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import quote
 
 # Sentinel returned by _resolve_request_profile when a /p/<profile>/ prefix
 # names a profile this gateway does not serve (→ 404). Distinct from None
@@ -13570,6 +13571,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     status=404,
                 )
             from hermes_cli.owner_workspace import (
+                header_file_name,
                 read_project_attachment,
                 resolve_owner_context,
             )
@@ -13612,7 +13614,9 @@ class APIServerAdapter(BasePlatformAdapter):
             body=attachment["body"],
             content_type=attachment["media_type"],
             headers={
-                "Content-Disposition": f'attachment; filename="{attachment["filename"]}"',
+                "Content-Disposition": f'attachment; filename="{header_file_name(attachment["filename"])}"',
+                # The app reads the header above strictly, so the whole name travels in a header of its own.
+                "X-File-Name": quote(attachment["filename"], safe=""),
                 "Cache-Control": "no-store",
             },
         )
