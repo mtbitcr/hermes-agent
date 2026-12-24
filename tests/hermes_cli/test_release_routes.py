@@ -912,7 +912,7 @@ gateway:
       - GET /v1/models
 copy: *shared
 """,
-        "the parser shows an anchor &shared on the value of 'gateway'",
+        "the parser shows an anchor on the value of 'gateway' (line 2, column 3)",
         id="i-an-anchor-on-a-line-of-its-own-under-gateway",
     ),
     pytest.param(
@@ -924,7 +924,7 @@ gateway:
       - GET /v1/models
   copy: *shared
 """,
-        "the parser shows an anchor &shared on the value of 'api_server'",
+        "the parser shows an anchor on the value of 'api_server' (line 3, column 5)",
         id="i-an-anchor-on-a-line-of-its-own-under-api_server",
     ),
     pytest.param(
@@ -935,7 +935,7 @@ gateway:
     allowed_routes:
       - GET /v1/models
 """,
-        "the parser shows a tag 'tag:yaml.org,2002:map' on the value of 'gateway'",
+        "the parser shows a tag on the value of 'gateway' (line 2, column 3)",
         id="i-a-tag-map-on-a-line-of-its-own",
     ),
     pytest.param(
@@ -946,7 +946,7 @@ gateway:
     allowed_routes:
       - GET /v1/models
 """,
-        "the parser shows an anchor &root on the root",
+        "the parser shows an anchor on the root (line 1, column 1)",
         id="i-an-anchor-on-the-root-mapping",
     ),
     # More forms of the first review: the duplicates in the other order, other spellings of a
@@ -1066,7 +1066,7 @@ gateway:
     allowed_routes:
       - GET /v1/models
 """,
-        "the parser shows a tag 'tag:yaml.org,2002:map' on the value of 'api_server'",
+        "the parser shows a tag on the value of 'api_server' (line 3, column 5)",
         id="i-a-tag-map-on-a-line-of-its-own-under-api_server",
     ),
     pytest.param(
@@ -1077,7 +1077,7 @@ gateway:
     allowed_routes:
       - GET /v1/models
 """,
-        "the parser shows a tag 'tag:yaml.org,2002:map' on the root",
+        "the parser shows a tag on the root (line 1, column 1)",
         id="i-a-tag-on-the-root-mapping",
     ),
 ]
