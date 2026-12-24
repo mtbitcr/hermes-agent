@@ -29,10 +29,11 @@ from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
 from cron import executions, jobs, scheduler
 from cron import owner_manual
 from cron.owner_manual import OwnerRunNowRefused
-from gateway.config import PlatformConfig
+from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms import api_server
 from gateway.platforms import api_server_cron_run_now as run_now
 from gateway.platforms.api_server import APIServerAdapter
+from gateway.platforms.base import SendResult
 
 pytestmark = pytest.mark.linux_only  # The core needs the POSIX flock script runner.
 
@@ -1617,3 +1618,140 @@ async def test_a_fence_path_replaced_by_a_symlink_never_proves_teardown(world, t
             await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
         finally:
             os.close(original)
+
+
+# --- the result leaves once, through the live connections of the gateway ---
+
+CHAT = "-1009876543210"
+
+
+class _LiveTelegram:
+    """A connected Telegram adapter without the wire behind ``send``."""
+
+    platform = Platform.TELEGRAM
+    MAX_MESSAGE_LENGTH = 4096
+
+    def __init__(self, adapter):
+        self._adapter, self.sent = adapter, []
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        self.sent.append((chat_id, content, asyncio.get_running_loop(), self._adapter._pending_agent_requests))
+        return SendResult(success=True, message_id="101", raw_response={"message_ids": ["101"]})
+
+
+@pytest.fixture
+def standalone(world, monkeypatch):
+    """The job with a Telegram receiver; yields what the real delivery sends without a live connection."""
+    snapshot = json.loads(world.store.read_text(encoding="utf-8"))
+    snapshot["jobs"][0]["deliver"] = f"telegram:{CHAT}"
+    world.store.write_text(json.dumps(snapshot, indent=4) + "\n", encoding="utf-8")
+    config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="synthetic")})
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda *a, **k: config)
+    sent = []
+
+    async def send(_platform, _config, chat_id, message, **_kwargs):
+        sent.append((chat_id, message))
+        return {"success": True}
+
+    monkeypatch.setattr("tools.send_message_tool._send_to_platform", send)
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_the_result_goes_once_through_the_gateways_live_connections(world, standalone):
+    before = world.store.read_bytes()
+    live = _LiveTelegram(world.adapter)
+    world.runner.adapters = {Platform.TELEGRAM: live}
+    request_id = str(uuid4())
+    async with _client(world.adapter) as cli:
+        first = await _post(cli, _body(request_id))
+        receipt = await first.json()
+        again = await _post(cli, _body(request_id))
+        assert (first.status, set(receipt), receipt["status"]) == (202, RECEIPT_FIELDS, "completed")
+        assert (again.status, await again.json()) == (200, receipt)
+        await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+    [(chat_id, text, loop, pending)] = live.sent
+    assert chat_id == CHAT and "synthetic job output" in text and loop is asyncio.get_running_loop()
+    assert pending == 1  # a shutdown waits for this run while its message is on the way
+    assert standalone == [] and world.store.read_bytes() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["read-raises", "missing", "empty"])
+async def test_unreadable_live_connections_do_not_stop_the_run(world, standalone, monkeypatch, caplog, why):
+    def unreadable(_runner):
+        raise OSError("synthetic connection detail")
+
+    if why == "read-raises":
+        monkeypatch.setattr("cron.scheduler_preflight.served_profile_adapters", unreadable)
+    elif why == "missing":
+        del world.runner.adapters
+    async with _client(world.adapter) as cli:
+        response = await _post(cli, _body(str(uuid4())))
+        assert (response.status, (await response.json())["status"]) == (202, "completed")
+    [(chat_id, text)] = standalone
+    assert chat_id == CHAT and "synthetic job output" in text
+    assert ("OSError" in caplog.text) is (why == "read-raises")
+    assert "synthetic connection detail" not in caplog.text
+
+
+@pytest.fixture
+def run_served(world, standalone, monkeypatch):
+    """A second profile this gateway serves, with the same job and its own key; yields one run of it."""
+    from hermes_cli import profiles
+
+    worker = world.home / "profiles" / "worker_alpha"
+    (worker / "cron").mkdir(parents=True)
+    (worker / "scripts").mkdir()
+    (worker / "scripts" / "job.py").write_text(SCRIPT, encoding="utf-8")
+    shutil.copy(world.store, worker / "cron" / "jobs.json")
+    _write_config(worker, binding={**BINDING, "profile": "worker_alpha"})
+    (worker / ".env").write_text(f"API_SERVER_KEY={WORKER_SCOPED_KEY}\n", encoding="utf-8")
+    monkeypatch.setattr("agent.secret_scope._MULTIPLEX_ACTIVE", True)
+    world.runner.config.multiplex_profiles = True
+    monkeypatch.setattr(
+        profiles, "profiles_to_serve", lambda **_kwargs: [(PROFILE, world.home), ("worker_alpha", worker)]
+    )
+
+    async def run():
+        async with _client(world.adapter) as cli:
+            response = await _post(
+                cli, _body(str(uuid4())), key=WORKER_SCOPED_KEY, path=f"/p/worker_alpha{PATH}",
+                query=[("profile", "worker_alpha")],
+            )
+            assert (response.status, (await response.json())["status"]) == (202, "completed")
+            await _until(lambda: world.adapter._pending_agent_requests == 0, "reservation released")
+
+    return run
+
+
+@pytest.mark.asyncio
+async def test_a_served_profiles_result_never_leaves_through_another_profiles_connection(
+    world, standalone, run_served,
+):
+    launch, own = _LiveTelegram(world.adapter), _LiveTelegram(world.adapter)
+    world.runner.adapters = {Platform.TELEGRAM: launch}
+    world.runner._profile_adapters = {"worker_alpha": {Platform.TELEGRAM: own}}
+    await run_served()
+    assert [chat_id for chat_id, *_ in own.sent] == [CHAT]
+    world.runner._profile_adapters = {}
+    await run_served()
+    assert len(own.sent) == 1 and launch.sent == [] and standalone == []
+
+
+@pytest.mark.asyncio
+async def test_a_served_profile_without_a_bot_sends_where_its_route_points(world, standalone, run_served):
+    path = world.home / "config.yaml"
+    config = yaml.safe_load(path.read_text(encoding="utf-8"))
+    config["profile_routes"] = [
+        {"name": "reports", "platform": "telegram", "chat_id": CHAT, "profile": "worker_alpha"}
+    ]
+    path.write_text(yaml.safe_dump(config), encoding="utf-8")
+    launch = _LiveTelegram(world.adapter)
+    world.runner.adapters = {Platform.TELEGRAM: launch}
+    await run_served()
+    assert [chat_id for chat_id, *_ in launch.sent] == [CHAT] and standalone == []
+    # With the launch bot gone too, the ticker hands over no connection at all, not an empty shared one.
+    world.runner.adapters = {}
+    await run_served()
+    assert len(launch.sent) == 1 and [chat_id for chat_id, _ in standalone] == [CHAT]

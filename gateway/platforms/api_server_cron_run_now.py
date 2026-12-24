@@ -417,7 +417,21 @@ def _settle(future: Any, outcome: tuple) -> None:
         pass
 
 
-def _start_worker(adapter: Any, reservation: dict, loop: Any, settled: Any, grant: Any, call: dict) -> None:
+def _live_adapters(runner: Any) -> Any:
+    """The adapter map scheduled fires of the served profile deliver through; None when it has none or
+    it cannot be read, and the delivery then takes its own path without live connections."""
+    try:
+        from cron.scheduler_preflight import served_profile_adapters
+
+        return served_profile_adapters(runner) or None
+    except Exception as exc:
+        logger.warning("cron run-now live connections did not resolve: %s", type(exc).__name__)
+        return None
+
+
+def _start_worker(
+    adapter: Any, reservation: dict, loop: Any, settled: Any, grant: Any, call: dict, runner: Any,
+) -> None:
     """Run one start, then hold the drain reservation until this start's own work is proved absent.
 
     A proven refusal started nothing. A bound fence inode proves teardown once it and the path are free.
@@ -441,7 +455,8 @@ def _start_worker(adapter: Any, reservation: dict, loop: Any, settled: Any, gran
             watcher.start()
         except Exception:
             watcher = None  # unwatched: the binds before and after the call remain
-        outcome = ("result", _call_core(grant, call, "start"))
+        live = {"adapters": _live_adapters(runner), "loop": loop}
+        outcome = ("result", _call_core(grant, {**call, **live}, "start"))
     except OwnerRunNowRefused as exc:
         outcome = ("refused", str(exc.args[0]) if exc.args else "")
     except BaseException as exc:  # an unproved failure: the same key decides later
@@ -609,7 +624,7 @@ def route(adapter: Any) -> Any:
             settled = loop.create_future()
             worker = threading.Thread(
                 target=contextvars.copy_context().run,
-                args=(_start_worker, adapter, reservation, loop, settled, grant, call),
+                args=(_start_worker, adapter, reservation, loop, settled, grant, call, runner),
                 name="cron-run-now",
                 daemon=True,
             )
