@@ -45,6 +45,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
+import yaml
+
 from agent import estop
 from hermes_cli import (
     release_guards, release_host_actions, release_job_script, release_ledger, release_owner_app_build,
@@ -75,6 +77,7 @@ from hermes_cli.release_routes import RoutePlan
 from hermes_cli.release_runner import SANDBOX_TUNNEL_UNIT, run_release
 from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_is_deleted
 from tools import send_message_senders
+from utils import yaml_fault
 
 # The archive check of the owner app fetch (card 2), after the first platform unit stop, opens the
 # archive with tarfile, which tries each compression format in turn and imports its module on first
@@ -635,7 +638,7 @@ def _platform_part(
             # watch's rule reads, here before the units stop: unknown, a plan that adds a route
             # refuses.
             if release_runner.adds_routes(actions.planned_routes):
-                actions.listener_base = owner_write_watch._listener_base()
+                actions.listener_base = _listener_base()
             # The batch's job script move, bound to NEW and checked before any pause: an
             # invalid or mismatched one refuses here, with nothing changed.
             job_script = _job_script(get_default_hermes_root(), settings, reader, pins)
@@ -1474,7 +1477,7 @@ def _platform_recovery(
         return "failed", host, None
     if saved and release_runner.adds_routes(actions.planned_routes):
         try:  # before any unit stops; unknown, no route proves itself, so NEW is not kept
-            actions.listener_base = owner_write_watch._listener_base()
+            actions.listener_base = _listener_base()
         except Exception as error:
             print(f"The local listener's address is unknown ({type(error).__name__}: {error}).")
     # The trees decide the batch's job script move. A move needs the default snapshot root, as its
@@ -1784,6 +1787,16 @@ def _saved(root: Path, settings: dict[str, Any], new: str) -> bool:
     except (OSError, ValueError):  # no proof: the configuration is compared as before
         pass
     return True
+
+
+def _listener_base() -> str:
+    """The local listener's address by the owner write watch's rule. A settings file that cannot be
+    read raises without the reader's own text, which can carry a name from the file."""
+    try:
+        return owner_write_watch._listener_base()
+    except (yaml.YAMLError, ValueError, LookupError, AttributeError) as error:
+        fault = yaml_fault(error)
+    raise owner_write_watch.ListenerUnknown(f"the settings file: {fault}")
 
 
 def _snapshot_plan(

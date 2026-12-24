@@ -33,7 +33,7 @@ from hermes_cli.default_soul import DEFAULT_SOUL_MD, is_legacy_template_soul
 from hermes_cli.secret_prompt import masked_secret_prompt
 # Re-export from hermes_constants — canonical definition lives there.
 from hermes_constants import get_hermes_home, get_process_hermes_home  # noqa: F401
-from utils import _fast_yaml_loader, atomic_replace, atomic_yaml_write, fast_safe_load
+from utils import _fast_yaml_loader, atomic_replace, atomic_yaml_write, fast_safe_load, yaml_fault
 
 try:  # POSIX
     import fcntl
@@ -87,10 +87,11 @@ def _warn_config_parse_failure(
     ``"last-known-good"`` (in-process retention of the previously loaded config — see the codex#31188 port
     in ``_load_config_impl``).
     """
+    fault = yaml_fault(exc)
     try:
         st = config_path.stat()
         key = (str(config_path), st.st_mtime_ns, st.st_size)
-        _CONFIG_PARSE_FAILURES[str(config_path)] = (st.st_mtime_ns, st.st_size, str(exc))
+        _CONFIG_PARSE_FAILURES[str(config_path)] = (st.st_mtime_ns, st.st_size, fault)
     except OSError:
         key = (str(config_path), 0, 0)
     if key in _CONFIG_PARSE_WARNED:
@@ -98,7 +99,7 @@ def _warn_config_parse_failure(
     _CONFIG_PARSE_WARNED.add(key)
     from hermes_cli.config_backups import backup_config
     backup_path = backup_config(config_path, "corrupt")
-    msg = f"Failed to parse {config_path}: {exc}. " + _PARSE_FAILURE_FALLBACK_MSG.get(
+    msg = f"Failed to parse {config_path}: {fault}. " + _PARSE_FAILURE_FALLBACK_MSG.get(
         fallback, _PARSE_FAILURE_DEFAULTS_MSG)
     if backup_path is not None:
         msg += f" A copy of the corrupted file was saved to {backup_path}."
