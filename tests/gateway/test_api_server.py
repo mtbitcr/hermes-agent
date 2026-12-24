@@ -4503,7 +4503,7 @@ class TestOwnerWorkspaceProjectSnapshotEndpoint:
     async def test_attachment_stream_is_exact_and_non_cacheable(self, adapter):
         expected = {
             "id": "7",
-            "filename": "owner-note.txt",
+            "filename": "Notiz für März.txt",
             "media_type": "text/plain",
             "size": 16,
             "created_at": "2026-08-21T00:00:00Z",
@@ -4525,7 +4525,8 @@ class TestOwnerWorkspaceProjectSnapshotEndpoint:
         assert resp.status == 200
         assert body == b"safe owner bytes"
         assert resp.headers["Content-Type"].startswith("text/plain")
-        assert resp.headers["Content-Disposition"] == 'attachment; filename="owner-note.txt"'
+        assert resp.headers["Content-Disposition"] == 'attachment; filename="Notiz f_r M_rz.txt"'
+        assert resp.headers["X-File-Name"] == "Notiz%20f%C3%BCr%20M%C3%A4rz.txt"
         assert resp.headers["Cache-Control"] == "no-store"
         read.assert_called_once_with(ANY, "shoe-shop", "7")
 
