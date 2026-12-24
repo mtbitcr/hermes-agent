@@ -957,7 +957,7 @@ def download_attachment(attachment_id: int, request: Request, board: Optional[st
     )
     if _workspace_response is not None:
         att, data = _workspace_response
-        safe_name = _workspace_sanitize_filename(att.filename)
+        safe_name = owner_workspace.header_file_name(owner_workspace.shown_file_name(att.filename))
         return Response(
             content=data,
             status_code=200,
@@ -3365,7 +3365,6 @@ def set_orchestration_settings(payload: OrchestrationSettingsBody):
 # anything).
 
 _WORKSPACE_MEDIA_TYPE_RE = re.compile(r"^[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+$")
-_WORKSPACE_UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._ -]")
 
 
 def _is_workspace_machine_call(request: Request) -> bool:
@@ -3827,12 +3826,6 @@ def _workspace_iso_timestamp(value: Optional[int]) -> Optional[str]:
         return None
 
 
-def _workspace_sanitize_filename(name: str) -> str:
-    base = Path(name or "attachment").name
-    cleaned = _WORKSPACE_UNSAFE_FILENAME_RE.sub("_", base).strip() or "attachment"
-    return cleaned
-
-
 def _workspace_validate_media_type(content_type: Optional[str]) -> str:
     ct = (content_type or "").strip()
     if ct and _WORKSPACE_MEDIA_TYPE_RE.match(ct):
@@ -4083,7 +4076,7 @@ def _workspace_task_attachments_response(task_id: str) -> Optional[dict]:
             "attachments": [
                 {
                     "id": a.id,
-                    "filename": _workspace_sanitize_filename(a.filename),
+                    "filename": owner_workspace.shown_file_name(a.filename),
                     "media_type": _workspace_validate_media_type(a.content_type),
                     "size": a.size,
                     "created_at": _workspace_iso_timestamp(a.created_at),
