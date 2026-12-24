@@ -1,4 +1,4 @@
-"""Check the one or two files that an owner answer may add to a card a delivery sent back; reads the store and git, writes nothing."""
+"""Check the one or two files that an owner answer may add to a card a delivery or its own review sent back; reads the store and git, writes nothing."""
 
 from __future__ import annotations
 
@@ -150,7 +150,11 @@ def check_added_files(
         return _refused("no_write_scope")
     if owned is None or "." in owned:
         return _refused("whole_repository")
-    if not _made_as_return_card(conn, task_id):
+    # A review returns the card itself, not a new card made to carry it on, so only the card's own events show it.
+    if not _made_as_return_card(conn, task_id) and not conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'changes_requested' LIMIT 1",
+        (task_id,),
+    ).fetchone():
         return _refused("not_a_return_card")
     if not all(single._is_canonical(path) for path in paths):
         return _refused("not_canonical")
