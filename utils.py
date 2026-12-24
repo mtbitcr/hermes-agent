@@ -4,6 +4,7 @@ import errno
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -391,6 +392,26 @@ _fast_yaml_loader = getattr(yaml, "CSafeLoader", None) or yaml.SafeLoader
 def fast_safe_load(stream: Any) -> Any:
     """``yaml.safe_load`` (same inputs, same result) using the libyaml C loader when available."""
     return yaml.load(stream, Loader=_fast_yaml_loader)
+
+
+def yaml_fault(error: Exception) -> str:
+    """What is wrong with a YAML file and where, without any name or value from the file.
+
+    PyYAML quotes every name it copies from the file (an anchor, alias, tag or handle), so each text
+    ends before its first quote. An error of a typed value (``!!int word``) carries the value and no
+    place: only its type is given."""
+    if isinstance(error, (OSError, UnicodeError, TypeError, yaml.reader.ReaderError)):
+        return str(error)  # a path, a position or a type, never a name from the file
+    fault = type(error).__name__
+    if isinstance(error, yaml.MarkedYAMLError) and (error.context_mark or error.problem_mark):
+        parts = []
+        for text, mark in ((error.context, error.context_mark), (error.problem, error.problem_mark)):
+            if cut := re.split("['\"]", text or "", maxsplit=1)[0].strip():
+                parts.append(cut)
+            if mark is not None:
+                parts.append(f"line {mark.line + 1}, column {mark.column + 1}")
+        fault += f": {', '.join(parts)}"
+    return fault
 
 
 def _env_number(key: str, default, cast):

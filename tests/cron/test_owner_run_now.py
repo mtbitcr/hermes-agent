@@ -1,5 +1,6 @@
 """Owner manual runs against a disposable named profile and real cron stores."""
 
+import asyncio
 import contextlib
 import errno
 import json
@@ -2261,3 +2262,488 @@ def test_unfinished_earlier_ledger_row_blocks_until_recovered(pilot):
     assert earlier["status"] == "unknown" and "owner_request_digest" not in earlier
     assert [row["id"] for row in executions.list_executions(job_id=JOB_ID)] == ["earlier"]
     assert store.read_bytes() == before
+
+
+# --- the result reaches the owner through the scheduled run's own delivery, once ---
+
+CHAT = "-1009876543210"
+
+
+@pytest.fixture
+def outbox(pilot, monkeypatch):
+    """The pilot job with a Telegram receiver. The real delivery runs up to its last step, the send:
+    ``sent`` keeps every hand-over, and ``during`` is called while one is in progress."""
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+    _home, store, _grant, _ = pilot
+    box = SimpleNamespace(sent=[], during=lambda: None)
+
+    async def send(platform, _config, chat_id, message, thread_id=None, **_kwargs):
+        box.sent.append((platform.value, chat_id, thread_id, message))
+        box.during()
+        return {"success": True}
+
+    config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="synthetic")})
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda *a, **k: config)
+    monkeypatch.setattr("tools.send_message_tool._send_to_platform", send)
+    _edit(store, _set(deliver=f"telegram:{CHAT}"))
+    return box
+
+
+def _edit(store, change):
+    snapshot = json.loads(store.read_text())
+    change(snapshot["jobs"])
+    store.write_text(json.dumps(snapshot, indent=4) + "\n")
+
+
+def _script(home, body):
+    (home / "scripts" / "job.py").write_text(body + "\n", encoding="utf-8")
+
+
+def _outcome(receipt):
+    return executions.get_execution(receipt["id"])["delivery_outcome"]
+
+
+def _saved(home, receipt):
+    return (home / "cron" / "owner-manual" / f"{receipt['id']}.md").read_text(encoding="utf-8")
+
+
+def _planned_run_sends(outbox, monkeypatch):
+    """What the job's next planned run hands to the sender."""
+    earlier = len(outbox.sent)
+    _set_due_clock(monkeypatch)
+    scheduler.tick(verbose=False)
+    assert [row["scheduled_instant"] for row in executions.list_executions(job_id=JOB_ID)] == [SLOT.isoformat()]
+    return outbox.sent[earlier:]
+
+
+@pytest.mark.parametrize(
+    ("deliver", "text"),
+    [
+        (f"telegram:{CHAT}", "synthetic job output"),
+        ([f"telegram:{CHAT}"], "synthetic job output"),
+        (f"telegram:{CHAT}", "grüße ✓ 雪 \0 end"),
+    ],
+    ids=["plain", "receiver-list-of-an-older-version", "multibyte-and-nul"],
+)
+def test_result_reaches_the_scheduled_receiver_once(pilot, outbox, monkeypatch, deliver, text):
+    home, store, grant, _ = pilot
+    _edit(store, _set(deliver=deliver))
+    _script(home, f"print({text!r})")
+    key = str(uuid4())
+    receipt = _request(grant, key)
+    assert (receipt["status"], _outcome(receipt)) == ("completed", "delivered")
+    [message] = outbox.sent
+    assert message[:3] == ("telegram", CHAT, None) and text in message[3]
+    assert _request(grant, key) == receipt and _request(grant, key, mode="status") == receipt
+    assert outbox.sent == [message]
+
+    assert _planned_run_sends(outbox, monkeypatch) == [message]
+    _assert_slot_fired_once()
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["pass", "print('  ')", "print('[SILENT]')", "print('NO_REPLY')", "print('{\"wakeAgent\": false}')"],
+    ids=["empty", "blank", "silent-marker", "no-reply", "wake-gate"],
+)
+def test_output_the_scheduled_run_keeps_silent_sends_nothing(pilot, outbox, monkeypatch, body):
+    home, _store, grant, _ = pilot
+    _script(home, body)
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("completed", "suppressed")
+    assert _planned_run_sends(outbox, monkeypatch) == [] and outbox.sent == []
+
+
+def test_blank_text_from_the_runner_sends_nothing(pilot, outbox, monkeypatch):
+    # run_job marks an empty script output silent itself; the rule also holds for a text it leaves blank.
+    _home, _store, grant, _ = pilot
+    monkeypatch.setattr(scheduler, "run_job", lambda job, **_kwargs: (True, "doc", " \n", None))
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("completed", "suppressed")
+    assert _planned_run_sends(outbox, monkeypatch) == [] and outbox.sent == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import sys; print('disk is full'); sys.exit(3)",
+        "import sys; print('voll ✗ 雪 \\x00'); sys.exit(3)",
+        "import sys; print('x' * 5000); sys.exit(3)",
+        None,
+    ],
+    ids=["short", "multibyte-and-nul", "long", "no-script-file"],
+)
+def test_script_error_sends_the_scheduled_failure_notice_once(pilot, outbox, monkeypatch, body):
+    home, store, grant, _ = pilot
+    if body is None:
+        (home / "scripts" / "job.py").unlink()
+    else:
+        _script(home, body)
+    before = store.read_bytes()
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("failed", "delivered")
+    [message] = outbox.sent
+    assert "failed" in message[3] and len(message[3]) < 500  # a long error text is cut
+    assert store.read_bytes() == before  # no failure is counted against the job
+    assert _planned_run_sends(outbox, monkeypatch) == [message]
+
+
+@pytest.mark.parametrize("detail", [None, ""], ids=["missing", "empty"])
+def test_failure_without_an_error_text_is_still_reported(pilot, outbox, monkeypatch, detail):
+    _home, _store, grant, _ = pilot
+    monkeypatch.setattr(scheduler, "run_job", lambda job, **_kwargs: (False, "doc", "", detail))
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("failed", "delivered")
+    [message] = outbox.sent
+    assert "unknown error" in message[3]
+    assert _planned_run_sends(outbox, monkeypatch) == [message]
+
+
+@pytest.mark.parametrize(
+    ("error", "text"),
+    [(RuntimeError("no free worker"), "no free worker"), (RuntimeError(), "RuntimeError")],
+    ids=["with-text", "without-text"],
+)
+def test_runner_error_sends_one_failure_notice(pilot, outbox, monkeypatch, error, text):
+    _home, _store, grant, _ = pilot
+
+    def run_job(job, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(scheduler, "run_job", run_job)
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("failed", "delivered")
+    [message] = outbox.sent
+    assert text in message[3]
+    assert _planned_run_sends(outbox, monkeypatch) == [message]
+
+
+@pytest.mark.parametrize(
+    ("streak", "nudged"), [(2, True), (0, False), (-5, False)], ids=["third-failure", "zero", "negative"],
+)
+def test_failure_notice_reads_the_streak_and_never_counts_the_run(
+    pilot, outbox, monkeypatch, streak, nudged,
+):
+    home, store, grant, _ = pilot
+    _edit(store, _set(failure_streak=streak))
+    _script(home, "raise SystemExit(3)")
+    before = store.read_bytes()
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("failed", "delivered")
+    [message] = outbox.sent
+    assert ("3 runs in a row" in message[3]) is nudged
+    assert store.read_bytes() == before
+    assert _planned_run_sends(outbox, monkeypatch) == [message]
+
+
+def test_unreadable_failure_streak_is_one_log_line_and_no_message(pilot, outbox, caplog):
+    home, store, grant, _ = pilot
+    _edit(store, _set(failure_streak="unreadable-streak"))
+    _script(home, "raise SystemExit(3)")
+    before = store.read_bytes()
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("failed", "failed")
+    assert outbox.sent == [] and store.read_bytes() == before
+    [line] = [record.getMessage() for record in caplog.records if record.name == "cron.owner_manual"]
+    assert JOB_ID in line and "unreadable-streak" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        (_set(deliver="local"), "suppressed"),
+        (_set(deliver="origin"), "not_configured"),
+        (_set(deliver=""), "suppressed"),
+        (_set(deliver=None), "suppressed"),
+        (_drop("deliver"), "suppressed"),
+    ],
+    ids=["local", "origin-without-a-chat", "empty", "null", "missing"],
+)
+def test_job_without_a_receiver_completes_and_sends_nothing(pilot, outbox, change, outcome):
+    home, store, grant, _ = pilot
+    _edit(store, change)
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("completed", outcome)
+    assert outbox.sent == [] and "synthetic job output" in _saved(home, receipt)
+
+
+@pytest.mark.parametrize("why", ["unknown-platform", "telegram-not-set-up", "settings-unreadable"])
+def test_receiver_the_delivery_cannot_reach_leaves_the_run_completed(pilot, outbox, monkeypatch, why):
+    from gateway.config import GatewayConfig
+
+    home, store, grant, _ = pilot
+
+    def settings(*_args, **_kwargs):
+        if why == "settings-unreadable":
+            raise OSError("synthetic read error")
+        return GatewayConfig()
+
+    monkeypatch.setattr("gateway.config.load_gateway_config", settings)
+    if why == "unknown-platform":
+        _edit(store, _set(deliver="nirgendwo-雪\0:1"))
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("completed", "failed")
+    assert "synthetic job output" in _saved(home, receipt)
+    assert _planned_run_sends(outbox, monkeypatch) == [] and outbox.sent == []
+
+
+def test_paused_owner_messages_hold_the_result_as_for_a_planned_run(pilot, outbox, monkeypatch):
+    from gateway import owner_channel_pause
+
+    home, _store, grant, _ = pilot
+    (home.parents[1] / ".env").write_text(f"TELEGRAM_HOME_CHANNEL={CHAT}\n")
+    owner_channel_pause.pause()
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("completed", "failed")
+    assert "synthetic job output" in _saved(home, receipt)
+    assert _planned_run_sends(outbox, monkeypatch) == [] and outbox.sent == []
+
+
+def test_second_click_during_the_delivery_sends_nothing_more(pilot, outbox):
+    _home, _store, grant, _ = pilot
+    first, second, answers, locked = str(uuid4()), str(uuid4()), [], []
+
+    def ask():
+        answers.append(_request(grant, first)["status"])
+        try:
+            _request(grant, second)
+        except OwnerRunNowRefused as refused:
+            answers.append(str(refused))
+
+    def click():
+        locked.append(executions._owner_manual_worker_is_live(JOB_ID))
+        thread = threading.Thread(target=ask)
+        thread.start()
+        thread.join(20)
+
+    outbox.during = click
+    receipt = _request(grant, first)
+    assert receipt["status"] == "completed" and _request(grant, first) == receipt
+    assert answers == ["running", "busy"] and len(outbox.sent) == 1
+    # Only the worker's lock tells a process that cannot see this PID that the run is still live.
+    assert locked == [True] and not executions._owner_manual_worker_is_live(JOB_ID)
+    assert _request(grant, second, mode="status") is None
+
+
+def test_slot_due_during_the_delivery_waits_and_then_sends_its_own_result(pilot, outbox, monkeypatch):
+    _home, store, grant, _ = pilot
+    before, ticks = store.read_bytes(), []
+
+    def due():
+        outbox.during = lambda: None
+        _set_due_clock(monkeypatch)
+        thread = threading.Thread(target=lambda: ticks.append(scheduler.tick(verbose=False)))
+        thread.start()
+        thread.join(20)
+
+    outbox.during = due
+    assert _request(grant, str(uuid4()))["status"] == "completed"
+    assert ticks == [0] and len(outbox.sent) == 1 and store.read_bytes() == before
+    assert scheduler.tick(verbose=False) == 1
+    assert outbox.sent == [outbox.sent[0]] * 2
+    _assert_slot_fired_once()
+
+
+_CRASH = """
+import os, signal, sys
+from datetime import datetime
+from pathlib import Path
+import gateway.config
+import tools.send_message_tool
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from cron import jobs, scheduler
+from cron.owner_manual import OwnerRunNowGrant, owner_run_now
+
+home = Path(os.environ["HERMES_HOME"]).resolve()
+point, key, job_id, owner, profile, when = sys.argv[1:]
+jobs._hermes_now = scheduler._hermes_now = lambda: datetime.fromisoformat(when)
+config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="synthetic")})
+gateway.config.load_gateway_config = lambda *a, **k: config
+
+async def send(*args, **kwargs):
+    with (home / "sent").open("a") as f:
+        f.write("sent\\n")
+    signal.raise_signal(signal.SIGKILL)
+
+tools.send_message_tool._send_to_platform = send
+if point == "before-delivery":
+    run_job = scheduler.run_job
+    def run_then_die(job):
+        run_job(job)
+        signal.raise_signal(signal.SIGKILL)
+    scheduler.run_job = run_then_die
+owner_run_now(
+    OwnerRunNowGrant(owner, profile, home, job_id, enabled=True),
+    owner_key=owner, profile=profile, job_id=job_id, request_id=key,
+)
+"""
+
+
+@pytest.mark.parametrize(("point", "handed_over"), [("before-delivery", 0), ("during-delivery", 1)])
+def test_restart_never_sends_the_result_again(pilot, outbox, monkeypatch, point, handed_over):
+    home, store, grant, _ = pilot
+    before, key = store.read_bytes(), str(uuid4())
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}
+    died = subprocess.run(
+        [sys.executable, "-c", _CRASH, point, key, JOB_ID, OWNER, PROFILE, BEFORE.isoformat()],
+        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+    )
+    assert died.returncode == -signal.SIGKILL, died.stderr
+    sent = (home / "sent").read_text().splitlines() if (home / "sent").exists() else []
+    assert len(sent) == handed_over
+
+    executions.recover_interrupted_executions()
+    receipt = _request(grant, key)
+    assert receipt["status"] == "unknown" and outbox.sent == []
+    assert _effects(home) == ["started", "finished"] and store.read_bytes() == before
+    # The output is saved after the delivery, so this run leaves only its lock file.
+    assert [path.name for path in (home / "cron" / "owner-manual").iterdir()] == [JOB_ID + ".lock"]
+    assert len(_planned_run_sends(outbox, monkeypatch)) == 1  # the slot's own result only
+    _assert_slot_fired_once()
+
+
+@pytest.mark.parametrize("how", ["error-answer", "raises", "cancelled"])
+def test_failed_delivery_is_recorded_and_never_retried(pilot, outbox, monkeypatch, caplog, how):
+    home, store, grant, _ = pilot
+    before, key, calls = store.read_bytes(), str(uuid4()), []
+
+    def deliver(*_args, **_kwargs):
+        calls.append(1)
+        if how == "error-answer":
+            return f"no route to {CHAT}"
+        raise (RuntimeError if how == "raises" else asyncio.CancelledError)(f"no route to {CHAT}")
+
+    monkeypatch.setattr(scheduler, "_deliver_result", deliver)
+    receipt = _request(grant, key)
+    assert (receipt["status"], _outcome(receipt)) == ("completed", "failed")
+    assert _request(grant, key) == receipt and calls == [1]
+    [line] = [record.getMessage() for record in caplog.records if record.name == "cron.owner_manual"]
+    assert JOB_ID in line
+    kept = caplog.text + json.dumps(executions.get_execution(receipt["id"]))
+    assert CHAT not in kept and "no route" not in kept
+    assert store.read_bytes() == before and "synthetic job output" in _saved(home, receipt)
+
+
+def test_send_that_fails_inside_the_delivery_is_not_tried_again(pilot, outbox, caplog):
+    home, store, grant, _ = pilot
+    before, key = store.read_bytes(), str(uuid4())
+
+    def fail():
+        raise OSError("synthetic wire detail")
+
+    outbox.during = fail
+    receipt = _request(grant, key)
+    assert (receipt["status"], _outcome(receipt)) == ("completed", "failed")
+    assert _request(grant, key) == receipt and len(outbox.sent) == 1
+    # The delivery writes its own line first, as for a planned run. This is the line of the run by hand.
+    [line] = [record.getMessage() for record in caplog.records if record.name == "cron.owner_manual"]
+    assert JOB_ID in line and CHAT not in line and "wire detail" not in line
+    assert store.read_bytes() == before and "synthetic job output" in _saved(home, receipt)
+
+
+def test_run_refused_before_its_script_sends_nothing(pilot, outbox, monkeypatch):
+    home, _store, grant, _ = pilot
+    run_job = scheduler.run_job
+
+    def pause_then_run(job):
+        jobs.pause_job(JOB_ID)
+        return run_job(job)
+
+    monkeypatch.setattr(scheduler, "run_job", pause_then_run)
+    receipt = _request(grant, str(uuid4()))
+    assert (receipt["status"], _outcome(receipt)) == ("failed", "suppressed")
+    assert _effects(home) == [] and outbox.sent == []
+
+
+def test_delivery_keeps_the_timetable_the_pause_and_the_count(pilot, outbox):
+    _home, store, grant, _ = pilot
+    before = store.read_bytes()
+    assert _request(grant, str(uuid4()))["status"] == "completed"
+    assert len(outbox.sent) == 1 and store.read_bytes() == before
+
+    outbox.during = lambda: jobs.pause_job(JOB_ID, reason="owner")
+    assert _request(grant, str(uuid4()))["status"] == "completed"
+    job = jobs.get_job(JOB_ID)
+    assert (job["enabled"], job["state"], job["paused_reason"]) == (False, "paused", "owner")
+    assert job["next_run_at"] == SLOT.isoformat() and job["repeat"] == {"times": None, "completed": 7}
+    with pytest.raises(OwnerRunNowRefused, match="^ineligible$"):
+        _request(grant, str(uuid4()))
+    assert len(outbox.sent) == 2
+
+
+def test_output_write_failure_after_the_delivery_keeps_its_outcome(pilot, outbox, monkeypatch):
+    _home, store, grant, _ = pilot
+    before, key = store.read_bytes(), str(uuid4())
+    write = owner_manual.atomic_write_text
+
+    def fail_sync(_fd):
+        raise OSError(errno.ENOSPC, "synthetic full disk")
+
+    def write_until_sync(path, content, **options):
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "fsync", fail_sync)
+            write(path, content, **options)
+
+    monkeypatch.setattr(owner_manual, "atomic_write_text", write_until_sync)
+    receipt = _request(grant, key)
+    assert (receipt["status"], _outcome(receipt)) == ("failed", "delivered")
+    assert _request(grant, key) == receipt and len(outbox.sent) == 1
+    assert store.read_bytes() == before
+
+
+def test_unfinished_ledger_write_after_the_delivery_never_sends_again(pilot, outbox, monkeypatch):
+    _home, _store, grant, _ = pilot
+    key = str(uuid4())
+
+    def finish_fails(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(executions, "finish_execution", finish_fails)
+        with pytest.raises(OwnerRunNowRefused, match="^unavailable$"):
+            _request(grant, key)
+    assert _request(grant, key)["status"] == "running" and len(outbox.sent) == 1
+    assert _planned_run_sends(outbox, monkeypatch) == [outbox.sent[0]]  # the slot's own result only
+    assert _request(grant, key)["status"] == "unknown" and len(outbox.sent) == 2
+
+
+def test_result_with_a_surviving_child_is_sent_once(pilot, outbox, monkeypatch):
+    home, _store, grant, _ = pilot
+    _script(home, (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "print('synthetic job output', flush=True)\n"
+        "if os.fork() == 0:\n"
+        "    os.setsid()\n"
+        "    null = os.open(os.devnull, os.O_RDWR)\n"
+        "    for fd in (0, 1, 2):\n"
+        "        os.dup2(null, fd)\n"
+        "    deadline = time.monotonic() + 25\n"
+        "    release = Path(__file__).parent.parent / 'release-script'\n"
+        "    while not release.exists() and time.monotonic() < deadline:\n"
+        "        time.sleep(0.02)\n"
+        "    os._exit(0)"
+    ))
+    key = str(uuid4())
+    receipt = _request(grant, key)
+    assert receipt["status"] == "running" and len(outbox.sent) == 1
+    assert _request(grant, key) == receipt and len(outbox.sent) == 1
+
+    (home / "release-script").touch()
+    _wait_for(lambda: not executions._owner_manual_worker_is_live(JOB_ID), "child exit")
+    assert _planned_run_sends(outbox, monkeypatch) == [outbox.sent[0]]  # the slot's own result only
+    assert _request(grant, key)["status"] == "unknown" and len(outbox.sent) == 2
+
+
+def test_receipt_of_the_previous_version_is_replayed_without_a_message(pilot, outbox):
+    home, _store, grant, _ = pilot
+    key = str(uuid4())
+    receipt = _request(grant, key)
+    outbox.sent.clear()
+    with sqlite3.connect(home / "cron" / "executions.db") as conn:
+        # The previous version finished a run by hand without a delivery outcome.
+        conn.execute("UPDATE executions SET delivery_outcome = NULL WHERE id = ?", (receipt["id"],))
+    assert _request(grant, key) == receipt and _request(grant, key, mode="status") == receipt
+    assert outbox.sent == []
+    assert _outcome(_request(grant, str(uuid4()))) == "delivered" and len(outbox.sent) == 1
