@@ -17,6 +17,8 @@ from typing import Dict, Optional
 
 import yaml
 
+from utils import yaml_fault
+
 logger = logging.getLogger(__name__)
 
 # POSIX default. Other-platform locations belong ONLY inside get_managed_dir().
@@ -91,7 +93,7 @@ def _cached_read(path: Path, cache: Dict[str, tuple], parse, *, strict: bool = F
         logger.warning(
             "managed scope: failed to parse %s: %s — IGNORING this managed file. "
             "Admin policy from this file is NOT being applied. Fix and restart.",
-            path, exc)
+            path, yaml_fault(exc))
         return None
     with _CACHE_LOCK:
         cache[path_key] = (*key, copy.deepcopy(parsed))

@@ -387,21 +387,24 @@ def _key_value(events: list[yaml.Event], index: int) -> str | None:
     return event.value if isinstance(event, yaml.ScalarEvent) else None
 
 
-def _properties_fault(event: yaml.NodeEvent, name: str) -> str | None:
+def _properties_fault(text: str, event: yaml.NodeEvent, name: str) -> str | None:
+    # The place stands in for the anchor's or the tag's own name: a refusal quotes no config text.
+    index = event.start_mark.index
+    place = f"line {_line(text, event) + 1}, column {index - text.rfind(chr(10), 0, index)}"
     if event.anchor is not None:
-        return f"the parser shows an anchor &{event.anchor} on {name}"
+        return f"the parser shows an anchor on {name} ({place})"
     if event.tag is not None:
-        return f"the parser shows a tag {event.tag!r} on {name}"
+        return f"the parser shows a tag on {name} ({place})"
     return None
 
 
-def _collection_fault(event: yaml.Event, kind: type, name: str) -> str | None:
+def _collection_fault(text: str, event: yaml.Event, kind: type, name: str) -> str | None:
     # Whether the node `event` starts is a block collection of `kind` with no anchor and no tag;
     # a block collection is one that is not in flow style.
     if not isinstance(event, kind) or event.flow_style:
         shape = "mapping" if kind is yaml.MappingStartEvent else "sequence"
         return f"the parser shows that {name} is not a block {shape}"
-    return _properties_fault(event, name)
+    return _properties_fault(text, event, name)
 
 
 def _parser_fault(decoded: str, key_lines: list[int], entry_lines: range) -> str | None:
@@ -419,7 +422,7 @@ def _parser_fault(decoded: str, key_lines: list[int], entry_lines: range) -> str
         return f"the parser shows {documents} documents"
     node, name = 2, "the root"
     for (key, where), key_line in zip(_PATH, key_lines):
-        fault = _collection_fault(events[node], yaml.MappingStartEvent, name)
+        fault = _collection_fault(text, events[node], yaml.MappingStartEvent, name)
         if fault is not None:
             return fault
         found = [index for index in _nodes(events, node)[::2] if _key_value(events, index) == key]
@@ -428,7 +431,7 @@ def _parser_fault(decoded: str, key_lines: list[int], entry_lines: range) -> str
         event = events[found[0]]
         if not isinstance(event, yaml.ScalarEvent) or event.style:
             return f"the parser shows that the key {key!r} is not plain"
-        fault = _properties_fault(event, f"the key {key!r}")
+        fault = _properties_fault(text, event, f"the key {key!r}")
         if fault is not None:
             return fault
         if _line(text, event) != key_line:
@@ -437,7 +440,7 @@ def _parser_fault(decoded: str, key_lines: list[int], entry_lines: range) -> str
                 f"line {key_line + 1}"
             )
         node, name = _node_end(events, found[0]), f"the value of {key!r}"
-    fault = _collection_fault(events[node], yaml.SequenceStartEvent, name)
+    fault = _collection_fault(text, events[node], yaml.SequenceStartEvent, name)
     if fault is not None:
         return fault
     items = _nodes(events, node)
@@ -455,7 +458,7 @@ def _parser_fault(decoded: str, key_lines: list[int], entry_lines: range) -> str
         event = events[index]
         if not isinstance(event, yaml.ScalarEvent) or event.style:
             return f"the parser shows that the item on line {line + 1} is not plain"
-        fault = _properties_fault(event, f"the item on line {line + 1}")
+        fault = _properties_fault(text, event, f"the item on line {line + 1}")
         if fault is not None:
             return fault
     return None
