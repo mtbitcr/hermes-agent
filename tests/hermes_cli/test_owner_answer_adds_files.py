@@ -1635,6 +1635,177 @@ def test_a_read_of_git_that_raises_holds_nothing(scene, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# A card that its own review returned may ask as well
+# ---------------------------------------------------------------------------
+
+
+def _return_by_its_own_review(scene: Scene, card: Card) -> None:
+    """The kernel's own round trip: the card asks for its review, the reviewer returns it, its worker takes it again."""
+    assert kb.request_review(
+        scene.conn, card.id, summary="ready", reviewer="raphael-reviewer", expected_run_id=card.run,
+    ) is True
+    card.run = kb.claim_review_task(scene.conn, card.id).current_run_id
+    assert kb.request_changes(
+        scene.conn, card.id, reason="The mail needs the same fix.", expected_run_id=card.run,
+    ) == (True, _WORKER)
+    scene.claim_again(card)
+
+
+@pytest.mark.parametrize("paths", [(_OTHER,), (_OTHER, _TEST)], ids=["one file", "two files"])
+def test_review_returned_card_owns_the_files_after_the_owners_yes(scene, paths):
+    """The real return also records an open item: a child of the card with no scope of its own. It holds no file back."""
+    card = scene.build(kind=None)
+    _return_by_its_own_review(scene, card)
+    returned = dict(scene.state(card)["events"])
+    assert "changes_requested" in returned
+    item = kb.get_task(scene.conn, returned["review_followup_recorded"]["followup_task_id"])
+    assert kb.child_ids(scene.conn, card.id) == [item.id]
+    assert (item.status, item.project_id, item.owned_paths) == ("triage", scene.project["project_id"], None)
+
+    scene.ask(card, paths)
+    assert json.loads(scene.state(card)["owned"]) == [_CODE]
+    assert scene.answer(card) == "resumed"
+
+    after = scene.state(card)
+    assert (after["status"], json.loads(after["owned"])) == ("ready", [_CODE, *paths])
+    assert grant.granted_files(scene.conn, card.id) == frozenset(paths)
+    assert kb.get_task(scene.conn, item.id) == item
+
+
+def test_card_with_no_review_return_is_refused_as_before(scene):
+    card = scene.build(kind=None)
+    assert "changes_requested" not in dict(scene.state(card)["events"])
+    _refused(scene, card, "not_a_return_card")
+    assert caf.SENTENCES["not_a_return_card"] == (
+        "This card was not made to carry on a delivery that was sent back, so no files can be added to it."
+    )
+
+
+@pytest.mark.parametrize(
+    "kind", ["linked_only", "wrong_identity", "other_update", None],
+    ids=["a parent", "the source of a continuation", "the source of an update", "a child"],
+)
+def test_review_return_of_another_card_does_not_count(scene, kind):
+    card = scene.build(kind=kind)
+    other = card.source
+    if other is None:
+        other = scene.other([_PAGE])
+        kb.link_tasks(scene.conn, card.id, other)
+        assert kb.child_ids(scene.conn, card.id) == [other]
+    else:
+        assert kb.parent_ids(scene.conn, card.id) == [other]
+    scene.event(other, "changes_requested", {
+        "reason": "The mail needs the same fix.", "implementer": _WORKER, "reviewer": "raphael-reviewer", "status": "ready",
+    })
+    _refused(scene, card, "not_a_return_card")
+
+
+@pytest.mark.parametrize(
+    ("code", "paths"),
+    [
+        ("not_canonical", ("./" + _OTHER,)),
+        ("not_canonical", ("hermes_cli/*.py",)),
+        ("not_at_base", ("hermes_cli/missing.py",)),
+        ("denied_path", (_WORKFLOW,)),
+        ("denied_path", (_OTHER, _FREEZE)),
+        ("denied_path", (_POLICY,)),
+        ("earlier_addition", (_CAFE,)),
+        ("earlier_no", (_CAFE,)),
+        ("held_by_open_card", (_OTHER,)),
+    ],
+)
+def test_review_returned_card_keeps_every_other_limit(scene, code, paths):
+    """A second return by the review gives the card no second addition, and no second question after a no."""
+    card = scene.build(kind=None)
+    _return_by_its_own_review(scene, card)
+    if code in ("earlier_addition", "earlier_no"):
+        scene.ask(card, (_OTHER,))
+        assert scene.answer(card, 1 if code == "earlier_addition" else 2) == "resumed"
+        scene.claim_again(card)
+        _return_by_its_own_review(scene, card)
+    elif code == "held_by_open_card":
+        scene.other([_OTHER])
+    _refused(scene, card, code, paths)
+
+
+def test_review_returned_card_owns_nothing_more_before_the_owners_answer(scene):
+    card = scene.build(kind=None)
+    _return_by_its_own_review(scene, card)
+    scene.ask(card)
+    waiting = scene.everything()
+    # Neither an answer to another stop nor words with no choice is the owner's yes to this one.
+    assert scene.answer(card, ref="stop_" + "0" * 32) == "not_waiting"
+    assert scene.answer(card, None, "Please add them.") == "not_waiting"
+    assert scene.everything() == waiting
+    state = scene.state(card)
+    assert (state["status"], json.loads(state["owned"])) == ("blocked", [_CODE])
+    assert "owned_path_added" not in dict(state["events"])
+    assert grant.granted_files(scene.conn, card.id) == frozenset()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None, "", "{}", "{broken", b"\xff", '{"reason": "メールも直してください\x00"}',
+        json.dumps({"reason": "rework", "implementer": _WORKER, "reviewer": "raphael-reviewer", "status": "ready"}),
+    ],
+    ids=["missing", "empty", "an empty record", "broken", "no UTF-8", "multibyte and NUL text", "an older record"],
+)
+def test_review_return_counts_whatever_its_record_holds(scene, payload):
+    """The kind of the event alone says that the review returned the card. An older kernel stored it with no follow-up item."""
+    card = scene.build(kind=None)
+    scene.write(
+        "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'changes_requested', CAST(? AS TEXT), 0)",
+        card.id, payload,
+    )
+    checked = caf.check_added_files(scene.conn, card.id, [_OTHER])
+    assert (checked.ok, checked.code, list(checked.blobs)) == (True, "ok", _blobs(scene, card, (_OTHER,)))
+
+
+@pytest.mark.parametrize("kind", ["changes_requested\x00", "changes_requested é", "Changes_Requested", "review_requested"])
+def test_event_that_only_resembles_a_review_return_does_not_count(scene, kind):
+    card = scene.build(kind=None)
+    scene.event(card.id, kind, {"reason": "changes_requested"})
+    _refused(scene, card, "not_a_return_card")
+
+
+class _BrokenReturnRead:
+    """The board's connection, on which the read of a review return fails as it does on a broken disk."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql, params=()):
+        if "changes_requested" in sql or "changes_requested" in params:
+            raise sqlite3.OperationalError("disk I/O error")
+        return self._conn.execute(sql, params)
+
+
+@pytest.mark.parametrize("step", ["the declaration", "the answer"])
+def test_read_of_the_review_return_that_raises_holds_nothing(scene, step):
+    card = scene.build(kind=None)
+    _return_by_its_own_review(scene, card)
+    act = scene.ask
+    if step == "the answer":
+        scene.ask(card)
+        act = scene.answer
+    before = scene.everything()
+    real = caf.check_added_files
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(caf, "check_added_files", lambda conn, *args, **kwargs: real(_BrokenReturnRead(conn), *args, **kwargs))
+        with pytest.raises(sqlite3.OperationalError):
+            act(card)
+    assert scene.everything() == before
+
+    act(card)
+    assert scene.state(card)["status"] == ("blocked" if step == "the declaration" else "ready")
+
+
+# ---------------------------------------------------------------------------
 # A file another open card holds is refused in the declaration's own transaction
 # ---------------------------------------------------------------------------
 

@@ -4464,16 +4464,16 @@ def list_owner_decisions(
                 (project_id, _OWNER_DECISIONS_LIMIT + 1),
             ).fetchall()
             if owner_waiting or owner_answer:
-                # Unbounded on purpose: only the CURRENT capability stops
-                # join, so the window below can be exact only if every
-                # candidate is read before the filter.
+                # Unbounded on purpose: only the CURRENT capability stops and
+                # the work the breaker gave up on join, so the window below can
+                # be exact only if every candidate is read before the filter.
                 capability_rows = conn.execute(
                     "SELECT id, title, status, created_at, task_kind, block_kind, "
                     "review_policy, recommendation_label, recommendation_rationale, "
                     "recommendation_decision, recommendation_kind "
                     "FROM tasks WHERE project_id = ? "
                     "AND task_kind = 'work' AND status = 'blocked' "
-                    "AND block_kind = 'capability' ORDER BY created_at DESC, id ASC",
+                    "AND COALESCE(block_kind, '') != 'needs_input' ORDER BY created_at DESC, id ASC",
                     (project_id,),
                 ).fetchall()
                 waits = kanban_db.task_owner_waits(conn, [
@@ -4598,7 +4598,7 @@ def list_owner_decisions(
                 kind = "owner_input"
                 title = owner_title(row["title"])
                 reason = "Raphael needs your answer before this work can continue."
-            elif (owner_waiting or owner_answer) and row["block_kind"] == "capability":
+            elif str(row["id"]) in waits:
                 authority = "task"
                 kind = "owner_input"
                 title = owner_title(row["title"])
@@ -5990,7 +5990,8 @@ def project_steward_snapshot(
     The execution state reads ``working`` only while live work remains.
     Parked work, and todo work whose every unfinished parent is itself
     dormant, cannot move on its own: when only such work remains, the state
-    is ``waiting_for_approval``.
+    is ``waiting_for_approval``. With ``owner_waiting``, a Project that holds
+    only ideas, with nothing done, reads the same.
 
     Done work whose delivery is unfinished (card C5) is live active work,
     listed as "Being delivered", so the state never reads ``complete`` while
@@ -6255,9 +6256,11 @@ def _project_steward_snapshot(
     shown_active_rows = active_rows
     if owner_waiting:
         # Rework a returned review opened is neither progress nor attention,
-        # and a current capability stop waits on the owner, not on Raphael.
+        # and a current capability stop, or work the breaker gave up on, waits
+        # on the owner, not on Raphael. An idea in triage that nobody planned
+        # yet is no problem either: only work that began and came back is one.
         def _capability_wait(item):
-            return waits.get(item["id"], {}).get("kind") == "capability"
+            return waits.get(item["id"], {}).get("kind") in {"capability", "gave_up"}
 
         progress_rows = [
             item for item in progress_rows if item["id"] not in rework_ids
@@ -6265,6 +6268,7 @@ def _project_steward_snapshot(
         attention_rows = [
             item for item in attention_rows
             if item["id"] not in rework_ids and not _capability_wait(item)
+            and (item["status"] != "triage" or item["started_at"] is not None)
         ]
         decision_rows = [
             item for item in items
@@ -6365,9 +6369,15 @@ def _project_steward_snapshot(
         if paused_by_owner:
             execution_state = "paused"
             execution_summary = "Raphael is paused and will not start new work."
-        else:
+        elif open_count < len(items):
             execution_state = "complete"
             execution_summary = "The approved work is complete."
+        else:
+            # Only ideas that were never planned: nothing was approved or done.
+            execution_state = "waiting_for_approval"
+            execution_summary = (
+                "Raphael is waiting for an approved milestone before starting work."
+            )
     elif not dispatch_allowed:
         if paused_by_owner and running_now:
             execution_state = "paused"

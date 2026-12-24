@@ -96,6 +96,9 @@ ANSWER_AUTHOR = "owner"
 BRIEF_STOP = "stopped_briefly"
 BRIEF_TEXT = "This work stopped for a short-lived reason. Should Raphael continue it?"
 BRIEF_CHOICES = ({"n": 1, "sentence": "Continue the work."},)
+# The stop of work that the breaker gave up on: one choice, and words are optional.
+GAVE_UP_STOP = "gave_up"
+GAVE_UP_CHOICES = ({"n": 1, "sentence": "Try the work again."},)
 # The stop of one review finding (card 3a). It stays out of STOPS: a worker's tool hands any other stop name to
 # ``declare_owner_question``, which must refuse this one.
 FINDING_STOP = "review_finding"
@@ -721,7 +724,7 @@ def _answered(conn: sqlite3.Connection, task_ids: list[str], profile: str) -> di
     after_answer: set[str] = set()  # the cards whose newest event so far answers the stop of that blocked event
     answered: dict[str, set[str]] = {}
     for task_id, event_id, kind, payload in conn.execute(
-        "SELECT task_id, id, kind, payload FROM task_events WHERE kind IN (?, 'blocked', 'unblocked') "
+        "SELECT task_id, id, kind, payload FROM task_events WHERE kind IN (?, 'blocked', 'unblocked', 'gave_up') "
         "AND task_id IN (" + ", ".join("?" for _ in task_ids) + ") ORDER BY id",
         (ANSWERED_EVENT, *task_ids),
     ).fetchall():
@@ -732,7 +735,7 @@ def _answered(conn: sqlite3.Connection, task_ids: list[str], profile: str) -> di
             if task_id in blocked and stop_ref == _stop_ref(profile, task_id, blocked[task_id]):
                 after_answer.add(task_id)
             continue
-        if kind == "blocked":
+        if kind in ("blocked", "gave_up"):
             if task_id in after_answer:
                 try:
                     park = json.loads(payload) if payload else {}
@@ -853,7 +856,8 @@ def decision_questions(
             newest = {
                 str(task_id): int(event_id)
                 for task_id, event_id in conn.execute(
-                    "SELECT task_id, MAX(id) FROM task_events WHERE kind = 'blocked' AND task_id IN ("
+                    # The newest of the two is the stop: an older one never ends a wait of the other kind.
+                    "SELECT task_id, MAX(id) FROM task_events WHERE kind IN ('blocked', 'gave_up') AND task_id IN ("
                     + ", ".join("?" for _ in waits) + ") GROUP BY task_id",
                     list(waits),
                 ).fetchall()
@@ -869,7 +873,10 @@ def decision_questions(
         stop_ref = _stop_ref(str(ctx.profile), task_id, newest[task_id])
         if stop_ref in answered.get(task_id, ()):
             continue
-        if task_id in declared:
+        if wait["kind"] == GAVE_UP_STOP:
+            stop, text = GAVE_UP_STOP, owner_stop_reason(wait["reason"])
+            choices, words = GAVE_UP_CHOICES, "optional"
+        elif task_id in declared:
             payload = _served_declaration(declared[task_id][1])
             if payload is None:
                 continue
