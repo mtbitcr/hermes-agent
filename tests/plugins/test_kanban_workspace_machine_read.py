@@ -1,10 +1,16 @@
 """Item 32G: exact read-only Kanban surface used by Raphael Workspace."""
 from __future__ import annotations
 
+import builtins
+import contextlib
+import errno
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -210,9 +216,9 @@ def test_exact_workspace_projection_is_current_scoped_and_read_only(workspace_su
     coder_profile = next(
         item for item in profiles.json()["profiles"] if item["name"] == "coder"
     )
-    assert coder_profile == {"name": "coder", "description": ""}
+    assert (coder_profile["name"], coder_profile["description"]) == ("coder", "")
     assert all(
-        set(item) == {"name", "description"}
+        set(item) == {"name", "description", "start"}
         for item in profiles.json()["profiles"]
     )
 
@@ -987,3 +993,580 @@ def test_an_attachment_id_with_no_row_is_still_indistinguishable_from_missing(
     )
     assert response.status_code == 404
     assert response.json() == {"detail": "Not Found"}
+
+
+# --- The optional ``start`` block of the list of roles: what a role's work needs before it can
+# start, and what the role can use now. Only the owner app's answer carries it. ---
+
+PROFILES_PATH = "/api/plugins/kanban/profiles"
+START_ENTRIES = ["needs_folder", "needs_machine", "machine", "viewer", "browser", "pdf"]
+# Under settings that rule out no tool. It is also all that is known when no settings can be read,
+# so each "no" here comes from a fixed rule.
+TEAM_STARTS = {
+    role: dict(zip(START_ENTRIES, values.split(), strict=True))
+    for role, values in {
+        "default": "no no no no no unknown",
+        "raphael-planner": "unknown unknown unknown no no unknown",
+        "raphael-business": "no no no no no unknown",
+        "raphael-designer": "unknown unknown unknown unknown unknown unknown",
+        "raphael-builder": "unknown unknown unknown no no unknown",
+        "raphael-verifier": "unknown unknown unknown unknown unknown unknown",
+        "raphael-claude-worker": "yes yes unknown unknown unknown unknown",
+    }.items()
+}
+MACHINE_ROLES = set(TEAM_STARTS) - {"default", "raphael-business"}
+TOOL_OF_ENTRY = {
+    "machine": "raphael_sandbox_provision",
+    "viewer": "kanban_view_image",
+    "browser": "design_browser",
+}
+PINNED_IMAGE = "registry.private.example/build/worker@sha256:" + "a1" * 32
+DENY_ALL = {"agent": {"disabled_toolsets": ["all"]}}
+
+
+def _design(**changes) -> dict:
+    return {
+        "boards": [BOARD],
+        "cdp_url": "http://browser.private.example:9222",
+        "allowed_hosts": ["*.preview.private.example"],
+        **changes,
+    }
+
+
+def _machine(**changes) -> dict:
+    """The settings of the build machine, which the coordinator's file holds for the whole host."""
+    return {"raphael": {"sandbox": {"image": PINNED_IMAGE, **changes}}}
+
+
+def _save(home: Path, role: str, settings: dict | bytes) -> Path:
+    """Write the settings file of ``role``. A dict replaces whole sections of settings that rule out
+    none of the role's tools; bytes are the whole file."""
+    if isinstance(settings, dict):
+        settings = yaml.safe_dump({
+            "platform_toolsets": {"cli": ["hermes-cli", "design_vision", "raphael_sandbox"]},
+            "design_browser": _design(),
+            **(_machine() if role == "default" else {}),
+            **settings,
+        }, allow_unicode=True).encode()
+    path = (home if role == "default" else home / "profiles" / role) / "config.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(settings)
+    return path
+
+
+@pytest.fixture
+def team(workspace_surface):
+    """The seven roles on the board's setup, beside its own role ``coder``."""
+    for role in TEAM_STARTS:
+        _save(workspace_surface["home"], role, {})
+    return workspace_surface
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """The seven roles alone, for what depends on no board and no request."""
+    home = tmp_path / ".hermes"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for role in TEAM_STARTS:
+        _save(home, role, {})
+    return home
+
+
+def _report(answer: dict | None = None) -> dict[str, dict]:
+    """The ``start`` block of every role, each one well formed, in the owner app's answer or as the
+    route builds it now."""
+    rows = (answer or plugin_api._workspace_profiles_response())["profiles"]
+    without = [row["name"] for row in rows if "start" not in row]
+    assert not without, f"the report is missing for {without}"
+    for row in rows:
+        assert list(row["start"]) == START_ENTRIES
+        assert set(row["start"].values()) <= {"yes", "no", "unknown"}
+    return {row["name"]: row["start"] for row in rows}
+
+
+def _ask(team: dict) -> dict:
+    """The owner app's answer."""
+    answer = _get(team, PROFILES_PATH)
+    assert answer.status_code == 200
+    return answer.json()
+
+
+def _without_tools(role: str) -> dict:
+    """The block of ``role`` when its settings deny every tool. What work needs stays the same."""
+    return {**TEAM_STARTS[role], "machine": "no", "viewer": "no", "browser": "no"}
+
+
+def test_every_role_reports_what_its_work_needs_and_what_it_can_use(team):
+    from hermes_cli import profiles as profiles_mod
+
+    planner = team["home"] / "profiles" / "raphael-planner" / "profile.yaml"
+    planner.write_text("description: Shapes the plan.\n", encoding="utf-8")
+
+    answer = _ask(team)
+    # No rule names the role ``coder``, so what its work needs is not known.
+    coder = dict(zip(START_ENTRIES, "unknown unknown no no no unknown".split(), strict=True))
+    assert _report(answer) == {**TEAM_STARTS, "coder": coder}
+    assert all(list(row) == ["name", "description", "start"] for row in answer["profiles"])
+    kept = {row["name"]: row["description"] for row in answer["profiles"]}
+    assert kept == {p.name: p.description or "" for p in profiles_mod.list_profiles()}
+    assert kept["raphael-planner"] == "Shapes the plan."
+
+
+def test_the_needs_match_what_the_board_asks_of_such_a_card(team, monkeypatch):
+    """The board has no project here, so a card without files is a simple card with no folder."""
+    from tools import kanban_tools
+
+    report = _report(_ask(team))
+    needs = {role: (start["needs_folder"], start["needs_machine"]) for role, start in report.items()}
+    build = {"assignee": "raphael-claude-worker", "owned_paths": ["src/page.py"]}
+    with contextlib.closing(kb.connect(board="other-board")) as conn:
+        assert needs[build["assignee"]] == ("yes", "yes")
+        assert kb._owner_plan_task_skills(**build) == ["running-build-work"]
+        with pytest.raises(ValueError, match="worktree"):
+            kb.create_task(conn, title="Build the page", board="other-board", **build)
+
+        attaches = {role for role, need in needs.items() if need == ("no", "no")}
+        assert attaches == {"default", "raphael-business"}
+        for role in attaches:
+            task_id = kb.create_task(conn, title="Write it up", assignee=role, board="other-board")
+            claimed = kb.claim_task(conn, task_id)
+            assert (claimed.workspace_kind, claimed.workspace_path) == ("scratch", None)
+            monkeypatch.setenv("HERMES_KANBAN_BOARD", "other-board")
+            monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
+            monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claimed.current_run_id))
+            answer = json.loads(kanban_tools._handle_attach(
+                {"filename": "outline.md", "content_text": "The workshop has three parts."}))
+            assert "error" not in answer
+            assert [a.filename for a in kb.list_attachments(conn, task_id)] == ["outline.md"]
+
+
+def _tools_of_a_run(role_home: Path) -> set[str]:
+    """The tools that the platform's own resolver gives a run of the role in ``role_home``."""
+    import model_tools
+    from agent.skill_utils import parse_config_string_list
+    from hermes_cli.config import load_config
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    enabled = kb._resolve_worker_cli_toolsets(str(role_home))
+    token = set_hermes_home_override(str(role_home))
+    try:
+        denied = parse_config_string_list(load_config()["agent"].get("disabled_toolsets"))
+        return model_tools._select_tool_names(enabled, denied, True)
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.parametrize(("settings", "denied"), [
+    pytest.param({}, "", id="nothing-denied"),
+    pytest.param({"agent": {"disabled_toolsets": ["design_vision"]}}, "viewer browser", id="deny-list"),
+    pytest.param(
+        {"agent": {"disabled_toolsets": '["design_vision"]'}}, "viewer browser", id="deny-list-as-text"),
+    pytest.param({"agent": {"disabled_toolsets": " raphael_sandbox "}}, "machine", id="one-denied-name"),
+    pytest.param(DENY_ALL, "machine viewer browser", id="all-denied"),
+    pytest.param({"agent": {"disabled_toolsets": []}}, "", id="empty-deny-list"),
+    pytest.param({"agent": {"disabled_toolsets": 0}}, "", id="zero-for-the-deny-list"),
+    pytest.param({"agent": {"disabled_toolsets": [-1, "d\u00e9sign", "design_vision\0"]}}, "",
+                 id="deny-list-of-other-names"),
+    pytest.param({"agent": None}, "", id="empty-agent-section"),
+    pytest.param({"platform_toolsets": {"cli": ["all"]}}, "", id="wildcard"),
+    pytest.param({"platform_toolsets": {"cli": ["*"]}, "agent": {"disabled_toolsets": ["design_vision"]}},
+                 "viewer browser", id="denial-beats-wildcard"),
+    # The machine's tool comes from a plugin, whose tools are on until the role's tools were saved.
+    pytest.param({"platform_toolsets": {"cli": []}, "known_plugin_toolsets": {"cli": []}},
+                 "viewer browser", id="empty-lists"),
+    pytest.param({"platform_toolsets": None}, "viewer browser", id="missing-list"),
+    pytest.param({"platform_toolsets": {"cli": "design_vision"}}, "viewer browser", id="text-for-a-list"),
+    pytest.param({
+        "platform_toolsets": {"cli": [0, -1, "design_vision"]},
+        "known_plugin_toolsets": {"cli": [0, -1, "caf\u00e9"]},
+        "plugins": {"disabled": [0, -1, "raphael_workspace\0"]},
+    }, "", id="lists-with-other-entries"),
+    pytest.param({"platform_toolsets": {"cli": ["design_vision"]},
+                  "known_plugin_toolsets": {"cli": ["raphael_sandbox"]}}, "machine", id="saved-without-it"),
+    pytest.param({"known_plugin_toolsets": {"cli": ["raphael_sandbox"]}}, "", id="saved-with-it"),
+    pytest.param({"plugins": {"disabled": ["raphael_workspace"]}}, "machine", id="plugin-off-by-name"),
+    pytest.param({"platform_toolsets": {"cli": ["all"]},
+                  "plugins": {"disabled": ["dashboard_auth/raphael_workspace"]}},
+                 "machine", id="plugin-off-by-key-beats-wildcard"),
+    pytest.param({"plugins": {"disabled": "raphael_workspace"}}, "", id="text-for-the-plugin-list"),
+])
+def test_a_tool_that_a_run_of_the_role_does_not_get_is_no(home, settings, denied):
+    """The report reads the tool sets itself, so it is held to the platform's own resolver."""
+    role_home = _save(home, "raphael-designer", settings).parent
+    start = _report()["raphael-designer"]
+    assert [entry for entry in TOOL_OF_ENTRY if start[entry] == "no"] == denied.split()
+    assert "yes" not in start.values()
+
+    given = _tools_of_a_run(role_home)
+    assert [entry for entry, tool in TOOL_OF_ENTRY.items() if tool not in given] == denied.split()
+
+
+@pytest.mark.parametrize("settings", [
+    {"platform_toolsets": {"cli": ["${TOOLS}"]}},
+    {"agent": {"disabled_toolsets": ["${TOOLS}"]}},
+    {"plugins": {"disabled": ["${TOOLS}"]}},
+], ids=["given", "denied", "plugins-off"])
+def test_a_setting_that_refers_to_the_environment_is_not_looked_up(home, monkeypatch, settings):
+    """Sign-in data is kept there too. A setting that the report cannot see rules nothing out."""
+    monkeypatch.setenv("TOOLS", "design_vision")
+    _save(home, "raphael-designer", settings)
+    assert _report() == TEAM_STARTS
+
+
+def _refuse_reads(monkeypatch, *paths: Path) -> None:
+    """Reading ``paths`` raises, as it would for a process without the right to read them."""
+    real_open = builtins.open
+    refused = {str(path) for path in paths}
+
+    def guarded(file, *args, **kwargs):
+        if str(file) in refused:
+            raise PermissionError(errno.EACCES, "Permission denied", str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded)
+
+
+@pytest.mark.parametrize("broken", [
+    pytest.param(b"platform_toolsets: [unclosed", id="broken-text"),
+    pytest.param(b"- design_vision\n", id="a-list"),
+    pytest.param(b"null\n", id="null"),
+    pytest.param(b"agent: \xff\xfe\n", id="not-text"),
+    pytest.param(b"agent: {}\0\n", id="nul-byte"),
+    pytest.param(b"agent: text\nplatform_toolsets: 7\n", id="sections-of-another-type"),
+    pytest.param(b"known_plugin_toolsets: text\n", id="plugin-section-of-another-type"),
+    pytest.param("folder", id="a-folder-in-its-place"),
+    pytest.param("refused", id="a-read-that-raises"),
+])
+def test_settings_that_cannot_be_read_leave_the_list_whole_and_prove_nothing(home, monkeypatch, broken):
+    paths = {role: _save(home, role, DENY_ALL) for role in TEAM_STARTS}
+    assert _report() == {role: _without_tools(role) for role in TEAM_STARTS}
+
+    for role, path in paths.items():
+        if broken == "folder":
+            path.unlink()
+            path.mkdir()
+        elif broken != "refused":
+            _save(home, role, broken)
+    if broken == "refused":
+        _refuse_reads(monkeypatch, *paths.values())
+    # Neither the last good copy nor the defaults stand in: only the fixed rules still say no.
+    assert _report() == TEAM_STARTS
+
+
+@pytest.mark.parametrize("settings", [None, b"", b"# nothing set yet\n"], ids=["missing", "empty", "comment"])
+def test_a_role_that_never_had_settings_has_no_picture_tools(home, settings):
+    """That is not an unreadable file: the platform's defaults hold, and they leave the tools out."""
+    path = _save(home, "raphael-designer", settings or b"")
+    if settings is None:
+        path.unlink()
+    assert _report()["raphael-designer"] == {
+        **TEAM_STARTS["raphael-designer"], "viewer": "no", "browser": "no"}
+
+
+def test_unreadable_settings_of_the_host_leave_only_the_machine_open(home, monkeypatch):
+    shared = _save(home, "default", _machine(image="worker:latest"))
+    before = _report()
+    assert {start["machine"] for start in before.values()} == {"no"}
+
+    _refuse_reads(monkeypatch, shared)
+    assert _report() == {
+        role: {**start, "machine": "unknown" if role in MACHINE_ROLES else "no"}
+        for role, start in before.items()
+    }
+
+
+def test_the_administrators_layer_counts_for_every_role(home, tmp_path, monkeypatch):
+    from hermes_cli import managed_scope
+    from tools import design_browser_tool
+
+    layer = tmp_path / "administrator" / "config.yaml"
+    layer.parent.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(layer.parent))
+    managed_scope.invalidate_managed_cache()
+    assert _report() == TEAM_STARTS
+    layer.write_bytes(b"")
+    assert _report() == TEAM_STARTS
+
+    role_home = home / "profiles" / "raphael-designer"
+    layer.write_text(yaml.safe_dump(DENY_ALL), encoding="utf-8")
+    assert _report() == {role: _without_tools(role) for role in TEAM_STARTS}
+    assert _tools_of_a_run(role_home).isdisjoint(TOOL_OF_ENTRY.values())
+    # Its list takes the place of the role's own, and entries that name no tool set deny nothing.
+    _save(home, "raphael-designer", DENY_ALL)
+    others = {"agent": {"disabled_toolsets": [0, -1, "caf\u00e9", "all\0"]}}
+    layer.write_text(yaml.safe_dump(others, allow_unicode=True), encoding="utf-8")
+    assert _report() == TEAM_STARTS
+    assert _tools_of_a_run(role_home) >= set(TOOL_OF_ENTRY.values())
+    _save(home, "raphael-designer", {})
+    layer.write_text(yaml.safe_dump(_machine(image="worker:latest")), encoding="utf-8")
+    assert {start["machine"] for start in _report().values()} == {"no"}
+
+    # The design tools read their section from the role's own file, so the layer does not reach it.
+    layer.write_text(yaml.safe_dump({"design_browser": {"boards": []}}), encoding="utf-8")
+    assert _report() == TEAM_STARTS
+    assert design_browser_tool._design_config()["boards"] == [BOARD]
+
+
+@pytest.mark.parametrize("broken", [
+    pytest.param(b"agent: [unclosed", id="broken-text"),
+    pytest.param(b"- all\n", id="a-list"),
+    pytest.param(b"agent: \xff\xfe\n", id="not-text"),
+    pytest.param(b"agent: {}\0\n", id="nul-byte"),
+    pytest.param("refused", id="a-read-that-raises"),
+])
+def test_an_unreadable_administrators_layer_proves_nothing(home, tmp_path, monkeypatch, broken):
+    """The layer may take a denial back or add one, so a role's own denial is not enough either."""
+    from hermes_cli import managed_scope
+
+    layer = tmp_path / "administrator" / "config.yaml"
+    layer.parent.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(layer.parent))
+    managed_scope.invalidate_managed_cache()
+    _save(home, "raphael-designer", DENY_ALL)
+    assert _report() == {**TEAM_STARTS, "raphael-designer": _without_tools("raphael-designer")}
+
+    layer.write_bytes(b"agent: {}\n" if broken == "refused" else broken)
+    if broken == "refused":
+        _refuse_reads(monkeypatch, layer)
+    assert _report() == TEAM_STARTS
+
+
+def test_the_next_answer_follows_changed_settings(team):
+    home, role = team["home"], "raphael-designer"
+    open_start = TEAM_STARTS[role]
+    assert _report(_ask(team))[role] == open_start
+
+    path = _save(home, role, {"platform_toolsets": {"cli": ["raphael_sandbox", "design_audio_"]}})
+    stamp = path.stat()
+    assert _report(_ask(team))[role] == {**open_start, "viewer": "no", "browser": "no"}
+    # The same length and the same time stamp: a copy kept in memory would not notice.
+    _save(home, role, {"platform_toolsets": {"cli": ["raphael_sandbox", "design_vision"]}})
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert path.stat().st_size == stamp.st_size
+    assert _report(_ask(team))[role] == open_start
+
+    _save(home, "default", _machine(image="worker:latest"))
+    assert _report(_ask(team))[role] == {**open_start, "machine": "no"}
+    _save(home, "default", {})
+    assert _report(_ask(team))[role] == open_start
+
+
+@pytest.mark.parametrize("role", TEAM_STARTS)
+def test_the_settings_of_one_role_never_change_the_report_of_another(home, role):
+    _save(home, role, DENY_ALL)
+    assert _report() == {**TEAM_STARTS, role: _without_tools(role)}
+    _save(home, role, b"platform_toolsets: [unclosed")
+    assert _report() == TEAM_STARTS
+
+    for name in TEAM_STARTS:
+        _save(home, name, {} if name == role else DENY_ALL)
+    assert _report() == {**{name: _without_tools(name) for name in TEAM_STARTS}, role: TEAM_STARTS[role]}
+
+
+@pytest.mark.parametrize(("image", "machine"), [
+    pytest.param(PINNED_IMAGE, "unknown", id="pinned"),
+    pytest.param(f" {PINNED_IMAGE}\n", "unknown", id="pinned-with-space-around"),
+    pytest.param("${BUILD_IMAGE}", "unknown", id="a-reference"),
+    pytest.param("registry.private.example/build/worker:latest", "no", id="a-tag"),
+    pytest.param(PINNED_IMAGE[:-1], "no", id="a-short-fingerprint"),
+    pytest.param("", "no", id="empty"),
+    pytest.param(None, "no", id="null"),
+    pytest.param(0, "no", id="zero"),
+    pytest.param(-1, "no", id="negative"),
+    pytest.param(PINNED_IMAGE.replace("build", "b\u00fcild"), "no", id="multibyte"),
+    pytest.param(PINNED_IMAGE + "\0", "no", id="nul"),
+])
+def test_the_machine_follows_the_rule_for_the_approved_image(home, monkeypatch, image, machine):
+    """A pinned image is no proof of a working machine, so the best answer stays unknown."""
+    from plugins.dashboard_auth.raphael_workspace import sandbox_dispatch
+
+    monkeypatch.setenv("BUILD_IMAGE", PINNED_IMAGE)
+    monkeypatch.delenv("OPEN_SANDBOX_API_KEY", raising=False)
+    _save(home, "default", _machine(image=image))
+    report = _report()
+    assert {role: report[role]["machine"] for role in MACHINE_ROLES} == dict.fromkeys(MACHINE_ROLES, machine)
+
+    # The platform's own rule refuses the same images; past it, only the connection is missing.
+    with pytest.raises(sandbox_dispatch.SandboxDispatchError) as refusal:
+        sandbox_dispatch._resolve_connection()
+    assert (refusal.value.code in {"image_unconfigured", "image_not_pinned"}) == (machine == "no")
+
+
+def test_the_image_of_the_host_comes_before_the_image_of_a_role(home):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from plugins.dashboard_auth.raphael_workspace import sandbox_dispatch
+
+    def machine(shared: dict | bytes | None, own: dict) -> str:
+        settings = {"raphael": None, **shared} if isinstance(shared, dict) else shared or b""
+        path = _save(home, "default", settings)
+        if shared is None:
+            path.unlink()
+        role_home = _save(home, "raphael-builder", own).parent
+        answer = _report()["raphael-builder"]["machine"]
+        # The platform finds the same image for a run of the role.
+        token = set_hermes_home_override(str(role_home))
+        try:
+            image = str(sandbox_dispatch._load_host_config().get("image"))
+        finally:
+            reset_hermes_home_override(token)
+        assert (image == PINNED_IMAGE) == (answer == "unknown")
+        return answer
+
+    tag = _machine(image="worker:latest")
+    assert machine(_machine(), tag) == "unknown"
+    assert machine(tag, _machine()) == "no"
+    for section in ({}, None, "text"):
+        assert machine({"raphael": {"sandbox": section}}, _machine()) == "no"
+    # Settings from before the host had one image: the role's own section still counts.
+    for shared in ({}, b"", None):
+        assert machine(shared, _machine()) == "unknown"
+        assert machine(shared, tag) == "no"
+        assert machine(shared, {}) == "no"
+
+
+@pytest.mark.parametrize(("design", "viewer", "browser"), [
+    pytest.param(None, "no", "no", id="no-section"),
+    pytest.param("text", "no", "no", id="text-for-the-section"),
+    pytest.param(_design(boards=[]), "no", "no", id="no-boards"),
+    pytest.param(_design(boards=BOARD), "no", "no", id="text-for-the-boards"),
+    pytest.param(_design(boards=["", " ", 0, -1, None, "b\u00f6ard", "a\0b"]), "no", "no",
+                 id="boards-without-a-valid-name"),
+    pytest.param(_design(boards=[0, f" {BOARD.upper()} "]), "unknown", "unknown", id="one-valid-board"),
+    pytest.param(_design(cdp_url=" "), "unknown", "no", id="no-browser-address"),
+    pytest.param(_design(cdp_url=0), "unknown", "no", id="number-for-the-address"),
+    # The tool takes any text and tries to connect, so only a live check would tell.
+    pytest.param(_design(cdp_url="b\u00fccher\0"), "unknown", "unknown", id="odd-text-for-the-address"),
+    pytest.param(_design(allowed_hosts=[]), "unknown", "no", id="no-allowed-pages"),
+    pytest.param(_design(allowed_hosts=["", "*.", 0, -1, "a\0b.example"]), "unknown", "no",
+                 id="allowed-pages-without-a-valid-name"),
+    pytest.param(_design(allowed_hosts=["b\u00fccher.example"]), "unknown", "unknown",
+                 id="multibyte-page-name"),
+])
+def test_viewer_and_browser_follow_the_design_settings_of_the_role(
+    home, monkeypatch, design, viewer, browser,
+):
+    from tools import design_access
+
+    _save(home, "raphael-designer", {"design_browser": design})
+    start = _report()["raphael-designer"]
+    assert (start["viewer"], start["browser"]) == (viewer, browser)
+
+    # The tools' own gate finds no enabled board in the same settings, or goes on to the card.
+    for name, value in (("TASK", "t_1"), ("RUN_ID", "1"), ("BOARD", BOARD)):
+        monkeypatch.setenv(f"HERMES_KANBAN_{name}", value)
+    gate = design_access.check_design_access(design if isinstance(design, dict) else {})
+    assert not gate.allowed
+    assert (gate.reason == design_access.NO_BOARDS) == (viewer == "no")
+
+
+@pytest.mark.parametrize(("hosts", "coding_worker"), [
+    pytest.param(["*.preview.example"], "unknown", id="one-preview-address"),
+    pytest.param(["*.preview.example", "site.example"], "unknown", id="one-beside-a-plain-page"),
+    pytest.param(["site.example"], "no", id="no-preview-address"),
+    pytest.param(["*.preview.example", "*.other.example"], "no", id="two-preview-addresses"),
+])
+def test_the_coding_worker_sees_only_its_own_preview(home, hosts, coding_worker):
+    """Without one address for previews the design access rules leave the coding worker no page,
+    while the designer and the verifier may still see the pages of the list."""
+    for role in ("raphael-claude-worker", "raphael-designer", "raphael-verifier"):
+        _save(home, role, {"design_browser": _design(allowed_hosts=hosts)})
+    worker = "raphael-claude-worker"
+    assert _report() == {
+        **TEAM_STARTS, worker: {**TEAM_STARTS[worker], "viewer": coding_worker, "browser": coding_worker}}
+
+
+def test_the_answer_shows_no_private_detail(team, monkeypatch):
+    monkeypatch.setenv("BUILD_IMAGE", "registry.private.example/hidden/image:7")
+    private = {
+        "model": {"default": "private-model-9", "provider": "private-provider", "api_key": "sk-private-1"},
+        **_machine(image="${BUILD_IMAGE}", domain="machines.private.example",
+                   api_key_file="/etc/private/machine-key"),
+    }
+    details = {
+        "private", "sk-", "image", "sandbox", "design_vision", "9222", BOARD, "BUILD_IMAGE", "config",
+        str(team["home"]), team["home"].name, "/",
+    }
+    # The error of a failed read names the file and quotes it, and the list still arrives.
+    for settings in (private, b"model: private-model-9\nplatform_toolsets: [private"):
+        for role in TEAM_STARTS:
+            _save(team["home"], role, settings)
+        answer = _ask(team)
+        assert set(_report(answer)) == {*TEAM_STARTS, "coder"}
+        assert sorted(detail for detail in details if detail in json.dumps(answer)) == []
+
+
+def test_the_answer_for_the_operator_dashboard_stays_as_it_was(team):
+    from hermes_cli import profiles as profiles_mod
+
+    _save(team["home"], "raphael-planner", {"model": {"default": "model-9", "provider": "provider-9"}})
+    _report(_ask(team))  # The owner app's answer carries the report.
+    answer = team["client"].get(PROFILES_PATH, headers={})
+    assert answer.status_code == 200
+    rows = answer.json()["profiles"]
+    assert rows == [
+        {
+            "name": p.name, "is_default": p.is_default, "model": p.model or "",
+            "provider": p.provider or "", "description": p.description or "",
+            "description_auto": p.description_auto, "skill_count": p.skill_count,
+        }
+        for p in profiles_mod.list_profiles()
+    ]
+    assert [row["model"] for row in rows if row["name"] == "raphael-planner"] == ["model-9"]
+
+
+_WATCHED: list[list] = []  # The list that takes the events now; an audit hook cannot be removed.
+_HOOKED: list[bool] = []
+
+
+@contextlib.contextmanager
+def _audited():
+    """Every file, network and process step of the block, as the interpreter reports it."""
+    if not _HOOKED:
+        sys.addaudithook(lambda event, args: _WATCHED and _WATCHED[-1].append((event, args)))
+        _HOOKED.append(True)
+    events: list = []
+    _WATCHED.append(events)
+    try:
+        yield events
+    finally:
+        _WATCHED.clear()
+
+
+def test_reading_the_report_changes_nothing_and_asks_nobody(home, monkeypatch):
+    from hermes_cli import tools_config
+    from plugins.dashboard_auth.raphael_workspace import sandbox_dispatch
+
+    key_file = home / "machine-key"
+    _save(home, "default", _machine(domain="machines.private.example", api_key_file=str(key_file)))
+    sign_in = [key_file]
+    for role in TEAM_STARTS:
+        role_home = home if role == "default" else home / "profiles" / role
+        sign_in += [role_home / ".env", role_home / "auth.json"]
+    for path in sign_in:
+        path.write_text("OPEN_SANDBOX_API_KEY=private\n", encoding="utf-8")
+        path.chmod(0o600)
+    asked: list[str] = []
+    for module, name in (
+        (sandbox_dispatch, "_resolve_connection"), (sandbox_dispatch, "_load_connection_secret"),
+        (tools_config, "_xai_credentials_present"), (tools_config, "_homeassistant_credentials_present"),
+    ):
+        monkeypatch.setattr(module, name, lambda *_args, _name=name, **_kwargs: asked.append(_name))
+
+    def tree() -> dict:
+        return {
+            str(path.relative_to(home)): (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+            for path in sorted(home.rglob("*"))
+        }
+
+    before = tree()
+    with _audited() as events:
+        report = _report()
+    assert report == TEAM_STARTS
+    assert asked == []
+    assert tree() == before
+    opened = {str(args[0]) for event, args in events if event == "open"}
+    assert str(home / "profiles" / "raphael-designer" / "config.yaml") in opened  # The hook works.
+    assert opened.isdisjoint(map(str, sign_in))
+    outside = ("socket.", "subprocess.", "os.exec", "os.fork", "os.posix_spawn", "os.system", "urllib.")
+    assert [event for event, _args in events if event.startswith(outside)] == []

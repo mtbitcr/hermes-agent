@@ -3889,11 +3889,15 @@ def _workspace_projects_response(
 
 def _workspace_profiles_response() -> dict:
     """Project only routing metadata needed by the owner-side planner."""
-    from hermes_cli import profiles as profiles_mod
+    from hermes_cli import owner_profile_start, profiles as profiles_mod
 
     return {
         "profiles": [
-            {"name": profile.name, "description": profile.description or ""}
+            {
+                "name": profile.name,
+                "description": profile.description or "",
+                "start": owner_profile_start.start_report(profile.name, profile.path),
+            }
             for profile in profiles_mod.list_profiles()
         ]
     }
