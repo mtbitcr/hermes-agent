@@ -839,6 +839,40 @@ _STAYS_HIDDEN = [
     "0a1b2c3", "main@0a1b2c3", "v 8545550", "reset to 8545550", "rebase onto 8545550",
     "branch 8545550", "Deploy 8545550", "HEAD~1 8545550", "PR 8545550", "merged 8545550",
     "git show 8545550", "V8545550", "Pipeline 8545550", "Session.corp@",
+    # A password, a code or a key next to an address, a phone number or a long number.
+    "Login office@bakery.at Sommer2026!", "FTP bakery.at user anna pass Sommer2026!",
+    "Türcode 4711, Anna 0660 1234567", "whsec_" + _LETTERS + "012345 bakery.at",
+    "bakery.at whsec_" + _LETTERS + "012345", "Amazon Passwort Sommer2026!",
+    "Code der Kasse 12345678", "Paßwort Sommer2026! bakery.at", "contraseña Sommer2026! bakery.at",
+    "пароль Sommer2026! bakery.at", "bakery.at пароль Sommer2026!", "WLAN-пароль Sommer2026! bakery.at",
+    "glpat-" + "abc123 bakery.at", "bakery.at sk-" + "abc123", "pk_live_" + "abcd1234 bakery.at",
+    "GOCSPX-" + "abcdEFGH bakery.at", "Schluessel 12345678", "CODE12345", "SAFE1234",
+    # A key without a known prefix, also with the address or the number inside it.
+    "bakery.at v7Kq" + "Zr2mXw9TbL4pHs8N", "3aB" + "cdefghijklmnop bakery.at",
+    "3aB/" + "abcdefghijklm", "1234567xY-" + "cdefghi", "aB/1x" + "cdefghijklmn", "GR1348941" + "xyzw",
+    # File names and computers after a dot, in upper case and with a hyphen.
+    ".env.production", "Edit .env.production", ".gitlab-ci.yml", "No proxy .bakery.internal",
+    ".fritz.box", ".kubernetes.default.svc", ".sqlite3.OperationalError",
+    "Laptop.Tail1234.TS.net", "abc123.MyFritz.net", "Bakery.DuckDNS.org",
+    "43660123456@S.WhatsApp.net", "120363012345678901@G.us",
+    "db-prod.bakery.at", "app-server.bakery.at", "nas-wien.bakery.at", "web-db-01.bakery.at",
+    "static.12.34.56.78.clients.your-server.de", "12-34-56-78.adsl.bakery.at",
+    # Any words between a word for a chat, a commit or a card and its number.
+    "Telegram Anna 123456789", "Telegram chat with Anna 123456789",
+    "Discord user anna 123456789012345678", "Slack Anna U01234567", "user anna 123456789",
+    "Telegram für Rechnung 2026001, Anna 123456789", "WhatsApp Anna 0660 1234567, Chat 123456789",
+    "Commit from Anna 8545550", "Build failed 8545550", "Release candidate 8545550",
+    "Version 2.1 (8545550)", "Build 12 8545550", "cherry-picked 8545550", "cherry picked 8545550",
+    "Pull request 8545550", "pull-request 8545550", "Hotfix 8545550", "ref 8545550",
+    "checksum 8545550", "v1.2.3-8545550", "2.1.0-8545550", "2.1 (8545550)", "2.1.0+8545550",
+    "Release Party 20261224", "Karte von Anna 4111" + "111111111111",
+    # A date, a time or a version before the number makes it no phone number.
+    "Telegram um 10:30 123456789", "Telegram um 10:05 123456789", "Telegram am 24.12.2026 123456789",
+    "Chat 24.12. 987654321", "Telegram 2026-12-24 123456789", "Discord v1.0 123456789012345678",
+    "Release 05.12. 8545550", "Release 01.02.2026 8545550", "Build 2026-01-05 8545550",
+    "Release 2.0 8545550", "Release 2.1.0 8545550", "Commit um 10:05 8545550",
+    "Karte am 05.12. 4111" + "111111111111",
+    "Karte von Anna Nr. 4111" + "111111111111",
 ]
 
 
@@ -875,10 +909,91 @@ def test_private_details_stay_hidden_as_a_whole(text, kind):
         "Follow @cakes_london", "Post für @anna.huber", "Instagram @bakery.wien",
         "Kaffee/Tee", "Café/Küche", "E-Mail/Telefon", "YouTube/TikTok", "$20/hour helper",
         "Q1/Q2 Bericht", "1.Quartal planen", "QR-Code für bakery.at",
+        # Next to the words for secrets, computers, chats and commits.
+        "Budget:5000", "пример.рф", "www.пример.рф", "anna@пример.рф", "пример@bakery.at",
+        "пример-кафе.рф", "кафе-пример.рф", "Zugang zum Keller", "WLAN im Laden", "Safe kaufen",
+        "Login einrichten", "Amazon Konto prüfen", "pc-doktor.at", "www.pc-doktor.at",
+        "server-verkauf.de", "1-2-3-4-Spiel", "Telegram für Rechnung 2026001",
+        "Telegram Rechnung: 2026001", "Telegram Rechnung Nr. 2026001", "WhatsApp Order #1234567",
+        "Telegram Anna RE-20260012", "Telegram für RE2026001", "Release RE-20260012",
+        "WhatsApp Anna 0660 1234567", "WhatsApp Anna 0660/1234567", "WhatsApp Anna 0660-1234567",
+        "WhatsApp Anna (0660) 1234567", "WhatsApp Anna +43 660 1234567",
+        "WhatsApp Anna +43 (0)660 1234567", "WhatsApp Anna +43 1 5123456", "WhatsApp Anna 01 5123456",
+        "WhatsApp Anna 06601234567", "WhatsApp Anna +436601234567", "WhatsApp 660 1234567",
+        "Release am 05.12., Anna 0660 1234567", "Release 05.12. 0660 1234567", "Release 2.0 0660 1234567",
+        "WhatsApp Anna 8:00-12:00, 0660 1234567", "Signal 24/7 0660 1234567", "Chat 24.12. 660 1234567",
+        "Telegram 10:30 Anna 01 5123456", "Release 05.12. Rechnung 2026001", "Chat 01.5123456",
+        "Release flyer, call 0660 1234567", "Release flyer, call 0660/1234567",
+        "Release flyer, call 0660-1234567", "Release flyer, call (0660) 1234567",
+        "Release flyer, call +43 660 1234567", "Release flyer, call +43 (0)660 1234567",
+        "Release flyer, call +43 1 5123456", "Release flyer, call 01 5123456",
+        "Release flyer, call 06601234567", "Release flyer, call +436601234567",
+        "Karte für Anna, Rechnung 4006381333931", "Build a website for www.bakery.at",
+        "24.12.2026 (1234567)", "24.12.2026-1234567",
     ],
 )
 def test_everyday_names_and_accepted_limits_are_readable(text):
     _shown_in_titles_and_names(text)
+
+
+# Every sign of a secret: a word, a card number in groups, a known key prefix with
+# four characters after it, and a run of 16 characters with the two pairs of a key.
+_SECRET_SIGNS = [
+    "Passwort", "Passwörter", "password", "Kennwort", "passwd", "passphrase", "Passcode", "Kennzahl",
+    "credential", "Zugangsdaten", "Geheimzahl", "Geheimnummer", "Zugangscode", "Zugriffscode",
+    "Sicherheitscode", "Geheimcode", "Freischaltcode", "Aktivierungscode", "Entsperrcode",
+    "Netzwerkschlüssel", "Lizenzschlüssel", "WLAN-Schlüssel", "Wifi-Code", "Bestätigungscode",
+    "API key", "access code", "private key", "secret key", "security code", "verification code",
+    "activation code", "license key", "licence key", "wifi key", "wlan key", "access token",
+    "pwd", "PIN", "pins", "PUK", "TAN", "tans", "OTP", "CVV", "CVC", "secret", "secrets", "token", "tokens",
+    "Code", "codes", "Türcode", "key", "keys", "pass", "pw", "login", "Schlüssel", "logins", "log in",
+    "log-in", "Logindaten", "Zugang", "Zugänge", "Codewort", "Codewörter", "2FA", "user", "users",
+    "Benutzer", "account", "accounts", "Paßwort", "Paßwörter", "mot de passe", "mots de passe",
+    "contraseña", "contraseñas", "пароль", "пароли", "WLAN", "Safe", "Safes", "Recovery",
+    "Schluessel", "4111 1111 1111 1111", "4111-1111-1111-1111",
+] + [
+    prefix + "ab1" + "z"
+    for prefix in (
+        "sk-", "fal_", "bb_live_", "am_", "pypi-", "glpat-", "gloas-", "gldt-", "glcbt-", "glptt-",
+        "glft-", "glimt-", "glagent-", "glsoat-", "glffct-", "glwt-", "glrt-", "glrtr-", "GR1348941",
+        "gho_", "ghp_", "ghr_", "ghs_", "ghu_", "sk_live_", "sk_test_", "rk_live_", "pplx-", "fc-",
+        "tvly-", "hsk-", "hf_", "r8_", "npm_", "dop_v1_", "doo_v1_", "exa_", "gsk_", "syt_",
+        "retaindb_", "mem0_", "brv_", "ntn_", "github_pat_", "sk_", "xoxa-", "xoxb-", "xoxp-", "xoxr-",
+        "xoxs-", "xapp-1-", "AIza", "xai-", "fw-", "fw_", "fpk_", "SG.", "gAAAA", "AKIA", "pk-lf-", "eyJ",
+        "whsec_", "sq0atp-", "sq0csp-", "GOCSPX-", "shpat_", "lin_api_", "figd_", "nfp_", "sbp_",
+        "live_", "test_", "pk_live_", "pk_test_", "ASIA",
+    )
+] + [
+    "3aB" + "xyzxyzxyzxyzx", "xyz3x" + "yzxyZxyzxyz", "xYz" + "xyzxyzxyzxy3z", "xy+z3x_" + "yz-xyZxyzxy",
+]
+_DETAILS_OF_NAMES = [
+    "bakery.at", "www.bakery.at", "www.1a", "office@bakery.at", "@bakerywien", "0660 1234567",
+    "0660/1234567", "+43 660 1234567", "+43 (0)660 1234567", "+436601234567", "06601234567", "1234567",
+    "4006381333931", "Kaffee/Tee", "defaced", "Amazon",
+]
+
+
+@pytest.mark.parametrize("kind", ["title", "project_name"])
+@pytest.mark.parametrize("detail", _DETAILS_OF_NAMES)
+def test_a_secret_never_becomes_readable_next_to_another_detail(detail, kind):
+    shown = {"title": ow.owner_title, "project_name": ow.owner_project_name}[kind]
+    names = [name for sign in _SECRET_SIGNS for name in (f"{sign} {detail}", f"{detail} {sign}")]
+    assert [name for name in names if shown(name) != _SENTENCES[kind]] == []
+    # The app has only the list, without the masking of the platform. There a word of
+    # the letters a to f is hidden by a rule of its own.
+    groups = OWNER_TEXT_POLICY["rules"]["groups"]
+    rule = groups["name_secrets"]["secret_word"]
+    if detail == "defaced":
+        rule = groups["name_commit_ids"]["letters_only"]
+    assert [name for name in names if not re.search(rule["pattern"], _with_word_stand_ins(name))] == []
+
+
+def test_a_sign_of_a_secret_alone_hides_no_name():
+    secret_word = OWNER_TEXT_POLICY["rules"]["groups"]["name_secrets"]["secret_word"]["pattern"]
+    # These three prefixes hold a long number, the letters of one or a dot themselves.
+    signs = [sign for sign in _SECRET_SIGNS if not sign.startswith(("GR1348941", "gAAAA", "SG."))]
+    for text in signs + [f"Anna {sign} neu, 10:30" for sign in signs]:
+        assert re.search(secret_word, _with_word_stand_ins(text)) is None, text
 
 
 def _joined_names():
@@ -887,13 +1002,16 @@ def _joined_names():
         "", "Order", "order", "Tel", "tel", "file", "Commit", "build", "Release", "PIN", "Code",
         "Passwort", "Chat", "telegram", "user id", "Amazon", "http", "RE", "work", "Q", "Müller",
         "東京", "x", "$", "@", "#", "~", "Token", "API key", "My secret", "Secretary", "db_pw", "KEY",
-        "clientSecret", "TOKENIZER", "author", "Authorization",
+        "clientSecret", "TOKENIZER", "author", "Authorization", "Login", "2FA", "user", "WLAN", "пароль",
+        "whsec_", "test_", "sk-", "Hotfix", "pull request", "ref", "v1.2.3", "2.1", "Karte von Anna",
+        "db-prod", ".env", "1-2-3-4", "Release 05.12.", "Chat 10:30",
     ]
     joints = ["", " ", ":", ": ", "#", " #", "-", "_", "/", ".", "?", "=", "@", "::"]
     values = [
         "7", "2026", "12345", "123456", "1234567", "20260012", "abcdef", "abcdefa", "0a1b2c3",
         "8080", "Mai", "bakery.at", "notes.txt", "Q", "Nova", "Anna", "+436601234567", "ts.net",
-        "", "%", "東京", "::1",
+        "", "%", "東京", "::1", "abc123", "3aB" + "cdefghijklmnop", "a.b.at", "Anna 123456789",
+        "4111" + "111111111111",
     ]
     return [
         f"{word}{joint}{value}"
@@ -1031,7 +1149,10 @@ def test_a_name_the_previous_version_replaced_stays_its_sentence():
 @pytest.mark.parametrize(
     "piece",
     ["a", "1", "é", "/", ".", "a.", "a-", "a/", "1-", "@", "@a.", "Aa", "PIN ", "code ", "commit ",
-     "commit id ", "chat  ", " ", "1 ", "a1", "www.", "a@a.", "amazon ", "Nr.", "eyJ", "npm_", "(\"", "1/"],
+     "commit id ", "chat  ", " ", "1 ", "a1", "www.", "a@a.", "amazon ", "Nr.", "eyJ", "npm_", "(\"", "1/",
+     "1a", "aA", "1aA", "1234567 ", "a/a ", "a.at ", "@a ", "0 ", "+1 ", "chat 1 ", "commit 12 ", "v1.2 ",
+     "Karte 0660 ", "Rechnung 1234567 ", "RE-1234567 ", "chat A-1 ", "db-", "db-a.", "1-", "1.1-", "test_", "user ",
+     "é" * 6 + " ", "é-", "1a-", "2.1 (", "abcdef1/", "v1 ", "chat 05.12. ", "chat 1.2.", "commit 10:05 "],
 )
 def test_the_rules_for_names_stay_fast_on_a_long_name(piece):
     text = _with_word_stand_ins((piece * 10_000)[:10_000])
