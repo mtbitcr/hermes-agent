@@ -873,6 +873,39 @@ _STAYS_HIDDEN = [
     "Release 2.0 8545550", "Release 2.1.0 8545550", "Commit um 10:05 8545550",
     "Karte am 05.12. 4111" + "111111111111",
     "Karte von Anna Nr. 4111" + "111111111111",
+    # A key, a password or a code directly after another sign.
+    "Shop-glpat-" + "abc123 bakery.at", "Rechnung 2026001 Kasse-sk-" + "abc123def456",
+    "Shop/passwd Sommer2026! bakery.at", "etc/passwd Sommer2026! bakery.at",
+    "@пароль Sommer2026! bakery.at", "кафе.пароль Sommer2026! bakery.at",
+    # A letter and its mark can be stored as two signs, which look like one.
+    "Schlu\u0308ssel Sommer2026! bakery.at", "Passwo\u0308rter Sommer2026! office@bakery.at",
+    "Zuga\u0308nge anna Sommer2026! bakery.at", "SCHLU\u0308SSEL Sommer2026! bakery.at",
+    "Besta\u0308tigungscode 4711, Anna 0660 1234567", "Codewo\u0308rter Sommer2026! bakery.at",
+    "Paßwo\u0308rter Sommer2026! bakery.at", "contrasen\u0303a Sommer2026! bakery.at",
+    "таи\u0306ник Sommer2026! bakery.at",
+    # The cost of that: these look like a short key or a word of another script.
+    "Filiale-sk-risk bakery.at", "@москва", "кафе.москва",
+    # A word for a computer as a piece of its own, with a number and one letter.
+    "server1-wien.bakery.at", "Neustart srv01-wien.bakery.at", "nas2-lager.bakery.at",
+    "web-db1-wien.bakery.at", "web-server-wien.bakery.at", "server1a.bakery.at",
+    "server1.bakery.at", "server-wien.bakery.at", "wien-server1.bakery.at",
+    "srv1-wien.bakery.at", "srv12345-wien.bakery.at", "srv12345.bakery.at",
+    # A phone number has at most 15 digits. What follows is one more number.
+    "Telegram Anna 0660 1234567 123456789", "Commit Anna 0660 1234567 8545550",
+    "Karte Anna 0660 1234567 4111" + "111111111111", "Discord Tisch 12 123456789012345678",
+    "Telegram Anna 0123456789012345678", "Commit Anna 0123456789012345678",
+    "Karte Anna 0123456789012345", "user anna 0123456789012345",
+    "Tag 01 5123456 2026001", "WhatsApp Anna 0660 1234567 0664 7654321",
+    # A year starts no phone number, and neither does a month or a number next to it.
+    "Telegram Dezember 2026 123456789", "Discord Server 2026 123456789012345678",
+    "Telegram 12/2026 123456789", "Telegram 05/2026 123456789", "Telegram 12.2026 123456789",
+    "Telegram 12-2026 123456789", "Telegram 2026/27 123456789", "Telegram 2026/07 123456789",
+    "Telegram 2026-27 123456789", "Telegram Anna 0660 1234567 12/2026 123456789",
+    "Release 05/2026 8545550", "Release 05.2026 8545550", "Release 05-2026 8545550",
+    "Release 2026/07 8545550", "Release 2026/27 8545550", "Release 12/2026 8545550",
+    "Karte 05/2026 4111" + "111111111111", "Karte 2026/07 4111" + "111111111111",
+    "Release 05/12/2026 8545550", "Telegram 24/12/2026 1234567", "Release 05-12-2026 8545550",
+    "Telegram 24-12-2026 1234567", "WhatsApp 2026 1234567",
 ]
 
 
@@ -930,6 +963,18 @@ def test_private_details_stay_hidden_as_a_whole(text, kind):
         "Release flyer, call 06601234567", "Release flyer, call +436601234567",
         "Karte für Anna, Rechnung 4006381333931", "Build a website for www.bakery.at",
         "24.12.2026 (1234567)", "24.12.2026-1234567",
+        # Next to a short key, a separate mark, a computer, a long phone number and a year.
+        "Risk-Analyse bakery.at", "Postcode 1010, bakery.at", "Tu\u0308ren und Schlo\u0308sser 1234567",
+        "stage2-wien.at", "serverwien.bakery.at", "observer1-wien.bakery.at",
+        "WhatsApp Anna 660 1234567", "WhatsApp Anna 0660 1234567 24.12.2026",
+        "WhatsApp Anna 0660 1234567 Rechnung 2026001", "WhatsApp Anna 0660 123 45 67",
+        "WhatsApp Anna 0043 660 1234567", "WhatsApp Anna 0660 1234567, 0664 7654321",
+        "WhatsApp Anna 0660 1234567 +43 664 7654321", "WhatsApp Anna 0660 1234567 06647654321",
+        "Release 05.12.2026, Anna 0660 1234567", "Release 05/2026, Anna 0660 1234567",
+        "Telegram 2026/27", "Telegram 12/2026", "WhatsApp Dezember 2026, Anna 0660 1234567",
+        "WhatsApp 12/2026 0660 1234567", "WhatsApp 2026/27 0660 1234567",
+        "WhatsApp Dezember 2026 0660 1234567", "WhatsApp 0660 2026123", "WhatsApp +2026 1234567",
+        "Telegram Rechnung 0123456789012345", "Telegram Tisch 12 123456789",
     ],
 )
 def test_everyday_names_and_accepted_limits_are_readable(text):
@@ -951,6 +996,14 @@ _SECRET_SIGNS = [
     "Benutzer", "account", "accounts", "Paßwort", "Paßwörter", "mot de passe", "mots de passe",
     "contraseña", "contraseñas", "пароль", "пароли", "WLAN", "Safe", "Safes", "Recovery",
     "Schluessel", "4111 1111 1111 1111", "4111-1111-1111-1111",
+    # The same words with the letter and its mark as two signs.
+    "Passwo\u0308rter", "PASSWO\u0308RTER", "Kennwo\u0308rter", "Schlu\u0308ssel", "SCHLU\u0308SSEL",
+    "Netzwerkschlu\u0308ssel", "Lizenzschlu\u0308ssel", "WLAN-Schlu\u0308ssel",
+    "Besta\u0308tigungscode", "BESTA\u0308TIGUNGSCODE", "Zuga\u0308nge", "ZUGA\u0308NGE",
+    "Codewo\u0308rter", "CODEWO\u0308RTER", "Paßwo\u0308rter", "contrasen\u0303a", "CONTRASEN\u0303AS",
+    "таи\u0306ник",
+    # A key directly after a word and another sign.
+    "Shop-glpat-" + "abc123", "Kasse-sk-" + "ab1z", "Shop_whsec_" + "ab1z",
 ] + [
     prefix + "ab1" + "z"
     for prefix in (
@@ -988,12 +1041,117 @@ def test_a_secret_never_becomes_readable_next_to_another_detail(detail, kind):
     assert [name for name in names if not re.search(rule["pattern"], _with_word_stand_ins(name))] == []
 
 
+@pytest.mark.parametrize("mark", list("-_/.:(\"+#,;=@&*"))
+def test_a_sign_of_a_secret_counts_after_every_sign_but_a_letter_or_a_digit(mark):
+    secret_word = OWNER_TEXT_POLICY["rules"]["groups"]["name_secrets"]["secret_word"]["pattern"]
+    names = [
+        name
+        for sign in _SECRET_SIGNS
+        for name in (f"Shop{mark}{sign} bakery.at", f"bakery.at Shop{mark}{sign}", f"{mark}{sign} 1234567")
+    ]
+    # The rule itself has to find the sign, so no other rule can cover for it.
+    assert [name for name in names if not re.search(secret_word, _with_word_stand_ins(name))] == []
+    for kind in ("title", "project_name"):
+        assert [name for name in names if check_owner_text(name, kind) != _SENTENCES[kind]] == []
+
+
 def test_a_sign_of_a_secret_alone_hides_no_name():
     secret_word = OWNER_TEXT_POLICY["rules"]["groups"]["name_secrets"]["secret_word"]["pattern"]
     # These three prefixes hold a long number, the letters of one or a dot themselves.
     signs = [sign for sign in _SECRET_SIGNS if not sign.startswith(("GR1348941", "gAAAA", "SG."))]
     for text in signs + [f"Anna {sign} neu, 10:30" for sign in signs]:
         assert re.search(secret_word, _with_word_stand_ins(text)) is None, text
+
+
+_COMPUTER_WORDS = [
+    "ad", "backend", "cluster", "corp", "db", "dc", "dev", "exchange", "gateway", "gw", "host", "intern",
+    "internal", "intra", "intranet", "k8s", "lan", "ldap", "local", "localdomain", "localhost", "nas",
+    "node", "pc", "pod", "preprod", "priv", "private", "privat", "prod", "proxy", "redis", "router",
+    "server", "sql", "srv", "stage", "staging", "svc", "vm", "vpn", "worker",
+]
+
+
+@pytest.mark.parametrize("number", ["", "1", "01", "12345", "1a", "01b"])
+def test_a_computer_word_counts_as_a_piece_of_its_own_in_an_address(number):
+    pieces = [f"{word}{number}" for word in [*_COMPUTER_WORDS, "Server", "NAS"]]
+    names = [
+        name
+        for piece in pieces
+        for part in (piece, f"{piece}-wien", f"web-{piece}", f"web-{piece}-wien")
+        for name in (f"{part}.bakery.at", f"Neustart {part}.bakery.at", f"www.{part}.bakery.at")
+    ]
+    for kind in ("title", "project_name"):
+        assert [name for name in names if check_owner_text(name, kind) != _SENTENCES[kind]] == []
+    # Two more parts have to follow. A word joined to another word is no such piece.
+    for piece in ("pc", "server", "stage2", "nas01b"):
+        _shown_in_titles_and_names(f"{piece}-wien.at")
+        _shown_in_titles_and_names(f"{piece}wien.bakery.at")
+
+
+# The usual forms of a phone number, each with at most 13 digits.
+_PHONE_NUMBERS = [
+    "0660 1234567", "0660/1234567", "0660-1234567", "0660.1234567", "(0660) 1234567",
+    "06601234567", "0660 123 45 67", "0660 123 4567", "0660 - 1234567", "01 5123456", "01/512 34 56",
+    "01 512-34-56", "0043 660 1234567", "0043 1 5123456", "+43 660 1234567", "+43 (0)660 1234567",
+    "+43 (0) 660 1234567", "+43 1 5123456", "+43-660-1234567", "+436601234567",
+    "+43 660 123 45 67", "+49 151 23456789",
+]
+_WORDS_BEFORE_AN_ID = [
+    (["Telegram", "Chat", "WhatsApp mit", "Discord-Gruppe", "Session"], ["123456789", "123456789012345678"]),
+    (["Raum", "Gruppe", "member"], ["123456789", "123456789012345678"]),
+    (["Commit", "Release", "Build von", "Hotfix"], ["8545550"]),
+    (["Karte", "Visa von"], ["4111" + "111111111111"]),
+]
+
+
+@pytest.mark.parametrize(("words", "ids"), _WORDS_BEFORE_AN_ID)
+def test_a_number_behind_a_phone_number_is_judged_by_the_word_before_it(words, ids):
+    alone = [
+        f"{word}{name}{phone}"
+        for word in words for name in (" Anna ", " Anna, Tel. ") for phone in _PHONE_NUMBERS
+    ]
+    direct = [f"{word} {phone}" for word in words for phone in _PHONE_NUMBERS]
+    names = [f"{name} {number}" for name in alone + direct for number in ids]
+    for kind in ("title", "project_name"):
+        assert [name for name in names if check_owner_text(name, kind) != _SENTENCES[kind]] == []
+        # The phone number itself is no such number.
+        assert [name for name in alone if check_owner_text(name, kind) != name] == []
+
+
+@pytest.mark.parametrize(
+    ("readable", "hidden"),
+    [
+        # 15 digits together are a phone number, 16 are one and another number.
+        ("Telegram Anna 01 5123456 123456", "Telegram Anna 01 5123456 1234567"),
+        ("Telegram Anna +43 1 51234 1234567", "Telegram Anna +43 1 512345 1234567"),
+        ("Telegram Tisch 12 1234567890123", "Telegram Tisch 12 12345678901234"),
+        ("Commit Anna 0660 1234 8545550", "Commit Anna 0660 12345 8545550"),
+        ("Karte 01 4111" + "111111111", "Karte 01 4111" + "1111111111"),
+        # The same for one group with a 0 in front.
+        ("Telegram Anna 012345678901234", "Telegram Anna 0123456789012345"),
+        ("Commit Anna 012345678901234", "Commit Anna 0123456789012345"),
+        ("Karte Anna 012345678901234", "Karte Anna 0123456789012345"),
+        ("Raum Anna 012345678901234", "Raum Anna 0123456789012345"),
+        # A year from 1900 to 2039 starts no phone number.
+        ("Telegram 1899 123456789", "Telegram 1900 123456789"),
+        ("Telegram 2040 123456789", "Telegram 2039 123456789"),
+        ("Telegram 12/1899 123456789", "Telegram 12/1900 123456789"),
+        ("Telegram 12/2040 123456789", "Telegram 12/2039 123456789"),
+        ("Telegram 1899/27 123456789", "Telegram 1900/27 123456789"),
+        ("Telegram 2040/27 123456789", "Telegram 2039/27 123456789"),
+        ("Release 05/1899 8545550", "Release 05/1900 8545550"),
+        ("Release 05/2040 8545550", "Release 05/2039 8545550"),
+        ("Release 1899/07 8545550", "Release 1900/07 8545550"),
+        ("Release 2040/07 8545550", "Release 2039/07 8545550"),
+        # With a 0 or + in front the same digits are no year.
+        ("Telegram 02026 123456789", "Telegram 2026 123456789"),
+        ("Telegram +2026 123456789", "Telegram Mai 2026 123456789"),
+    ],
+)
+def test_the_edges_of_a_phone_number_and_of_a_year(readable, hidden):
+    _shown_in_titles_and_names(readable)
+    for kind in ("title", "project_name"):
+        assert check_owner_text(hidden, kind) == _SENTENCES[kind]
 
 
 def _joined_names():
@@ -1152,7 +1310,11 @@ def test_a_name_the_previous_version_replaced_stays_its_sentence():
      "commit id ", "chat  ", " ", "1 ", "a1", "www.", "a@a.", "amazon ", "Nr.", "eyJ", "npm_", "(\"", "1/",
      "1a", "aA", "1aA", "1234567 ", "a/a ", "a.at ", "@a ", "0 ", "+1 ", "chat 1 ", "commit 12 ", "v1.2 ",
      "Karte 0660 ", "Rechnung 1234567 ", "RE-1234567 ", "chat A-1 ", "db-", "db-a.", "1-", "1.1-", "test_", "user ",
-     "é" * 6 + " ", "é-", "1a-", "2.1 (", "abcdef1/", "v1 ", "chat 05.12. ", "chat 1.2.", "commit 10:05 "],
+     "é" * 6 + " ", "é-", "1a-", "2.1 (", "abcdef1/", "v1 ", "chat 05.12. ", "chat 1.2.", "commit 10:05 ",
+     "-sk-", "u\u0308", "passwo\u0308", "schlu\u0308ssel ", "é\u0306", "@" + "é" * 6, "etc/passwd ", "server1-",
+     "web-db1a-", "srv12345", "chat 0660 1234567 ", "chat 0 0 0 ", "chat 12 ", "12 ", "0-", "0   ", "+1 2 ",
+     "chat 2026 ", "2026 ", "2026/27 ", "chat 12/2026 ", "commit 05/2026 ", "commit 2026/07 ", "05-12-2026 ",
+     "Karte 0" + "1" * 15 + " ", "user 0660 12345678901 ", "chat 0" + "1" * 14 + " "],
 )
 def test_the_rules_for_names_stay_fast_on_a_long_name(piece):
     text = _with_word_stand_ins((piece * 10_000)[:10_000])

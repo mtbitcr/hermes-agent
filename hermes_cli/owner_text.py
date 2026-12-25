@@ -547,27 +547,45 @@ _UP_TO_THE_NUMBER = (
 )
 
 
+_YEAR = "(?:19[0-9]{2}|20[0-3][0-9])"
+# One group of 16 digits with a 0 in front is too long for a phone number.
+_NO_PHONE_NUMBER = "0[0-9]{15}"
+
+
 def _any_text(
-    document_words: list[str], phone_start: str = "0", other_digits: str = "[1-9][0-9]{0,240}"
+    document_words: list[str], phone_start: str = "(?=0)", other_digits: str = "[1-9][0-9]{0,240}"
 ) -> str:
     """Any text between a word and a number further on. The number of a document and a
     phone number are stepped over as a whole, so neither is taken for that number."""
     sign, gap = f"[^{_NAME_CHARS}+]", f"[{_SPACE_CHARS}()/.-]"
-    no_number = "".join(f"(?!{sign}{{{count}}}[1-9])" for count in range(4))
+    # 16 digits with a 0 in front are no phone number, so they can be that of a document.
+    first = "(?:[1-9]|0(?=[0-9]{15}))"
+    no_number = "".join(f"(?!{sign}{{{count}}}{first})" for count in range(4))
     chain_ends = "".join(f"(?!{gap}{{{count}}}[0-9])" for count in (1, 2, 3))
+    # A phone number has at most 15 digits. It ends where the next group would bring it
+    # above, and not earlier: its own last group is not the number that is looked for.
+    next_group = f"{gap}{{1,3}}(?=[0-9])"
+    for count in range(14, 0, -1):
+        next_group = f"{gap}{{0,3}}(?:(?<![0-9])(?=[0-9]{{{16 - count}}})|[0-9]{next_group})"
+    phone = f"[0-9](?:(?:{gap}{{0,3}}[0-9]){{0,14}}(?![0-9]){chain_ends}|{next_group})"
     no_document = _each_length([_cased(word) for word in document_words], "(?!", f"{_NO_LETTER})")
     # The parts of a date, a time or a version are no phone number, also with a 0 in front.
+    # A year belongs to them, with the month before it and the number after it (2026/27).
     dates = [f"[0-9]{{{day}}}\\.[0-9]{{{month}}}\\." for day in (1, 2) for month in (1, 2)]
     dates.append("[0-9]{4}-[0-9]{2}-")
-    is_part = f"(?:(?<=[0-9][:.-])|(?<![0-9][:.-])(?:{'|'.join(f'(?={date})' for date in dates)}))"
-    no_part = "(?<![0-9][:.-])" + "".join(f"(?!{date})" for date in dates)
+    dates += [f"{_YEAR}(?![0-9])", *(f"[0-9]{{{month}}}[/.-]{_YEAR}(?![0-9])" for month in (1, 2))]
+    dates += [f"[0-9]{{{day}}}-[0-9]{{{month}}}-{_YEAR}(?![0-9])" for day in (1, 2) for month in (1, 2)]
+    after_year = f"(?<![0-9+]){_YEAR}/"
+    no_part = f"(?<![0-9][:.-])(?<!{after_year})"
+    is_part = (
+        f"(?:(?<=[0-9][:.-])|(?<={after_year})|{no_part}(?:{'|'.join(f'(?={date})' for date in dates)}))"
+    )
+    no_part += "".join(f"(?!{date})" for date in dates)
     return (
         f"(?:{sign}|\\+(?![0-9])|{no_document}[{_LETTERS}\\u0660][{_NAME_CHARS}]{{0,240}}(?![{_NAME_CHARS}])"
-        f"|(?:{_any_of(document_words)}){_NO_LETTER}(?:{sign}{{0,3}}[1-9][0-9]{{0,240}}(?![0-9])|{no_number})"
-        f"|(?=[0-9+])(?:{is_part}[0-9]{{1,240}}(?![0-9])"
-        f"|(?:\\+[0-9]|{no_part}(?:{phone_start}))[0-9]{{0,240}}(?![0-9])"
-        f"(?:{gap}{{1,3}}[0-9]{{1,240}}(?![0-9])){{0,240}}{chain_ends}"
-        f"|{no_part}(?:{other_digits})(?![0-9]))){{0,240}}?(?<![{_NAME_CHARS}])(?<![A-Z]-)"
+        f"|(?:{_any_of(document_words)}){_NO_LETTER}(?:{sign}{{0,3}}{first}[0-9]{{0,240}}(?![0-9])|{no_number})"
+        f"|(?=[0-9+])(?:{is_part}[0-9]{{1,240}}(?![0-9])|(?:\\+|{phone_start}{no_part}){phone}"
+        f"|(?=[1-9]){no_part}(?:{other_digits})(?![0-9]))){{0,240}}?(?<![{_NAME_CHARS}])(?<![A-Z]-)"
     )
 
 
@@ -575,18 +593,24 @@ def _whole_words(words: list[str]) -> str:
     return f"(?<![{_LETTERS}])(?:{_any_of(words)}){_NO_LETTER}"
 
 
-_KEY_IN_GERMAN = f"{_cased('schl')}(?:\\u00aa|{_cased('ue')}){_cased('ssel')}"
+def _marked(letter: str, mark: str = "\\u0308") -> str:
+    """A letter with a mark. A name holds it as one sign or as the letter and the mark."""
+    return f"(?:\\u00aa|{_cased(letter)}{mark})"
+
+
+_KEY_IN_GERMAN = f"{_cased('schl')}(?:{_marked('u')}|{_cased('ue')}){_cased('ssel')}"
 _SECRET_WORDS = "|".join([
     # Passwort, Passw\u00f6rter, password, Kennwort
-    f"(?:{_any_of(['passw', 'kennw'])})(?:{_cased('or')}|\\u00aa{_cased('r')})[DTdt]",
-    f"(?<!/){_cased('passwd')}",
+    f"(?:{_any_of(['passw', 'kennw'])})(?:{_cased('or')}|{_marked('o')}{_cased('r')})[DTdt]",
+    # The path etc/passwd at the end of a name shows no password.
+    f"{_cased('passwd')}(?:(?<!(?<!{_NOT_SPACE})etc/passwd)|(?={_ANY}))",
     _any_of([
         "passphrase", "passcode", "kennzahl", "credential", "zugangsdaten", "geheimzahl",
         "geheimnummer",
     ]),
     f"(?:{_any_of(['zugangs', 'zugriffs', 'sicherheits', 'geheim', 'freischalt', 'aktivierungs'])}"
     f"|{_any_of(['entsperr', 'netzwerk', 'lizenz', 'wlan-', 'wifi-'])}"
-    f"|{_cased('best')}\\u00aa{_cased('tigungs')})"
+    f"|{_cased('best')}{_marked('a')}{_cased('tigungs')})"
     f"-?(?:{_any_of(['code', 'key'])}|{_KEY_IN_GERMAN})",
     f"(?:{_any_of(['api', 'access', 'private', 'secret', 'security', 'verification'])}"
     f"|{_any_of(['activation', 'license', 'licence', 'wifi', 'wlan'])})"
@@ -608,15 +632,15 @@ _CODE_WORDS = (
     f"|(?<![{_LETTERS}]){_cased('log')}[{_SPACE_CHARS}_-]{_cased('in')}{_NO_LETTER}"
     # Login, Zugang and Zug\u00e4nge, also at the end of a longer word.
     f"|{_cased('login')}[Ss]?{_NO_LETTER}"
-    f"|{_cased('zug')}(?:{_cased('ang')}|\\u00aa{_cased('nge')}){_NO_LETTER}"
-    f"|{_cased('codew')}\\u00aa{_cased('rter')}"
+    f"|{_cased('zug')}(?:{_cased('ang')}|{_marked('a')}{_cased('nge')}){_NO_LETTER}"
+    f"|{_cased('codew')}{_marked('o')}{_cased('rter')}"
     # Pa\u00dfwort, Pa\u00dfw\u00f6rter, mot de passe, contrase\u00f1a
-    f"|{_cased('pa')}\\u00aa{_cased('w')}(?:{_cased('or')}|\\u00aa{_cased('r')}){_cased('t')}"
+    f"|{_cased('pa')}\\u00aa{_cased('w')}(?:{_cased('or')}|{_marked('o')}{_cased('r')}){_cased('t')}"
     f"|{_cased('mot')}[Ss]?[{_SPACE_CHARS}_-]{_cased('de')}[{_SPACE_CHARS}_-]{_cased('passe')}"
-    f"|{_cased('contrase')}\\u00aa[Aa]|{_KEY_IN_GERMAN}{_NO_LETTER}"
-    # Six letters of another script can be a word for a password, but not as a
-    # part of a host name or of a mail address.
-    f"|(?<![{_LETTERS}@])(?<![{_NAME_CHARS}]\\.)\\u00aa{{6}}{_NO_LETTER}"
+    f"|{_cased('contrase')}{_marked('n', chr(92) + 'u0303')}[Aa]|{_KEY_IN_GERMAN}{_NO_LETTER}"
+    # Six letters of another script, each with or without a mark of its own, can be a
+    # word for a password, but not before an at sign or the next part of a host name.
+    f"|(?<![{_LETTERS}])(?:\\u00aa[\\u0300-\\u036f]?){{6}}{_NO_LETTER}"
     f"[_{_NAME_CHARS}-]{{0,240}}(?![_{_NAME_CHARS}@-])(?!\\.[{_NAME_CHARS}])"
 )
 _CHAT_WORDS = "|".join([
@@ -637,7 +661,7 @@ _ACCOUNT_WORDS = _whole_words([
 ])
 _TO_A_CHAT_ID = _any_text(
     _NUMBER_WORDS,
-    "0|(?<![A-Z]-)(?=[1-9][0-9])(?![0-9]{6})",
+    "(?:(?=0)|(?<![A-Z]-)(?=[1-9][0-9])(?![0-9]{6}))",
     "[1-9](?:[0-9]{5,240})?|(?<=[A-Z]-)[1-9][0-9]{1,4}",
 )
 _COMMIT_WORD_END = f"(?:-?(?:{_any_of(['id', 'nr', 'nummer', 'number', 'hash'])}))?{_NO_LETTER}"
@@ -698,7 +722,7 @@ def _prefixes(words: list[str]) -> str:
 
 # A short or cut key: a prefix and four signs. It is marked at its first sign,
 # because an address or a number may lie inside the key.
-_SHORT_KEY = f"(?<![{_NAME_CHARS}-])(?:" + "|".join(
+_SHORT_KEY = f"(?<![{_NAME_CHARS}])(?:" + "|".join(
     f"(?=(?:{_prefixes(same)})[0-9A-Z_a-z-]{{4}})"
     for prefixes in [[*sum(_KNOWN_KEYS.values(), []), *_MORE_KEY_PREFIXES]]
     for length in sorted({len(prefix) for prefix in prefixes})
@@ -773,7 +797,7 @@ _GROUPS.update({
         "commit_number": _rule(
             f"(?:{_COMMIT_WORDS}|{_COMMIT_LETTERS}){_UP_TO_THE_NUMBER}(?:(?={_HEX}{{7}})[A-Fa-f]{{0,60}}[0-9]"
             f"|{_GROUPS['commit_ids']['hex_word']['pattern']})"
-            f"|(?:{_COMMIT_WORDS}){_any_text(_NUMBER_WORDS)}[1-9][0-9]{{6}}"
+            f"|(?:{_COMMIT_WORDS}){_any_text(_NUMBER_WORDS)}(?:[1-9][0-9]{{6}}|{_NO_PHONE_NUMBER})"
             f"|{_VERSION_BEFORE_A_NUMBER}[0-9]{{7}}"
             f"|[0-9]{{7}}{_NOT_NAME_CHAR}+(?:{_any_of(['commit', 'changeset', 'sha'])}){_NO_LETTER}"
         ),
@@ -856,13 +880,12 @@ _GROUPS.update({
             f"{_HOST_START}{_cased('www')}\\.(?:(?={_ALNUM})|(?={_TWO_LETTERS}))(?:[_{_NAME_CHARS}-]+\\.)*?"
             f"{_NO_ENDING}(?:(?<!example\\.)|(?!test(?![_{_NAME_CHARS}-]))){_LAST_LABEL}(?!@{_NOT_SPACE})"
         ),
-        # A word for a computer may also start or end a part with hyphens, when two
-        # more parts follow. A provider names a line after its four numbers.
+        # When two more parts follow, a word for a computer also counts between hyphens,
+        # with a number and one letter after it. A provider names a line after its four numbers.
         "computer_name": _rule(
-            f"(?<![{_NAME_CHARS}-])(?:{_any_of(_COMPUTER_LABELS)})(?:[0-9-]{{0,4}}\\.{_TWO_LETTERS}"
-            f"|-[_{_NAME_CHARS}-]{{1,60}}\\.[_{_NAME_CHARS}-]{{1,60}}\\.{_TWO_LETTERS})"
-            f"|(?<=[_{_NAME_CHARS}]-)(?:{_any_of(_COMPUTER_LABELS)})[0-9-]{{0,4}}"
-            f"\\.[_{_NAME_CHARS}-]{{1,60}}\\.{_TWO_LETTERS}"
+            f"(?<![{_NAME_CHARS}-])(?:{_any_of(_COMPUTER_LABELS)})[0-9-]{{0,4}}\\.{_TWO_LETTERS}"
+            f"|(?<![{_NAME_CHARS}])(?:{_any_of(_COMPUTER_LABELS)})(?:[0-9\\u0660]{{1,63}}[{_LETTERS}]?)?"
+            f"(?:-[_{_NAME_CHARS}-]{{0,62}})?\\.[_{_NAME_CHARS}-]{{1,63}}\\.{_TWO_LETTERS}"
             f"|(?<![{_NAME_CHARS}-])(?:{_any_of(_SERVICE_HOSTS).replace('.', chr(92) + '.')})(?![{_NAME_CHARS}-])"
             f"|[0-9]{{7}}[{_NAME_CHARS}-]{{0,60}}\\.{_TWO_LETTERS}"
             f"|(?<![0-9])[0-9]{{1,3}}(?:[.-][0-9]{{1,3}}){{3}}(?![0-9]){_HOST_PART}\\.{_TWO_LETTERS}"
@@ -904,8 +927,9 @@ _GROUPS.update({
         "chat_number": _rule(
             f"(?:{_CHAT_WORDS}){_UP_TO_THE_NUMBER}(?<!\\+)(?:[1-9][0-9]{{6}}|[A-Z]{{1,2}}[0-9]{{7}})"
             f"|{_ACCOUNT_WORDS}{_UP_TO_THE_NUMBER}(?<!\\+)[1-9][0-9]{{8}}"
-            f"|(?:{_CHAT_WORDS}){_NO_LETTER}{_TO_A_CHAT_ID}(?:[1-9][0-9]{{6}}|[A-Z][0-9]{{7}})"
-            f"|{_ACCOUNT_WORDS}{_TO_A_CHAT_ID}[1-9][0-9]{{8}}"
+            f"|(?:{_CHAT_WORDS}){_NO_LETTER}{_TO_A_CHAT_ID}"
+            f"(?:[1-9][0-9]{{6}}|[A-Z][0-9]{{7}}|{_NO_PHONE_NUMBER})"
+            f"|{_ACCOUNT_WORDS}{_TO_A_CHAT_ID}(?:[1-9][0-9]{{8}}|{_NO_PHONE_NUMBER})"
         ),
     },
     "name_secrets": {
@@ -937,7 +961,8 @@ _GROUPS.update({
         ),
         # A card number may follow the word Nr. or number.
         "payment_card_number": _rule(
-            f"{_CARD_WORDS}{_UP_TO_THE_NUMBER}[0-9]{{13}}|{_CARD_WORDS}{_any_text(_NUMBER_WORDS[4:])}[1-9][0-9]{{12}}"
+            f"{_CARD_WORDS}{_UP_TO_THE_NUMBER}[0-9]{{13}}"
+            f"|{_CARD_WORDS}{_any_text(_NUMBER_WORDS[4:])}(?:[1-9][0-9]{{12}}|{_NO_PHONE_NUMBER})"
         ),
     },
 })
