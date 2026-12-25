@@ -251,10 +251,49 @@ async def create_cron_job(body: CronJobCreate, profile: Optional[str] = None, id
     return await _run_cron_dashboard_io(_create_cron_job_sync, body, profile, idempotency_key)
 
 
+_REPORT_APPROVAL_FORBIDDEN = "Only the signed-in owner can approve a Project report."
+_REPORT_APPROVAL_INVALID = "The Project report approval is not valid."
+
+
+def _report_approval_session(request: Request, raw: bytes, body: CronJobCreate):
+    """The interactive dashboard session behind an explicit owner approval
+    (facts m2-r20, point 9), or a short refusal before anything is created.
+
+    Machine tokens, a loopback dashboard without the auth gate, and requests
+    without a verified session are refused here; the provider, its current
+    account and the session itself are verified again where the approval is
+    minted. Duplicate fields are refused before any normalization.
+    """
+    from hermes_cli.dashboard_auth.base import Session
+
+    session = getattr(request.state, "session", None)
+    if (
+        getattr(request.app.state, "auth_required", False) is not True
+        or getattr(request.state, "token_authenticated", False)
+        or not isinstance(session, Session)
+    ):
+        raise HTTPException(status_code=403, detail=_REPORT_APPROVAL_FORBIDDEN)
+    from cron.report_approval import strict_loads
+
+    try:
+        strict_loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail=_REPORT_APPROVAL_INVALID) from None
+    if body.approve_project_report is None:
+        raise HTTPException(status_code=400, detail=_REPORT_APPROVAL_INVALID)
+    return session
+
+
 @router.post("/api/cron/jobs")
 async def create_cron_job_route(request: Request, body: CronJobCreate, profile: Optional[str] = None):
     idempotency_key = request.headers.get("idempotency-key")
-    result = await create_cron_job(body, profile, idempotency_key)
+    if "approve_project_report" in body.model_fields_set:
+        session = _report_approval_session(request, await request.body(), body)
+        result = await _run_cron_dashboard_io(
+            _create_cron_job_sync, body, profile, idempotency_key, approver=session
+        )
+    else:
+        result = await create_cron_job(body, profile, idempotency_key)
     _audit_automations_machine_success(request, action="create", job_id=result.get("id"))
     return result
 

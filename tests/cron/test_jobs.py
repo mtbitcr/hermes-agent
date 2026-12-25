@@ -191,6 +191,31 @@ def tmp_cron_dir(tmp_path, monkeypatch):
     return tmp_path
 
 
+_APPROVAL_KEY = "approval-" + "c" * 32
+
+
+def _owner_grant(rechecks=None, recheck=None, **overrides):
+    """A grant as the dashboard's verified owner action mints it (facts m2-r20)."""
+    from cron import report_approval
+
+    values = dict(
+        actor="default", profile="default", provider="basic", user_id="owner",
+        namespace="default", project_id="p_alpha", slug="alpha-garden",
+        project_created_at=1_700_000_000, lifecycle_revision=0,
+        recheck=recheck or (rechecks.append if rechecks is not None else (lambda saved_at: None)),
+    )
+    values.update(overrides)
+    return report_approval.grant_owner_approval(**values)
+
+
+def _approval_run_at() -> str:
+    return (_hermes_now() + timedelta(days=1)).replace(microsecond=0).isoformat()
+
+
+def _stored(home) -> dict:
+    return json.loads((home / "cron" / "jobs.json").read_text(encoding="utf-8"))
+
+
 class TestJobCRUD:
     def test_cjk_and_emoji_round_trip_readable_in_jobs_json(self, tmp_cron_dir):
         """CJK/emoji job text must round-trip AND stay human-readable on disk.
@@ -270,6 +295,97 @@ class TestJobCRUD:
 
         assert load_jobs() == []
 
+    def test_owner_approved_create_saves_job_and_receipt_in_one_write(self, tmp_cron_dir, monkeypatch):
+        """Facts m2-r20 points 11-13: one job, one receipt, a false mark; nothing private returned."""
+        import cron.jobs as jobs_module
+
+        writes, real_replace = [], jobs_module.atomic_replace
+        monkeypatch.setattr(jobs_module, "atomic_replace",
+                            lambda src, dst: (writes.append(str(dst)), real_replace(src, dst))[1])
+        rechecks = []
+        run_at = _approval_run_at()
+        job = create_job(
+            prompt="Report on the garden", schedule=run_at, project="alpha-garden",
+            idempotency_key=_APPROVAL_KEY, owner_approval=_owner_grant(rechecks),
+        )
+        assert writes == [str(tmp_cron_dir / "cron" / "jobs.json")]
+        payload = _stored(tmp_cron_dir)
+        assert [j["id"] for j in payload["jobs"]] == [job["id"]]
+        row = payload["jobs"][0]
+        assert row["scheduled_run_at"] == row["next_run_at"]  # the schedule stamp is kept
+        entry = payload["report_approvals"][job["id"]]
+        assert set(entry) == {"receipt", "superseded"} and entry["superseded"] is False
+        receipt = entry["receipt"]
+        assert receipt["saved_at"] == row["created_at"] and receipt["run_at"] == row["schedule"]["run_at"] == run_at
+        assert receipt["job_id"] == job["id"] and receipt["slug"] == row["project"] == "alpha-garden"
+        assert rechecks == [datetime.fromisoformat(row["created_at"])]
+        assert not {"report_approvals", "receipt", "superseded", "scheduled_run_at"} & set(job)
+        assert "report_approvals" not in json.dumps(get_job(job["id"])) + json.dumps(list_jobs())
+
+    def test_owner_approved_replay_returns_the_original_identity_and_adds_no_proof(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        request = dict(prompt="Report", schedule=_approval_run_at(), project="alpha-garden",
+                       idempotency_key=_APPROVAL_KEY)
+        first = create_job(**request, owner_approval=_owner_grant())
+        before = (tmp_cron_dir / "cron" / "jobs.json").read_bytes()
+        assert create_job(**request, owner_approval=_owner_grant())["id"] == first["id"]
+        for changed, grant in (
+            (dict(request, prompt="Other"), _owner_grant()),
+            (request, _owner_grant(project_created_at=1_700_000_001)),
+            (request, _owner_grant(user_id="someone")),
+            (request, None),  # the ordinary request gains nothing under the key
+        ):
+            with pytest.raises(JobIdempotencyConflict):
+                create_job(**changed, owner_approval=grant)
+        later = _hermes_now() + timedelta(days=3)  # the date has passed since
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: later)
+        assert create_job(**request, owner_approval=_owner_grant())["id"] == first["id"]
+        with pytest.raises(JobIdempotencyConflict):  # replay is resolved before the date check
+            create_job(**dict(request, prompt="Other"), owner_approval=_owner_grant())
+        assert (tmp_cron_dir / "cron" / "jobs.json").read_bytes() == before
+
+    def test_owner_approval_never_attaches_to_an_ordinary_job_on_replay(self, tmp_cron_dir):
+        request = dict(prompt="Report", schedule=_approval_run_at(), project="alpha-garden",
+                       idempotency_key=_APPROVAL_KEY)
+        plain = create_job(**request)
+        with pytest.raises(JobIdempotencyConflict):
+            create_job(**request, owner_approval=_owner_grant())
+        assert [j["id"] for j in load_jobs()] == [plain["id"]]
+        assert "report_approvals" not in _stored(tmp_cron_dir)
+
+    @pytest.mark.parametrize("change", [
+        {"schedule": "30m"}, {"schedule": "every 1h"}, {"schedule": "0 9 * * *"},
+        {"schedule": "naive"}, {"schedule": "past"}, {"schedule": "recent"}, {"repeat": 2},
+        {"no_agent": True, "script": "watch.sh"}, {"project": "bravo-ledger"}, {"project": None},
+        {"idempotency_key": None}, {"owner_approval": {"actor": "default"}}, {"owner_approval": True},
+    ])
+    def test_owner_approved_create_refuses_anything_but_one_dated_report(self, tmp_cron_dir, change):
+        now = _hermes_now()
+        dates = {
+            "naive": (now + timedelta(days=1)).replace(tzinfo=None, microsecond=0).isoformat(),
+            "past": (now - timedelta(hours=2)).replace(microsecond=0).isoformat(),
+            "recent": (now - timedelta(seconds=5)).isoformat(),
+        }
+        request = dict(prompt="Report", schedule=_approval_run_at(), project="alpha-garden",
+                       idempotency_key=_APPROVAL_KEY, owner_approval=_owner_grant())
+        request.update(change)
+        request["schedule"] = dates.get(request["schedule"], request["schedule"])
+        with pytest.raises(ValueError):
+            create_job(**request)
+        assert load_jobs() == []
+        assert not (tmp_cron_dir / "cron" / "jobs.json").exists() or "report_approvals" not in _stored(tmp_cron_dir)
+
+    def test_owner_approved_create_refused_at_the_save_writes_nothing(self, tmp_cron_dir):
+        def recheck(saved_at):
+            raise RuntimeError("the Project was replaced")
+
+        with pytest.raises(ValueError) as refused:
+            create_job(prompt="Report", schedule=_approval_run_at(), project="alpha-garden",
+                       idempotency_key=_APPROVAL_KEY, owner_approval=_owner_grant(recheck=recheck))
+        assert "replaced" not in str(refused.value)
+        assert load_jobs() == []
+
     def test_list_jobs(self, tmp_cron_dir):
         create_job(prompt="Job 1", schedule="every 1h")
         create_job(prompt="Job 2", schedule="every 2h")
@@ -321,6 +437,37 @@ class TestUpdateJob:
         # Verify persisted to disk
         fetched = get_job(job["id"])
         assert fetched["name"] == "New Name"
+
+    @pytest.mark.parametrize("field", [
+        "id", "created_at", "idempotency", "report_approvals", "receipt", "superseded",
+        "approve_project_report",
+    ])
+    def test_update_rejects_protected_fields_as_a_unit(self, tmp_cron_dir, field):
+        job = create_job(prompt="Keep me", schedule="every 1h", name="Kept")
+        before = (tmp_cron_dir / "cron" / "jobs.json").read_bytes()
+        with pytest.raises(ValueError, match="cannot be updated"):
+            update_job(job["id"], {"name": "Changed", field: {"receipt": {}, "superseded": False}})
+        assert (tmp_cron_dir / "cron" / "jobs.json").read_bytes() == before
+
+    def test_definition_change_supersedes_the_receipt_for_good(self, tmp_cron_dir):
+        job = create_job(prompt="Report", schedule=_approval_run_at(), project="alpha-garden",
+                         idempotency_key=_APPROVAL_KEY, owner_approval=_owner_grant())
+        original = _stored(tmp_cron_dir)["report_approvals"][job["id"]]
+        for step in ({"prompt": "Changed"}, {"prompt": "Report"}):  # restoring cannot revive it
+            update_job(job["id"], step)
+            entry = _stored(tmp_cron_dir)["report_approvals"][job["id"]]
+            assert entry == {"receipt": original["receipt"], "superseded": True}
+
+    def test_bookkeeping_keeps_the_receipt_and_removal_drops_it(self, tmp_cron_dir):
+        job = create_job(prompt="Report", schedule=_approval_run_at(), project="alpha-garden",
+                         idempotency_key=_APPROVAL_KEY, owner_approval=_owner_grant())
+        original = _stored(tmp_cron_dir)["report_approvals"]
+        pause_job(job["id"], reason="away")
+        resume_job(job["id"])
+        update_job(job["id"], {"last_delivery_error": "none"})
+        assert _stored(tmp_cron_dir)["report_approvals"] == original
+        assert remove_job(job["id"]) is True
+        assert _stored(tmp_cron_dir)["report_approvals"] == {}
 
 
 class TestPauseResumeJob:
