@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 
 from hermes_time import now as _hermes_now
 from utils import atomic_replace, atomic_write_text
+from cron import report_approval
 
 # ``croniter`` compiles ~15 ms of regexes at import and only matters for
 # 5-field cron expressions. Resolve lazily; ``HAS_CRONITER`` stays a module
@@ -314,6 +315,7 @@ def _jobs_lock(*, require_file: bool = False):
         # loads or prior sections can never suppress a needed merge.
         _jobs_lock_state.load_stamp = None
         _jobs_lock_state.owed_rows = None  # rows owing a booking, as loaded here (#60703)
+        _jobs_lock_state.load_map = None  # the report approvals as last read here, with their stamp
         lock_fd = None
         try:
             try:
@@ -386,6 +388,7 @@ def _jobs_lock(*, require_file: bool = False):
             _jobs_lock_state.file_locked = False
             _jobs_lock_state.load_stamp = None
             _jobs_lock_state.owed_rows = None
+            _jobs_lock_state.load_map = None
 
 
 @contextlib.contextmanager
@@ -510,8 +513,10 @@ def fire_claim_fence(job_id: str, *, expected_owner: str):
 # Fields on a cron job that must never change after creation. ``id`` is used
 # as a filesystem path component under ``OUTPUT_DIR``; allowing it to be
 # updated lets an unsafe value (``../escape``, absolute path, nested) leak
-# into output writes/deletes.
-_IMMUTABLE_JOB_FIELDS = frozenset({"id"})
+# into output writes/deletes. The owner's report approval (facts m2-r20)
+# reserves its map, the map's control fields, the job's date, the replay
+# metadata and the create-only approval action too: a mixed update fails whole.
+_IMMUTABLE_JOB_FIELDS = frozenset({"id"}) | report_approval.RESERVED_UPDATE_FIELDS
 # Scheduler bookkeeping that update_job may still save with the in-process lock
 # only (#60703). No launch reads these fields; every other update waits for the
 # cross-process lock that an owner manual run holds through its spawn.
@@ -1446,6 +1451,7 @@ def load_jobs(*, repair: bool = True) -> List[Dict[str, Any]]:
 
     if not repair and (_strict_retry or not isinstance(data, dict)):
         raise ValueError("Cron job store needs repair")
+    _record_load_approvals(jobs_file, pre_read_stamp, data)
     # Repair only a read made under the cross-process file lock. A lookup
     # before that lock, or after it timed out, returns the old form unsaved.
     file_locked = getattr(_jobs_lock_state, "depth", 0) and _jobs_lock_state.file_locked
@@ -1486,12 +1492,16 @@ def _peek_jobs_unlocked() -> Optional[List[Dict[str, Any]]]:
     ``_save_jobs_unlocked``).
     """
     jobs_file = _current_cron_store().jobs_file
+    stamp = _jobs_file_stamp(jobs_file)  # before the read, as for a load
     if not jobs_file.exists():
+        _record_load_approvals(jobs_file, stamp, None)
         return []
     try:
         data, _ = _parse_jobs_file(jobs_file)
     except Exception:
+        _record_load_approvals(jobs_file, stamp, _UNPARSED)
         return None
+    _record_load_approvals(jobs_file, stamp, data)
     if isinstance(data, dict):
         jobs = data.get("jobs", [])
         return jobs if isinstance(jobs, list) else None
@@ -1787,6 +1797,88 @@ def _merge_unexpected_disk_jobs(
     return jobs + recovered
 
 
+_UNPARSED = object()  # a read of jobs.json that did not parse
+
+
+def _record_load_approvals(jobs_file: Path, stamp: Optional[Tuple[int, int, int]], data: Any) -> None:
+    """Remember the report-approval map the latest read of jobs.json in this
+    section saw (a load, or a save's merge or verify read), with the stamp
+    taken before that read (``None``: no file); ``_UNPARSED`` when it did not
+    parse. A save takes the map from there without another parse and writes
+    only while jobs.json still has exactly that stamp."""
+    if getattr(_jobs_lock_state, "depth", 0):
+        found = data if data is _UNPARSED else report_approval.map_from_payload(data)
+        _jobs_lock_state.load_map = (str(jobs_file), stamp, found)
+
+
+def _read_stored_approvals(jobs_file: Path) -> Any:
+    """The report-approval map on disk, or ``ABSENT``."""
+    try:
+        data, _ = _parse_jobs_file(jobs_file)
+    except FileNotFoundError:
+        return report_approval.ABSENT
+    except Exception:
+        return _unparsed_approvals(jobs_file)
+    return report_approval.map_from_payload(data)
+
+
+def _unparsed_approvals(jobs_file: Path) -> Any:
+    """``ABSENT`` for a jobs.json that did not parse, when it provably holds
+    no map; one that might is never written over (``_SaveDeferred``)."""
+    try:
+        raw = jobs_file.read_bytes()
+    except FileNotFoundError:
+        return report_approval.ABSENT
+    except OSError as exc:
+        raise _SaveDeferred("Cron report approvals unreadable; nothing written") from exc
+    if report_approval.MAP_KEY.encode("utf-8") in raw:
+        raise _SaveDeferred("Cron report approvals unreadable; nothing written")
+    return report_approval.ABSENT
+
+
+def _approvals_for_write(
+    jobs_file: Path,
+    jobs: List[Dict[str, Any]],
+    removed_ids: Optional[Collection[str]],
+    approval: Optional[Dict[str, Dict[str, Any]]],
+    just_read: bool,
+) -> Tuple[Any, Optional[Tuple[int, int, int]]]:
+    """The report-approval map a save writes beside ``jobs`` (facts m2-r20), and
+    the stamp of the file it was read from: the save writes only while
+    jobs.json still has that stamp.
+
+    The map is the one the latest read in this section saw: this attempt's
+    merge read (``just_read``), else the section's earlier read while the
+    file still has its stamp, else a read made here. It is written without
+    the entries of jobs this save does not write, with the permanent
+    ``superseded`` mark set for each job whose approved definition changed,
+    plus ``approval``: create_job's one new entry. A map that cannot be read
+    or kept raises ``_SaveDeferred``: nothing is written.
+    """
+    stamp = _jobs_file_stamp(jobs_file)
+    seen = getattr(_jobs_lock_state, "load_map", None)
+    if seen is not None and seen[0] == str(jobs_file) and (just_read or seen[1] == stamp):
+        stamp, stored = seen[1], seen[2]
+        if stored is _UNPARSED:
+            stored = _unparsed_approvals(jobs_file)
+    else:
+        stored = _read_stored_approvals(jobs_file)
+    try:
+        approvals = report_approval.merged_map(
+            stored, jobs, removed_ids=removed_ids, new_entries=approval
+        )
+    except ValueError as exc:
+        raise _SaveDeferred("Cron report approvals cannot be kept; nothing written") from exc
+    return approvals, stamp
+
+
+def _jobs_payload(jobs: List[Dict[str, Any]], approvals: Any) -> Dict[str, Any]:
+    payload = {"jobs": jobs, "updated_at": _hermes_now().isoformat()}
+    if approvals is not report_approval.ABSENT:
+        payload[report_approval.MAP_KEY] = approvals
+    return payload
+
+
 def _save_jobs_unlocked(
     jobs: List[Dict[str, Any]],
     *,
@@ -1794,6 +1886,7 @@ def _save_jobs_unlocked(
     replace: bool = False,
     deferred_ids: Optional[Collection[str]] = None,
     applied: Optional[Dict[str, Any]] = None,
+    approval: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Save all jobs to storage and return the rows written. Caller must hold _jobs_lock().
 
@@ -1805,6 +1898,8 @@ def _save_jobs_unlocked(
     the writer, written only while that read shows them as loaded; a merge
     or verify read that fails, raises or finds no jobs.json raises
     ``_SaveDeferred`` and writes nothing (see ``_merge_unexpected_disk_jobs``).
+    Every write keeps the ``report_approvals`` map (``_approvals_for_write``);
+    ``approval`` is create_job's owner-approved entry, written with its job.
     """
     deferred = {str(i) for i in (deferred_ids or ()) if i}
     jobs_file = _current_cron_store().jobs_file
@@ -1832,17 +1927,22 @@ def _save_jobs_unlocked(
     tmp_path = None
     try:
         for _attempt in range(5):
+            read_before = getattr(_jobs_lock_state, "load_map", None)
             if not replace:
                 jobs = _merge_unexpected_disk_jobs(
                     jobs, removed_ids=removed_ids, deferred_ids=deferred, applied=applied
                 )
+            approvals, approvals_stamp = _approvals_for_write(
+                jobs_file, jobs, removed_ids, approval,
+                getattr(_jobs_lock_state, "load_map", None) is not read_before,
+            )
             fd, tmp_path = tempfile.mkstemp(
                 dir=str(jobs_file.parent), suffix=".tmp", prefix=".jobs_"
             )
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(
-                        {"jobs": jobs, "updated_at": _hermes_now().isoformat()},
+                        _jobs_payload(jobs, approvals),
                         f,
                         indent=2,
                         ensure_ascii=False,
@@ -1905,6 +2005,15 @@ def _save_jobs_unlocked(
                         tmp_path = None
                         continue
 
+            if not replace and _jobs_file_stamp(jobs_file) != approvals_stamp:
+                # The file changed since its report approvals were read: restage.
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                tmp_path = None
+                continue
+
             atomic_replace(tmp_path, jobs_file)
             tmp_path = None
             _secure_file(jobs_file)
@@ -1921,20 +2030,28 @@ def _save_jobs_unlocked(
             return jobs
 
         # Exhausted retries — last merge + write without another re-peek.
+        read_before = getattr(_jobs_lock_state, "load_map", None)
         if not replace:
             jobs = _merge_unexpected_disk_jobs(jobs, removed_ids=removed_ids, deferred_ids=deferred, applied=applied)
+        approvals, approvals_stamp = _approvals_for_write(
+            jobs_file, jobs, removed_ids, approval,
+            getattr(_jobs_lock_state, "load_map", None) is not read_before,
+        )
         fd, tmp_path = tempfile.mkstemp(
             dir=str(jobs_file.parent), suffix=".tmp", prefix=".jobs_"
         )
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(
-                {"jobs": jobs, "updated_at": _hermes_now().isoformat()},
+                _jobs_payload(jobs, approvals),
                 f,
                 indent=2,
                 ensure_ascii=False,
             )
             f.flush()
             os.fsync(f.fileno())
+        if not replace and _jobs_file_stamp(jobs_file) != approvals_stamp:
+            # Still changing: writing now could drop report approvals.
+            raise _SaveDeferred("Cron jobs kept changing; nothing written")
         atomic_replace(tmp_path, jobs_file)
         tmp_path = None
         _secure_file(jobs_file)
@@ -2198,6 +2315,7 @@ def create_job(
     monitor_url: Optional[str] = None,
     idempotency_key: Optional[str] = None,
     project: Optional[str] = None,
+    owner_approval: Optional[report_approval.OwnerApproval] = None,
 ) -> Dict[str, Any]:
     """
     Create a new cron job.
@@ -2264,10 +2382,18 @@ def create_job(
                 ``JobIdempotencyConflict``.
         project: Optional, already-validated Project slug stored on the job
                 record. Omitted => no ``project`` key is stored.
+        owner_approval: Only the dashboard's signed-in owner action passes it
+                (facts m2-r20): an ``OwnerApproval`` minted after the owner
+                and the Project were checked. The job must then be one new
+                agent report on one explicit, future, offset-aware date for
+                the approved Project, with an idempotency key; its private
+                receipt is saved with it in one replacement under the
+                cross-process lock, never returned.
 
     Returns:
         The created job dict
     """
+    grant = None if owner_approval is None else report_approval.require_grant(owner_approval)
     parsed_schedule = parse_schedule(schedule)
     normalized_idempotency_key = _normalize_job_idempotency_key(idempotency_key)
 
@@ -2346,7 +2472,8 @@ def create_job(
     )
 
     next_run_at = compute_next_run(parsed_schedule)
-    if parsed_schedule.get("kind") == "once" and next_run_at is None:
+    # An approved report resolves an exact replay first; its date is checked under the lock.
+    if parsed_schedule.get("kind") == "once" and next_run_at is None and grant is None:
         run_at = parsed_schedule.get("run_at") or schedule
         logger.warning(
             "Rejecting one-shot cron job '%s': run_at %s is outside the %ss grace window",
@@ -2387,10 +2514,20 @@ def create_job(
             request_hash = _job_creation_request_hash(
                 {"request": request_hash, "project": normalized_project}
             )
+        if grant is not None:
+            # Bound to the action, owner, profile, exact Project and requirement.
+            request_hash = _job_creation_request_hash(
+                {"request": request_hash, "approve_project_report": grant.replay_binding()}
+            )
         idempotency_metadata = {
             "key_hash": _idempotency_digest(normalized_idempotency_key),
             "request_hash": request_hash,
         }
+    if grant is not None:
+        _check_approved_request(
+            grant, schedule, parsed_schedule, repeat, normalized_no_agent,
+            normalized_project, idempotency_metadata,
+        )
 
 
     job = {
@@ -2449,7 +2586,9 @@ def create_job(
     if idempotency_metadata is not None:
         job["idempotency"] = idempotency_metadata
 
-    with _jobs_lock():
+    # An ordinary create locks as it always did; only the approved create
+    # requires the cross-process file lock (facts m2-r20, point 13).
+    with _jobs_lock() if grant is None else _jobs_lock(require_file=True):
         jobs = load_jobs()
         if idempotency_metadata is not None:
             for existing in jobs:
@@ -2463,10 +2602,56 @@ def create_job(
                         "idempotency_key was already used for a different cron job"
                     )
                 return _normalize_job_record(copy.deepcopy(existing))
-        jobs.append({**job, _SCHEDULE_STAMP: next_run_at})  # stored only: the stamp stays internal
-        save_jobs(jobs)
+        stored = {**job, _SCHEDULE_STAMP: next_run_at}  # stored only: the stamp stays internal
+        jobs.append(stored)
+        if grant is None:
+            save_jobs(jobs)
+        else:
+            _admit_approved_job(grant, job, next_run_at)
+            _save_jobs_unlocked(jobs, approval={job_id: report_approval.new_entry(grant, stored)})
 
     return job
+
+
+_APPROVAL_REFUSED = "The owner approval needs one new agent report for the approved Project on one explicit future date with a time zone offset, and an idempotency key."
+
+
+def _check_approved_request(grant, schedule, parsed_schedule, repeat, no_agent, project, idempotency) -> None:
+    """Refuse an owner-approved create that is not one dated agent report (facts m2-r20, point 10)."""
+    text = schedule.strip() if isinstance(schedule, str) else ""
+    try:
+        instant = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        instant = None
+    if (
+        instant is None
+        or instant.tzinfo is None
+        or parsed_schedule.get("kind") != "once"
+        or parsed_schedule.get("run_at") != instant.isoformat()
+        or repeat != 1
+        or no_agent
+        or project != grant.slug
+        or idempotency is None
+    ):
+        raise ValueError(_APPROVAL_REFUSED)
+
+
+def _admit_approved_job(grant, job: Dict[str, Any], next_run_at: Optional[str]) -> None:
+    """Under the cross-process lock, after replay: a future date, and the exact
+    Project selection and revision rechecked at this save."""
+    saved = datetime.fromisoformat(job["created_at"])
+    if next_run_at is None or datetime.fromisoformat(job["schedule"]["run_at"]) <= saved:
+        raise ValueError(_APPROVAL_REFUSED)
+    try:
+        grant.recheck(saved)
+    except Exception as exc:
+        raise ValueError(report_approval.REFUSAL) from exc
+
+
+def stored_report_receipt(job_id: str) -> Optional[Dict[str, Any]]:
+    """The owner's approval receipt saved with ``job_id`` in this context's
+    store, read only; None for a job without one (facts m2-r20, point 15)."""
+    return report_approval.stored_receipt(_current_cron_store().jobs_file, job_id)
 
 
 def get_job(job_id: str) -> Optional[Dict[str, Any]]:

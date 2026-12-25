@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, SecretStr, StrictBool, field_validator
+from pydantic import BaseModel, ConfigDict, SecretStr, StrictBool, StrictInt, StrictStr, field_validator
 
 
 class ConfigUpdate(BaseModel):
@@ -283,6 +283,39 @@ class SessionPrune(BaseModel):
     include_archived: bool = False
     dry_run: bool = False
 
+class ApproveProjectReport(BaseModel):
+    """The owner's explicit approval of one new dated Project report (facts
+    m2-r20, point 9): create-only, exactly these four fields, strict types."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    project_id: StrictStr
+    lifecycle_revision: StrictInt
+    step: Literal["project_steward_snapshot"]
+    required: StrictBool
+
+    @field_validator("project_id")
+    @classmethod
+    def _plain_project_id(cls, value: str) -> str:
+        if not value or len(value) > 128 or value != value.strip() or "\x00" in value:
+            raise ValueError("project_id is not a Project ID")
+        return value
+
+    @field_validator("lifecycle_revision")
+    @classmethod
+    def _revision_not_negative(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("lifecycle_revision must not be negative")
+        return value
+
+    @field_validator("required")
+    @classmethod
+    def _required_true(cls, value: bool) -> bool:
+        if value is not True:
+            raise ValueError("required must be true")
+        return value
+
+
 class CronJobCreate(BaseModel):
     paused: StrictBool = False
     paused_reason: Optional[str] = None
@@ -301,6 +334,7 @@ class CronJobCreate(BaseModel):
     workdir: Optional[str] = None
     no_agent: bool = False
     project: Optional[str] = None
+    approve_project_report: Optional[ApproveProjectReport] = None
 
 class CronJobUpdate(BaseModel):
     updates: dict
