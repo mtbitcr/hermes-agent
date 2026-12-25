@@ -7,6 +7,8 @@ platform's checker and its owner-facing wrappers to that constant and to the
 section D sentences, word for word.
 """
 
+import contextlib
+import functools
 import json
 import re
 import time
@@ -49,6 +51,161 @@ def test_each_kind_falls_back_to_its_section_d_sentence():
     assert OWNER_TEXT_POLICY["sentences"] == _SENTENCES
     for kind, sentence in _SENTENCES.items():
         assert check_owner_text(None, kind) == sentence
+
+
+@pytest.mark.parametrize("word", ["Passwort", "KENNWORT", "Paßwort", "PAẞWORT", "Пароль", "пАрОлЬ"])
+def test_password_labels_follow_the_english_policy(word):
+    for kind, sentence in _SENTENCES.items():
+        for label in (word, "WLAN " + word, "WLAN-" + word, "E-Mail-" + word):
+            for suffix in (": Violet42!", "='Violet42!'", ':\n"Violet42!"'):
+                assert check_owner_text(label + suffix, kind) == sentence
+        for template in ('{"%s": "Violet42!"}', "db_%s = Violet42!", "%s: new page"):
+            text = template % word
+            english = template % "Password"
+            expected = text if check_owner_text(english, kind) == english else sentence
+            assert check_owner_text(text, kind) == expected
+        wrapped = word[:2] + "\n" + word[2:] + ": Violet42!"
+        assert check_owner_text(wrapped, kind) == (wrapped if kind.startswith("stop_reason_") else sentence)
+
+
+@pytest.mark.parametrize("text", [
+    "Seite über Passwort-Sicherheit schreiben", "Passwort vergessen: neue Seite",
+    "Kennwort ändern", "Страница про пароль", "Passwort ist Sommer2026",
+    "Passworthilfe: neu", "Hauptpasswort: neu", "суперпароль: текст", "Привет: текст",
+])
+def test_password_prose_stays_readable(text):
+    for kind in _SENTENCES.keys() - {"browser_network_error"}:
+        assert check_owner_text(text, kind) == text
+    assert redact_sensitive_text(text) == text
+
+
+def test_uppercase_password_inside_a_longer_word_is_not_a_label():
+    for text in ("SUPERPASSWORD=page", "HAUPTPASSWORT=page", "СУПЕРПАРОЛЬ=page"):
+        for kind in ("title", "project_name"):
+            assert check_owner_text(text, kind) == text
+        assert redact_sensitive_text(text) == text
+
+
+# Each word for a password with the English word in the same letter case.
+_PASSWORD_WORDS = [
+    ("passwort", "password"), ("Passwort", "Password"), ("PASSWORT", "PASSWORD"),
+    ("kennwort", "password"), ("Kennwort", "Password"), ("KENNWORT", "PASSWORD"),
+    ("paßwort", "password"), ("Paßwort", "Password"), ("PAẞWORT", "PASSWORD"),
+    ("пароль", "password"), ("Пароль", "Password"), ("ПАРОЛЬ", "PASSWORD"),
+]
+_PASSWORD_FORMS = [
+    # Signs, quotation marks, breaks, two values and a JSON field.
+    "{}: Violet42!", "{} : Violet42!", "{}:Violet42!", "{}=Violet42!", "{} = Violet42!", "{}='Violet42!'",
+    '{}: "Violet42!"', "{}:\nViolet42!", "{}: Violet\n42!", "{}\n= Violet42!", "{} Violet42!", "{} - Violet42!", "({}): Violet42!",
+    "„{}“: Violet42!", "Kasse: 7, {}: Violet42!", "{0}: Violet42! {0}: Other43!", '{{"{}": "Violet42!"}}',
+    # What stands before the word or directly after it.
+    "WLAN {}: Violet42!", "WLAN-{}: Violet42!", "WLAN_{}=Violet42!", "E-Mail-{}: Violet42!", "E-Mail-{} = Violet42!",
+    "app.{}=Violet42!", "db_{} = Violet42!", "Büro-{}: Violet42!", "кафе-{}: Violet42!", "3{}: Violet42!",
+    "٣{}: Violet42!", "٣{} = Violet42!", "{}s: Violet42!", "{}2: Violet42!", "{}2=Violet42!", "{}hilfe: neu",
+    # Empty, zero, negative, NUL, multibyte and masked values.
+    "{}", "{}:", "{}=", "{}: ", "{}: 0", "{}: -5", "{}: \x00", "{}: Vio\x00let42", "{}: пример 🌷", "{}: ***",
+    "{}=*** neu",
+    # Sentences and names.
+    "Seite über {}-Sicherheit schreiben", "{} vergessen: neue Seite", "{} ändern", "Страница про {}",
+    "{} ist Sommer2026", "Write a page about {} safety", "{}@bakery.at", "{}.bakery.at", "{}.рф", "@{}",
+    "{}Hash 1234567", "{} Violet42! bakery.at", "bakery.at {}", "{} 0660 1234567",
+]
+
+
+def _answers(text):
+    """Every kind of owner text and every wrapper: is ``text`` refused?"""
+    wrappers = {
+        "owner_title": (ow.owner_title, _SENTENCES["title"]),
+        "owner_project_name": (ow.owner_project_name, _SENTENCES["project_name"]),
+        "owner_stop_reason": (lambda value: ow.owner_stop_reason(value, fallback="refused"), "refused"),
+    }
+    return {
+        **{kind: check_owner_text(text, kind) == sentence for kind, sentence in _SENTENCES.items()},
+        **{name: shown(text) == sentence for name, (shown, sentence) in wrappers.items()},
+    }
+
+
+@pytest.mark.parametrize(("word", "english"), _PASSWORD_WORDS)
+def test_each_password_word_gives_the_answers_of_the_english_word(word, english):
+    wrong = [
+        form for form in _PASSWORD_FORMS if _answers(form.format(word)) != _answers(form.format(english))
+    ]
+    assert wrong == []
+
+
+@pytest.mark.parametrize(
+    ("text", "english"),
+    [
+        ("Menüpasswort: Violet42!", "Menüpassword: Violet42!"),
+        ("Cafékennwort=Violet42!", "Cafépassword=Violet42!"),
+        ("Menüpaßwort: Violet42!", "Menüpassword: Violet42!"),
+        ("dbPasswort=Violet42!", "dbPassword=Violet42!"),
+        ("dbПароль=Violet42!", "dbPassword=Violet42!"),
+        ("Hauptkennwort: neu", "Mainpassword: neu"),
+        # The Russian word in a longer Russian word is like the English word in an English one.
+        ("суперпароль: текст", "superpassword: text"),
+        ("СУПЕРПАРОЛЬ = page", "SUPERPASSWORD = page"),
+        ("СуперПАРОЛЬ=page", "SuperPASSWORD=page"),
+        ("Суперпароль Violet42! bakery.at", "Superpassword Violet42! bakery.at"),
+        ("суперпароль@bakery.at", "superpassword@bakery.at"),
+        # Glued to Latin letters it is no label (an accepted limit).
+        ("myпароль: Violet42!", "mypassword: Violet42!"),
+    ],
+)
+def test_a_password_word_in_a_longer_word_gives_the_answers_of_the_english_word(text, english):
+    assert _answers(text) == _answers(english)
+
+
+@pytest.mark.parametrize("word", ["paſſword", "Paſſwort", "PAſſWORT", "\u212aennwort"])
+def test_stop_reasons_fold_the_same_letters_in_every_password_word(word):
+    # Case-insensitive Python decided these kinds: there U+017F is an "s" and U+212A a "k".
+    for kind in ("stop_reason_decision", "stop_reason_receipt"):
+        assert check_owner_text(word + ": Violet42!", kind) == _SENTENCES[kind]
+
+
+@functools.cache
+def _is_shown(text, kind):
+    return check_owner_text(text, kind) == text
+
+
+@pytest.mark.parametrize("letter", list("ßẞпарольПАРОЛЬ"))
+def test_a_letter_of_the_password_words_counts_like_any_other_letter(letter):
+    # "ж" is in none of the words, so it stands for every other letter outside ASCII.
+    texts = [(case["kind"], case["text"]) for case in OWNER_TEXT_POLICY["cases"] if case["text"]]
+    texts += [
+        (kind, text)
+        for kind in ("title", "stop_reason_receipt")
+        for text in (
+            "Passwжrter bakery.at", "Schlжssel 1234567", "Bestжtigungscode bakery.at", "contraseжa bakery.at",
+            "Paжwort bakery.at", "жжжжжж bakery.at", "жжжжжж@bakery.at", "жPIN bakery.at", "PINж bakery.at",
+            "ж/tmp/shop", "жt_0000abcd", "t_0000abcdж", "жж@bakery.at", "@жжж", "bakery.жж", "Tisch ж1234567",
+        )
+    ]
+    wrong = []
+    for kind, text in texts:
+        for form in (text, "ж" + text, text + "ж", text.replace(" ", " ж"), text.replace(" ", "ж")):
+            form = re.sub(r"[^\W\d_a-zA-Z]", "ж", form)
+            other = form.replace("ж", letter)
+            if re.search("(?i)pa[ßẞ]wort", other):
+                continue  # Here the letter completes the label itself.
+            if _is_shown(form, kind) != _is_shown(other, kind):
+                wrong.append((kind, other))
+    assert wrong == []
+
+
+@pytest.mark.parametrize("word", ["Password", "Passwort", "Kennwort", "Paßwort", "Пароль"])
+def test_a_password_the_previous_version_stored_or_showed_is_hidden(word):
+    for text in (f"{word}: Violet42!", f"WLAN {word}: Violet42!", f"Neue Kasse, {word}=Violet42!"):
+        assert ow.owner_title(text) == _SENTENCES["title"]
+        assert ow.owner_project_name(text) == _SENTENCES["project_name"]
+        assert ow.owner_stop_reason(text, fallback="refused") == "refused"
+        with contextlib.suppress(ow.OwnerWorkspaceError):  # The writer may also refuse the title.
+            assert "Violet42" not in ow._native_owner_title(text, "title")
+
+
+def test_a_missing_or_empty_text_gives_the_sentence_of_its_kind():
+    for kind, sentence in _SENTENCES.items():
+        assert check_owner_text(None, kind) == check_owner_text("", kind) == sentence
 
 
 def test_every_shared_case_holds():
@@ -1314,7 +1471,8 @@ def test_a_name_the_previous_version_replaced_stays_its_sentence():
      "-sk-", "u\u0308", "passwo\u0308", "schlu\u0308ssel ", "é\u0306", "@" + "é" * 6, "etc/passwd ", "server1-",
      "web-db1a-", "srv12345", "chat 0660 1234567 ", "chat 0 0 0 ", "chat 12 ", "12 ", "0-", "0   ", "+1 2 ",
      "chat 2026 ", "2026 ", "2026/27 ", "chat 12/2026 ", "commit 05/2026 ", "commit 2026/07 ", "05-12-2026 ",
-     "Karte 0" + "1" * 15 + " ", "user 0660 12345678901 ", "chat 0" + "1" * 14 + " "],
+     "Karte 0" + "1" * 15 + " ", "user 0660 12345678901 ", "chat 0" + "1" * 14 + " ",
+     "Passwort", "Paßwort ", "пароль", "пароль ", "db_Kennwort", "парол", "ПАРОЛЬ ", "Paß", "WLAN-пароль "],
 )
 def test_the_rules_for_names_stay_fast_on_a_long_name(piece):
     text = _with_word_stand_ins((piece * 10_000)[:10_000])

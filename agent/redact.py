@@ -23,6 +23,9 @@ from agent.file_safety import _BLOCKED_PROJECT_ENV_BASENAMES as _ENV_FILE_BASENA
 
 logger = logging.getLogger(__name__)
 
+_PASSWORD_WORDS = ("password", "passwort", "kennwort", "paßwort", "пароль")
+_PASSWORD_NAMES = "|".join(_PASSWORD_WORDS)
+
 # Sensitive query-string parameter names (case-insensitive exact match).
 # Ported from nearai/ironclaw#2529 — catches tokens whose values don't match
 # any known vendor prefix regex (e.g. opaque tokens, short OAuth codes).
@@ -34,7 +37,7 @@ _SENSITIVE_QUERY_PARAMS = frozenset({
     "api_key",
     "apikey",
     "client_secret",
-    "password",
+    *_PASSWORD_WORDS,
     "auth",
     "jwt",
     "session",
@@ -56,7 +59,7 @@ _SENSITIVE_BODY_KEYS = frozenset({
     "api_key",
     "apikey",
     "client_secret",
-    "password",
+    *_PASSWORD_WORDS,
     "auth",
     "jwt",
     "secret",
@@ -149,7 +152,10 @@ _PREFIX_PATTERNS = [
 # prose words (``password=``, ``token=``, ``KEYBOARD=``, ``PASSAGE=``) do not
 # match — those are handled by the config/form/URL paths, and a bare
 # ``password=…`` in a form body must not be swallowed greedily by ``\S+``.
-_SECRET_ENV_NAMES = r"(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDENTIAL|AUTH)"
+_SECRET_ENV_NAMES = (
+    r"(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWORT|PA[ßẞ]WORT|KENNWORT|ПАРОЛЬ"
+    r"|PASSWD|PASS|PW|CREDENTIAL|AUTH)"
+)
 # Uppercase keys keep the legacy embedded match (``MYTOKEN=…``, ``FOO_SECRET``)
 # — an all-caps key is almost never prose.
 _ENV_ASSIGN_RE = re.compile(
@@ -159,7 +165,7 @@ _ENV_ASSIGN_RE = re.compile(
 # ``FAL_KEY=…``, ``db_pw=…``) — NOT bare ``password=``/``token=``/``secret=``,
 # which appear in prose, URLs, and form bodies (issue #77484).
 _ENV_ASSIGN_LOWER_RE = re.compile(
-    rf"([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|password|passwd|credential|auth)(?=[^a-z0-9_]|$))\s*=\s*(['\"]?)(\S+)\2",
+    rf"([a-z0-9_]+(?:_|^)(?:key|pass|pw|token|secret|{_PASSWORD_NAMES}|passwd|credential|auth)(?=[^a-z0-9_]|$))\s*=\s*(['\"]?)(\S+)\2",
     re.IGNORECASE,
 )
 
@@ -180,7 +186,7 @@ _ENV_ASSIGN_LOWER_RE = re.compile(
 #      (optionally after ``export``), so conversational ``I have password=foo``
 #      mid-sentence is left alone.
 # The colon-form URL guard (skip when ``://`` present) lives at the call site.
-_SECRET_CFG_NAMES = r"(?:api[ _.\-]?key|token|secret|passwd|password|credential|auth)"
+_SECRET_CFG_NAMES = rf"(?:api[ _.\-]?key|token|secret|passwd|{_PASSWORD_NAMES}|credential|auth)"
 _CFG_VALUE = r"(['\"]?)([^\s&]+?)\2(?=[\s&]|$)"
 # Linear pre-gate for the _CFG_*_RE subs below: a text with no secret keyword
 # can never match either pattern, so the (potentially backtrack-heavy) subs
@@ -200,7 +206,11 @@ _ENV_LOOKUP_VALUE_RE = re.compile(
 # ``(?:[A-Za-z0-9_\-]+\.)+`` (exponential backtracking on long dotted runs).
 # The ``*`` runs bordering {_SECRET_CFG_NAMES} must stay backtrackable
 # (secret words are matchable by the class, e.g. ``app.api.key=…``).
+# The two lookaheads skip no match: such a key runs up to ``=`` and a value, and
+# its first dot stands inside it. Without them a long run (``passwort.passwort.``,
+# ``passwortpasswort=x``) is tried in every split.
 _CFG_DOTTED_RE = re.compile(
+    rf"(?=(?:{_SECRET_CFG_NAMES}|[A-Za-z0-9_.\-])++=[^\s&])(?=[^=.]*+\.[^=])"
     rf"([A-Za-z0-9_\-]++\.[A-Za-z0-9_.\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_.\-]*+"
     rf"|[A-Za-z0-9_.\-]*{_SECRET_CFG_NAMES}[A-Za-z0-9_.\-]*\.[A-Za-z0-9_.\-]++)"
     rf"={_CFG_VALUE}",
@@ -220,7 +230,7 @@ _CFG_ANCHORED_RE = re.compile(
 # from the key set so ``Authorization:`` / ``author:`` don't match (the former
 # is masked by _AUTH_HEADER_RE); ``auth_token``/``auth-token`` still match via
 # the ``token`` keyword. Quoted values defer to _JSON_FIELD_RE via the lookahead.
-_YAML_CFG_NAMES = r"(?:api[ _.\-]?key|token|secret|passwd|password|credential)"
+_YAML_CFG_NAMES = rf"(?:api[ _.\-]?key|token|secret|passwd|{_PASSWORD_NAMES}|credential)"
 # NOTE(perf): possessive quantifiers wherever the successor is disjoint; the
 # leading ``[A-Za-z0-9_.\-]*`` stays backtrackable (see _CFG_DOTTED_RE note).
 _YAML_ASSIGN_RE = re.compile(
@@ -255,7 +265,7 @@ _YAML_ASSIGN_RE = re.compile(
 # all-caps key is almost never prose, the same rationale as _ENV_ASSIGN_RE.
 _KEY_KEYWORD_RE = re.compile(
     r"(?:api|auth|access|refresh|session|secret)[ _.\\-]?(?:key|token)"
-    r"|token|secret|passwd|password|pass|pw|credential|auth|key",
+    rf"|token|secret|passwd|{_PASSWORD_NAMES}|pass|pw|credential|auth|key",
     re.IGNORECASE,
 )
 
@@ -316,7 +326,12 @@ def _key_has_secret_keyword(key: str) -> bool:
     return False
 
 # JSON field patterns: "apiKey": "value", "token": "value", etc.
-_JSON_KEY_NAMES = r"(?:api_?[Kk]ey|token|secret|password|access_token|refresh_token|auth_token|bearer|secret_value|raw_secret|secret_input|key_material)"
+# ``json.dumps`` writes the letters of Paßwort and пароль outside ASCII as escapes.
+_ESCAPED_PASSWORD_NAMES = (
+    r"pa\\u(?:00df|1e9e)wort"
+    r"|\\u04[13]f\\u04[13]0\\u04[24]0\\u04[13]e\\u04[13]b\\u04[24]c"
+)
+_JSON_KEY_NAMES = rf"(?:api_?[Kk]ey|token|secret|{_PASSWORD_NAMES}|{_ESCAPED_PASSWORD_NAMES}|access_token|refresh_token|auth_token|bearer|secret_value|raw_secret|secret_input|key_material)"
 _JSON_FIELD_RE = re.compile(
     rf'("{_JSON_KEY_NAMES}")\s*:\s*"([^"]+)"',
     re.IGNORECASE,
@@ -462,8 +477,9 @@ _HTTP_REQUEST_TARGET_QUERY_RE = re.compile(
 
 # Form-urlencoded body detection: conservative — only applies when the entire
 # text looks like a query string (k=v&k=v pattern with no newlines).
+_FORM_KEY = r"(?:[A-Za-z_]|(?i:paßwort|пароль))(?:[A-Za-z0-9_.-]|(?i:paßwort|пароль))*"
 _FORM_BODY_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*(?:&[A-Za-z_][A-Za-z0-9_.-]*=[^&\s]*)+$"
+    rf"^{_FORM_KEY}=[^&\s]*(?:&{_FORM_KEY}=[^&\s]*)+$"
 )
 
 # Control / zero-width characters that can split a token body: a secret
@@ -916,6 +932,10 @@ def redact_sensitive_text(
                 # embedded matching inside the helper.
                 if not _key_has_secret_keyword(name):
                     return m.group(0)
+                # The key patterns hold no other Russian letter, so a key can
+                # start with пароль in the middle of a longer Russian word.
+                if name[0] in "пП" and not _is_word_start(m.string, m.start(1)):
+                    return m.group(0)
                 return f"{name}={quote}{mask_token(value)}{quote}"
             text = _ENV_ASSIGN_RE.sub(_redact_env, text)
             # Lowercase env names (``openai_key=…``). Skip URLs — the query
@@ -924,7 +944,9 @@ def redact_sensitive_text(
             # function; _redact_strict_url_credentials handles the opt-in
             # case). The uppercase regex above is all-caps-only, so it never
             # matches URL params; the lowercase one would (issue #77484).
-            if "://" not in text:
+            # A long run of password labels can trigger costly backtracking.
+            # The lowercase name needs an underscore and the dotted key needs a dot.
+            if "_" in text and "://" not in text:
                 text = _ENV_ASSIGN_LOWER_RE.sub(_redact_env, text)
             # Lowercase/dotted config keys (issue #16413). Skip URLs entirely —
             # web-URL query params are intentionally passed through (see note
@@ -939,7 +961,8 @@ def redact_sensitive_text(
             # keyword scan prevents that pathological path on secret-free
             # text.
             if "://" not in text and _CFG_SECRET_WORD_RE.search(text):
-                text = _CFG_DOTTED_RE.sub(_redact_env, text)
+                if "." in text:
+                    text = _CFG_DOTTED_RE.sub(_redact_env, text)
                 text = _CFG_ANCHORED_RE.sub(_redact_env, text)
 
         # JSON fields: "apiKey": "***"  (skip for code files — false positives)
