@@ -13,6 +13,7 @@ from typing import TypedDict
 
 from hermes_cli import kanban_db, owner_project_summary_events as events, projects_db
 from hermes_cli.owner_project_review_owner_line import linked_chats, storing_profile, waiting_approvals
+from hermes_cli.owner_text import check_owner_text
 from hermes_constants import get_default_hermes_root, reset_hermes_home_override, set_hermes_home_override
 
 # This budget covers the normal source windows. Larger records retain explicit cut notices, including their bytes.
@@ -148,6 +149,15 @@ def card_delivery_state(board: sqlite3.Connection, task_id: str, status: str) ->
     return None
 
 
+def _shown_title(title):
+    """The review quotes a title word for word, and the text check refuses the whole review for one refused title. Such a
+    title is the fixed sentence for a hidden title. So is a title that passes only while no word follows it, for example
+    "New password:"."""
+    if all(check_owner_text(text, "planner_prose") == text for text in (title, f"{title} and")):
+        return title
+    return check_owner_text(None, "title")
+
+
 def _board_record(board, project, cursors, last_review, sources, cuts):
     from hermes_cli.owner_workspace import owner_title
 
@@ -192,7 +202,7 @@ def _board_record(board, project, cursors, last_review, sources, cuts):
     ], 20)
     for row, history in zip(selected, histories):
         sources["tasks"].append({
-            "id": row["id"], "title": owner_title(row["title"]), "status": row["status"],
+            "id": row["id"], "title": _shown_title(owner_title(row["title"])), "status": row["status"],
             "event_revision": row["event_revision"], "events": history,
             "last_event_at": row["last_event_at"],
             "delivery_state": card_delivery_state(board, row["id"], row["status"]),
@@ -404,7 +414,9 @@ def _registry_record(root, project, last_review, sources, cuts):
         for i, row in enumerate(rows):
             item = {key: row[key] for key in ("review_date", "covered_from", "covered_to", "headline", "what_changed",
                                              "next_step", "needs_you", "cut_note", "quiet")}
-            item["ready_work"] = _json(row["ready_work"])
+            # The stored list keeps its titles. Only this copy for the review holds the fixed sentence.
+            ready_work = _json(row["ready_work"])
+            item["ready_work"] = None if ready_work is None else [_shown_title(title) for title in ready_work]
             if i == 0:
                 item["classification"] = _json(row["classification"])
             sources["earlier_reviews"].append(item)
@@ -597,7 +609,9 @@ def _automations(project, sources, cuts) -> None:
                 if not isinstance(job.get("name"), str) or not job["name"].strip():
                     unread = True
                     continue
-                sources["automations"].append({"name": owner_title(job["name"]), "state": effective_job_state(job)})
+                sources["automations"].append({
+                    "name": _shown_title(owner_title(job["name"])), "state": effective_job_state(job),
+                })
         except FileNotFoundError:
             continue
         except (OSError, ValueError, UnicodeError):
