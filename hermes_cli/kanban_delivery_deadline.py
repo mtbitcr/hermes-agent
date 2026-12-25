@@ -73,8 +73,8 @@ def _late(entry: dict) -> bool:
 
 def released(repository: str) -> list:
     """``(entry, approval)`` of each entry of ``repository`` parked for its time that goes back to the end of the queue
-    now: the first time for its approval by itself, later on the owner's answer. Asks the owner about the others, and
-    closes the question about one that is no longer valid."""
+    now: the first time for its approval by itself, later on the owner's answer. Asks the owner about each other one
+    that is still parked as it was read, and closes the question about one that is no longer valid."""
     from hermes_cli import kanban_delivery_admission as admission
 
     with admission._ledger() as conn:
@@ -93,9 +93,16 @@ def released(repository: str) -> list:
                 continue
             with admission._ledger() as conn:
                 again = returned(conn, entry, approval)
+                # Read after the record, never before it: another pass may return this same turn meanwhile, which takes
+                # it out of ``parked`` in the transaction that records it. In the other order, a return between the two
+                # reads would pass for one of an earlier turn. In _ask, this read would wait with the board locked.
+                parked = conn.execute(
+                    "SELECT 1 FROM admission WHERE id = ? AND state = ? AND reason = ? AND delivery_id = ? "
+                    "AND generation = ?", (entry["id"], entry["state"], entry["reason"], entry["delivery_id"],
+                                           entry["generation"])).fetchone()
             if not again or choice == _RETURN:
                 found.append((entry, approval))
-            elif card is None:
+            elif card is None and parked is not None:
                 _ask(entry)
         except Exception as error:  # a read or write that failed decides nothing: the next pass reads again
             logger.warning("kanban delivery deadline: %s entry %s stays parked this pass: %s", repository, entry["id"],
@@ -204,20 +211,26 @@ def _ask(entry: dict) -> None:
 
 def close_stale(repository: str) -> None:
     """Close each open question of ``repository`` whose turn is no longer parked: the change went back, a new version
-    took its place, or it is done."""
+    took its place, or it is done. The parked turns are read after the questions: a turn is parked before its question
+    is made, so a question that another pass asks meanwhile is never taken for an old one."""
     from hermes_cli import kanban_delivery as kd
     from hermes_cli import kanban_delivery_admission as admission
 
     with admission._ledger() as conn:
-        entries = [entry for entry in admission._entries(conn, repository) if returned(conn, entry, 0)]
-    parked = {_key(entry) for entry in entries if _late(entry)}
-    for board, source in sorted({(entry["board"], entry["source_task_id"]) for entry in entries}):
+        changes = {(entry["board"], entry["source_task_id"]) for entry in admission._entries(conn, repository)
+                   if returned(conn, entry, 0)}
+    for board, source in sorted(changes):
         try:
             with kb.connect_closing(db_path=_store(board)) as conn:
-                for card, key in conn.execute(
-                        "SELECT id, idempotency_key FROM tasks WHERE idempotency_key GLOB ? AND created_by = ? "
-                        "AND status NOT IN (?, ?)", (_KEY.format(source=source, generation="*", granted="*"),
-                                                     kd._REVIEW_CREATOR, *_CLOSED)).fetchall():
+                cards = conn.execute(
+                    "SELECT id, idempotency_key FROM tasks WHERE idempotency_key GLOB ? AND created_by = ? "
+                    "AND status NOT IN (?, ?)", (_KEY.format(source=source, generation="*", granted="*"),
+                                                 kd._REVIEW_CREATOR, *_CLOSED)).fetchall()
+                if not cards:
+                    continue
+                with admission._ledger() as ledger:
+                    parked = {_key(entry) for entry in admission._entries(ledger, repository) if _late(entry)}
+                for card, key in cards:
                     if key not in parked:
                         kb.archive_task(conn, card)
         except Exception as error:

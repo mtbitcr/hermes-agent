@@ -162,6 +162,23 @@ def _raises(error):
     return fail
 
 
+def _meanwhile(patched, name: str, step, *, first: bool = False) -> None:
+    """Something happens inside the next call of the rule's function ``name``: ``step`` runs one time and completely,
+    when that call has its answer, or ``first``, before it reads anything. Then the call goes on."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    real, steps = getattr(deadline, name), [step]
+
+    def overlapped(*args, **kwargs):
+        if first and steps:
+            steps.pop()()
+        answer = real(*args, **kwargs)
+        if steps:
+            steps.pop()()
+        return answer
+    patched.setattr(deadline, name, overlapped)
+
+
 def _failing_reads(change) -> dict:
     """Each read the rule stands on, failing or answering something that proves nothing: ``name: (target, what is
     there instead)``."""
@@ -646,6 +663,117 @@ def test_two_passes_with_one_view_return_once_and_ask_once(change, monkeypatch):
     assert len(_questions(change.db)) == 1 and len(_served(change.kb, change.db)) == 1
 
 
+@pytest.mark.parametrize("inside, first", [("_open", False), ("returned", True)])
+def test_first_return_by_another_pass_meanwhile_asks_nothing(change, monkeypatch, inside, first):
+    """Steps 2 and 4: another pass returns the change while this one waits for GitHub, or right before it reads the
+    ledger's record. The record it then finds is the one of this same turn, not of an earlier one."""
+    _expire()
+    with monkeypatch.context() as patched:
+        _meanwhile(patched, inside, lambda: _pass(change), first=first)
+        _pass(change)
+    assert _slim(change.root) == GRANTED and len(_returns(change.root)) == 1
+    assert _questions(change.db) == []  # not even a card that the same pass closed again
+
+
+def test_new_version_registered_by_another_pass_meanwhile_asks_nothing(change, monkeypatch):
+    """Steps 4 and 6: the time ran out again and nobody was asked yet. This pass has GitHub's answer when a new version
+    is approved and another pass registers it: the turn that the answer is about is gone."""
+    _twice(change.kb, change.host, change.db)
+
+    def registered():
+        _approve_again(change, version=True)
+        _pass(change)
+    with monkeypatch.context() as patched:
+        _meanwhile(patched, "_open", registered)
+        _pass(change)
+    assert _questions(change.db) == [] and _slim(change.root) != PARKED
+    _pass(change)
+    assert _questions(change.db) == [] and _ledger(change.root)[0]["state"] == "active"
+
+
+def test_question_asked_by_another_pass_while_old_ones_are_closed_stays_open(change, monkeypatch):
+    """Steps 4 and 6: this pass read the ledger while the change held the place. Then the time runs out again, and
+    another pass parks the turn and asks. Closed as an old one, this question would never be asked again."""
+    _expire()
+    _pass(change)  # returned once, and it holds the place again
+
+    def asked():
+        _expire()
+        _pass(change)
+    with monkeypatch.context() as patched:  # no turn is parked, so close_stale is the first to look for a board
+        _meanwhile(patched, "_store", asked, first=True)
+        _pass(change)
+    [card] = _questions(change.db)
+    assert card["status"] == "blocked" and list(_served(change.kb, change.db)) == [card["id"]]
+    for _ in range(4):
+        _pass(change)
+    assert _questions(change.db) == [card] and list(_served(change.kb, change.db)) == [card["id"]]
+
+
+def test_turn_that_is_not_found_again_as_it_was_read_asks_nothing(change, monkeypatch):
+    """Steps 4 and 8: the entry is read again before the question. That read raises, or finds nothing, or another state,
+    reason, row or generation: no question, and exactly one from the next pass that finds the turn as it was."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    _twice(change.kb, change.host, change.db)
+    ledger = change.root / "kanban" / "delivery-admission.db"
+    stored = ledger.read_bytes()
+    for found in ("ALTER TABLE admission RENAME TO elsewhere", "DELETE FROM admission", *(
+            f"UPDATE admission SET {other}" for other in (
+                "state = 'queued'", "state = ''", "reason = 'review_returned'", "reason = NULL", "reason = ''",
+                "reason = reason || char(0)", "reason = 'Zeit läuft ab ⏱'", "delivery_id = delivery_id + 1",
+                "delivery_id = 0", "delivery_id = -1", "generation = generation + 1", "generation = 0",
+                "generation = -1"))):
+        with monkeypatch.context() as patched:
+            _meanwhile(patched, "returned", lambda sql=found: _set_ledger(sql))
+            assert deadline.released(REPO.lower()) == [], found
+        assert _questions(change.db) == [], found
+        ledger.write_bytes(stored)
+    _pass(change)
+    assert len(_questions(change.db)) == 1 and len(_served(change.kb, change.db)) == 1
+
+
+def test_questions_stay_open_when_the_ledger_is_not_read_after_them(change, monkeypatch, caplog):
+    """Steps 6 to 8: close_stale reads the open questions, then the ledger. When that read raises or finds an entry that
+    this version did not write, or the write after it fails, each question stays; the next pass closes the one whose
+    turn is no longer parked, and only that one."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    gone = _expire()
+    _pass(change)
+    parked = _expire()
+    for turn in (gone, parked):  # the first as a pass that stopped before its close_stale could leave it
+        deadline._ask(turn)
+    asked = _questions(change.db)
+    assert [card["status"] for card in asked] == ["blocked", "blocked"]
+    ledger = change.root / "kanban" / "delivery-admission.db"
+    stored = ledger.read_bytes()
+
+    def close_when_the_ledger_is(sql):
+        caplog.clear()
+        with monkeypatch.context() as patched:  # after its first ledger read, before it opens the board
+            _meanwhile(patched, "_store", lambda: _set_ledger(sql), first=True)
+            deadline.close_stale(REPO.lower())
+        ledger.write_bytes(stored)
+    for found in ("ALTER TABLE admission RENAME TO elsewhere", *(
+            f"UPDATE admission SET {other}" for other in (
+                "state = ''", "reason = ''", "reason = reason || char(0)", "reason = 'Zeit läuft ab ⏱'",
+                "delivery_id = 0", "generation = -1"))):
+        close_when_the_ledger_is(found)
+        assert _questions(change.db) == asked and "stays open this pass" in caplog.text, found
+    with monkeypatch.context() as patched:
+        patched.setattr(change.kb, "archive_task", _raises(sqlite3.OperationalError("database is locked")))
+        deadline.close_stale(REPO.lower())
+    assert _questions(change.db) == asked
+    _pass(change)
+    assert [card["status"] for card in _questions(change.db)] == ["archived", "blocked"]
+    assert list(_served(change.kb, change.db)) == [asked[1]["id"]]
+    close_when_the_ledger_is("DELETE FROM admission")  # an entry that is gone is no parked turn
+    assert [card["status"] for card in _questions(change.db)] == ["archived", "archived"]
+    close_when_the_ledger_is("ALTER TABLE admission RENAME TO elsewhere")
+    assert "stays open this pass" not in caplog.text  # with no open question the ledger is not read again
+
+
 # --- the count belongs to the approval -----------------------------------------------------------------------------
 
 def test_new_version_closes_the_question_and_starts_the_count_again(change):
@@ -866,6 +994,8 @@ def test_rule_reaches_every_board_from_a_workers_own_environment(exact, host, mo
     """The environment the dispatcher gives a worker of proj-a: its own board, file and card pinned, a profile home.
     The rule still reads and writes the root's ledger and the boards alpha and beta, and nothing of proj-a. What it did
     is counted on the files themselves."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
     facts = _two_deliveries(exact, monkeypatch, tmp_path, worker=True)
     kb, dbs, root, worker = facts["kb"], facts["dbs"], facts["root"], facts["worker"]
     names = ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK", "HERMES_HOME")
@@ -878,7 +1008,7 @@ def test_rule_reaches_every_board_from_a_workers_own_environment(exact, host, mo
     _expire("alpha")
     _tick(kb, host, dbs["beta"], "beta")  # beta's pass returns alpha's change, behind beta's
     assert _slim(root) == [("beta", "active", "granted"), ("alpha", "queued", "deadline_returned")]
-    _expire("beta")
+    gone = _expire("beta")
     _tick(kb, host, dbs["alpha"], "alpha")
     _expire("alpha")
     for name in ("beta", "alpha", "beta"):
@@ -888,6 +1018,12 @@ def test_rule_reaches_every_board_from_a_workers_own_environment(exact, host, mo
     [card] = _questions(dbs["alpha"])
     assert (card["title"], card["project_id"]) == ("build alpha", "project-of-another-profile")
     assert list(_served(kb, dbs["alpha"])) == [card["id"]] and _questions(dbs["beta"]) == []
+    deadline._ask(gone)  # a question about beta's turn that went back, as a pass that stopped could leave it
+    [old] = _questions(dbs["beta"])
+    assert old["status"] == "blocked"
+    _tick(kb, host, dbs["alpha"], "alpha")  # alpha's pass closes it on beta, and its own turn is still parked
+    assert [(asked["id"], asked["status"]) for asked in _questions(dbs["beta"])] == [(old["id"], "archived")]
+    assert _questions(dbs["alpha"]) == [card] and list(_served(kb, dbs["alpha"])) == [card["id"]]
     assert _answer(kb, dbs["alpha"], 1) == "recorded"
     _tick(kb, host, dbs["beta"], "beta")
     assert _slim(root) == [("beta", "active", "granted"), ("alpha", "queued", "deadline_returned")]
