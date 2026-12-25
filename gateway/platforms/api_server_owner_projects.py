@@ -39,6 +39,8 @@ def _portfolio_view(projects):
                 or any(item not in settings.allowlist and slugs[item] not in settings.allowlist for item in scope)):
             return None
         names = [item["name"] for item in projects if item["project_id"] in scope]
+        # The review hides a name by a stricter rule than this list, and its line then starts with the fixed sentence.
+        names.append(check_owner_text(None, "project_name"))
         result = {key: stored[key] for key in ("review_date", "conflicts", "priorities", "shared_blockers", "written_at", "revision")}
         if (date.fromisoformat(result["review_date"]).isoformat() != result["review_date"]
                 or type(result["written_at"]) is not int or result["written_at"] < 0

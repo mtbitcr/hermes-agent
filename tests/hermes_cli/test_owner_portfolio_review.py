@@ -12,7 +12,9 @@ import yaml
 
 from hermes_cli import kanban_db, owner_portfolio_review as portfolio, owner_project_review as review, owner_workspace
 from hermes_cli import projects_db
+from hermes_cli.owner_text import check_owner_text
 from tests.hermes_cli.test_owner_project_review_plans import _logical_state
+from tests.hermes_cli.test_owner_project_review_record import REFUSED_NAMES, _refusals
 from tests.hermes_cli.test_owner_project_review_result import NOW, _quiet_project, _suggestion, root  # noqa: F401
 from tests.hermes_cli.test_owner_project_review_cycle import _enter_planning_worker, _written_at
 from tools import budget_config
@@ -915,3 +917,99 @@ def test_a_portfolio_input_that_cannot_fit_stops_for_its_day(root, monkeypatch):
     monkeypatch.setattr(budget_config, "DEFAULT_BUDGET", real_budget)
     assert review.review_tick(NOW + 86400) == 1
     assert _portfolio_keys() == ["project-review:portfolio:2026-11-10:0"]
+
+
+# A Project name that the text check refuses reaches the portfolio as the fixed sentence for a hidden name.
+
+_HIDDEN = check_owner_text(None, "project_name")
+
+
+def _named_portfolio(root, *names):
+    """One Project for each name, oldest first, each with work that waits for the owner.
+
+    The portfolio reads the stored name, so the new name reaches it as it is, without any cleaning in between."""
+    projects = [_quiet_project(root, f"Plan {index}", created_at=NOW - (len(names) + 1 - index) * 86400)
+                for index in range(len(names))]
+    _owner_waits(root, *projects)
+    with projects_db.connect_closing(root / "projects.db") as registry:
+        for project, name in zip(projects, names):
+            assert projects_db.update_project(registry, project.id, name=name)
+    _portfolio_on(root, *projects)
+    return projects
+
+
+def _open_names(now=NOW, day="2026-11-09"):
+    """Open the portfolio review of the day. The names that its input gives to the planner."""
+    assert review.review_tick(now) == 1
+    return [item["name"] for item in _frozen(_portfolio_body(day))["projects"]]
+
+
+def _harvest(root, now=NOW, day="2026-11-09", **lists):
+    """The planner hands in these lines. The advice that the next tick stores, or None."""
+    _finish_portfolio({"conflicts": [], "priorities": [], "shared_blockers": [], **lists}, day)
+    assert review.review_tick(now + 1) == 0
+    with projects_db.connect_closing(root / "projects.db") as registry:
+        return _brief(registry, day)
+
+
+@pytest.mark.parametrize("name", [
+    *REFUSED_NAMES, "Torte für 45 € 🎂", "Torte\x00liefern",
+    # These pass alone and not at the start of a line: with the colon they read like a secret and like an error report.
+    "Reset the password", "Server Error",
+    # One character too long: a line of 200 characters has no room for a text after this name.
+    "Guest visit " * 16 + "Guests",
+])
+def test_a_refused_project_name_is_the_fixed_sentence_in_the_stored_portfolio(root, caplog, name):
+    _named_portfolio(root, name, "Guest Visit")
+
+    brief = _harvest(root, priorities=[f"{shown}: Book the room." for shown in _open_names()])
+
+    assert _refusals(caplog) == []
+    assert brief["priorities"] == [f"{_HIDDEN}: Book the room.", "Guest Visit: Book the room."]
+
+
+def test_a_portfolio_of_refused_project_names_is_stored_in_all_three_lists(root, caplog):
+    projects = _named_portfolio(root, *REFUSED_NAMES)
+    first, second, third = _open_names()
+
+    brief = _harvest(root, conflicts=[f"{first}: The visit needs the same room."],
+                     priorities=[f"{second}: Answer the baker.", f"{third}: Pay the baker."],
+                     shared_blockers=[f"{third}: The baker waits for an answer."])
+
+    assert _refusals(caplog) == []
+    assert brief["conflicts"] == [f"{_HIDDEN}: The visit needs the same room."]
+    assert brief["priorities"] == [f"{_HIDDEN}: Answer the baker.", f"{_HIDDEN}: Pay the baker."]
+    assert brief["shared_blockers"] == [f"{_HIDDEN}: The baker waits for an answer."]
+    assert brief["project_scope"] == [project.id for project in projects]
+
+
+def test_a_project_name_frozen_before_the_update_stops_no_later_portfolio(root, caplog):
+    [name, *_rest] = REFUSED_NAMES
+    _named_portfolio(root, name, "Guest Visit")
+    _open_names()
+    # The previous version froze the stored name into the input, and its planner starts a line with what it was given.
+    with _summaries() as board, kanban_db.write_txn(board):
+        board.execute("UPDATE tasks SET body=replace(body, ?, ?)", (_HIDDEN, name))
+    assert [item["name"] for item in _frozen(_portfolio_body())["projects"]] == [name, "Guest Visit"]
+    _harvest(root, priorities=[f"{name}: Book the room."])
+    caplog.clear()
+
+    tomorrow = {"now": NOW + 86400, "day": "2026-11-10"}
+    brief = _harvest(root, **tomorrow, priorities=[f"{shown}: Book the room." for shown in _open_names(**tomorrow)])
+
+    assert _refusals(caplog) == []
+    assert brief["priorities"] == [f"{_HIDDEN}: Book the room.", "Guest Visit: Book the room."]
+
+
+def test_ordinary_project_names_are_stored_in_the_portfolio_as_the_owner_wrote_them(root):
+    names = ["Preisliste für 2026", "Brötchen & Kaffee für 25 Gäste", "Einladung (Entwurf) – Müller", "Custom cake for Anna",
+             # The longest name that leaves room for a text in a line of 200 characters.
+             "Guest visit " * 16 + "Guest"]
+    projects = _named_portfolio(root, *names)
+    assert _open_names() == names
+
+    lists = {"conflicts": ["Preisliste für 2026: Einladung (Entwurf) – Müller needs the same room."],
+             "priorities": [f"{name}: a" for name in names],
+             "shared_blockers": ["Custom cake for Anna: The baker waits."]}
+    assert _harvest(root, **lists) == {**lists, "review_date": "2026-11-09", "written_at": NOW + 1, "revision": 1,
+                                       "project_scope": [project.id for project in projects]}
