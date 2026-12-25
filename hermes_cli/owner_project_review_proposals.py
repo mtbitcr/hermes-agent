@@ -114,9 +114,11 @@ def _equivalent_created_work(changes, sources, board, project, paired=None):
     return False
 
 
-def _render(changes, sources, *, limit, labels=None):
+def _render(changes, sources, *, limit, labels=None, hide=0):
     """Name each checked change and its work: the owner title of the frozen input, or the proposed title. ``labels``
-    names the accepted suggestion an add change plans, by the change's index."""
+    names the accepted suggestion an add change plans, by the change's index. A title that the text check refuses is
+    the fixed sentence for a hidden title. With ``hide`` 1 so is a title that is refused, as it is cut, between the
+    words of a hint, and with ``hide`` 2 every title."""
     titles = {item["id"]: item["title"] for item in sources["tasks"]}
     labels = labels or {}
     # A paired change comes before the changes without a pair, so a bounded hint always names a pair. Without a pair
@@ -128,8 +130,20 @@ def _render(changes, sources, *, limit, labels=None):
         specs = [change] if change["action"] == "add" else change.get("replacements", [change.get("replacement")])
         return [titles[ref["task_id"]] for ref in refs], [spec["title"] for spec in specs if spec]
 
+    def refused(*texts):
+        return any(check_owner_text(text, "planner_prose") != text for text in texts)
+
+    def cut(title, width):
+        return title if len(title) <= width else title[:width - 1].rstrip() + "…"
+
+    def name(title, width):
+        shown = cut(title, width)
+        if hide == 2 or refused(title) or hide and refused(f"x {shown}.", f"{shown} and"):
+            return cut(check_owner_text(None, "title"), width)
+        return shown
+
     def names(values, keep, width):
-        shown = [title if len(title) <= width else title[:width - 1].rstrip() + "…" for title in values[:keep]]
+        shown = [name(title, width) for title in values[:keep]]
         shown += [f"{len(values) - keep} more"] if len(values) > keep else []
         return ", ".join(shown[:-1]) + " and " + shown[-1] if len(shown) > 1 else "".join(shown)
 
@@ -219,7 +233,10 @@ def proposal_hint(value, sources, board, registry, project, *, now, limit, max_b
     # The owner denied this plan, or a reviewed plan for one of its suggestions: the review does not ask again.
     if _denied_plan(registry, project.id, value, planned):
         return None
-    hint = _render(changes, sources, limit=limit, labels=labels)
-    if len(hint) > limit or check_owner_text(hint, "planner_prose") != hint:
-        raise ValueError("review_plan_proposal_text_invalid")
-    return hint
+    # A title can pass alone and fail in the hint: cut to its width, after a word of the hint, or next to another title.
+    # Such a hint hides more titles, and no more than it needs, so a name never stops the review.
+    for hide in range(3):
+        hint = _render(changes, sources, limit=limit, labels=labels, hide=hide)
+        if len(hint) <= limit and check_owner_text(hint, "planner_prose") == hint:
+            return hint
+    raise ValueError("review_plan_proposal_text_invalid")

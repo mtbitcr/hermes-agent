@@ -19,9 +19,11 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db, projects_db
+from hermes_cli import kanban_db, owner_workspace, projects_db
 from hermes_cli import owner_project_summary_events as events
+from hermes_cli.owner_text import check_owner_text
 from plugins.dashboard_auth.raphael_workspace import model_policy
+from tests.hermes_cli.test_owner_project_review_result import NOW, _complete_review, _frozen_body, _open_review, _quiet_project
 
 PLANNER = "raphael-planner"
 OWNER = "default"
@@ -162,16 +164,17 @@ def _legacy_registry(root: Path) -> None:
         conn.commit()
 
 
-def _brief(root: Path, project, review_date: str, headline: str, classification=None) -> None:
+def _brief(root: Path, project, review_date: str, headline: str, classification=None,
+           ready_work: str | None = "[]") -> None:
     conn = sqlite3.connect(root / "projects.db")
     try:
         conn.execute(
             "INSERT INTO project_review_briefs "
             "(project_id,review_date,covered_from,covered_to,headline,what_changed,next_step,needs_you,"
             "ready_work,cut_note,quiet,classification,written_at,revision) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, '[]', NULL, 0, ?, 1, 1)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, ?, 1, 1)",
             (project.id, review_date, review_date, review_date, headline, "The room was booked.", "Send invites.",
-             json.dumps(classification or [])),
+             ready_work, json.dumps(classification or [])),
         )
         conn.commit()
     finally:
@@ -1933,3 +1936,218 @@ def test_the_extra_runs_write_nothing(root):
     _record().build_review_input(project, cursors, None)
 
     assert _store_files(root) == before
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# A task title that Raphael's own texts may not hold is the fixed sentence for a hidden title in the review
+# ---------------------------------------------------------------------------------------------------------------
+
+# What an owner may well write in a name, and the text check refuses: a web address, a mail address and a long number.
+REFUSED_NAMES = ("Preisliste 2026/27", "Mail an office@bakery.at", "Rechnung 2026001")
+
+
+def _refusals(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if "refused" in record.getMessage()]
+
+
+def _frozen_titles(task_id: str) -> list[str]:
+    """The titles of the new work in the frozen input of a review."""
+    from hermes_cli import owner_project_review as review
+
+    tasks = review._frozen_sources(_frozen_body(task_id))[0]["tasks"]
+    return [item["title"] for item in tasks if item["title"] != "Book the room"]
+
+
+def _open_titles(root, project, now: int) -> tuple[str, list[str]]:
+    """Open the review of the day and read the titles of the new work that its planner gets."""
+    from hermes_cli import owner_project_review as review
+
+    assert review.review_tick(now) == 1
+    task_id = _open_review(root, project)
+    return task_id, _frozen_titles(task_id)
+
+
+def _harvest_quoting(root, project, now: int, task_id: str, titles) -> dict | None:
+    """The planner quotes every given title, the next tick harvests its result, and the stored review is read back."""
+    from hermes_cli import owner_project_review as review
+
+    _complete_review(task_id, [], what_changed=" ".join(f"{title} is new." for title in titles))
+    review.review_tick(now + 1)
+    with projects_db.connect_closing(root / "projects.db") as registry:
+        return projects_db.get_project_review_brief(registry, project.id)
+
+
+@pytest.mark.parametrize("title", [
+    *REFUSED_NAMES,
+    "Torte für 45 € 🎂",
+    "Torte\x00liefern",
+    # Passes on its own, and no sentence can hold it: the check reads any word after it as the password.
+    "New password:",
+])
+def test_the_review_of_a_refused_title_is_stored_with_the_fixed_sentence(root, monkeypatch, caplog, title):
+    # The title reaches the review as the owner wrote it, without the present cleaning in front of it.
+    monkeypatch.setattr(owner_workspace, "owner_title", lambda value: value)
+    project = _quiet_project(root)
+    with _written_at(NOW - 60), _board(root, project.board_slug) as conn:
+        _card(conn, project, title)
+
+    task_id, titles = _open_titles(root, project, NOW)
+    brief = _harvest_quoting(root, project, NOW, task_id, titles)
+
+    assert _refusals(caplog) == []
+    hidden = check_owner_text(None, "title")
+    assert titles == [hidden]
+    assert brief["what_changed"] == f"{hidden} is new."
+
+
+def test_a_title_frozen_before_the_update_stops_no_later_review(root, monkeypatch, caplog):
+    monkeypatch.setattr(owner_workspace, "owner_title", lambda value: value)
+    [title, *_rest], hidden = REFUSED_NAMES, check_owner_text(None, "title")
+    project = _quiet_project(root)
+    with _written_at(NOW - 60), _board(root, project.board_slug) as conn:
+        card = _card(conn, project, title)
+    task_id, _titles = _open_titles(root, project, NOW)
+    # The previous version froze the title as it is, and its planner quotes what it was given.
+    with _board(root, "project-summaries") as conn, kanban_db.write_txn(conn):
+        conn.execute("UPDATE tasks SET body=replace(body, ?, ?) WHERE id=?", (hidden, title, task_id))
+    assert _frozen_titles(task_id) == [title]
+    _harvest_quoting(root, project, NOW, task_id, [title])
+    caplog.clear()
+
+    # The next day has news of its own, so its review opens whatever came of the first one.
+    with _written_at(NOW + 86400 - 60), _board(root, project.board_slug) as conn:
+        kanban_db.add_comment(conn, card, "default", "The guests come one week later.")
+    task_id, titles = _open_titles(root, project, NOW + 86400)
+    brief = _harvest_quoting(root, project, NOW + 86400, task_id, titles)
+
+    assert _refusals(caplog) == []
+    assert brief["what_changed"] == f"{hidden} is new."
+
+
+def test_ordinary_titles_are_stored_in_the_review_as_the_owner_wrote_them(root, caplog):
+    """The expected record is the one of the code before titles were checked."""
+    project = _quiet_project(root)
+    for index, title in enumerate(
+        ("Preisliste für 2026", "Brötchen & Kaffee für 25 Gäste", "Einladung (Entwurf) – Müller", "Custom cake for Anna"),
+    ):
+        with _written_at(NOW - 60 + index), _board(root, project.board_slug) as conn:
+            _card(conn, project, title)
+
+    task_id, titles = _open_titles(root, project, NOW)
+    brief = _harvest_quoting(root, project, NOW, task_id, titles)
+
+    assert _refusals(caplog) == []
+    written = ["Preisliste für 2026", "Brötchen & Kaffee für 25 Gäste", "Einladung (Entwurf) – Müller", "Custom cake for Anna"]
+    assert titles == written
+    assert {key: brief[key] for key in ("headline", "what_changed", "next_step", "needs_you", "ready_work", "quiet")} == {
+        "headline": "The room plan is updated.",
+        "what_changed": "Preisliste für 2026 is new. Brötchen & Kaffee für 25 Gäste is new. "
+                        "Einladung (Entwurf) – Müller is new. Custom cake for Anna is new.",
+        "next_step": "Book the room.", "needs_you": None, "ready_work": ["Book the room", *written], "quiet": False,
+    }
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The ready work of an earlier review follows the same rule in the next review, and its stored list stays as it is
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _reviews_before(root, review_date: str) -> list[tuple]:
+    with contextlib.closing(sqlite3.connect(root / "projects.db")) as conn:
+        return conn.execute(
+            "SELECT * FROM project_review_briefs WHERE review_date<? ORDER BY review_date", (review_date,),
+        ).fetchall()
+
+
+@pytest.mark.parametrize("title", ["Webseite www.bakery.at", "Torte für 45 € 🎂", "Torte\x00liefern", "New password:"])
+def test_a_refused_title_in_an_earlier_list_of_ready_work_stops_no_later_review(root, caplog, title):
+    from hermes_cli import owner_project_review as review
+
+    project = _quiet_project(root)
+    for day in ("2026-11-07", "2026-11-08"):
+        _brief(root, project, day, "The beds are planned.", ready_work=json.dumps(["Book the room", title]))
+    before = _reviews_before(root, "2026-11-09")
+    with _written_at(NOW - 60), _board(root, project.board_slug) as conn:
+        _card(conn, project, title)
+
+    task_id, _titles = _open_titles(root, project, NOW)
+    earlier = [item["ready_work"] for item in review._frozen_sources(_frozen_body(task_id))[0]["earlier_reviews"]]
+    brief = _harvest_quoting(root, project, NOW, task_id, earlier[0])
+
+    assert _refusals(caplog) == []
+    hidden = check_owner_text(None, "title")
+    assert earlier == [["Book the room", hidden]] * 2
+    assert (brief["review_date"], brief["what_changed"]) == ("2026-11-09", f"Book the room is new. {hidden} is new.")
+    # The earlier rows are untouched, and the new list holds what the present cleaning alone makes of the title.
+    assert _reviews_before(root, "2026-11-09") == before
+    assert brief["ready_work"] == ["Book the room", owner_workspace.owner_title(title)]
+
+
+@pytest.mark.parametrize("ready_work", [
+    ["Preisliste für 2026", "Brötchen & Kaffee für 25 Gäste", "Einladung (Entwurf) – Müller", "Custom cake for Anna"],
+    [], None,
+], ids=["ordinary", "empty", "missing"])
+def test_an_earlier_list_of_ready_work_without_a_refused_title_is_shown_as_it_is_stored(root, ready_work):
+    project = _make(root, "Meeting Plan")
+    # Only the older table takes a row without a list.
+    _legacy_registry(root)
+    _future_table(root, _BRIEFS_SQL)
+    _brief(root, project, "2026-11-07", "The beds are planned.",
+           ready_work=None if ready_work is None else json.dumps(ready_work))
+    before = _store_files(root)
+
+    (earlier,) = _record().build_review_input(project, START, None)["sources"]["earlier_reviews"]
+
+    assert earlier["ready_work"] == ready_work
+    assert _store_files(root) == before
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The name of an automation follows the same rule
+# ---------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["Webseite www.bakery.at", "Torte für 45 € 🎂", "New password:"])
+def test_the_review_of_a_refused_automation_name_is_stored_with_the_fixed_sentence(root, caplog, name):
+    from hermes_cli import owner_project_review as review
+
+    project = _quiet_project(root)
+    _automation_stores(root, project, json.dumps({"jobs": [
+        {"id": "1", "project": project.id, "name": name, "enabled": True},
+    ]}).encode())
+    with _written_at(NOW - 60), _board(root, project.board_slug) as conn:
+        _card(conn, project, "Custom cake for Anna")
+
+    task_id, titles = _open_titles(root, project, NOW)
+    names = [item["name"] for item in review._frozen_sources(_frozen_body(task_id))[0]["automations"]]
+    # A review must name one work title, so the planner quotes the new card beside the automations.
+    brief = _harvest_quoting(root, project, NOW, task_id, [*titles, *names])
+
+    assert _refusals(caplog) == []
+    hidden = check_owner_text(None, "title")
+    assert names == [hidden, "Helper note"]
+    assert brief["what_changed"] == f"Custom cake for Anna is new. {hidden} is new. Helper note is new."
+
+
+def test_the_present_cleaning_takes_a_nul_out_of_an_automation_name_before_the_rule(root):
+    project = _make(root, "Meeting Plan")
+    _automation_stores(root, project, json.dumps({"jobs": [
+        {"id": "1", "project": project.id, "name": "Torte\x00liefern", "enabled": True},
+    ]}).encode())
+
+    result = _record().build_review_input(project, START, None)
+
+    assert [item["name"] for item in result["sources"]["automations"]] == ["Torteliefern", "Helper note"]
+
+
+@pytest.mark.parametrize("nameless", [{"name": ""}, {}], ids=["empty", "missing"])
+def test_an_automation_without_a_name_is_left_out_and_marked(root, nameless):
+    project = _make(root, "Meeting Plan")
+    _automation_stores(root, project, json.dumps({"jobs": [
+        {"id": "1", "project": project.id, "enabled": True, **nameless},
+    ]}).encode())
+
+    result = _record().build_review_input(project, START, None)
+
+    assert result["sources"]["automations"] == [{"name": "Helper note", "state": "scheduled"}]
+    assert _cut(result, "automations")["reason"] == "not_available"
