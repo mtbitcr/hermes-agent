@@ -2957,10 +2957,28 @@ _OWNER_UNKNOWN_COST = {
 }
 
 
+def shown_file_name(raw: str) -> str:
+    """The name of a stored file as the owner reads it: every printable character stays, so two names that differ in an
+    ordinary sign stay different. A quote, a slash and each invisible or control character becomes ``_``, because they
+    end a header value or a path. An HTTP header takes ASCII only: use :func:`header_file_name` there."""
+    name = raw or ""
+    # Old rows can contain a path. Never expose its parent directories.
+    if name.startswith(("/", "./", "../")):
+        name = Path(name).name
+    shown = "".join(
+        char if char.isprintable() and char not in "\"/\\\u034f\u115f\u1160\u2800\u3164\uffa0" else "_"
+        for char in name
+    )
+    return shown if shown.strip(" .") else "attachment"
+
+
+def header_file_name(shown: str) -> str:
+    """*shown* for ``filename="..."`` of a Content-Disposition header: every character outside a small ASCII set is ``_``."""
+    return re.sub(r"[^A-Za-z0-9._ -]", "_", shown)
+
+
 def _owner_project_attachment_projection(row: sqlite3.Row) -> dict:
-    filename = re.sub(
-        r"[^A-Za-z0-9._ -]", "_", Path(str(row["filename"] or "attachment")).name
-    ).strip() or "attachment"
+    filename = shown_file_name(str(row["filename"] or ""))
     media_type = str(row["content_type"] or "").strip()
     if not _OWNER_PROJECT_MEDIA_TYPE_RE.fullmatch(media_type):
         media_type = "application/octet-stream"
@@ -4464,16 +4482,16 @@ def list_owner_decisions(
                 (project_id, _OWNER_DECISIONS_LIMIT + 1),
             ).fetchall()
             if owner_waiting or owner_answer:
-                # Unbounded on purpose: only the CURRENT capability stops
-                # join, so the window below can be exact only if every
-                # candidate is read before the filter.
+                # Unbounded on purpose: only the CURRENT capability stops and
+                # the work the breaker gave up on join, so the window below can
+                # be exact only if every candidate is read before the filter.
                 capability_rows = conn.execute(
                     "SELECT id, title, status, created_at, task_kind, block_kind, "
                     "review_policy, recommendation_label, recommendation_rationale, "
                     "recommendation_decision, recommendation_kind "
                     "FROM tasks WHERE project_id = ? "
                     "AND task_kind = 'work' AND status = 'blocked' "
-                    "AND block_kind = 'capability' ORDER BY created_at DESC, id ASC",
+                    "AND COALESCE(block_kind, '') != 'needs_input' ORDER BY created_at DESC, id ASC",
                     (project_id,),
                 ).fetchall()
                 waits = kanban_db.task_owner_waits(conn, [
@@ -4564,13 +4582,15 @@ def list_owner_decisions(
                 kind = "capability"
                 raw_label = str(row["recommendation_label"] or "")
                 title = owner_title(raw_label)
-                # A label is shown only when the checker accepts it as given,
-                # its canonical text comes back unchanged and it is not one of
-                # the reserved placeholders; otherwise the kind names it.
+                # A label is shown only when the checker accepts it as given, or
+                # around a completely masked secret, its canonical text comes
+                # back unchanged and it is not one of the reserved
+                # placeholders; otherwise the kind names it.
                 label = _owner_display_text(
                     raw_label,
                     limit=_OWNER_TITLE_LIMIT,
                     strip_internal_prefix=True,
+                    name_kind="title",
                 )
                 reserved = {
                     _owner_display_text(
@@ -4582,7 +4602,7 @@ def list_owner_decisions(
                 }
                 if (
                     not label
-                    or check_owner_text(raw_label, "title") != raw_label
+                    or _name_is_refused(raw_label, "title")
                     or title != label
                     or label.casefold() in reserved
                 ):
@@ -4598,7 +4618,7 @@ def list_owner_decisions(
                 kind = "owner_input"
                 title = owner_title(row["title"])
                 reason = "Raphael needs your answer before this work can continue."
-            elif (owner_waiting or owner_answer) and row["block_kind"] == "capability":
+            elif str(row["id"]) in waits:
                 authority = "task"
                 kind = "owner_input"
                 title = owner_title(row["title"])
@@ -5111,8 +5131,68 @@ def _owner_timestamp(value: Any) -> Optional[str]:
         return None
 
 
+# What directly surrounds a mask, so that the shared list can read the mask on its own.
+_AROUND_MASK = re.compile(
+    r"(?i)(?:(?<=authorization: )(?:basic|bearer) )?[\"']?\*\*\*[\"']?\s*"
+)
+# More of a secret in the same word behind its mask. "&user=" starts the next value of a web
+# address, "'s" belongs to the sentence, and a comma, bracket or dash ends the word.
+_REST_BEHIND_MASK = re.compile(r"\*\*\*(?!&[\w.-]+=|'s\b)[^\s\w,;()\[\]{}<>…–—-]*\w")
+
+
+def _without_unsafe_characters(value: Any) -> str:
+    """Remove the characters that :func:`_owner_display_text` takes out before it masks."""
+    from tools.ansi_strip import sanitize_display_text, strip_default_ignorables
+    from tools.threat_patterns import INVISIBLE_CHARS
+
+    text = strip_default_ignorables(sanitize_display_text(str(value or "")))
+    text = _OWNER_DISPLAY_STRIP_RE.sub("", text)
+    return "".join(char for char in text if char not in INVISIBLE_CHARS)
+
+
+def _shows_part_of_secret(cleaned: str, masked: str) -> bool:
+    """Whether the masking left any character of a secret in ``masked``."""
+    from agent.redact import redact_sensitive_text
+
+    whole = redact_sensitive_text(
+        cleaned, force=True, redact_url_credentials=True, redact_phones=False, keep_ends=False,
+    )
+    return (
+        whole != masked
+        or _REST_BEHIND_MASK.search(masked) is not None
+        # The mask took the opening quote, so the closing one ends the rest of the secret.
+        or any(
+            cleaned.count(quote) > masked.count(quote)
+            and re.search(rf"\*\*\*[^{quote}]*[^\s*{quote}]{quote}(?!\w)", masked)
+            for quote in "\"'"
+        )
+    )
+
+
+def _name_is_refused(text: str, kind: str) -> bool:
+    """Whether the shared list hides a name.
+
+    The list also refuses a secret that the platform's masking replaces completely. Such a
+    name reads around the stars, when the list finds nothing else in it.
+    """
+    from agent.redact import redact_sensitive_text
+
+    if check_owner_text(text, kind) == text:
+        return False
+    if check_owner_text(text, kind, rules_of="planner_prose") != text:
+        return True
+    masked = redact_sensitive_text(
+        _without_unsafe_characters(text), force=True, redact_url_credentials=True,
+        redact_phones=False,
+    )
+    # The line breaks stay, because the list also finds a secret that one of them splits.
+    alone = _AROUND_MASK.sub("*** ", masked)
+    return "***" not in alone or check_owner_text(alone, kind) != alone
+
+
 def _owner_display_text(
-    value: Any, *, limit: int, strip_internal_prefix: bool = False
+    value: Any, *, limit: int, strip_internal_prefix: bool = False,
+    name_kind: str | None = None,
 ) -> str:
     """Sanitize, redact, normalize and bound one owner-visible string.
 
@@ -5157,25 +5237,29 @@ def _owner_display_text(
     treats that disagreement as a rejection.
     """
     from agent.redact import redact_sensitive_text
-    from tools.ansi_strip import (
-        sanitize_display_text,
-        strip_default_ignorables,
-        strip_unicode_tags,
-    )
-    from tools.threat_patterns import INVISIBLE_CHARS
+    from tools.ansi_strip import strip_unicode_tags
 
-    text = strip_default_ignorables(sanitize_display_text(str(value or "")))
-    text = _OWNER_DISPLAY_STRIP_RE.sub("", text)
-    text = "".join(char for char in text if char not in INVISIBLE_CHARS)
-    text = redact_sensitive_text(text, force=True, redact_url_credentials=True)
+    cleaned = _without_unsafe_characters(value)
+    text = redact_sensitive_text(
+        cleaned, force=True, redact_url_credentials=True, redact_phones=name_kind is None,
+    )
+    # A name reads around a secret that is masked completely. It is hidden whole when any
+    # character of the secret is left, also of one that removing a control has rejoined.
+    if name_kind and text != cleaned and _shows_part_of_secret(cleaned, text):
+        return check_owner_text(None, name_kind)
     text = " ".join(text.split())
     if strip_internal_prefix:
         text = _INTERNAL_TITLE_PREFIX.sub("", text).strip()
     return strip_unicode_tags(text[:limit]).strip()
 
 
-def _holds_private_work_item_detail(given: str, title: str) -> bool:
-    """Whether ``title`` matches a private pattern outside ``given``'s Claude Designs."""
+def _holds_private_work_item_detail(
+    given: str, title: str, name_kind: str | None = None
+) -> bool:
+    """Whether ``title`` matches a private pattern outside ``given``'s Claude Designs.
+
+    ``name_kind`` is the one :func:`_owner_display_text` displayed ``title`` with.
+    """
     passed: dict[int, int] = {}
     names = claude_designs(given)
     if names:
@@ -5184,7 +5268,7 @@ def _holds_private_work_item_detail(given: str, title: str) -> bool:
             flipped[start:end] = given[start:end].swapcase()
         # Display can make a name or break one; the flipped case marks those it kept.
         shown = _owner_display_text(
-            "".join(flipped), limit=_OWNER_TITLE_LIMIT, strip_internal_prefix=True
+            "".join(flipped), limit=_OWNER_TITLE_LIMIT, strip_internal_prefix=True, name_kind=name_kind
         )
         if len(shown) == len(title):
             passed = {
@@ -5215,19 +5299,20 @@ def owner_title(value: Any) -> str:
     title is refused rather than cut — or holding a private pattern, other
     than within a Claude Design that check finds in the raw input and display
     leaves whole, or failing the check once displayed, becomes the policy's
-    fixed title sentence.
+    fixed title sentence. A secret that the masking replaces completely does
+    not fail the check, see :func:`_name_is_refused`.
     """
     raw = str(value or "")
-    if raw.strip() and check_owner_text(raw, "title") != raw:
+    if raw.strip() and _name_is_refused(raw, "title"):
         return check_owner_text(None, "title")
     title = _owner_display_text(
-        value, limit=_OWNER_TITLE_LIMIT, strip_internal_prefix=True
+        value, limit=_OWNER_TITLE_LIMIT, strip_internal_prefix=True, name_kind="title"
     )
     if not title:
         return _UNTITLED_WORK_ITEM
-    if _holds_private_work_item_detail(raw, title):
+    if _holds_private_work_item_detail(raw, title, "title"):
         return check_owner_text(None, "title")
-    return check_owner_text(title, "title")
+    return check_owner_text(None, "title") if _name_is_refused(title, "title") else title
 
 
 def owner_stop_reason(
@@ -5275,15 +5360,18 @@ def owner_project_name(value: Any) -> str:
     (:func:`hermes_cli.owner_text.check_owner_text`) on the whole raw input —
     before any line break is collapsed, its length included, so an overlong
     name is refused rather than cut — or on the displayed name becomes the
-    policy's fixed project-name sentence.
+    policy's fixed project-name sentence. A secret that the masking replaces
+    completely does not fail the check, see :func:`_name_is_refused`.
     """
     raw = str(value or "")
-    if raw.strip() and check_owner_text(raw, "project_name") != raw:
+    if raw.strip() and _name_is_refused(raw, "project_name"):
         return check_owner_text(None, "project_name")
-    name = _owner_display_text(value, limit=_OWNER_PROJECT_NAME_LIMIT)
+    name = _owner_display_text(value, limit=_OWNER_PROJECT_NAME_LIMIT, name_kind="project_name")
     if not name:
         return _UNTITLED_PROJECT
-    return check_owner_text(name, "project_name")
+    if _name_is_refused(name, "project_name"):
+        return check_owner_text(None, "project_name")
+    return name
 
 
 def owner_run_status(status: Any) -> Any:
@@ -5380,7 +5468,7 @@ def _native_owner_project_name(value: Any, field: str) -> str:
     """
     stored = owner_project_name(value)
     raw = _bounded_text(value, field, limit=_OWNER_PROJECT_NAME_LIMIT)
-    name = _owner_display_text(raw, limit=_OWNER_PROJECT_NAME_LIMIT)
+    name = _owner_display_text(raw, limit=_OWNER_PROJECT_NAME_LIMIT, name_kind="project_name")
     if not name:
         raise OwnerWorkspaceError(
             "invalid_argument", f"{field} has no owner-visible text",
@@ -6161,7 +6249,8 @@ def project_steward_snapshot(
     The execution state reads ``working`` only while live work remains.
     Parked work, and todo work whose every unfinished parent is itself
     dormant, cannot move on its own: when only such work remains, the state
-    is ``waiting_for_approval``.
+    is ``waiting_for_approval``. With ``owner_waiting``, a Project that holds
+    only ideas, with nothing done, reads the same.
 
     Done work whose delivery is unfinished (card C5) is live active work,
     listed as "Being delivered", so the state never reads ``complete`` while
@@ -6358,7 +6447,7 @@ def _project_steward_snapshot(
     cutoff = now - lookback_days * 86_400
     items = [
         {
-            "title": owner_title(row["title"]),
+            "title": row["title"],
             "status": str(row["status"]),
             "created_at": int(row["created_at"]),
             "started_at": row["started_at"],
@@ -6426,9 +6515,11 @@ def _project_steward_snapshot(
     shown_active_rows = active_rows
     if owner_waiting:
         # Rework a returned review opened is neither progress nor attention,
-        # and a current capability stop waits on the owner, not on Raphael.
+        # and a current capability stop, or work the breaker gave up on, waits
+        # on the owner, not on Raphael. An idea in triage that nobody planned
+        # yet is no problem either: only work that began and came back is one.
         def _capability_wait(item):
-            return waits.get(item["id"], {}).get("kind") == "capability"
+            return waits.get(item["id"], {}).get("kind") in {"capability", "gave_up"}
 
         progress_rows = [
             item for item in progress_rows if item["id"] not in rework_ids
@@ -6436,6 +6527,7 @@ def _project_steward_snapshot(
         attention_rows = [
             item for item in attention_rows
             if item["id"] not in rework_ids and not _capability_wait(item)
+            and (item["status"] != "triage" or item["started_at"] is not None)
         ]
         decision_rows = [
             item for item in items
@@ -6470,14 +6562,14 @@ def _project_steward_snapshot(
 
     progress = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "completed_at": _owner_timestamp(item["completed_at"]),
         }
         for item in _bounded(progress_rows)
     ]
     needs_attention = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": _OWNER_STATE_LABELS[item["status"]],
             "reason": _OWNER_BLOCK_REASONS.get(
                 str(item["block_kind"] or ""), "Reason not recorded"
@@ -6487,7 +6579,7 @@ def _project_steward_snapshot(
     ]
     decisions_needed = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": "Waiting for your answer",
         }
         for item in _bounded(decision_rows)
@@ -6504,7 +6596,7 @@ def _project_steward_snapshot(
     # Done work is active only while its delivery is unfinished.
     active_work = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": "Being delivered" if item["status"] == "done"
             else _OWNER_STATE_LABELS[item["status"]],
         }
@@ -6512,7 +6604,7 @@ def _project_steward_snapshot(
     ]
     stale_candidates = [
         {
-            "title": item["title"],
+            "title": owner_title(item["title"]),
             "state": _OWNER_STATE_LABELS.get(item["status"], "Needs attention"),
             "age_days": max(
                 0, (now - int(item["started_at"] or item["created_at"])) // 86_400
@@ -6536,9 +6628,15 @@ def _project_steward_snapshot(
         if paused_by_owner:
             execution_state = "paused"
             execution_summary = "Raphael is paused and will not start new work."
-        else:
+        elif open_count < len(items):
             execution_state = "complete"
             execution_summary = "The approved work is complete."
+        else:
+            # Only ideas that were never planned: nothing was approved or done.
+            execution_state = "waiting_for_approval"
+            execution_summary = (
+                "Raphael is waiting for an approved milestone before starting work."
+            )
     elif not dispatch_allowed:
         if paused_by_owner and running_now:
             execution_state = "paused"

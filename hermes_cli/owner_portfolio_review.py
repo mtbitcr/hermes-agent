@@ -40,6 +40,16 @@ class PortfolioRefused(ValueError):
         self.detail = dict(detail or {})
 
 
+def _shown_name(name):
+    """Every line of the review starts with a Project name and a colon, and one refused line stops the whole review. A
+    name that the text check refuses alone or in such a line, or that leaves no room for a text, is the fixed sentence
+    for a hidden name."""
+    line = f"{name}: a"
+    if len(line) <= _ITEM_LIMIT and all(check_owner_text(text, "planner_prose") == text for text in (name, line)):
+        return name
+    return check_owner_text(None, "project_name")
+
+
 def _input(registry, projects, day, now=None, complete=()):
     now = int(time.time()) if now is None else now
     records, scope = [], []
@@ -56,7 +66,7 @@ def _input(registry, projects, day, now=None, complete=()):
             continue
         since = [wait[2] for wait in decisions["waits"]]
         text = {"needs_you": brief["needs_you"] if brief else None}
-        records.append({"name": project.name,
+        records.append({"name": _shown_name(project.name),
                         "review_state": "reviewed" if brief and brief["review_date"] == day else "not reviewed today",
                         "brief": text, "owner_steps": steps,
                         "oldest_answer_days": max(0, (now - min(since)) // 86400) if since else None})

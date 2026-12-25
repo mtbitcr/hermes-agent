@@ -6,6 +6,7 @@ import json
 import inspect
 import multiprocessing
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -796,6 +797,30 @@ def test_project_snapshot_carries_every_attachment_of_a_small_project_newest_fir
         str(stored[1]), str(stored[0]), str(stored[2]),
     ]
     assert snapshot["truncated"]["attachments"] is False
+
+
+@pytest.mark.parametrize("stored, shown", [
+    ("Preisliste für alle Filialen – Frühjahr 2027 (endgültig).csv", "Preisliste für alle Filialen – Frühjahr 2027 (endgültig).csv"),
+    ("Счёт за декабрь.pdf", "Счёт за декабрь.pdf"),
+    ("قائمة الأسعار ٢٠٢٧.txt", "قائمة الأسعار ٢٠٢٧.txt"),
+    ("Menu\u0308.txt", "Menu\u0308.txt"),  # a letter and its mark in two characters, as a Mac writes it
+    ('a"b;c<d>|e\\f\u202e\n.txt', 'a_b;c<d>|e_f__.txt'),
+    ("../../unsafe\n.txt", "unsafe_.txt"),
+    ("", "attachment"),
+])
+def test_a_shown_file_name_keeps_the_letters_of_every_language_and_its_header_form_is_ascii(stored, shown):
+    assert ow.shown_file_name(stored) == shown
+    header = ow.header_file_name(shown)
+    assert re.fullmatch(r"[A-Za-z0-9._ -]+", header) and len(header) == len(shown)
+
+
+def test_project_snapshot_shows_the_file_name_the_owner_gave(ctx):
+    result = _committed_project(ctx, key="graph-attachments-names", name="Named Files")
+    (attachment_id,) = _store_project_attachments_at(result, [10_000])
+    with contextlib.closing(kanban_db.connect(board=result["board"])) as conn, kanban_db.write_txn(conn):
+        conn.execute("UPDATE task_attachments SET filename = ? WHERE id = ?", ("Preisliste für März.csv", attachment_id))
+    (shown,) = ow.read_project_snapshot(ctx, result["project_slug"])["attachments"]
+    assert shown["filename"] == "Preisliste für März.csv"
 
 
 def test_project_snapshot_orders_same_second_attachments_higher_id_first(ctx):
@@ -10690,3 +10715,29 @@ def test_owner_reader_drops_a_malformed_capability_object():
 
     assert runtime["state"] == "known"
     assert "capability" not in runtime
+
+
+def test_snapshot_keeps_distinct_printable_file_names(ctx):
+    result = _committed_project(ctx, key="graph-price-files", name="Price files")
+    board = result["board"]
+    names = ["Preis 10%.pdf", "Preis 10!.pdf", "Budget € 2027.csv"]
+    with contextlib.closing(kanban_db.connect(board=board)) as conn:
+        for index, name in enumerate(names):
+            kanban_db.store_attachment_bytes(conn, result["task_ids"][0], name, bytes([index]), board=board)
+    files = ow.read_project_snapshot(ctx, result["project_slug"])["attachments"]
+    assert sorted(item["filename"] for item in files) == sorted(names)
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (".. .", "attachment"), ("...", "attachment"), (" . ", "attachment"),
+    ("Q1/Q2.txt", "Q1_Q2.txt"), ("#1: 'A' + £5", "#1: 'A' + £5"),
+    ("a\u200b\u2066\u2028\x00b", "a____b"),
+])
+def test_display_name_replaces_unsafe_characters(raw, expected):
+    assert ow.shown_file_name(raw) == expected
+
+
+def test_names_differing_only_in_non_english_letters_show_differently():
+    names = ["Müller.txt", "Maller.txt", "Мюллер.txt", "Мэллер.txt"]
+    assert len({ow.shown_file_name(name) for name in names}) == len(names)
+    assert ow.shown_file_name("Müller.txt") != ow.header_file_name(ow.shown_file_name("Müller.txt"))

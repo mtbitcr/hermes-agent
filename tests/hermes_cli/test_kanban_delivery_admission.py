@@ -1081,6 +1081,7 @@ def test_progress_deadline_parks_and_supplies_no_retry(exact, host, monkeypatch)
     _registered(db, tid, repo)
     _tick(kb, host, db, "default")
     [entry] = admission.slots(REPO.lower())
+    _return_used(root)
     conn = sqlite3.connect(admission.ledger_path())
     conn.execute("UPDATE admission SET progress_until = 0 WHERE id = ?", (entry["id"],))
     conn.commit()
@@ -1335,6 +1336,21 @@ def _set_ledger(sql: str, *args) -> None:
     conn = sqlite3.connect(admission.ledger_path())
     try:
         conn.execute(sql, args)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _return_used(root: Path) -> None:
+    """Each change in the queue has had its one return after a time-out (:mod:`hermes_cli.kanban_delivery_deadline`), so
+    the next time-out parks it and no pass brings it back."""
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    conn = sqlite3.connect(admission.ledger_path())
+    try:
+        for entry in _ledger(root):
+            deadline.record(conn, entry, entry["approval_run_id"], 1)
         conn.commit()
     finally:
         conn.close()
@@ -1884,6 +1900,7 @@ def test_no_clean_successor_write_after_the_deadline(exact, host, monkeypatch, t
 
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
+    _return_used(root)
     host.pass_ci(head)
     _move_main(_outside(tmp_path, gh["bare"]))
     real, fired = admission.admit, []
@@ -1912,6 +1929,7 @@ def test_park_holds_a_ready_review_of_the_parked_generation(exact, host, monkeyp
     host.pass_ci(a_head)
     _tick(kb, host, dbs["alpha"], "alpha")  # CI is green: A's review card, ready and not yet launched
     assert _review_cards(kb, dbs["alpha"], a_head) and host.of("review_start") == []
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     _tick(kb, host, dbs["beta"], "beta")
     assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -2446,6 +2464,7 @@ def test_audit_no_merge_after_pause_or_deadline_in_final_git_proof(exact, host, 
             if during == "pause":
                 kb.write_board_metadata("default", dispatch_paused_by_owner=True)
             else:
+                _return_used(root)
                 _set_ledger("UPDATE admission SET progress_until = 0")
         return answer
     monkeypatch.setattr(kd, "_merge_lock_path", lock_path)
@@ -2472,6 +2491,7 @@ def test_audit_successor_cannot_renew_while_read_crosses_deadline(exact, host, m
 
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
+    _return_used(root)
     host.pass_ci(head)
     _move_main(_outside(tmp_path, gh["bare"]))
     real_admit, real_row, crossed, inside = admission.admit, admission._row, [], []
@@ -3253,6 +3273,7 @@ def test_audit_holder_first_does_not_launch_review_after_deadline(exact, host, m
     _tick(kb, host, dbs["alpha"], "alpha")  # CI is green: A's review card, ready and not yet launched
     [card] = _review_cards(kb, dbs["alpha"], a_head)
     assert card["status"] == "ready" and host.of("review_start") == []
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     seen = _seen_by_post_tick(monkeypatch, dbs["alpha"], card["id"])
     _tick(kb, host, dbs["alpha"], "alpha")  # the holder's own board passes first
@@ -3336,6 +3357,7 @@ def test_c5f91ead_failed_first_push_is_read_back_then_prepared_or_parked(exact, 
     [a_start] = host.of("ci_start", _pull_of(host, a_tid))
     assert _contains(bare, moved, a_start["head"]) and _contains(bare, a_head, a_start["head"])
     assert _pull_of(host, b_tid) is None and _queue(root) == [("alpha", "active"), ("beta", "queued")]
+    _return_used(root)
     _c5_lapse(dbs, a_tid, deadline=True)
     _c5_rounds(kb, host, dbs, until=lambda: _pull_of(host, b_tid) is not None, rounds=3)
     assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -3384,6 +3406,8 @@ def test_c5f91ead_failed_pull_request_creation_is_read_back(exact, host, monkeyp
         monkeypatch.setattr(admission, "_swap", swap)
         _tick(kb, host, dbs["beta"], "beta")
         assert spoiled and _ledger(root)[0]["operation"] == f"pull_request:{generation}:{a_head}::sent"
+    if then in ("deadline", "write_fails"):
+        _return_used(root)
     _c5_lapse(dbs, a_tid, deadline=then in ("deadline", "write_fails"))
     _tick(kb, host, dbs["beta"], "beta")
     assert _ledger(root)[0]["operation"] == f"pull_request:{generation}:{a_head}::unissued"
@@ -3432,6 +3456,7 @@ def test_c5f91ead_failed_fast_forward_is_read_back_and_prepared_on_the_new_main(
     starts = [e["head"] for e in host.of("ci_start", number)]
     assert len(starts) == 2 and starts[0] == head and _contains(gh["bare"], second, starts[1])
     assert _pushes(host, f"delivery/{tid}") == starts and found.group(1) not in starts
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 1")
     _tick(kb, host, db, "default")
     [last] = _ledger(root)
@@ -3545,6 +3570,7 @@ def test_c5f91ead_unreadable_or_contradicting_read_back_keeps_the_slot(exact, ho
     assert _pushes(host, branch) == pushed and _pushes(host, f"delivery/{b_tid}") == []
     assert host.pulls == pulls and host.of("ci_start") == starts and not host.unhandled
     if read == "fails":  # the branch reads again: reconciling -> parked once the intent is settled
+        _return_used(root)
         healed.append(True)
         _c5_rounds(kb, host, dbs, until=lambda: _pull_of(host, b_tid) is not None)
         assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -3704,6 +3730,7 @@ def test_review_fence_refuses_while_another_delivery_holds_the_slot(exact, host,
     a_tid, a_head = facts["a"]
     _tick(kb, host, dbs["alpha"], "alpha")
     a_number, card = _ready_review(kb, host, dbs["alpha"], "alpha", a_tid, a_head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     _tick(kb, host, dbs["beta"], "beta")  # B's board first: A parked for its deadline, its card held, B granted
     assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -3734,6 +3761,7 @@ def test_review_fence_refuses_past_the_progress_deadline(exact, host, monkeypatc
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = ? WHERE id = ?", int(time.time()), entry["id"])
     asked, seen = _asked(monkeypatch), _seen_by_post_tick(monkeypatch, db, card["id"])
     with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
@@ -3912,6 +3940,7 @@ def test_review_fence_holds_under_the_workers_environment(exact, host, monkeypat
     boards = sorted(path.name for path in (root / "kanban" / "boards").iterdir())
     _tick(kb, host, dbs["alpha"], "alpha")
     a_number, a_card = _ready_review(kb, host, dbs["alpha"], "alpha", a_tid, a_head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     asked = _asked(monkeypatch)
     with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
@@ -4261,6 +4290,7 @@ def test_review_fence_deadline_reached_during_its_reads_launches_nothing(exact, 
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
     until = int(time.time()) + 600
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = ? WHERE id = ?", until, entry["id"])
     clock, stopped, spawned = [until - 1], admission._stopped, []
 
@@ -4436,6 +4466,7 @@ def test_review_fence_refuses_a_governed_review_whose_delivery_is_unresolved(exa
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE id = ?", entry["id"])
     _tick(kb, host, db, "default")
     assert [(e["state"], e["reason"]) for e in _ledger(root)] == [("parked", "progress_deadline")]
@@ -4478,12 +4509,13 @@ def _deadline_soon(monkeypatch, entry: dict) -> tuple:
     return until, clock
 
 
-def _dispatch(kb, db: Path, spawned: list, conn=None) -> None:
-    """One dispatcher pass of the default board whose spawn callback only records what it is called with."""
+def _dispatch(kb, db: Path, spawned: list, conn=None, **limits) -> None:
+    """One dispatcher pass of the default board whose spawn callback only records what it is called with. ``limits``
+    are the dispatcher's own limits on running workers (``max_in_progress``); none unless a test gives one."""
     own = conn is None
     conn = kb.connect(db_path=db) if own else conn
     try:
-        kb.dispatch_once(conn, board="default", spawn_fn=lambda *args, **kwargs: spawned.append(args))
+        kb.dispatch_once(conn, board="default", spawn_fn=lambda *args, **kwargs: spawned.append(args), **limits)
     finally:
         if own:
             conn.close()
@@ -4534,6 +4566,7 @@ def test_review_fence_launches_a_drained_review_with_or_without_its_receipts(exa
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE id = ?", entry["id"])
     _tick(kb, host, db, "default")
     assert [(e["state"], e["reason"]) for e in _ledger(root)] == [("parked", "progress_deadline")]
@@ -4640,6 +4673,7 @@ def test_review_fence_deadline_reached_during_the_worktree_preparation(exact, ho
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     until, clock = _deadline_soon(monkeypatch, entry)
     prepare, spawned, prepared = kb._resolve_worktree_workspace, [], []
 
@@ -5899,6 +5933,104 @@ def test_review_fence_source_removal_rolls_back_when_its_binding_fails(exact, ho
     asked, spawned = _asked(monkeypatch), []
     _dispatch(kb, db, spawned)
     assert [task.id for task, *_ in spawned] == [card["id"]] and asked == []
+
+
+# --- the review of the change that holds the merge place starts first ------------------------------------------------
+
+
+def _older(kb, db: Path, card: dict, step: int, seconds: int) -> str:
+    """A plain card (``_plain``) created ``seconds`` before the review card."""
+    plain = _plain(kb, db, card, step)
+    _raw(db, "UPDATE tasks SET created_at = ? WHERE id = ?", card["created_at"] - seconds, plain)
+    return plain
+
+
+def _started(spawned: list, names: dict) -> list:
+    """The launched cards in the order of their launch, by the names the test gives them."""
+    return [names[task.id] for task, *_ in spawned]
+
+
+def test_review_fence_starts_the_holders_review_before_an_older_card(exact, host, monkeypatch):
+    """2026-12-23: the review of the change that held the merge place waited 95 minutes behind older cards, and the
+    place ended 17 minutes before the approval. The holder's review card is ready, a plain card of the same priority
+    is older, so it stands first in the ready read, and one worker may run on the host. The first pass starts the
+    review, on admission's own yes, and the older card stays ready with no run. The review ends, and the next pass,
+    with that place free again, starts the older card."""
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    older = _older(kb, db, card, 0, 60)
+    assert [row["id"] for row in _raw(db, _MAIN_READY)] == [older, card["id"]]
+    names, asked, spawned = {card["id"]: "review", older: "older"}, _asked(monkeypatch), []
+    _dispatch(kb, db, spawned, max_in_progress=1)
+    assert _started(spawned, names) == ["review"]
+    assert asked == [(card["id"], True)]
+    assert _card_row(db, older) == [("ready", None, None)] and _runs(db, older) == []
+    _finish_reviews(kb, host, db, number, head, [{"card": card["id"], "run_id": spawned[0][0].current_run_id}])
+    _dispatch(kb, db, spawned, max_in_progress=1)
+    assert _started(spawned, names) == ["review", "older"]
+    assert _card_row(db, older)[0][0] == "running" and [run["ended_at"] for run in _runs(db, older)] == [None]
+
+
+def test_review_fence_keeps_the_order_of_the_cards_behind_the_holders_review(exact, host, monkeypatch):
+    """Only the review moves. Four plain cards are ready with it: one above its priority and the newest of them, two
+    of its priority, the younger one made first, and one below it and the oldest. One pass starts the review and
+    then these cards in the order the ready read lists them: priority first, then age."""
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    names = {card["id"]: "review"}
+    for name, step, seconds in (("low", -1, 300), ("younger", 0, 60), ("older", 0, 120), ("high", 1, 10)):
+        names[_older(kb, db, card, step, seconds)] = name
+    assert [names[row["id"]] for row in _raw(db, _MAIN_READY)] == ["high", "older", "younger", "review", "low"]
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert _started(spawned, names) == ["review", "high", "older", "younger", "low"]
+    assert asked == [(card["id"], True)]  # the plain cards are outside the fence
+
+
+def test_review_fence_refused_review_leaves_the_free_place_to_an_older_card(exact, host, monkeypatch):
+    """The first in the pass has no right to start: the holder is past its progress deadline, so the queue refuses
+    its review. With one free place the review stays ready with no run and is left as it was, and the older plain
+    card starts in the same pass. The one question shows that the review came first: the pass ends with the start of
+    the older card, so a review behind it is not asked."""
+    from hermes_cli import kanban_delivery as kd
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    older = _older(kb, db, card, 0, 60)
+    _past_deadline(entry)
+    monkeypatch.setattr(kd, "publish_step", lambda db_path: None)  # the dispatcher alone
+    names, before = {card["id"]: "review", older: "older"}, _card_state(db, card["id"])
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned, max_in_progress=1)
+    assert _started(spawned, names) == ["older"]
+    assert _card_row(db, card["id"]) == [("ready", None, None)] and _runs(db, card["id"]) == []
+    assert _card_state(db, card["id"]) == before
+    assert asked == [(card["id"], False)]
+
+
+def test_review_fence_unread_review_cards_start_in_the_order_of_the_ready_read(exact, host, monkeypatch):
+    """The read that tells the review cards apart raises: the fence then names every ready card, so no card moves
+    before another. The review starts between the plain card above it and the one below it, as the ready read lists
+    them, and each card is asked inside its own claim."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    kb, root, repo, gh = exact
+    db, tid, head, entry = _solo(kb, host, root, repo)
+    number, card = _ready_review(kb, host, db, "default", tid, head)
+    high, low = _plain(kb, db, card, 1), _plain(kb, db, card, -1)
+    fenced = admission.fenced_reviews
+
+    class Failing:
+        def execute(self, *args):
+            raise sqlite3.OperationalError("the board cannot be read")
+    monkeypatch.setattr(admission, "fenced_reviews", lambda conn, ready_rows=(): fenced(Failing(), ready_rows))
+    asked, spawned = _asked(monkeypatch), []
+    _dispatch(kb, db, spawned)
+    assert _started(spawned, {high: "high", card["id"]: "review", low: "low"}) == ["high", "review", "low"]
+    assert asked == [(high, True), (card["id"], True), (low, True)]
 
 
 # --- card 4877: the pause race at the grant --------------------------------------------------------------------------
@@ -8236,3 +8368,578 @@ def test_4877_the_configuration_lock_never_follows_a_link_at_the_configurations_
     assert swapped and held is False and _lock_free(directory / "config.yaml.lock")
     assert _identity(directory / "config.yaml.lock")[1:] == (*_identity(directory)[1:3], 0o600)
     assert (_identity(target), target.read_bytes()) == left
+
+
+# --- a Project deleted in the app: the queue goes on for every other Project ------------------------------------------
+# A deletion that can be undone moves the board's store away and keeps the board registered as archived. Every deletion
+# and restore below is the kernel's own, by the calls the app makes; only damage is written past the kernel.
+
+import itertools  # noqa: E402
+
+
+def _delete_project(kb, slug: str):
+    """The owner deletes a Project in the app, so that it can be undone: the app's own two calls, the intent and the
+    drive to its end. Returns the finished removal record."""
+    intent = kb.record_removal_intent(slug, mode=kb.RemovalMode.REVERSIBLE)
+    assert intent.success, intent.message
+    driven = kb.drive_removal(slug)
+    assert driven.success, driven.message
+    assert kb.get_register_entry(slug).lifecycle is kb.BoardLifecycle.ARCHIVED and not kb.board_dir(slug).exists()
+    return kb.get_removal_phase_record(slug)
+
+
+def _restore_project(kb, slug: str) -> None:
+    """The owner restores it in the app, which leaves it paused, as every restore does."""
+    restored = kb.restore_retained_board(slug, removal_id=kb.get_removal_phase_record(slug).removal_id)
+    assert restored.success, restored.message
+
+
+def _resume_project(kb, slug: str) -> None:
+    """The owner's Resume of a restored Project in the app: its gate is opened, then its pause is lifted."""
+    resumed = kb.resume_restored_board(slug)
+    assert resumed.success, resumed.message
+    kb.write_board_dispatch_state(slug, dispatch_enabled=True, dispatch_paused_by_owner=False)
+
+
+def _refusals(caplog) -> list:
+    """Why the passes since the last call granted no slot, as they logged it."""
+    logged = [record.getMessage() for record in caplog.records if "grants no slot" in record.getMessage()]
+    caplog.clear()
+    return logged
+
+
+def _no_store(name: str) -> list:
+    """The one refusal of a pass while the board ``name`` is registered and nothing proves why its store is gone."""
+    return [f"kanban delivery admission: {REPO.lower()} grants no slot: board {name!r} is registered but its store "
+            "cannot be found or is not its own"]
+
+
+def _goes_on(host, facts: dict, caplog) -> None:
+    """The next pass on the first Project's board refuses nothing and gives its waiting change the place."""
+    _tick(facts["kb"], host, facts["dbs"]["alpha"], "alpha")
+    assert _refusals(caplog) == [] and _queue(facts["root"]) == [("alpha", "active")]
+    assert _pull_of(host, facts["a"][0]) is not None and not host.unhandled
+
+
+def _grants_nothing(host, facts: dict, caplog) -> list:
+    """The next pass on the first Project's board gives its waiting change no place; returns why, as it logged it."""
+    _tick(facts["kb"], host, facts["dbs"]["alpha"], "alpha")
+    assert _ledger(facts["root"]) == [] and _pull_of(host, facts["a"][0]) is None
+    return _refusals(caplog)
+
+
+def _under_each(host, facts: dict, caplog, damages: dict) -> dict:
+    """Why a pass grants nothing under each of ``damages`` to the registry's file, each done alone and undone again."""
+    register, found = facts["kb"].register_db_path(), {}
+    kept = {table: _raw(register, f"SELECT * FROM {table}") for table in ("board_register", "board_removal_phase")}
+    for damage, statement in damages.items():
+        _raw(register, *statement)
+        _tick(facts["kb"], host, facts["dbs"]["alpha"], "alpha")
+        found[damage] = _refusals(caplog)
+        for table, rows in kept.items():
+            _raw(register, f"DELETE FROM {table}")
+            for row in rows:
+                _raw(register, f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})",
+                     *row.values())
+    return found
+
+
+def test_the_queue_goes_on_after_another_project_is_deleted(exact, host, monkeypatch, tmp_path, caplog):
+    """The incident of 2026-12-23: the owner deletes the second Project (beta) in the app. The first Project's change
+    still gets the place, is published and merges; no pass refuses, and nothing of the deleted Project is touched."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root, (a_tid, a_head), (b_tid, _) = (facts[key] for key in ("kb", "dbs", "root", "a", "b"))
+    _delete_project(kb, "beta")
+    _tick(kb, host, dbs["alpha"], "alpha")
+    assert _refusals(caplog) == []
+    assert _queue(root) == [("alpha", "active")] and _pull_of(host, a_tid) is not None
+    number = _merged_through(kb, host, dbs["alpha"], "alpha", a_tid, a_head)
+    assert [e["head"] for e in host.of("merged", number)] == [a_head]
+    _tick(kb, host, dbs["alpha"], "alpha")  # the next pass settles the recorded merge
+    assert _queue(root) == [("alpha", "done")] and _refusals(caplog) == []
+    assert _pull_of(host, b_tid) is None and not dbs["beta"].exists() and not host.unhandled
+
+
+def test_a_restored_project_takes_part_in_the_queue_again(exact, host, monkeypatch, tmp_path, caplog):
+    """The owner restores the deleted Project (beta). It is a board of the queue again at once, and its change waits
+    only for the pause that a restore leaves; after the owner's Resume it is registered behind the first Project's, gets
+    the place once that one is merged, and merges itself. Deleted a second time, the Project takes no part again."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root, (a_tid, a_head), (b_tid, _) = (facts[key] for key in ("kb", "dbs", "root", "a", "b"))
+    _delete_project(kb, "beta")
+    assert admission._boards() == ["default", "alpha"]
+    _tick(kb, host, dbs["alpha"], "alpha")
+    _restore_project(kb, "beta")
+    assert admission._boards() == ["default", "alpha", "beta"]
+    _tick(kb, host, dbs["alpha"], "alpha")
+    assert _queue(root) == [("alpha", "active")]  # beta is paused until its owner resumes it
+    _resume_project(kb, "beta")
+    _tick(kb, host, dbs["alpha"], "alpha")
+    assert _queue(root) == [("alpha", "active"), ("beta", "queued")] and _pull_of(host, b_tid) is None
+    _merged_through(kb, host, dbs["alpha"], "alpha", a_tid, a_head)
+    b_update = _until_updated(kb, host, facts, b_tid)
+    assert _queue(root) == [("alpha", "done"), ("beta", "active")]
+    b_number = _merged_through(kb, host, dbs["beta"], "beta", b_tid, b_update)
+    assert [e["head"] for e in host.of("merged", b_number)] == [b_update]
+    _tick(kb, host, dbs["alpha"], "alpha")  # the next pass settles the recorded merge
+    _delete_project(kb, "beta")
+    assert admission._boards() == ["default", "alpha"]
+    _tick(kb, host, dbs["alpha"], "alpha")
+    assert _queue(root) == [("alpha", "done"), ("beta", "done")]
+    assert _refusals(caplog) == [] and not host.unhandled
+
+
+@pytest.mark.parametrize("record", ["none", "intent", "fenced", "quiesced", "carried", "released", "applied", "swept"])
+def test_an_archived_board_with_no_store_and_no_finished_removal_grants_nothing(exact, host, monkeypatch, tmp_path,
+                                                                                caplog, record):
+    """The registry calls beta archived and its store is gone, but it has no removal record, or the record is still at a
+    phase before the end: the first Project's change gets no place. With the finished record back it does."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root, (a_tid, _) = (facts[key] for key in ("kb", "dbs", "root", "a"))
+    _delete_project(kb, "beta")
+    register = kb.register_db_path()
+    if record == "none":
+        _raw(register, "UPDATE board_removal_phase SET board_name = 'gone' WHERE board_name = 'beta'")
+    else:
+        _raw(register, "UPDATE board_removal_phase SET phase = ? WHERE board_name = 'beta'", record)
+    _tick(kb, host, dbs["alpha"], "alpha")
+    assert _refusals(caplog) == _no_store("beta") and _ledger(root) == [] and _pull_of(host, a_tid) is None
+    _raw(register, "UPDATE board_removal_phase SET board_name = 'beta', phase = 'done'")
+    _tick(kb, host, dbs["alpha"], "alpha")
+    assert _refusals(caplog) == [] and _queue(root) == [("alpha", "active")]
+
+
+def test_no_step_of_a_deletion_or_a_restore_shows_a_finished_deletion(exact, host, monkeypatch, tmp_path, caplog):
+    """What a pass makes of beta at every access of the real deletion and of the real restore to the registry, so
+    between any two of their writes there. The deletion: beta takes part, then every pass refuses, and only the finished
+    deletion leaves it out. The restore: from its first recorded step on no pass leaves beta out."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, real, seen, looking = facts["kb"], facts["kb"]._register_connect, [], []
+
+    def look():
+        try:
+            seen.append("takes part" if "beta" in admission._boards() else "left out")
+        except admission.Unresolved:
+            seen.append("refused")
+
+    def connect(*args, **kwargs):
+        if not looking:  # not the look's own accesses
+            looking.append(True)
+            look()
+            looking.clear()
+        return real(*args, **kwargs)
+
+    def watched(step) -> list:
+        seen.clear()
+        with monkeypatch.context() as patched:
+            patched.setattr(kb, "_register_connect", connect)
+            step(kb, "beta")
+        look()
+        return [state for state, _ in itertools.groupby(seen)]
+
+    assert watched(_delete_project) == ["takes part", "refused", "left out"]
+    assert watched(_restore_project) == ["left out", "refused", "takes part"]
+    assert watched(_resume_project) == ["takes part"]
+
+
+@pytest.mark.parametrize("stopped", ["at its start", "with the store gone"])
+def test_a_removal_that_still_runs_grants_nothing(exact, host, monkeypatch, tmp_path, caplog, stopped):
+    """beta's deletion is only recorded, or it broke off after it had moved the store away: the first Project's change
+    gets no place. The same deletion, driven on to its end, is a finished one, whatever failure its journal keeps."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, store = facts["kb"], facts["dbs"]["beta"]
+    assert kb.record_removal_intent("beta", mode=kb.RemovalMode.REVERSIBLE).success
+    if stopped == "with the store gone":
+        def broken(*args, **kwargs):
+            raise OSError("the disk is full")
+        with monkeypatch.context() as patched:
+            patched.setattr(kb, "mark_retained_copy_archived", broken)
+            assert not kb.drive_removal("beta").success
+    assert store.exists() is (stopped == "at its start")
+    assert _grants_nothing(host, facts, caplog) == [f"kanban delivery admission: {REPO.lower()} grants no slot: "
+                                                    "board 'beta' is registered removing, which grants nothing"]
+    assert kb.drive_removal("beta").success and not store.exists()
+    failed = [item for item in kb.get_removal_phase_record("beta").journal()["items"] if not item["ok"]]
+    assert bool(failed) is (stopped == "with the store gone")
+    _goes_on(host, facts, caplog)
+
+
+def test_a_restore_refused_at_its_first_check_lets_the_queue_go_on(exact, host, monkeypatch, tmp_path, caplog):
+    """beta's restore is refused at its first check, once for a write-ahead log in the kept copy and once for the lock
+    file of a process that had opened the store before the deletion. A restore writes nothing live before that check has
+    passed and is recorded, so beta is still deleted and the queue goes on after each refusal. Once a restore is not
+    refused, beta takes part again."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, store = facts["kb"], facts["dbs"]["beta"]
+    record = _delete_project(kb, "beta")
+    log = kb.reversible_retained_path("beta", record.removal_id) / "kanban.db-wal"
+    assert not log.exists()
+    log.write_bytes(b"\0")
+    assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
+    _goes_on(host, facts, caplog)
+    log.unlink()
+    with kb._dispatch_tick_lock(store, wait_seconds=0, fail_open=False) as held:
+        assert held
+    [lock] = store.parent.iterdir()
+    assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
+    _goes_on(host, facts, caplog)
+    refused = kb.get_removal_phase_record("beta").journal()["items"][len(record.journal()["items"]):]
+    assert [(item["step"], item["ok"]) for item in refused] == [(kb.RESTORE_JOURNAL_VALIDATED, False)] * 2
+    lock.unlink()
+    store.parent.rmdir()
+    _restore_project(kb, "beta")
+    assert admission._boards() == ["default", "alpha", "beta"]
+    _resume_project(kb, "beta")
+    _tick(kb, host, facts["dbs"]["alpha"], "alpha")
+    assert _queue(facts["root"]) == [("alpha", "active"), ("beta", "queued")]
+
+
+def test_a_restore_that_did_not_finish_grants_nothing(exact, host, monkeypatch, tmp_path, caplog):
+    """beta's restore died after its first check had passed and was recorded, the next one was refused at that check, and
+    the one after it found the disk full. The registry still calls beta archived and its removal is still done, but
+    something live may have been written since the first of them, so that is no finished deletion any more and the first
+    Project's change gets no place. Once a restore finishes, it does."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb = facts["kb"]
+    record = _delete_project(kb, "beta")
+    log = kb.reversible_retained_path("beta", record.removal_id) / "kanban.db-wal"
+
+    def killed(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    def still_closed(step, ok):
+        left = kb.get_removal_phase_record("beta")
+        assert kb.get_register_entry("beta").lifecycle is kb.BoardLifecycle.ARCHIVED
+        assert not facts["dbs"]["beta"].exists()
+        assert (left.phase, left.mode, left.outcome) == (record.phase, record.mode, record.outcome)
+        last = left.journal()["items"][-1]
+        assert (last["step"], last["ok"]) == (step, ok)
+        assert _grants_nothing(host, facts, caplog) == _no_store("beta")
+
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(kb, "_restore_install_store", killed)
+        kb.restore_retained_board("beta", removal_id=record.removal_id)
+    still_closed(kb.RESTORE_JOURNAL_VALIDATED, True)
+    log.write_bytes(b"\0")
+    assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
+    still_closed(kb.RESTORE_JOURNAL_VALIDATED, False)
+    log.unlink()
+    with monkeypatch.context() as patched:
+        patched.setattr(kb, "_restore_install_store", full)
+        assert not kb.restore_retained_board("beta", removal_id=record.removal_id).success
+    still_closed(kb.RESTORE_JOURNAL_INSTALLED, False)
+    _restore_project(kb, "beta")
+    _goes_on(host, facts, caplog)
+
+
+@pytest.mark.parametrize("past", ["never deleted", "restored", "a finished record"])
+def test_a_live_board_with_no_store_grants_nothing(exact, host, monkeypatch, tmp_path, caplog, past):
+    """The registry calls beta live and its store is gone: no place, whatever its removal record says (it has none, or
+    the one of a deletion that was undone, or one that would prove the deletion of an archived board)."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, store = facts["kb"], facts["dbs"]["beta"]
+    away = store.with_name("away.db")
+    if past != "never deleted":
+        _delete_project(kb, "beta")
+    if past == "restored":
+        _restore_project(kb, "beta")
+        _resume_project(kb, "beta")
+    if past == "a finished record":
+        _raw(kb.register_db_path(), "UPDATE board_register SET lifecycle = 'live' WHERE board_name = 'beta'")
+    else:
+        store.rename(away)
+    assert _grants_nothing(host, facts, caplog) == _no_store("beta")
+    if past == "a finished record":
+        _raw(kb.register_db_path(), "UPDATE board_register SET lifecycle = 'archived' WHERE board_name = 'beta'")
+        _goes_on(host, facts, caplog)
+    else:
+        away.rename(store)
+        _tick(kb, host, facts["dbs"]["alpha"], "alpha")
+        assert _refusals(caplog) == [] and _queue(facts["root"]) == [("alpha", "active"), ("beta", "queued")]
+
+
+def test_only_the_boards_own_finished_removal_is_proof(exact, host, monkeypatch, tmp_path, caplog):
+    """beta is deleted, and its removal record is changed in one thing at a time: a removal that cannot be undone, no
+    outcome or another one, a word no version writes, another removal's identity or epoch, another board's record. Not
+    one of them is proof; the record as the deletion wrote it is."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    _delete_project(facts["kb"], "beta")
+    record = "UPDATE board_removal_phase SET {} = ? WHERE board_name = 'beta'"
+    values = {"mode": ["permanent", "archive", ""], "phase": ["finished", "Done", ""],
+              "outcome": [None, "", "abandoned", "cancelled", "completed", "archivé", "archived\0"],
+              "removal_id": ["", "another", "é"], "board_name": ["gamma", "Beta"],
+              "epoch": [-2, -1, 0, 1, 3, 2 ** 62, float("inf"), "", "two"]}
+    damages = {f"{column} {value!r}": (record.format(column), value)
+               for column, others in values.items() for value in others}
+    damages |= {f"registered at epoch {epoch}": ("UPDATE board_register SET epoch = ? WHERE board_name = 'beta'", epoch)
+                for epoch in (-2, -1, 0, 1, 3)}
+    assert facts["kb"].get_register_entry("beta").epoch == 2  # so that each epoch above is another one
+    assert _under_each(host, facts, caplog, damages) == dict.fromkeys(damages, _no_store("beta"))
+    assert _ledger(facts["root"]) == []
+    _goes_on(host, facts, caplog)
+
+
+def test_a_deletion_by_a_process_that_spells_the_root_another_way_is_proof(exact, host, monkeypatch, tmp_path, caplog):
+    """beta is deleted by a process that reaches the shared root through a link, so its record names the kept copy by
+    that other path. It is the same copy: the first Project's change gets the place."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, link = facts["kb"], tmp_path / "linked-root"
+    link.symlink_to(facts["root"], target_is_directory=True)
+    with monkeypatch.context() as patched:
+        patched.setenv("HERMES_KANBAN_HOME", str(link))
+        record = _delete_project(kb, "beta")
+    assert str(kb.reversible_retained_path("beta", record.removal_id)) not in kb.journalled_apply_identities(
+        record, action=kb.APPLY_JOURNAL_RETAINED_ARCHIVED)
+    _goes_on(host, facts, caplog)
+
+
+@pytest.mark.parametrize("name", ["Beta", "beta ", "", "bêta", "be\0ta", "../boards/beta"])
+def test_a_registered_name_that_is_not_its_own_is_no_deleted_project(exact, host, monkeypatch, tmp_path, caplog, name):
+    """beta is deleted, and the registry also calls a board of another spelling archived, with beta's record or with the
+    same record under its own spelling: a name the boards do not have proves nothing, also when the record names a kept
+    copy of that spelling, so no place is given."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb = facts["kb"]
+    register, record = kb.register_db_path(), _delete_project(kb, "beta")
+    journal = record.journal()
+    [kept] = [item for item in journal["items"] if item["action"] == kb.APPLY_JOURNAL_RETAINED_ARCHIVED]
+    journal["items"].append(kept | {"identity": str(kb.reversible_retained_path(name, record.removal_id))})
+    _raw(register, "UPDATE board_removal_phase SET apply_journal = ?", json.dumps(journal))
+    for table in ("board_register", "board_removal_phase"):
+        [row] = _raw(register, f"SELECT * FROM {table} WHERE board_name = 'beta'")
+        row["board_name"] = name
+        _raw(register, f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", *row.values())
+        assert _grants_nothing(host, facts, caplog) == _no_store(name)
+    for table in ("board_register", "board_removal_phase"):
+        _raw(register, f"DELETE FROM {table} WHERE board_name = ?", name)
+    _goes_on(host, facts, caplog)
+
+
+def test_a_removal_that_does_not_say_what_it_did_is_no_proof(exact, host, monkeypatch, tmp_path, caplog):
+    """beta is deleted, and the two texts of its record that say what the deletion did and whether a restore began are
+    missing (as in a record of an earlier version), cut, no JSON, of another shape, or say something else, up to one
+    step of a restore more: no proof, and no pass breaks on them. One such step is no damage, in the exact form the
+    kernel writes and with no other step of a restore: the refused first check, before which nothing live is written."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb = facts["kb"]
+    record = _delete_project(kb, "beta")
+    unread = {"none": None, "empty": "", "null": "null", "a number": "1", "a text": '"é"', "a list": "[]",
+              "an empty object": "{}", "cut": "{", "nested too deep": "[" * 200_000, "no text": b"\xff\xfe"}
+    marker, journal = record.mode_content(), record.journal()
+    assert marker["evidence"] and journal["items"]
+    markers = unread | {name: json.dumps(value) for name, value in {
+        "outstanding": marker | {"state": "outstanding"}, "another state": marker | {"state": "äpplied"},
+        "no state": {**marker, "state": None}, "no evidence": marker | {"evidence": None},
+        "empty evidence": marker | {"evidence": {}}}.items()} | {"a NUL behind it": json.dumps(marker) + "\0"}
+    items = journal["items"]
+    [kept] = [item for item in items if item["action"] == kb.APPLY_JOURNAL_RETAINED_ARCHIVED]
+    others = [item for item in items if item is not kept]
+    failed = {"action": kb.APPLY_JOURNAL_FAILURE, "ok": False, "identity": "beta", "reason": "no", "detail": {}}
+    first = kb.RESTORE_JOURNAL_VALIDATED
+    refused = failed | {"step": first}
+    journals = unread | {name: json.dumps(journal | {"items": value}) for name, value in {
+        "no items": None, "items of no list": {}, "zero items": [], "an item that is none": [*items, None],
+        "an item that is a text": [*items, "é"], "the kept copy not named": others,
+        "the kept copy failed": [*others, kept | {"ok": False}],
+        "the kept copy without a place": [*others, kept | {"identity": None}],
+        "another removal's copy": [*others, kept | {"identity": kept["identity"] + "0"}],
+        "another board's copy": [*others, kept | {"identity": kept["identity"].replace("beta-", "bêta-")}],
+        "a NUL in the copy's name": [*others, kept | {"identity": kept["identity"] + "\0"}],
+        **{f"{step} done": [*items, kept | {"action": step, "step": step}] for step in kb.RESTORE_JOURNAL_ACTIONS},
+        **{f"{step} failed": [*items, failed | {"step": step}] for step in kb.RESTORE_JOURNAL_ACTIONS if step != first},
+        "first check passed, then refused": [*items, kept | {"action": first, "step": first}, refused],
+        "first check refused and ok": [*items, refused | {"ok": True}],
+        "first check refused, action of a restore": [*items, refused | {"action": first}],
+        "action of a restore, step of the deletion": [*items, kept | {"action": kb.RESTORE_JOURNAL_COMPLETED}],
+        **{f"first check refused, {field} {value!r}": [*items, refused | {field: value}]
+           for field in ("action", "step", "ok") for value in (None, "", 0, -1, "é", f"{refused[field]}\0")},
+        **{f"first check refused, no {field}": [*items, {key: refused[key] for key in refused if key != field}]
+           for field in ("action", "step", "ok")},
+    }.items()} | {"a NUL behind it": json.dumps(journal) + "\0"}
+    statement = "UPDATE board_removal_phase SET {} = ? WHERE board_name = 'beta'"
+    damages = {f"{column}: {name}": (statement.format(column), text)
+               for column, texts in (("applied_mode_content", markers), ("apply_journal", journals))
+               for name, text in texts.items()}
+    damages["both: none"] = ("UPDATE board_removal_phase SET applied_mode_content = NULL, apply_journal = NULL",)
+    assert _under_each(host, facts, caplog, damages) == dict.fromkeys(damages, _no_store("beta"))
+    assert _ledger(facts["root"]) == []
+    _raw(kb.register_db_path(), "UPDATE board_removal_phase SET apply_journal = ? WHERE board_name = 'beta'",
+         # a step of the deletion's own, retried, and a restore refused at its first check
+         json.dumps(journal | {"items": [failed | {"step": kept["action"]}, *items, refused]}))
+    _goes_on(host, facts, caplog)
+
+
+def test_a_registry_or_a_record_that_cannot_be_read_grants_nothing(exact, host, monkeypatch, tmp_path, caplog):
+    """beta is deleted. While the read of its record raises, whatever it raises, while the records' table is gone, while
+    the registry's own row of beta is damaged, or while the registry's file is no database, the first Project's change
+    gets no place."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, root, db = facts["kb"], facts["root"], facts["dbs"]["alpha"]
+    _delete_project(kb, "beta")
+    register = kb.register_db_path()
+    for error in (sqlite3.OperationalError("database is locked"), sqlite3.DatabaseError("malformed"),
+                  PermissionError(13, "refused"), OSError(5, "I/O error"), ValueError("no such phase"),
+                  TypeError("no number"), OverflowError("too large"), RecursionError("too deep"), KeyError("epoch")):
+        def unread(board, _error=error):
+            raise _error
+        with monkeypatch.context() as patched:
+            patched.setattr(kb, "get_removal_phase_record", unread)
+            assert _grants_nothing(host, facts, caplog) == _no_store("beta"), error
+    _raw(register, "ALTER TABLE board_removal_phase RENAME TO away")
+    assert _grants_nothing(host, facts, caplog) == _no_store("beta")
+    _raw(register, "ALTER TABLE away RENAME TO board_removal_phase")
+    for epoch in ("", "two"):  # the registry's reader raises, so the pass breaks off before any grant
+        _raw(register, "UPDATE board_register SET epoch = ? WHERE board_name = 'beta'", epoch)
+        assert _grants_nothing(host, facts, caplog) == []
+        _raw(register, "UPDATE board_register SET epoch = 2 WHERE board_name = 'beta'")
+    waiting = [row["id"] for row in _raw(db, "SELECT id FROM kanban_deliveries")]
+    kept = register.read_bytes()
+    register.write_bytes(b"no database at all" * 512)
+    with pytest.raises(admission.Unresolved, match="the board registry cannot be read"):
+        admission._boards()
+    assert admission.waiting_rows(db) == waiting and len(_refusals(caplog)) == 1 and _ledger(root) == []
+    register.write_bytes(kept)
+    _goes_on(host, facts, caplog)
+
+
+@pytest.mark.parametrize("place", ["a directory", "a link to nowhere", "a link to itself", "the board is a file",
+                                   "the board is a link to nowhere", "the board is a link to itself",
+                                   "no answer", "no answer the second time"])
+def test_a_store_whose_place_is_not_proved_empty_is_not_deleted(exact, host, monkeypatch, tmp_path, caplog, place):
+    """beta is deleted, but something is at its store's place, or whether anything is there cannot be told: a link that
+    leads nowhere, or the operating system gives no answer. The first Project's change gets no place. With nothing
+    there it does, also when the board's empty directory is left."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, store = facts["kb"], facts["dbs"]["beta"]
+    _delete_project(kb, "beta")
+    board_dir, nowhere = store.parent, tmp_path / "not-mounted"
+    if not place.startswith(("the board", "no answer")):
+        board_dir.mkdir()
+    {"a directory": store.mkdir, "a link to nowhere": lambda: store.symlink_to(nowhere / "kanban.db"),
+     "a link to itself": lambda: store.symlink_to(store), "the board is a file": lambda: board_dir.write_text("beta"),
+     "the board is a link to nowhere": lambda: board_dir.symlink_to(nowhere),
+     "the board is a link to itself": lambda: board_dir.symlink_to(board_dir)}.get(place, lambda: None)()
+    with monkeypatch.context() as patched:
+        if place.startswith("no answer"):  # as root no permission bit stops a look, so the look itself refuses
+            for call in ("stat", "lstat"):
+                def look(path, *args, _real=getattr(os, call), _call=call, **options):
+                    itself = _call == "lstat" or options.get("follow_symlinks") is False
+                    if path == store and (itself or place == "no answer"):
+                        raise PermissionError(13, "refused", str(path))
+                    return _real(path, *args, **options)
+                patched.setattr(os, call, look)
+        [refusal] = _grants_nothing(host, facts, caplog)
+        assert ("refused" in refusal) if place == "no answer" else [refusal] == _no_store("beta")
+    if store.is_dir() and not store.is_symlink():
+        store.rmdir()
+    elif store.is_symlink():
+        store.unlink()
+    if board_dir.is_symlink() or board_dir.is_file():
+        board_dir.unlink()
+    board_dir.mkdir(exist_ok=True)
+    _goes_on(host, facts, caplog)
+
+
+def test_the_queue_only_reads_the_registry_and_the_record(exact, host, monkeypatch, tmp_path, caplog):
+    """The passes after a deletion, those that leave beta out and those that refuse, commit nothing to the registry's
+    file, as a connection of its own beside them sees, and leave the kept copy and the boards' directories as they
+    are."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, root = facts["kb"], facts["root"]
+    record = _delete_project(kb, "beta")
+    register, copy = kb.register_db_path(), kb.reversible_retained_path("beta", record.removal_id)
+
+    def kept() -> tuple:
+        return ({path.relative_to(copy): path.read_bytes() for path in copy.rglob("*") if path.is_file()},
+                sorted(path.name for path in (root / "kanban" / "boards").iterdir()))
+
+    before = kept()
+    assert before[0]
+    with contextlib.closing(sqlite3.connect(register, isolation_level=None)) as beside:
+        def committed() -> tuple:
+            return beside.execute("PRAGMA data_version").fetchone(), list(beside.iterdump())
+        for phase in ("swept", "done"):
+            _raw(register, "UPDATE board_removal_phase SET phase = ? WHERE board_name = 'beta'", phase)
+            was = committed()
+            for _ in range(2):
+                _tick(kb, host, facts["dbs"]["alpha"], "alpha")
+            assert _refusals(caplog) == ([] if phase == "done" else _no_store("beta") * 2)
+            assert committed() == was and kept() == before
+    assert _queue(root) == [("alpha", "active")]
+
+
+def test_a_deleted_projects_change_that_holds_the_place_keeps_it(exact, host, monkeypatch, tmp_path, caplog):
+    """L1: the first Project (alpha) is deleted while its change holds the place. Its entry stays exactly as it was, and
+    the other Project's change goes on waiting behind it; no pass brings anything of the deleted Project back."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root = facts["kb"], facts["dbs"], facts["root"]
+    _tick(kb, host, dbs["alpha"], "alpha")
+    held = _ledger(root)
+    assert _queue(root) == [("alpha", "active"), ("beta", "queued")]
+    _delete_project(kb, "alpha")
+    for _ in range(2):
+        _tick(kb, host, dbs["beta"], "beta")
+    assert _ledger(root) == held and _pull_of(host, facts["b"][0]) is None
+    assert not kb.board_dir("alpha").exists() and _refusals(caplog) == []
+
+
+def test_a_waiting_change_of_a_deleted_project_holds_no_other_back(exact, host, monkeypatch, tmp_path, caplog):
+    """Three Projects: alpha's change holds the place, beta's and then gamma's wait. beta is deleted and alpha's change
+    merges: gamma's gets the place, past beta's, whose entry stays as it was."""
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root, repo = facts["kb"], facts["dbs"], facts["root"], facts["repo"]
+    kb.create_board("gamma")
+    dbs["gamma"] = root / "kanban" / "boards" / "gamma" / "kanban.db"
+    g_tid, _ = _approved_under(kb, repo, "gamma", "docs/gamma", "gamma")
+    _raw(dbs["gamma"], "UPDATE tasks SET risk_tier = 2 WHERE id = ?", g_tid)
+    _registered(dbs["gamma"], g_tid, repo)
+    _tick(kb, host, dbs["alpha"], "alpha")
+    assert _queue(root) == [("alpha", "active"), ("beta", "queued"), ("gamma", "queued")]
+    [_, waiting, _] = _ledger(root)
+    _delete_project(kb, "beta")
+    _merged_through(kb, host, dbs["alpha"], "alpha", *facts["a"])
+    _tick(kb, host, dbs["gamma"], "gamma")
+    assert _queue(root) == [("alpha", "done"), ("beta", "queued"), ("gamma", "active")]
+    assert _ledger(root)[1] == waiting and not kb.board_dir("beta").exists() and _refusals(caplog) == []
+
+
+def test_a_worker_leaves_a_deleted_project_out(exact, host, monkeypatch, tmp_path, caplog):
+    """Under the exact environment the dispatcher gives a worker (its own board and file pinned, its card set, a profile
+    home under the root), after beta was deleted: the pass still reads the root registry and beta's record there. It
+    refuses while the record is no proof; with the proof it uses the boards that an independent count of the registry
+    and of the files finds, and gives the first Project's change the place. The worker's pins, its own board and the
+    boards' directories stay as they were."""
+    from hermes_cli import kanban_delivery_admission as admission
+
+    facts = _two_deliveries(exact, monkeypatch, tmp_path)
+    kb, dbs, root, repo = facts["kb"], facts["dbs"], facts["root"], facts["repo"]
+    _delete_project(kb, "beta")
+    worker = _worker_environment(kb, root, repo, monkeypatch, tmp_path)
+    _admission(worker["profile_home"], REPO)
+    _registered(dbs["alpha"], facts["a"][0], repo, home=worker["profile_home"])
+    register, boards = root / "kanban" / "board_register.db", root / "kanban" / "boards"
+    pins = {key: os.environ[key] for key in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_TASK",
+                                             "HERMES_HOME")}
+    there, own = sorted(path.name for path in boards.iterdir()), _raw(worker["own_db"], "SELECT * FROM tasks")
+    _raw(register, "UPDATE board_removal_phase SET phase = 'swept' WHERE board_name = 'beta'")
+    assert _grants_nothing(host, facts, caplog) == _no_store("beta")
+    _raw(register, "UPDATE board_removal_phase SET phase = 'done' WHERE board_name = 'beta'")
+    listed = {row["board_name"]: row["lifecycle"] for row in _raw(register, "SELECT * FROM board_register")}
+    assert listed["beta"] == "archived" and Path(kb.kanban_db_path()) == worker["own_db"]
+    on_disk = {path.parent.name for path in boards.glob("*/kanban.db")} | {"default" for _ in root.glob("kanban.db")}
+    assert set(admission._boards()) == on_disk == {"default", "alpha", "proj-a"}
+    _goes_on(host, facts, caplog)
+    assert {key: os.environ[key] for key in pins} == pins
+    assert sorted(path.name for path in boards.iterdir()) == there
+    assert _raw(worker["own_db"], "SELECT * FROM tasks") == own

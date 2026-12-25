@@ -41,6 +41,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from hermes_cli import config as hermes_config
 from hermes_cli import kanban_db, owner_workspace as ow, projects_db
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import owner_model_update_recovery as recovery
 from hermes_cli import owner_model_updates as omu
 from hermes_cli.dashboard_auth.audit import _resolve_log_path
 from hermes_cli.profiles import get_profile_dir
@@ -2127,6 +2128,7 @@ def _update_stopped_before_its_routes(team):
         patch.setattr(hermes_config, "apply_profile_route_batch", _abrupt_stop)
         with pytest.raises(_AbruptStop):
             omu.apply_model_update(team.owner, decision_ref=ref, reason="Update")
+    recovery.intent_path().unlink()  # As a version from before the cut-Update recovery left it.
     assert _entries() == [(A, B, "active")]
     assert [_model(role) for role in MOVED] == [A, A]
     return suggestion_id
@@ -2551,6 +2553,8 @@ def test_empty_affected_role_set_does_not_leave_undo_and_practice_stuck(team, st
         os._exit(0)
     _, status = os.waitpid(child, 0)
     assert os.waitstatus_to_exitcode(status) == (77 if stop_prior_update else 0)
+    if stop_prior_update:
+        recovery.intent_path().unlink()  # As a version from before the cut-Update recovery left it.
     hermes_config._LOAD_CONFIG_CACHE.clear()
     hermes_config._LAST_EXPANDED_CONFIG_BY_PATH.clear()
     assert _entries() == [(A, B, "active")]

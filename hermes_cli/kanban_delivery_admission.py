@@ -329,26 +329,63 @@ def board_store(board) -> Optional[Path]:
 
 def _boards() -> list:
     """The participating boards, from the root registry (never from directories): the default board when its store
-    exists, and every registered live board. Raises :class:`Unresolved` when the registry cannot be read, or a
-    registered board is in a lifecycle this version does not settle, has a name that is not its own, or has no
-    readable store: no slot is granted on a view that can miss a participating delivery."""
+    exists, and every registered live board. An archived board whose finished deletion is proved takes no part
+    (:func:`_deleted`). Raises :class:`Unresolved` when the registry cannot be read, or a registered board is in a
+    lifecycle this version does not settle, has a name that is not its own, or has no readable store: no slot is
+    granted on a view that can miss a participating delivery."""
     names = [kb.DEFAULT_BOARD] if (kb.kanban_home() / "kanban.db").is_file() else []
     try:
         with contextlib.closing(kb._register_connect()) as conn:
             kb._ensure_register_initialized(conn)
-            registered = [(row["board_name"], row["lifecycle"]) for row in conn.execute(
-                "SELECT board_name, lifecycle FROM board_register ORDER BY board_name")]
+            registered = [(row["board_name"], row["lifecycle"], row["epoch"]) for row in conn.execute(
+                "SELECT board_name, lifecycle, epoch FROM board_register ORDER BY board_name")]
     except (sqlite3.Error, OSError, ValueError) as error:
         raise Unresolved(f"the board registry cannot be read: {type(error).__name__}") from None
-    for name, lifecycle in registered:
+    for name, lifecycle, epoch in registered:
         if lifecycle == kb.BoardLifecycle.HARD_REMOVED.value or name == kb.DEFAULT_BOARD:
             continue  # its store is gone by the registry's own record; default is read above
         if lifecycle not in (kb.BoardLifecycle.LIVE.value, kb.BoardLifecycle.ARCHIVED.value):
             raise Unresolved(f"board {name!r} is registered {lifecycle}, which grants nothing")
         if board_store(name) is None:
+            if lifecycle == kb.BoardLifecycle.ARCHIVED.value and _deleted(name, epoch):
+                continue  # deleted in the app: its store is gone by its own removal record
             raise Unresolved(f"board {name!r} is registered but its store cannot be found or is not its own")
         names.append(name)
     return names
+
+
+def _deleted(name: str, epoch: int) -> bool:
+    """Whether the board ``name``, registered archived at ``epoch``, was deleted so that it can be undone: nothing is at
+    its store's place, and its own removal record proves that this deletion finished. The phase alone is no proof: a
+    restore leaves it at done and shows only in the record's journal. It writes nothing live before its first check has
+    passed and is recorded there, so one that was refused at that check leaves the proof standing; any other step that
+    is not the deletion's own takes it away. A journal that cannot be read reads as empty, so it must name the retained
+    copy as well. An error is no proof."""
+    try:
+        store = kb.board_dir(name) / "kanban.db"
+        if store.parent.is_symlink():
+            return False  # a link that leads nowhere would read as no store
+        try:
+            store.lstat()
+            return False
+        except FileNotFoundError:
+            pass  # the one answer that says nothing is there
+        record = kb.get_removal_phase_record(name)
+        if record is None or (record.board_name, record.epoch) != (name, epoch):
+            return False
+        copies = kb.journalled_apply_identities(record, action=kb.APPLY_JOURNAL_RETAINED_ARCHIVED)
+        own = (*kb.APPLY_JOURNAL_SUCCESS_ACTIONS, kb.APPLY_JOURNAL_RETAINED_COPY, kb.APPLY_JOURNAL_RETAINED_ARCHIVED)
+        return (record.mode is kb.RemovalMode.REVERSIBLE and record.phase is kb.RemovalPhase.DONE
+                and record.outcome == "archived"
+                and kb.applied_mode_content_marker(record).get("state") == kb.APPLIED_MODE_CONTENT_APPLIED
+                # by its name: the process that deleted may spell the root another way than this one
+                and kb.reversible_retained_path(name, record.removal_id).name in {Path(copy).name for copy in copies}
+                # every step but the deletion's own is judged, so that a damaged one is not passed over
+                and all(item.get("action") == kb.APPLY_JOURNAL_FAILURE and item.get("ok") is False
+                        and item.get("step") == kb.RESTORE_JOURNAL_VALIDATED for item in record.journal()["items"]
+                        if item.get("step") not in own or item.get("action") in kb.RESTORE_JOURNAL_ACTIONS))
+    except Exception:
+        return False
 
 
 def _rows(path: Path) -> list:
@@ -712,6 +749,8 @@ def _hold_reviews(entry: dict, row: dict, reason: str) -> None:
     """51ec9950: before a parked entry yields, its generation's review cards that no run has started are held in one
     transaction of its board: blocked with no run made, so the dispatcher launches none of them. A started card runs
     on; what any review proves is judged by the existing head, base and attempt rules."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
     path = board_store(entry["board"])
     if path is None or row.get("pull_request_head") is None:
         return
@@ -719,8 +758,9 @@ def _hold_reviews(entry: dict, row: dict, reason: str) -> None:
         for card in _review_cards(conn, row):
             found = conn.execute("SELECT status, current_run_id FROM tasks WHERE id = ?", (card,)).fetchone()
             if found is not None and found["status"] == "ready" and found["current_run_id"] is None:
-                kb._block_task_within_txn(conn, card, reason=f"{_HELD} ({reason})", kind="transient",
-                                          expected_run_id=None, synthesize_run=False)
+                with deadline.uncounted(conn, card, reason):
+                    kb._block_task_within_txn(conn, card, reason=f"{_HELD} ({reason})", kind="transient",
+                                              expected_run_id=None, synthesize_run=False)
 
 
 def _release_reviews(entry: dict) -> None:
@@ -790,8 +830,12 @@ def _register(repository: str, board: str, rows: list, flying: list = ()) -> Non
     """Register the repository's unregistered eligible rows, one group in one transaction: sorted by approval time,
     board and row, each at the tail. A parked logical delivery re-enters at the tail only with a new approved row (or a
     fresh approval of its row, b6af0b88), or, parked by a pause (also published, in ``flying``; also the strict
-    activation's; c9680ee3: also with its clean update prepared and unpublished), once the pause is cleared."""
+    activation's; c9680ee3: also with its clean update prepared and unpublished), once the pause is cleared. One parked
+    only for its time re-enters behind them all (:mod:`hermes_cli.kanban_delivery_deadline`)."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
     released = _released(repository)  # board reads, before the ledger's transaction
+    late = deadline.released(repository)
     now = int(time.time())
     with _ledger() as conn, _txn(conn):
         for entry, reason in released:  # cae211fe, c9680ee3: proved by the existing rules, at the tail
@@ -828,6 +872,11 @@ def _register(repository: str, board: str, rows: list, flying: list = ()) -> Non
                 "generation, seq, state, enqueued_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'queued', ?, ?)",
                 (repository, owner, row["source_task_id"], row["id"], row["approval_run_id"], row["source_head"],
                  _tail(conn, repository), now, now))
+        for entry, approval in late:  # queued and recorded together, so no other pass returns the same turn again
+            if _swap(conn, entry, state="queued", seq=_tail(conn, repository), reason=deadline.RETURNED,
+                     enqueued_at=now, granted_at=None, progress_until=None):
+                deadline.record(conn, entry, approval, now)
+    deadline.close_stale(repository)
 
 
 def _released(repository: str) -> list:
@@ -1130,15 +1179,19 @@ def _release(repository: str, holder: dict) -> None:
 
 def _runs(repository: str, entry_id: int) -> bool:
     """The queued entry's board and row can run now under the existing pause and activation rules, and the kernel
-    still proves its approval (c9680ee3: of an unpublished clean update, on H's approval, :func:`_approved`)."""
+    still proves its approval (c9680ee3: of an unpublished clean update, on H's approval, :func:`_approved`; so too of
+    a published one that went back to the queue when its time ran out)."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
     with _ledger() as conn:
         entry = conn.execute("SELECT * FROM admission WHERE id = ? AND repository = ?", (entry_id, repository)).fetchone()
+        late = entry is not None and deadline.returned(conn, entry, entry["approval_run_id"])
     if entry is None:
         return False
     row = _row(entry["board"], entry["delivery_id"])
     return (row is not None and paused(entry["board"], row) is None and row.get("approval_run_id") == entry[
         "approval_run_id"] and _approved(entry["board"], {**row, "source_head": row["source_head"]},
-                                         updated=row.get("pull_request_number") is None))
+                                         updated=late or row.get("pull_request_number") is None))
 
 
 def waiting_rows(db_path: Path) -> list:
@@ -1147,6 +1200,7 @@ def waiting_rows(db_path: Path) -> list:
     not be leased now (queued behind another, behind a retained owner that drains, or of a repository whose ledger is
     unresolved). [] when the setting names no repository and no ledger exists: nothing is read or created."""
     from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_deadline as deadline
 
     if not enrolled():
         return []  # never enrolled: today's selection
@@ -1161,12 +1215,15 @@ def waiting_rows(db_path: Path) -> list:
             repository = _repository_of(row)
             if repository is not None and governs(repository):
                 by_repository.setdefault(repository, []).append((row["id"], row["source_task_id"]))
-    try:  # this board's holders and paused entries are settled and resumed on its own pass too
+    try:  # this board's holders, paused entries and late or returned ones are settled and resumed on its own pass too
         if ledger_path().is_file():
             with _ledger() as conn:
                 for entry in conn.execute("SELECT repository, board, state, reason FROM admission "
-                                          "WHERE state IN ('active', 'reconciling', 'parked')"):
-                    if (entry["board"] == board and (entry["state"] != "parked" or entry["reason"] in _PAUSES)
+                                          "WHERE state IN ('active', 'reconciling', 'parked') "
+                                          "OR state = 'queued' AND reason = ?",
+                                          (deadline.RETURNED,)):
+                    if (entry["board"] == board
+                            and (entry["state"] != "parked" or entry["reason"] in (*_PAUSES, deadline.REASON))
                             and entry["repository"] not in by_repository and governs(entry["repository"])):
                         by_repository[entry["repository"]] = []  # nothing of this board waits: nothing to skip
     except (Unresolved, sqlite3.Error, OSError):

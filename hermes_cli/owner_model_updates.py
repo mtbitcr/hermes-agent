@@ -342,7 +342,9 @@ def apply_model_update(ctx: OwnerContext, *, decision_ref: Any, reason: Any) -> 
     compare-and-swap before any write, so a lost race is ``decision_not_found``.
     A batch that fails after the decision leaves the record and every config as
     they were, appends one ``model_update_not_applied`` event and raises
-    ``model_update_not_applied``.
+    ``model_update_not_applied``. From before the decision until the end, a note
+    says what is under way, so an Update that is cut off is ended by the next
+    start or call (:mod:`hermes_cli.owner_model_update_recovery`).
     """
     if not isinstance(reason, str) or not reason.strip():
         raise OwnerWorkspaceError("invalid_argument", "a decision needs the owner's reason")
@@ -352,8 +354,7 @@ def apply_model_update(ctx: OwnerContext, *, decision_ref: Any, reason: Any) -> 
     try:
         _settle_pending()
     except Unavailable as exc:
-        # Not a refusal of the Update route, so it answers 503.
-        raise OwnerWorkspaceError("model_update_undo_pending", NOT_APPLIED) from exc
+        raise _not_started(exc) from exc
 
     board_slug, suggestion_id, version, update = _pending_update(ctx, decision_ref)
     try:
@@ -368,6 +369,61 @@ def apply_model_update(ctx: OwnerContext, *, decision_ref: Any, reason: Any) -> 
         _pending_update(ctx, decision_ref)
         raise OwnerWorkspaceError("model_update_unavailable", NOT_AVAILABLE)
 
+    receipt = {
+        "provider": update.provider,
+        "from_model": update.from_model,
+        "to_model": update.to_model,
+        "roles": sorted(roles),
+        "prior_revisions": dict(sorted(roles.items())),
+        "practice": update.practice,
+    }
+    from hermes_cli import config as hermes_config
+    from hermes_cli import owner_model_update_recovery as recovery
+
+    with contextlib.ExitStack() as held:
+        try:
+            # Held from before the note until after its removal: a note found under this lock is a cut Update.
+            held.enter_context(hermes_config._route_batch_journal_lock())
+            _settle_pending()
+            recovery.begin({
+                "board": board_slug, "suggestion_id": suggestion_id, "lifecycle_version": version,
+                "decision_ref": decision_ref, "receipt": receipt, "prior": recovery.read_record()[0],
+            })
+        except Exception as exc:
+            raise _not_started(exc) from exc
+        try:
+            answer = _apply_decided(ctx, decision_ref, reason, board_slug, suggestion_id, version, update, roles, receipt)
+        except OwnerWorkspaceError:
+            # Refused whole. A journal that is still there owes the roles their earlier
+            # settings, and the note stays with it.
+            if not hermes_config._route_batch_journal_path().exists():
+                _clear_note()
+            raise
+        _clear_note()
+        return answer
+
+
+def _not_started(exc: Exception) -> OwnerWorkspaceError:
+    """Nothing is decided and the offer stays; not a refusal of the Update route, so it answers 503."""
+    _log.warning("a model update could not start", exc_info=exc)
+    return OwnerWorkspaceError("model_update_undo_pending", NOT_APPLIED)
+
+
+def _clear_note() -> None:
+    from hermes_cli import owner_model_update_recovery as recovery
+
+    try:
+        recovery.clear()
+    except OSError:
+        # The Update has ended all the same; the next start or call removes the note.
+        _log.warning("the note of a finished model update could not be removed", exc_info=True)
+
+
+def _apply_decided(
+    ctx: OwnerContext, decision_ref: str, reason: str, board_slug: str, suggestion_id: str, version: int,
+    update: ModelUpdate, roles: dict[str, str], receipt: dict,
+) -> dict:
+    """The decision, then the batch and its receipt, under the lock and the note of :func:`apply_model_update`."""
     with contextlib.closing(kanban_db.connect(board=board_slug)) as conn:
         try:
             kanban_db.decide_recommendation_on_owner_screen(
@@ -382,14 +438,6 @@ def apply_model_update(ctx: OwnerContext, *, decision_ref: Any, reason: Any) -> 
         except ValueError as exc:
             raise OwnerWorkspaceError("decision_not_found", NOT_WAITING) from exc
 
-    receipt = {
-        "provider": update.provider,
-        "from_model": update.from_model,
-        "to_model": update.to_model,
-        "roles": sorted(roles),
-        "prior_revisions": dict(sorted(roles.items())),
-        "practice": update.practice,
-    }
     if update.practice:
         # A practice run writes no config and no update record.
         _append_receipt(board_slug, suggestion_id, "model_update_applied", receipt)
@@ -535,10 +583,12 @@ def undo_last_model_update(*, audit) -> dict:
     after any failure, :func:`_settle_undo` alone ends the undo state.
 
     Held under the route batch journal lock, as Update is; a pending undo
-    state is settled first. Raises :class:`Unavailable` whenever no whole
-    outcome is confirmed, and the undo state then stays for the next call.
+    state is settled first, then an Update that was cut off. Raises
+    :class:`Unavailable` whenever no whole outcome is confirmed, and the undo
+    state then stays for the next call.
     """
     from hermes_cli import config as hermes_config
+    from hermes_cli import owner_model_update_recovery as recovery
     from plugins.dashboard_auth.raphael_workspace import model_policy
 
     begun: list = []
@@ -553,6 +603,9 @@ def undo_last_model_update(*, audit) -> dict:
         pending = _read_undo_state()
         if pending is not None and _settle_undo(pending) == "undone":
             return _undone(pending)  # This call finished an earlier call's undo.
+        if recovery.settle() not in (None, "completed"):
+            # The last update never took effect, and the owner did not ask for the one before it.
+            return {"state": "none"}
         try:
             hermes_config.assert_route_journal_reconciled()
             entries = model_policy.read_model_updates()
@@ -904,14 +957,16 @@ def _confirm(state: dict, outcome: str) -> None:
 
 
 def _settle_pending() -> None:
-    """Settle a pending undo state first, as Update and the practice start do; Unavailable if it cannot end."""
+    """Settle a pending undo state, then a cut Update, before a new call; Unavailable if one cannot end."""
     from hermes_cli import config as hermes_config
+    from hermes_cli import owner_model_update_recovery as recovery
 
     try:
         with hermes_config._route_batch_journal_lock():
             state = _read_undo_state()
             if state is not None:
                 _settle_undo(state)
+            recovery.settle()
     except Unavailable:
         raise
     except Exception as exc:

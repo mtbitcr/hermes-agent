@@ -96,6 +96,9 @@ ANSWER_AUTHOR = "owner"
 BRIEF_STOP = "stopped_briefly"
 BRIEF_TEXT = "This work stopped for a short-lived reason. Should Raphael continue it?"
 BRIEF_CHOICES = ({"n": 1, "sentence": "Continue the work."},)
+# The stop of work that the breaker gave up on: one choice, and words are optional.
+GAVE_UP_STOP = "gave_up"
+GAVE_UP_CHOICES = ({"n": 1, "sentence": "Try the work again."},)
 # The stop of one review finding (card 3a). It stays out of STOPS: a worker's tool hands any other stop name to
 # ``declare_owner_question``, which must refuse this one.
 FINDING_STOP = "review_finding"
@@ -107,6 +110,17 @@ FINDING_CHOICES = {
     "stop": "Stop this work and release nothing.",
     "scope": "Change what this work covers: ",
 }
+# The stop of a change whose turn in the merge queue ran out of time again. Only the queue records it
+# (:func:`hold_for_deadline`), with fixed words; its card is no work, so its answer closes the card.
+DEADLINE_STOP = "delivery_deadline"
+DEADLINE_TEXT = (
+    "This approved change did not reach the main version in time. A turn in the queue lasts at most three hours, "
+    "and its turn ran out more than once. The approval and the files are still valid. What should happen now?"
+)
+DEADLINE_CHOICES = (
+    "Put it at the end of the queue for one more turn. All checks and reviews still apply.",
+    "Leave it out of the queue. It does not reach the main version until a new version is approved.",
+)
 _KEPT_KINDS = ("stop", "scope")  # an answer of these kinds keeps the card blocked (card 3b)
 # The most cards one query reads, as the kernel's ``task_owner_waits`` batches its own reads.
 _BATCH = 500
@@ -561,6 +575,25 @@ def declare_review_finding(
     )
 
 
+def _deadline_declaration() -> dict:
+    return {
+        "object": OBJECT, "schema_version": SCHEMA_VERSION, "stop": DEADLINE_STOP, "question": DEADLINE_TEXT,
+        "choices": [{"n": n, "sentence": sentence} for n, sentence in enumerate(DEADLINE_CHOICES, start=1)],
+        "words": "optional",
+    }
+
+
+def hold_for_deadline(conn: sqlite3.Connection, task_id: str) -> None:
+    """Hold the queue's own new card *task_id* for the owner with the one question, in the caller's transaction."""
+    from hermes_cli import kanban_db
+
+    kanban_db._append_event(conn, task_id, DECLARED_EVENT, _deadline_declaration())
+    if kanban_db._block_task_within_txn(
+        conn, task_id, reason=DEADLINE_TEXT, kind="needs_input", expected_run_id=None, synthesize_run=False,
+    ) is None:
+        raise ValueError(f"task {task_id!r} cannot wait for the owner's answer")
+
+
 def stop_at_review_limit(conn: sqlite3.Connection, task_id: str, reason: Any) -> None:
     """Hold *task_id* for the owner at its third review return since the owner's last answer.
 
@@ -683,6 +716,8 @@ def _served_declaration(payload: Any) -> dict | None:
     try:
         if payload.get("stop") == FINDING_STOP:
             checked = _finding_declaration(payload.get("question"), payload.get("parts"))
+        elif payload.get("stop") == DEADLINE_STOP:
+            checked = _deadline_declaration()
         else:
             checked = _declaration(
                 payload.get("stop"), payload.get("question"), payload.get("choices"),
@@ -693,7 +728,7 @@ def _served_declaration(payload: Any) -> dict | None:
         return None
     if checked != payload:
         return None
-    if checked["stop"] in ("test_file", "files", FINDING_STOP) and (
+    if checked["stop"] in ("test_file", "files", FINDING_STOP, DEADLINE_STOP) and (
         list(checked) != list(payload)
         or type(payload["schema_version"]) is not int
         or any(type(choice["n"]) is not int for choice in payload["choices"])
@@ -721,7 +756,7 @@ def _answered(conn: sqlite3.Connection, task_ids: list[str], profile: str) -> di
     after_answer: set[str] = set()  # the cards whose newest event so far answers the stop of that blocked event
     answered: dict[str, set[str]] = {}
     for task_id, event_id, kind, payload in conn.execute(
-        "SELECT task_id, id, kind, payload FROM task_events WHERE kind IN (?, 'blocked', 'unblocked') "
+        "SELECT task_id, id, kind, payload FROM task_events WHERE kind IN (?, 'blocked', 'unblocked', 'gave_up') "
         "AND task_id IN (" + ", ".join("?" for _ in task_ids) + ") ORDER BY id",
         (ANSWERED_EVENT, *task_ids),
     ).fetchall():
@@ -732,7 +767,7 @@ def _answered(conn: sqlite3.Connection, task_ids: list[str], profile: str) -> di
             if task_id in blocked and stop_ref == _stop_ref(profile, task_id, blocked[task_id]):
                 after_answer.add(task_id)
             continue
-        if kind == "blocked":
+        if kind in ("blocked", "gave_up"):
             if task_id in after_answer:
                 try:
                     park = json.loads(payload) if payload else {}
@@ -766,6 +801,7 @@ def brief_stops(
     owner question must never drop out of the list unseen.
     """
     from hermes_cli import kanban_db
+    from hermes_cli.kanban_delivery_deadline import held_for_time
 
     transitions = kanban_db._STOP_TRANSITION_EVENT_KINDS
     superseding = kanban_db._STOP_SUPERSEDING_EVENT_KINDS
@@ -773,19 +809,19 @@ def brief_stops(
     stops: dict[str, dict[str, int]] = {}
     for start in range(0, len(task_ids), _BATCH):
         batch = task_ids[start:start + _BATCH]
-        blocked = [
-            str(row[0]) for row in conn.execute(
-                "SELECT id FROM tasks WHERE task_kind = 'work' AND status = 'blocked' "
+        blocked = {
+            str(row[0]): row[1] for row in conn.execute(
+                "SELECT id, created_by FROM tasks WHERE task_kind = 'work' AND status = 'blocked' "
                 "AND block_kind = 'transient' AND id IN (" + ", ".join("?" for _ in batch) + ")",
                 batch,
             ).fetchall()
-        ]
+        }
         if not blocked:
             continue
         latest_stop: dict[str, tuple[int, str, int]] = {}  # each card's newest stop transition
         latest_superseding: dict[str, int] = {}
-        for task_id, event_id, kind, created_at in conn.execute(
-            "SELECT task_id, id, kind, created_at FROM task_events WHERE kind IN ("
+        for task_id, event_id, kind, created_at, payload in conn.execute(
+            "SELECT task_id, id, kind, created_at, payload FROM task_events WHERE kind IN ("
             + ", ".join("?" for _ in kinds) + ") AND task_id IN ("
             + ", ".join("?" for _ in blocked) + ") ORDER BY id",
             (*kinds, *blocked),
@@ -793,6 +829,9 @@ def brief_stops(
             task_id = str(task_id)
             if kind in transitions:
                 latest_stop[task_id] = (int(event_id), kind, int(created_at))
+                # The merge queue holds and releases this review itself: nothing here waits on the owner.
+                if kind == "blocked" and held_for_time(blocked[task_id], payload):
+                    del latest_stop[task_id]
             if kind in superseding:
                 latest_superseding[task_id] = int(event_id)
         current = {
@@ -853,7 +892,8 @@ def decision_questions(
             newest = {
                 str(task_id): int(event_id)
                 for task_id, event_id in conn.execute(
-                    "SELECT task_id, MAX(id) FROM task_events WHERE kind = 'blocked' AND task_id IN ("
+                    # The newest of the two is the stop: an older one never ends a wait of the other kind.
+                    "SELECT task_id, MAX(id) FROM task_events WHERE kind IN ('blocked', 'gave_up') AND task_id IN ("
                     + ", ".join("?" for _ in waits) + ") GROUP BY task_id",
                     list(waits),
                 ).fetchall()
@@ -869,12 +909,15 @@ def decision_questions(
         stop_ref = _stop_ref(str(ctx.profile), task_id, newest[task_id])
         if stop_ref in answered.get(task_id, ()):
             continue
-        if task_id in declared:
+        if wait["kind"] == GAVE_UP_STOP:
+            stop, text = GAVE_UP_STOP, owner_stop_reason(wait["reason"])
+            choices, words = GAVE_UP_CHOICES, "optional"
+        elif task_id in declared:
             payload = _served_declaration(declared[task_id][1])
             if payload is None:
                 continue
             stop, text = payload["stop"], payload["question"]
-            if stop in ("test_file", "files", FINDING_STOP):
+            if stop in ("test_file", "files", FINDING_STOP, DEADLINE_STOP):
                 # The owner sees an ordinary question; the paths, blobs and base (card F2) and the parts and kinds
                 # of a finding (card 3a) stay unserved.
                 stop = "question"
@@ -1056,6 +1099,9 @@ def accept_answer(
     The answer to a review finding is its choice, with or without one line of words (card 3b). It also stores one owner
     rule, whose number ends the comment. A limit or a repair resumes the card. A stop or a scope keeps it blocked, off
     the Decisions list, and returns "recorded". A failed lookup for it, or of any declaration, raises: nothing is saved.
+
+    Either answer to the merge queue's own question (:data:`DEADLINE_STOP`) archives its card, which holds no work, and
+    returns "recorded": the queue reads the choice on its next pass.
     """
     from hermes_cli import kanban_added_files, kanban_added_test_file, kanban_db, kanban_owned_path_addition
     from hermes_cli.owner_design_choices import decision_design_options
@@ -1162,6 +1208,10 @@ def accept_answer(
             kanban_db.add_comment(
                 conn, task_id, ANSWER_AUTHOR, "\n".join(lines), operation_key=f"owner_answer:{stop_ref}",
             )
+            if stop_name == DEADLINE_STOP:  # the queue reads the answer; no worker ever runs this card
+                conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (task_id,))
+                kanban_db._append_event(conn, task_id, "archived", None)
+                return "recorded"
             if refused:
                 return "recorded"
             resumed = kanban_db._unblock_task_within_txn(conn, task_id, now)

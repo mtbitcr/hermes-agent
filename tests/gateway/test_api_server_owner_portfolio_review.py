@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
@@ -13,14 +14,18 @@ from aiohttp.test_utils import TestClient, TestServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from gateway import owner_review_digest
 from gateway.config import GatewayConfig, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 from hermes_cli import kanban_db, owner_project_review as review, owner_workspace as ow, projects_db
+from hermes_cli.owner_text import check_owner_text
 from tools import approval
 from plugins.dashboard_auth.raphael_workspace import model_policy
 from tests.gateway.test_api_server_owner_board_counts import _CONFIG, _get
 from tests.gateway.test_api_server_owner_review_brief import NOW, project_review  # noqa: F401
-from tests.hermes_cli.test_owner_portfolio_review import _owner_waits
+from tests.gateway.test_owner_heads_up import HOME_CHAT
+from tests.gateway.test_owner_review_digest import NOTES_LINE, Adapter, _runner
+from tests.hermes_cli.test_owner_portfolio_review import _harvest, _open_names, _owner_waits
 from tests.hermes_cli.test_owner_project_review_plans import _logical_state
 
 
@@ -190,6 +195,7 @@ async def test_the_portfolio_read_keeps_the_existing_http_authentication(portfol
     ["Meeting Plan: Book the room."] * 6,
     ["Meeting Plan: " + "x" * 200],
     ["Meeting Plan: Read /tmp/private."],
+    ["Garden Party: Book the room."],
 ])
 async def test_unreadable_advice_does_not_hide_the_owned_project_list(portfolio, value):
     root, project, guest = portfolio
@@ -301,3 +307,60 @@ async def test_a_profile_prefixed_read_shows_advice_only_to_the_profile_that_hol
         assert body["portfolio_review"]["priorities"] == ["Meeting Plan: Book the room."]
     else:
         assert body == {"object": "hermes.owner_workspace.project_list", "data": [], "portfolio_review": None}
+
+
+# A Project name that the text check refuses starts a line of the review across Projects as the fixed sentence.
+
+_HIDDEN = check_owner_text(None, "project_name")
+
+
+def _review_of_the_next_day(root, project, name):
+    """The owner renames the Project. Each line of the next review starts with a name that its input gave.
+
+    Returns the time at which that review was stored."""
+    with projects_db.connect_closing(root / "projects.db") as registry:
+        assert projects_db.update_project(registry, project["project_id"], name=name)
+    assert review.review_tick(NOW + 86400) == 2
+    # Two hours after the review of each Project opened, the review across Projects waits for them no longer.
+    tomorrow = {"now": NOW + 86400 + 7200, "day": "2026-11-11"}
+    _harvest(root, **tomorrow, priorities=[f"{shown}: Book the room." for shown in _open_names(**tomorrow)])
+    return tomorrow["now"] + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [
+    # The Project list shows the fixed sentence for this name too.
+    "Webseite www.bakery.at",
+    # The Project list shows these names, the second one without its NUL. Only the review hides them.
+    "Torte für 45 € 🎂", "Torte\x00liefern", "Reset the password",
+])
+async def test_the_page_shows_a_review_with_a_line_that_starts_with_the_fixed_sentence(portfolio, name):
+    root, project, _guest = portfolio
+    stored_at = _review_of_the_next_day(root, project, name)
+    ctx = ow.OwnerContext(actor="default", profile="default", session="portfolio-http")
+    status, body = await _get(ctx, "?capabilities=portfolio_review")
+    assert status == 200
+    assert json.loads(body)["portfolio_review"] == {
+        "review_date": "2026-11-11", "conflicts": [],
+        "priorities": [f"{_HIDDEN}: Book the room.", "Guest Visit: Book the room."],
+        "shared_blockers": [], "written_at": stored_at, "revision": 1,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", ["Webseite www.bakery.at", "Torte für 45 € 🎂"])
+async def test_the_daily_message_goes_out_with_advice_that_starts_with_the_fixed_sentence(portfolio, monkeypatch, name):
+    root, project, _guest = portfolio
+    config = yaml.safe_load((root / "config.yaml").read_text())
+    config["owner_review"]["digest"] = True
+    config["platforms"] = {"telegram": {"home_channel": {"platform": "telegram", "chat_id": HOME_CHAT, "name": "Home"}}}
+    (root / "config.yaml").write_text(yaml.safe_dump(config))
+    stored_at = _review_of_the_next_day(root, project, name)
+    monkeypatch.setattr(time, "time", lambda: stored_at + 1)
+    adapter = Adapter()
+    assert await owner_review_digest.tick(_runner(adapter)) == 1
+    [(chat, text)] = adapter.sent
+    assert chat == HOME_CHAT
+    lines = text.splitlines()
+    assert NOTES_LINE in lines
+    assert lines[-2:] == [f"{_HIDDEN}: Book the room.", "Guest Visit: Book the room."]

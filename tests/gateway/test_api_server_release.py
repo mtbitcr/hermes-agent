@@ -230,8 +230,7 @@ async def test_release_decision_lists_the_waiting_batch_in_plain_words(root, noo
         ],
         "count": 3,
         "tier": 2,
-        "tier_sentence": f"{RISK_NOT_RECORDED} Tier 2, high risk: the release goes forward,"
-        " rehearses the way back, then goes forward again.",
+        "tier_sentence": f"{RISK_NOT_RECORDED} Tier 2, high risk.",
         "version": batch["version"],
         "digest": batch["digest"],
         "actions": ["accept", "defer"],
@@ -243,7 +242,8 @@ async def test_release_decision_lists_the_waiting_batch_in_plain_words(root, noo
             ],
             "owner_app": [],
         },
-        "parts_sentence": "These changes update Raphael's platform.",
+        "parts_sentence": "These changes update Raphael's platform."
+        " The release goes forward, rehearses the way back, then goes forward again.",
     }
     assert body["release"] is None
     hidden = [str(root), "github.com", "t_0badc0de", "1a2b3c4d5e", "start.py"]

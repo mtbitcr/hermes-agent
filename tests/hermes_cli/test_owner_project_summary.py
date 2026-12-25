@@ -361,6 +361,231 @@ def test_owner_decision_is_optional(root, owner, given, stored):
     assert _summary_of(root, project_id)["owner_decision"] == stored
 
 
+# The app shows names that the check of the writer's text refuses, so a writer that quoted one lost the whole summary.
+# In these tests the planner quotes only what it reads in its own task: the point is what the writer is given.
+
+_SHOWN_BUT_REFUSED_TITLES = {
+    "slash": "Set up 24/7 phone booking",
+    "date": "Preisliste 2026/27",
+    "number": "Rechnung 2026001",
+    "mail": "Email owner@example.test the plan",
+    "phone": "Call +15550100 about the room",
+    "emoji": "Ship the thing \N{ROCKET}",
+    "nul": "Preisliste\x00 2026/27",
+}
+_SHOWN_BUT_REFUSED_PROJECT_NAMES = {
+    "address": "moserbrot.at",
+    "date": "Preisliste 2026/27",
+    "emoji": "Garden Plan \N{ROCKET}",
+}
+
+
+def _given_to_the_writer(task) -> tuple[str, dict]:
+    """The Project name in the title of the writer's task, and the frozen snapshot in its body."""
+    assert task.title.startswith(TITLE)
+    snapshot, _end = json.JSONDecoder().raw_decode(task.body, task.body.index("{\n"))
+    return task.title.removeprefix(TITLE), snapshot
+
+
+def _assert_stored_at_the_first_request(root: Path, project_id: str, task, **texts) -> None:
+    _finish(root, task.id, _valid(**texts))
+    _ops().summary_tick(now=T0 + 10)
+
+    stored = _summary_of(root, project_id)
+    assert stored is not None
+    assert {key: stored[key] for key in texts} == texts
+    assert stored["revision"] == 1
+    state = _state(root, project_id)
+    assert (state["open_task_id"], state["failures"]) == (None, 0)
+    assert [asked.id for asked in _summary_tasks(root, archived=True)] == [task.id]
+
+
+@pytest.mark.parametrize("title", _SHOWN_BUT_REFUSED_TITLES.values(), ids=list(_SHOWN_BUT_REFUSED_TITLES))
+def test_summary_that_quotes_a_work_title_is_stored_at_the_first_request(root, owner, title):
+    shown = title.replace("\x00", "")  # the app drops a NUL
+    assert check_owner_text(shown, "planner_prose") != shown
+    project_id = _project(owner, "Garden Plan", {title: ("ready", None, None)})["project_id"]
+    _ops().summary_tick(now=T0)
+    [task] = _summary_tasks(root)
+    [work] = _given_to_the_writer(task)[1]["active_work"]
+
+    _assert_stored_at_the_first_request(
+        root, project_id, task,
+        outcome=f'The work "{work["title"]}" is ready to start.',
+        next_action=f'Raphael starts "{work["title"]}" on Monday.',
+        owner_decision=f'Please choose a day for "{work["title"]}".',
+    )
+
+    [in_the_app] = ow.project_steward_snapshot(project_id=project_id)["active_work"]
+    assert in_the_app["title"] == shown
+
+
+@pytest.mark.parametrize(
+    "name", _SHOWN_BUT_REFUSED_PROJECT_NAMES.values(), ids=list(_SHOWN_BUT_REFUSED_PROJECT_NAMES),
+)
+def test_summary_that_quotes_the_project_name_is_stored_at_the_first_request(root, owner, name):
+    assert check_owner_text(name, "planner_prose") != name
+    project = _project(owner, name)
+    project_id = project["project_id"]
+    _ops().summary_tick(now=T0)
+    [task] = _summary_tasks(root)
+    in_the_title, snapshot = _given_to_the_writer(task)
+
+    _assert_stored_at_the_first_request(
+        root, project_id, task,
+        outcome=f'The Project "{in_the_title}" has no work yet.',
+        next_action=f'Raphael writes the first plan for "{snapshot["project"]["name"]}".',
+    )
+
+    in_the_app = ow.read_project_snapshot(owner, project["slug"], project_summary=True)
+    assert in_the_app["project"]["name"] == name
+    assert in_the_app["steward"]["project"]["name"] == name
+    assert in_the_app["raphael_summary"] == _summary_of(root, project_id)
+
+
+def test_frozen_snapshot_differs_from_the_app_only_in_the_names_that_the_check_refuses(root, owner):
+    # list -> (its status and block_kind, a title that the check refuses, a title that passes)
+    lists = {
+        "progress": (("done", None), "Set up 24/7 phone booking", "Bake the bread"),
+        "needs_attention": (("blocked", "capability"), "Rechnung 2026001", "Repair the oven"),
+        "decisions_needed": (("blocked", "needs_input"), "Email owner@example.test the plan", "Choose the launch date"),
+        "active_work": (("ready", None), "Call +15550100 about the room", "Draft the next milestone"),
+        "stale_candidates": (("ready", None), "Preisliste 2026/27", "Sort the old notes"),
+    }
+    project = _project(owner, "moserbrot.at", {
+        title: (status, block_kind, 60 if status == "done" else None)
+        for (status, block_kind), *titles in lists.values() for title in titles
+    })
+    with _board(root, project["board"]) as conn, kanban_db.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET created_at = created_at - ? WHERE title IN (?, ?)",
+            (10 * DAY + HOUR, *lists["stale_candidates"][1:]),
+        )
+
+    _ops().summary_tick(now=T0)
+
+    [task] = _summary_tasks(root)
+    _in_the_title, given = _given_to_the_writer(task)
+    expected = ow.project_steward_snapshot(project_id=project["project_id"])
+    assert expected["project"]["name"] == "moserbrot.at"
+    expected["project"]["name"] = check_owner_text(None, "project_name")
+    refused = {title for _status, title, _passes in lists.values()}
+    for part, (_status, *titles) in lists.items():
+        assert {entry["title"] for entry in expected[part]} >= set(titles)
+        for entry in expected[part]:
+            if entry["title"] in refused:
+                entry["title"] = check_owner_text(None, "title")
+    del given["generated_at"], expected["generated_at"]  # the time of each read
+    assert given == expected
+
+
+def test_next_summary_that_quotes_such_names_replaces_the_stored_one(root, owner):
+    ops = _ops()
+    project = _project(owner, "moserbrot.at")
+    project_id = project["project_id"]
+    ops.summary_tick(now=T0)
+    [first] = _summary_tasks(root)
+    _assert_stored_at_the_first_request(root, project_id, first, outcome=OUTCOME)
+
+    _fill_board(project, {"Set up 24/7 phone booking": ("done", None, 60)})
+    assert ops.summary_tick(now=T0 + HOUR) == 1
+    [second] = _summary_tasks(root)
+    in_the_title, snapshot = _given_to_the_writer(second)
+    [work] = snapshot["progress"]
+    outcome = f'The work "{work["title"]}" is finished for "{in_the_title}".'
+    _finish(root, second.id, _valid(outcome=outcome))
+    ops.summary_tick(now=T0 + HOUR + 10)
+
+    stored = _summary_of(root, project_id)
+    assert (stored["revision"], stored["outcome"]) == (2, outcome)
+    assert _state(root, project_id)["failures"] == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [
+        ("Bake the bread", "Bake the bread"),
+        ("Café naïve 日本語", "Café naïve 日本語"),
+        ("Bake\x00the bread", "Bakethe bread"),
+    ],
+    ids=["plain", "multibyte", "nul"],
+)
+def test_name_that_passes_reaches_the_writer_as_the_app_shows_it(root, owner, name, shown):
+    project_id = _project(owner, name, {name: ("ready", None, None)})["project_id"]
+    _ops().summary_tick(now=T0)
+    [task] = _summary_tasks(root)
+    in_the_title, snapshot = _given_to_the_writer(task)
+    [work] = snapshot["active_work"]
+    assert (in_the_title, snapshot["project"]["name"], work["title"]) == (shown, shown, shown)
+
+    _assert_stored_at_the_first_request(
+        root, project_id, task,
+        outcome=f'The work "{work["title"]}" is ready to start.',
+        next_action=f'Raphael starts the Project "{in_the_title}" on Monday.',
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"), [("", "Untitled Project"), ("Garden\x00Plan", "GardenPlan")], ids=["empty", "nul"],
+)
+def test_project_name_that_only_a_direct_write_can_leave_behind_loses_no_summary(root, owner, name, shown):
+    project_id = _project(owner, "Garden Plan")["project_id"]
+    with projects_db.connect_closing(root / "projects.db") as conn, projects_db.write_txn(conn):
+        conn.execute("UPDATE projects SET name = ? WHERE id = ?", (name, project_id))
+    _ops().summary_tick(now=T0)
+    [task] = _summary_tasks(root)
+    in_the_title, snapshot = _given_to_the_writer(task)
+    assert (in_the_title, snapshot["project"]["name"]) == (check_owner_text(None, "project_name"), shown)
+
+    _assert_stored_at_the_first_request(
+        root, project_id, task,
+        outcome=f'The Project "{in_the_title}" has no work yet.',
+        next_action=f'Raphael writes the first plan for "{snapshot["project"]["name"]}".',
+    )
+
+
+def test_task_left_open_by_the_previous_version_is_adopted_and_costs_one_failure_at_most(root, owner):
+    """Its title still holds the real name, so it is found by its key alone and its text is still refused."""
+    ops = _ops()
+    project_id = _project(owner, "moserbrot.at")["project_id"]
+    left = _summary_task_by_hand(project_id, "moserbrot.at", f"0:{T0}")
+
+    ops.summary_tick(now=T0 + 10)
+
+    [task] = _summary_tasks(root)
+    assert (task.id, _state(root, project_id)["open_task_id"]) == (left, left)
+    _finish(root, left, _valid(outcome=f'The Project "{task.title.removeprefix(TITLE)}" has no work yet.'))
+    ops.summary_tick(now=T0 + 20)
+    assert _summary_of(root, project_id) is None
+    assert _state(root, project_id)["failures"] == 1
+
+    ops.summary_tick(now=T0 + 20 + HOUR)
+    [task] = _summary_tasks(root)
+    outcome = f'The Project "{_given_to_the_writer(task)[0]}" has no work yet.'
+    _finish(root, task.id, _valid(outcome=outcome))
+    ops.summary_tick(now=T0 + 30 + HOUR)
+
+    assert _summary_of(root, project_id)["outcome"] == outcome
+    assert _state(root, project_id)["failures"] == 0
+
+
+def test_two_projects_whose_tasks_have_the_same_title_keep_their_own_summaries(root, owner):
+    ops = _ops()
+    projects = [_project(owner, name)["project_id"] for name in ("moserbrot.at", "Preisliste 2026/27")]
+
+    assert ops.summary_tick(now=T0) == 2
+
+    asked = {project_id: _state(root, project_id)["open_task_id"] for project_id in projects}
+    tasks = {task.id: task.title for task in _summary_tasks(root)}
+    assert (set(asked.values()), len(set(tasks.values()))) == (set(tasks), 1)
+    outcomes = dict(zip(projects, ("The bread is baked.", "The price list is printed.")))
+    for project_id in projects:
+        _finish(root, asked[project_id], _valid(outcome=outcomes[project_id]))
+    ops.summary_tick(now=T0 + 10)
+
+    assert {project_id: _summary_of(root, project_id)["outcome"] for project_id in projects} == outcomes
+
+
 _INVALID = {
     "no_key": ({"notes": "The summary is in the comment."}, None),
     "not_an_object": ({"project_summary": [OUTCOME, NEXT_ACTION]}, None),

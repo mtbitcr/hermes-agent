@@ -118,6 +118,11 @@ def docker(tmp_path, monkeypatch) -> StandIn:
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+    # Every repository made here starts with automatic maintenance off: its lock file can come or go between two looks.
+    template = tmp_path / "git-template"
+    template.mkdir()
+    (template / "config").write_text("[maintenance]\n\tauto = false\n[receive]\n\tautogc = false\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(template))
     stand_in = StandIn(tmp_path)
     monkeypatch.setenv("STAND_IN_DOCKER_PLAN", str(stand_in.plan_file))
     monkeypatch.setenv("STAND_IN_DOCKER_CALLS", str(stand_in.calls_file))

@@ -97,6 +97,7 @@ from hermes_cli import kanban_owned_file_grant
 from hermes_cli import kanban_provider_stops as _provider_stops
 from hermes_cli.gitlock import clear_stale_index_lock
 from hermes_cli.kanban_archived_followups import archive_recorded_review_followups
+from hermes_cli.kanban_follow_on_scope import bound_unproven_start
 from hermes_cli.kanban_handover_guard import refuse_early, rollback_task_branch
 from hermes_cli.kanban_merge_gate import named_carrier, parent_satisfies
 from hermes_cli.kanban_recommendation_closure import (
@@ -129,6 +130,7 @@ from hermes_cli.sqlite_util import (
     InitLockUnavailable,
     add_column_if_missing as _add_column_if_missing,
     cross_process_init_lock as _shared_cross_process_init_lock,
+    foreign_files as _foreign_files,
 )
 from toolsets import get_toolset_names
 
@@ -13137,9 +13139,9 @@ def validate_retained_set(
 
     The complete set — board database, files and metadata — is compared
     against the sizes and digests recorded when §7.3 left the copy. A
-    missing file, a changed size, a changed digest, or a file the manifest
-    does not name all refuse, each with a plain reason. Nothing live is
-    touched here: this function only reads.
+    missing file, a changed size, a changed digest, or a foreign file (what
+    counts as one: ``sqlite_util.foreign_files``) all refuse, each with a
+    plain reason. Nothing live is touched here: this function only reads.
     """
     detail: dict = {"retained": str(retained)}
     if not isinstance(manifest, dict) or not isinstance(
@@ -13183,8 +13185,7 @@ def validate_retained_set(
                     "retained set recorded for it"
                 ), detail
             checked += 1
-        extra = sorted(present - set(recorded))
-        if extra:
+        if extra := _foreign_files(retained, present, set(recorded)):
             return False, (
                 f"TAMPERED: {len(extra)} file(s) the retained set does not "
                 f"record are present in it (first: {extra[0]})"
@@ -13194,7 +13195,7 @@ def validate_retained_set(
     detail["files_validated"] = checked
     return True, (
         f"the retained set at {retained} is complete: {checked} file(s) "
-        "match the recorded sizes and digests, and nothing else is present"
+        "match the recorded sizes and digests, and no foreign file is present"
     ), detail
 
 
@@ -24516,6 +24517,7 @@ def claim_task(
                 "read_only_scope_enforced",
                 {"source": "claim", "assignee": scope["assignee"]},
             )
+        bound_unproven_start(conn, task_id)
         # Structural invariant: never transition ready -> running while any
         # parent does not satisfy it yet. This is the single enforcement point
         # regardless of which writer (create_task, link_tasks, unblock_task,
@@ -28485,6 +28487,7 @@ def _request_changes_within_txn(
             # The reviewed card's own recorded tier, read after any raise this
             # verdict recorded; a card without one gives an item without one.
             risk_tier=task_row["risk_tier"],
+            owned_paths=[],  # a record: the rework runs on the reviewed card, which has its own list back
         )
         # The item belongs to the reviewed card's Project: the owner surfaces
         # select a Project's cards by ``project_id``, so without it the item
@@ -28493,10 +28496,7 @@ def _request_changes_within_txn(
         # it cannot resolve, and the reviewer's profile need not hold that
         # store — so the id is copied from the reviewed card as a fact the
         # kernel already proved, not resolved again.
-        conn.execute(
-            "UPDATE tasks SET project_id = ? WHERE id = ?",
-            (task_row["project_id"], followup_id),
-        )
+        conn.execute("UPDATE tasks SET project_id = ? WHERE id = ?", (task_row["project_id"], followup_id))
     _append_event(
         conn,
         task_id,
@@ -29068,6 +29068,8 @@ STOPPED_WORK_GAVE_UP = "gave_up"
 STOPPED_WORK_CAPABILITY = "capability"
 STOPPED_WORK_NONE = "none"
 OWNER_RETRY_EVENT_KIND = "owner_retry"
+# What the owner reads about work that the breaker stopped.
+GAVE_UP_OWNER_REASON = "Raphael tried this work several times and it stopped each time. Should Raphael try it again?"
 
 # The status-transitioning events that SUPERSEDE an older stop. Each one is a
 # deliberate transition someone else authored — an owner compare-and-swap move
@@ -29257,17 +29259,19 @@ def task_owner_waits(
     """Return each task that is waiting on the owner NOW, keyed by task id.
 
     A task waits on the owner exactly when it is ``blocked``, its newest
-    block-transitioning event is a ``blocked`` event that no
+    block-transitioning event is one that no
     :data:`_STOP_SUPERSEDING_EVENT_KINDS` event has superseded (compared by
-    event id), and that block asked the owner: ``block_kind`` is
-    ``needs_input`` or ``capability``. The capability case is decided by
-    :func:`_stopped_work_kind` itself and ``needs_input`` by the same rule, so
-    this can never disagree with :func:`task_stopped_work_states` or the owner
-    retry. A breaker stop (``gave_up``) never counts.
+    event id), and nothing but the owner moves it on: the event is a
+    ``blocked`` event and ``block_kind`` is ``needs_input`` or ``capability``,
+    or the breaker stopped the work (``gave_up``), which no part of Raphael
+    starts again. The last two are decided by :func:`_stopped_work_kind`
+    itself and ``needs_input`` by the same rule, so this can never disagree
+    with :func:`task_stopped_work_states` or the owner retry.
 
-    Each entry is ``{"kind": "needs_input" | "capability", "since":
-    <created_at of that blocked event>, "reason": <its payload reason or
-    None>}``; every other task is absent.
+    Each entry is ``{"kind": "needs_input" | "capability" | "gave_up",
+    "since": <created_at of that event>, "reason": <its payload reason or
+    None; for ``gave_up`` always :data:`GAVE_UP_OWNER_REASON`>}``; every other
+    task is absent.
 
     Batched and read-only: at most three queries per 500 ids, never one per
     task, and no writes, so it runs on a read-only connection. A read that
@@ -29281,8 +29285,7 @@ def task_owner_waits(
             placeholders = ",".join("?" for _ in chunk)
             task_rows = conn.execute(
                 "SELECT id, status, block_kind FROM tasks "
-                f"WHERE id IN ({placeholders}) AND status = 'blocked' "
-                "AND block_kind IN ('needs_input', 'capability')",
+                f"WHERE id IN ({placeholders}) AND status = 'blocked'",
                 chunk,
             ).fetchall()
             if not task_rows:
@@ -29318,29 +29321,25 @@ def task_owner_waits(
                     continue
                 stop_event_id = int(stop["id"])
                 superseding = latest_superseding.get(task_id)
-                if row["block_kind"] == STOPPED_WORK_CAPABILITY:
-                    waiting = _stopped_work_kind(
-                        status=row["status"],
-                        block_kind=row["block_kind"],
-                        stop_kind=stop["kind"],
-                        stop_event_id=stop_event_id,
-                        superseding_event_id=superseding,
-                    ) == STOPPED_WORK_CAPABILITY
-                else:
-                    waiting = (
-                        row["status"] == "blocked"
-                        and stop["kind"] == "blocked"
-                        and not (superseding is not None and superseding > stop_event_id)
-                    )
-                if not waiting:
+                kind = _stopped_work_kind(
+                    status=row["status"], block_kind=row["block_kind"], stop_kind=stop["kind"],
+                    stop_event_id=stop_event_id, superseding_event_id=superseding,
+                )
+                if kind is None and row["block_kind"] == "needs_input" and stop["kind"] == "blocked" and (
+                    superseding is None or superseding <= stop_event_id
+                ):
+                    kind = "needs_input"
+                if kind is None:
                     continue
                 try:
                     payload = json.loads(stop["payload"]) if stop["payload"] else {}
                 except (TypeError, ValueError):
                     payload = {}
                 reason = payload.get("reason") if isinstance(payload, dict) else None
+                if kind == STOPPED_WORK_GAVE_UP:  # its payload holds the error of a run, which is not for the owner
+                    reason = GAVE_UP_OWNER_REASON
                 waits[task_id] = {
-                    "kind": str(row["block_kind"]),
+                    "kind": kind,
                     "since": int(stop["created_at"]),
                     "reason": reason if isinstance(reason, str) else None,
                 }
@@ -37032,6 +37031,7 @@ def _dispatch_once_locked(
     # claimed only if admission says it may start, asked inside its claim (under its lock); a claimed one runs on.
     from hermes_cli import kanban_delivery_admission as admission  # local import: avoids cycle
     fenced = admission.fenced_reviews(conn, ready_rows)
+    ready_rows.sort(key=lambda row: row["id"] not in fenced)  # stable: the fenced reviews first, the rest as read
     # Per-profile concurrency cap (#21582): when set, track how many
     # workers each assignee already has in flight, and refuse to spawn
     # when this would push that assignee past the cap. Prevents

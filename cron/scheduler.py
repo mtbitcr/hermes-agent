@@ -47,6 +47,7 @@ from typing import Any, List, Optional, Protocol
 # the module) fail with ModuleNotFoundError for hermes_time et al.
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from cron import limit_rerun
 from hermes_constants import get_hermes_home
 from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
@@ -4644,6 +4645,8 @@ def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
             kwargs["explicit_base_url"] = job.get("base_url")
         resolve_runtime_provider(**kwargs)
     except AuthError as exc:
+        if limit_rerun.login_only_waits(job, exc, requested):
+            return None  # nothing is wrong with the configuration; the run itself reports the limit
         return (
             f"provider credential missing: {exc}. "
             "Set the provider API key in .env (or `hermes setup`), or pin a "
@@ -5773,6 +5776,7 @@ def run_job(
                 except Exception as fb_exc:
                     logger.debug("Job '%s': fallback %s failed: %s", job_id, fb_provider, fb_exc)
             if runtime is None:
+                limit_rerun.note_no_login(job, resolve_exc, runtime_kwargs["requested"])
                 raise RuntimeError(format_runtime_provider_error(resolve_exc)) from resolve_exc
 
         reasoning_config = resolve_reasoning_config(
@@ -5948,6 +5952,7 @@ def run_job(
             session_id=_cron_session_id,
             session_db=_session_db,
         )
+        limit_rerun.watch(agent)
         # A dated report reads only the Project saved with it, or none at all.
         from hermes_cli.owner_workspace import add_dated_project_guidance, end_dated_project_scope, resolve_dated_project_scope, run_in_dated_project_scope
         dated_scope = resolve_dated_project_scope(job, agent, cancel_event)
@@ -6120,6 +6125,7 @@ def run_job(
                 or final_response_text
                 or "agent reported failure"
             )
+            limit_rerun.note_result(job, agent, result)
             raise RuntimeError(_err_text)
         if max_iteration_summary:
             logger.warning(
@@ -6707,6 +6713,7 @@ def _run_one_job_body(
         # swallow the error and leak the agent's subprocesses/clients (#10200).
         blocked_config = False
         side_effect_ownership_lost = False
+        rerun = None
         try:
             with _side_effect_fence() as owns_output:
                 if not owns_output:
@@ -6773,6 +6780,10 @@ def _run_one_job_body(
                     _summarize_cron_failure_for_delivery(job, error)
                     + _failure_streak_nudge(job)
                 )
+                if not success:
+                    marker, limit_message = limit_rerun.decide(job)  # (None, None) unless a provider limit ended it
+                    if limit_message and not _is_interrupted(job["id"], execution_token):
+                        rerun, deliver_content = marker, limit_message + _failure_streak_nudge(job)
                 if drift_skip and not success:
                     # Drift-skip alert: bypass the generic summarizer's
                     # 180-char truncation (it would eat the remediation
@@ -6891,6 +6902,8 @@ def _run_one_job_body(
             mark_kwargs["expected_fire_owner"] = fire_owner
         if blocked_config:
             mark_kwargs["status"] = "blocked_config"
+        if rerun:
+            mark_kwargs["rerun"] = rerun
         snapshot = required_snapshot_finish(_deferred_agents)  # a bound run is booked from its stored receipt
         marked = bool(snapshot) or _book_or_owe(mark_job_run, job["id"], success, error, **mark_kwargs)
         if fire_owner is not None and not marked:

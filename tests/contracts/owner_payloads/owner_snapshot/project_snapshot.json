@@ -14,7 +14,7 @@
       "board": {
         "counts": {
           "archived": 1,
-          "blocked": 2,
+          "blocked": 3,
           "done": 1,
           "ready": 2,
           "review": 1,
@@ -26,7 +26,7 @@
         "name": "Workshop Pilot",
         "project_id": "p_787fde8aa1f51ec773a73a1c",
         "slug": "workshop-pilot",
-        "total": 10
+        "total": 11
       },
       "columns": [
         {
@@ -35,10 +35,10 @@
             {
               "assignee_name": "default",
               "child_ids": [],
-              "event_revision": 23,
-              "id": "t_d5a64436",
+              "event_revision": 26,
+              "id": "t_69a8bd1d",
               "parent_ids": [
-                "t_8e3861d2"
+                "t_348578f3"
               ],
               "responsibility": null,
               "review_state": "none",
@@ -56,10 +56,10 @@
             {
               "assignee_name": "default",
               "child_ids": [],
-              "event_revision": 28,
-              "id": "t_3c850dcf",
+              "event_revision": 31,
+              "id": "t_3a414ff6",
               "parent_ids": [
-                "t_348578f3"
+                "t_d5a64436"
               ],
               "responsibility": null,
               "review_state": "none",
@@ -77,8 +77,8 @@
             {
               "assignee_name": "default",
               "child_ids": [],
-              "event_revision": 30,
-              "id": "t_3a414ff6",
+              "event_revision": 33,
+              "id": "t_1f83b976",
               "parent_ids": [],
               "responsibility": null,
               "review_state": "none",
@@ -96,8 +96,8 @@
             {
               "assignee_name": "default",
               "child_ids": [],
-              "event_revision": 15,
-              "id": "t_0d869764",
+              "event_revision": 18,
+              "id": "t_136d9fda",
               "parent_ids": [],
               "responsibility": null,
               "review_state": "none",
@@ -110,10 +110,10 @@
             {
               "assignee_name": "default",
               "child_ids": [
-                "t_d5a64436"
+                "t_69a8bd1d"
               ],
-              "event_revision": 24,
-              "id": "t_8e3861d2",
+              "event_revision": 27,
+              "id": "t_348578f3",
               "parent_ids": [],
               "responsibility": null,
               "review_state": "changes_requested",
@@ -131,10 +131,10 @@
             {
               "assignee_name": "default",
               "child_ids": [
-                "t_3c850dcf"
+                "t_3a414ff6"
               ],
-              "event_revision": 27,
-              "id": "t_348578f3",
+              "event_revision": 30,
+              "id": "t_d5a64436",
               "parent_ids": [],
               "responsibility": null,
               "review_state": "none",
@@ -170,8 +170,26 @@
             {
               "assignee_name": "default",
               "child_ids": [],
+              "event_revision": 16,
+              "id": "t_0d869764",
+              "parent_ids": [],
+              "responsibility": null,
+              "review_state": "none",
+              "risk_tier": null,
+              "risk_tier_raised": false,
+              "stopped_work": "none",
+              "title": "Order the name tags",
+              "updated_at": "2026-09-21T14:13:20Z"
+            },
+            {
+              "assignee_name": "default",
+              "child_ids": [],
               "event_revision": 10,
               "id": "t_112a104b",
+              "owner_wait": {
+                "reason": "Raphael tried this work several times and it stopped each time. Should Raphael try it again?",
+                "since": "2026-09-21T14:13:20Z"
+              },
               "parent_ids": [],
               "responsibility": null,
               "review_state": "none",
@@ -189,8 +207,8 @@
             {
               "assignee_name": "default",
               "child_ids": [],
-              "event_revision": 19,
-              "id": "t_136d9fda",
+              "event_revision": 22,
+              "id": "t_8e3861d2",
               "parent_ids": [],
               "responsibility": null,
               "review_state": "awaiting_review",
@@ -223,7 +241,7 @@
         }
       ],
       "planning_context": {
-        "actionable_count": 9,
+        "actionable_count": 10,
         "actionable_truncated": false,
         "omitted_terminal_count": 0,
         "relations_truncated": false,
@@ -245,14 +263,14 @@
           {
             "assignee_name": "default",
             "child_ids": [],
-            "event_revision": 15,
+            "event_revision": 16,
             "id": "t_0d869764",
             "omitted_child_count": 0,
             "omitted_parent_count": 0,
             "parent_ids": [],
             "responsibility": null,
-            "status": "ready",
-            "title": "Draft the workshop agenda",
+            "status": "blocked",
+            "title": "Order the name tags",
             "updated_at": "2026-09-21T14:13:20Z"
           },
           {
@@ -271,36 +289,21 @@
           {
             "assignee_name": "default",
             "child_ids": [],
-            "event_revision": 19,
+            "event_revision": 18,
             "id": "t_136d9fda",
             "omitted_child_count": 0,
             "omitted_parent_count": 0,
             "parent_ids": [],
             "responsibility": null,
-            "status": "review",
-            "title": "Review the awaiting outline",
-            "updated_at": "2026-09-21T14:13:20Z"
-          },
-          {
-            "assignee_name": "default",
-            "child_ids": [
-              "t_3c850dcf"
-            ],
-            "event_revision": 27,
-            "id": "t_348578f3",
-            "omitted_child_count": 0,
-            "omitted_parent_count": 0,
-            "parent_ids": [],
-            "responsibility": null,
-            "status": "running",
-            "title": "Rehearse the workshop",
+            "status": "ready",
+            "title": "Draft the workshop agenda",
             "updated_at": "2026-09-21T14:13:20Z"
           },
           {
             "assignee_name": "default",
             "child_ids": [],
-            "event_revision": 30,
-            "id": "t_3a414ff6",
+            "event_revision": 33,
+            "id": "t_1f83b976",
             "omitted_child_count": 0,
             "omitted_parent_count": 0,
             "parent_ids": [],
@@ -311,26 +314,11 @@
           },
           {
             "assignee_name": "default",
-            "child_ids": [],
-            "event_revision": 28,
-            "id": "t_3c850dcf",
-            "omitted_child_count": 0,
-            "omitted_parent_count": 0,
-            "parent_ids": [
-              "t_348578f3"
-            ],
-            "responsibility": null,
-            "status": "todo",
-            "title": "Book the workshop room",
-            "updated_at": "2026-09-21T14:13:20Z"
-          },
-          {
-            "assignee_name": "default",
             "child_ids": [
-              "t_d5a64436"
+              "t_69a8bd1d"
             ],
-            "event_revision": 24,
-            "id": "t_8e3861d2",
+            "event_revision": 27,
+            "id": "t_348578f3",
             "omitted_child_count": 0,
             "omitted_parent_count": 0,
             "parent_ids": [],
@@ -342,16 +330,59 @@
           {
             "assignee_name": "default",
             "child_ids": [],
-            "event_revision": 23,
-            "id": "t_d5a64436",
+            "event_revision": 31,
+            "id": "t_3a414ff6",
             "omitted_child_count": 0,
             "omitted_parent_count": 0,
             "parent_ids": [
-              "t_8e3861d2"
+              "t_d5a64436"
+            ],
+            "responsibility": null,
+            "status": "todo",
+            "title": "Book the workshop room",
+            "updated_at": "2026-09-21T14:13:20Z"
+          },
+          {
+            "assignee_name": "default",
+            "child_ids": [],
+            "event_revision": 26,
+            "id": "t_69a8bd1d",
+            "omitted_child_count": 0,
+            "omitted_parent_count": 0,
+            "parent_ids": [
+              "t_348578f3"
             ],
             "responsibility": null,
             "status": "triage",
             "title": "Rework: Review the changes outline",
+            "updated_at": "2026-09-21T14:13:20Z"
+          },
+          {
+            "assignee_name": "default",
+            "child_ids": [],
+            "event_revision": 22,
+            "id": "t_8e3861d2",
+            "omitted_child_count": 0,
+            "omitted_parent_count": 0,
+            "parent_ids": [],
+            "responsibility": null,
+            "status": "review",
+            "title": "Review the awaiting outline",
+            "updated_at": "2026-09-21T14:13:20Z"
+          },
+          {
+            "assignee_name": "default",
+            "child_ids": [
+              "t_3a414ff6"
+            ],
+            "event_revision": 30,
+            "id": "t_d5a64436",
+            "omitted_child_count": 0,
+            "omitted_parent_count": 0,
+            "parent_ids": [],
+            "responsibility": null,
+            "status": "running",
+            "title": "Rehearse the workshop",
             "updated_at": "2026-09-21T14:13:20Z"
           },
           {
@@ -547,6 +578,34 @@
               "state": "unknown",
               "summary": "This record does not contain an authoritative model route."
             },
+            "stop_reason": "the print service does not answer",
+            "summary": "Work stopped and needs attention."
+          },
+          "retry_origin": "none",
+          "started_at": "2026-09-21T14:13:20Z",
+          "task_title": "Order the name tags"
+        },
+        {
+          "finished_at": "2026-09-21T14:13:20Z",
+          "has_newer_run": false,
+          "receipt": {
+            "cost": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative cost."
+            },
+            "evidence": {
+              "kind": "project_activity",
+              "state": "available"
+            },
+            "external_effect": {
+              "state": "unknown",
+              "summary": "This record does not confirm whether an external service changed."
+            },
+            "outcome": "attention",
+            "runtime": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative model route."
+            },
             "stop_reason": "the provider account has no API credentials",
             "summary": "Work stopped and needs attention."
           },
@@ -659,9 +718,15 @@
           "awaiting_review": 1,
           "completed_in_window": 1,
           "needs_attention": 1,
-          "open": 9
+          "open": 10
         },
         "decisions_needed": [
+          {
+            "reason": "Raphael tried this work several times and it stopped each time. Should Raphael try it again?",
+            "state": "Waiting for your answer",
+            "title": "Print the workshop handouts",
+            "waiting_since": "2026-09-21T14:13:20Z"
+          },
           {
             "reason": "the provider account has no API credentials",
             "state": "Waiting for your answer",
@@ -678,9 +743,9 @@
         "lookback_days": 7,
         "needs_attention": [
           {
-            "reason": "Reason not recorded",
+            "reason": "A temporary problem needs another attempt",
             "state": "Blocked",
-            "title": "Print the workshop handouts"
+            "title": "Order the name tags"
           }
         ],
         "progress": [

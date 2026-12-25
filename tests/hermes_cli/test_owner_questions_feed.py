@@ -724,7 +724,7 @@ def test_the_list_of_a_reader_that_does_not_name_owner_answer_v1_is_the_same_wit
     assert _found(owner, brief, owner_answer=True)["question"]["stop"] == "stopped_briefly"
 
 
-@pytest.mark.parametrize("ended", ["unblocked", "gave_up", *kb._STOP_SUPERSEDING_EVENT_KINDS])
+@pytest.mark.parametrize("ended", ["unblocked", *kb._STOP_SUPERSEDING_EVENT_KINDS])
 def test_a_brief_stop_that_a_later_event_ended_is_not_served_and_takes_no_answer(owner, ended):
     project = _project(owner)
     with _board(project) as conn:
@@ -743,21 +743,47 @@ def test_a_brief_stop_that_a_later_event_ended_is_not_served_and_takes_no_answer
     assert _found(owner, control, owner_answer=True)["question"]["stop"] == "stopped_briefly"
 
 
-def test_a_brief_stop_the_kernel_gave_up_on_is_not_served_and_takes_no_answer(owner):
+def _newest_gave_up(conn, task_id: str) -> int:
+    return max(event.id for event in kb.list_events(conn, task_id) if event.kind == "gave_up")
+
+
+@pytest.mark.parametrize("blocked_before", [True, False], ids=["stopped-before", "never-stopped-before"])
+def test_work_the_breaker_gave_up_on_asks_the_owner_and_one_choice_starts_it_again(owner, blocked_before):
     project = _project(owner)
     with _board(project) as conn:
-        control = _briefly(conn, project, "Current stop")
-        gone = _gave_up(conn, project, "Given up")
-        stale = _current_ref(owner, conn, gone)
-        before = (_record(conn, gone), _written(conn))
-        assert oq.decision_questions(conn, [gone], owner) == {}
-        assert oq.accept_answer(conn, gone, stale, 1, None, owner=owner) == "not_waiting"
-        assert (_record(conn, gone), _written(conn)) == before
+        if blocked_before:
+            card = _gave_up(conn, project, "Given up")
+            old = _current_ref(owner, conn, card)
+        else:
+            card, _run = _running(conn, project, "Given up")
+            kb._record_spawn_failure(conn, card, "spawn failed", failure_limit=1)
+            old = _stop_ref(owner, card, 1)
+        event_id = _newest_gave_up(conn, card)
+        stopped_at = _event_time(conn, event_id)
+        question = {
+            "object": "hermes.owner_workspace.owner_question", "stop": "gave_up",
+            "stop_ref": _stop_ref(owner, card, event_id), "text": kb.GAVE_UP_OWNER_REASON,
+            "choices": [{"n": 1, "sentence": "Try the work again."}], "words": "optional", "words_limit": 1000,
+        }
+        assert oq.decision_questions(conn, [card], owner) == {card: question}
+        before = (_record(conn, card), _written(conn))
+        for stop_ref, choice, words in ((old, 1, None), (question["stop_ref"], 2, None)):
+            assert oq.accept_answer(conn, card, stop_ref, choice, words, owner=owner) == "not_waiting"
+        assert oq.accept_answer(conn, card, question["stop_ref"], None, "Yes.", owner=owner) == "not_allowed"
+        assert (_record(conn, card), _written(conn)) == before
     for flags in _ANSWERING:
-        titles = [item["title"] for item in _items(owner, project, **flags)]
-        assert "Given up" not in titles
-        assert "Current stop" in titles
-    assert _found(owner, control, owner_answer=True) is not None
+        found = _found(owner, card, **flags)
+        assert (found["question"], found["kind"], found["created_at"]) == (
+            question, "owner_input", ow._owner_timestamp(stopped_at),
+        )
+        assert "spawn failed" not in _json(found)
+    # A reader that names neither token still never sees it.
+    assert _found(owner, card) is None
+    with _board(project) as conn:
+        assert oq.accept_answer(conn, card, question["stop_ref"], 1, "The limit is over.", owner=owner) == "resumed"
+        assert conn.execute("SELECT status, consecutive_failures FROM tasks WHERE id = ?", (card,)).fetchone()[:] == ("ready", 0)
+        assert oq.accept_answer(conn, card, question["stop_ref"], 1, None, owner=owner) == "not_waiting"
+    assert all(_found(owner, card, **flags) is None for flags in _ANSWERING)
 
 
 @pytest.mark.parametrize("earlier", kb._STOP_SUPERSEDING_EVENT_KINDS)
@@ -789,7 +815,8 @@ def test_a_brief_stop_ends_exactly_when_the_kernel_ends_a_needs_input_stop(owner
                 kb._append_event(conn, cards[kind], event)
         waiting = cards["needs_input"] in kb.task_owner_waits(conn, [cards["needs_input"]])
         brief = cards["transient"] in oq.decision_questions(conn, [cards["transient"]], owner)
-    assert waiting == (tail in ((), ("unblocked", "blocked")))
+    # Work the breaker gave up on waits for the owner again, whatever stopped it before.
+    assert waiting == (tail in ((), ("gave_up",), ("unblocked", "blocked")))
     assert brief == waiting
 
 
@@ -1153,10 +1180,12 @@ def test_an_old_current_brief_stop_is_read_though_newer_cards_that_are_not_brief
     monkeypatch.setattr(ow, "_OWNER_DECISIONS_LIMIT", 3)
     project = _project(owner)
     with _board(project) as conn:
-        gave_up = [_gave_up(conn, project, f"Gave up {n}") for n in range(4)]
+        other = [_briefly(conn, project, f"Not a brief stop {n}") for n in range(4)]
+        for card in other:
+            _NOT_BRIEF["dependency"](conn, card)
         plain = [_stopped(conn, project, f"Plain {n}") for n in range(2)]
         current = _briefly(conn, project, "Current brief stop")
-        _ranked(conn, [*gave_up, *plain, current])
+        _ranked(conn, [*other, *plain, current])
     for flags in _ANSWERING:
         feed = ow.list_owner_decisions(owner, **flags)
         assert sorted(item["title"] for item in feed["data"]) == ["Current brief stop", "Plain 0", "Plain 1"]
