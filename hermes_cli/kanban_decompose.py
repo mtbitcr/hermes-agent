@@ -24,6 +24,7 @@ from typing import Optional
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import profiles as profiles_mod
+from hermes_cli.kanban_follow_on_scope import is_follow_on
 from hermes_cli.kanban_specify import (
     _call_aux, _extract_json_blob, _load_triage_task, _task_prompt_fields, _title_body,
 )
@@ -327,6 +328,9 @@ def decompose_task(
     task, reason = _load_triage_task(task_id)
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
+    with kb.connect_closing() as conn:
+        if is_follow_on(conn, task_id):  # a record of a returned review: its parts would lose the card's file list
+            return DecomposeOutcome(task_id, False, "a rework item waits for a person and is never split")
 
     routing = _load_routing()
     raw, reason = _call_aux(
@@ -352,10 +356,10 @@ def decompose_task(
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:
-    """Return task ids currently in the triage column."""
+    """Return task ids currently in the triage column, without the rework items, which are never decomposed."""
     with kb.connect_closing() as conn:
         rows = kb.list_tasks(conn, status="triage", tenant=tenant, limit=1000)
-    return [row.id for row in rows]
+        return [row.id for row in rows if not is_follow_on(conn, row.id)]
 
 
 # ---- BEGIN PLUGIN-COMPAT (revert-scheduled; see COMPAT_MANIFEST.md) ----
