@@ -4530,6 +4530,80 @@ class TestOwnerWorkspaceProjectSnapshotEndpoint:
         assert resp.headers["Cache-Control"] == "no-store"
         read.assert_called_once_with(ANY, "shoe-shop", "7")
 
+    @staticmethod
+    async def _finished_work(adapter, reader, *queries):
+        """Each query's status and answer, with ``reader`` in place of the read of the finished work."""
+        snapshot = {"project": {"id": "p_1", "slug": "shoe-shop", "board": "shoe-shop-board"}, "columns": []}
+        config = {"gateway": {"api_server": {"owner_workspace": {"enabled": True}}}}
+        answers = []
+        with (
+            patch("gateway.run._load_gateway_config", return_value=config),
+            patch("hermes_cli.owner_workspace.resolve_owner_context", return_value=object()),
+            patch("hermes_cli.owner_workspace.read_project_snapshot", side_effect=lambda *_a, **_k: dict(snapshot)),
+            patch("hermes_cli.owner_planning_results.read_planning_results", return_value={"tasks": []}),
+            patch("hermes_cli.owner_results.read_owner_results", side_effect=reader),
+        ):
+            async with TestClient(TestServer(_create_app(adapter))) as cli:
+                for query in queries:
+                    resp = await cli.get(f"/v1/owner-workspace/projects/shoe-shop/snapshot{query}")
+                    answers.append((resp.status, await resp.text()))
+        return answers
+
+    @pytest.mark.asyncio
+    async def test_finished_work_is_read_only_for_a_client_that_names_it(self, adapter):
+        """A missing, foreign, longer, oversized or repeated parameter gets the old answer and starts no read."""
+        reads = []
+
+        def _reader(project_id, board):
+            reads.append((project_id, board))
+            return {"results": [], "omitted": 0}
+
+        named = "capabilities=owner_results_v1"
+        old, *others, planning, both, served = await self._finished_work(
+            adapter, _reader, "", "?capabilities=", "?capabilities=something_else", f"?{named}_extra",
+            f"?capabilities={'x' * 300},owner_results_v1", f"?{named}&{named}", f"?{named}&capabilities=other",
+            f"?capabilities=other&{named}", "?owner_results=1", "?capabilities=planning_results_v1",
+            f"?{named},planning_results_v1", f"?{named}")
+
+        assert [status for status, _ in (old, planning, both, served)] == [200] * 4
+        data = json.loads(served[1])["data"]
+        assert data.pop("owner_results", None) == {"results": [], "omitted": 0}
+        assert {"object": "hermes.owner_workspace.project_snapshot", "data": data} == json.loads(old[1])
+        assert set(others) == {old}
+        assert set(json.loads(both[1])["data"]) - set(json.loads(planning[1])["data"]) == {"owner_results"}
+        assert "owner_results" not in planning[1]
+        assert reads == [("p_1", "shoe-shop-board")] * 2
+
+    @pytest.mark.asyncio
+    async def test_finished_work_is_read_off_the_event_loop(self, adapter):
+        threads = []
+
+        def _reader(*_args):
+            threads.append(threading.get_ident())
+            return {"results": [], "omitted": 0}
+
+        (status, _), = await self._finished_work(adapter, _reader, "?capabilities=owner_results_v1")
+
+        assert status == 200
+        assert len(threads) == 1 and threads[0] != threading.get_ident()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raised, expected", [("known", 503), ("unknown", 500)])
+    async def test_finished_work_that_cannot_be_read_tells_no_private_detail(self, adapter, raised, expected):
+        from hermes_cli.owner_workspace import OwnerWorkspaceError
+
+        error = OwnerWorkspaceError("snapshot_unavailable", "private detail") if raised == "known" else (
+            RuntimeError("private detail"))
+
+        def _reader(*_args):
+            raise error
+
+        old, failed = await self._finished_work(adapter, _reader, "", "?capabilities=owner_results_v1")
+
+        assert (old[0], failed[0]) == (200, expected)
+        assert json.loads(failed[1])["error"]["code"] == "owner_workspace_unavailable"
+        assert "private detail" not in failed[1]
+
 
 class TestOwnerWorkspaceDecisionsEndpoint:
     @pytest.mark.asyncio

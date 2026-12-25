@@ -1,0 +1,2214 @@
+"""The owner's finished work: what a client that names ``owner_results_v1`` reads, and what stays hidden.
+
+The five finished tasks and the source texts are the synthetic examples of the owner's file, word for word. Real
+boards in a temporary home; the cards are finished through the kernel's own steps, and a record is written by hand only
+where no step can make it. Each test that something stays out also holds something that must come through.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+from datetime import datetime
+from unittest.mock import patch
+
+import pytest
+
+from hermes_cli import kanban_db, owner_results as results, owner_workspace as ow
+from hermes_cli.kanban_work_items import work_item_keys
+from hermes_cli.owner_planning_results import PLANNING_RESULTS_CAPABILITY
+from hermes_cli.owner_questions import declare_owner_question
+from hermes_cli.owner_text import check_owner_text
+from hermes_constants import get_hermes_home
+from plugins.kanban.dashboard import plugin_api
+from tests.hermes_cli.test_kanban_work_items import _continued_by, _created
+from tests.hermes_cli.test_owner_planning_results import (  # noqa: F401  (project is a fixture)
+    _KEY,
+    _board,
+    _bodies,
+    _bootstrap,
+    _execute,
+    project,
+)
+from tests.hermes_cli.test_owner_workspace import _commit_project_plan
+
+BIRTHDAY = (
+    "Liebe Frau Huber, zum 70. Geburtstag gratulieren wir Ihnen von Herzen! Herzlichen Dank für Ihre Treue als "
+    "Stammgast – es ist uns eine große Freude, Sie bei uns begrüßen zu dürfen. Wir wünschen Ihnen einen "
+    "wunderschönen Tag, Gesundheit und alles Gute für das neue Lebensjahr."
+)
+
+PRICE_LIST = (
+    "Made a German price list for Cafe Anna as one A4 PDF plus an editable text copy. All 9 source items and prices "
+    "match line by line. I could not open the PDF in a viewer, so please open it once before printing."
+)
+PRICE_LIST_LIMITS = [
+    "PDF written by hand as plain PDF code because no file or PDF tools were available. Checked by arithmetic on the "
+    "stored file size (2368 bytes, matches the plan), not by opening it in a viewer or on paper",
+    "A4 fit, no cut-off text and no page split are by design (one page, text well inside the margins), not by test",
+]
+
+FIRST_FLYER = (
+    "The A5 flyer (one side, German) and its editable text are done. I could not open the PDF in a viewer, so please "
+    "look at it once before printing."
+)
+FIRST_FLYER_CHECKS = [
+    "Confirm that 6,00 is the final price and that the offer is really starting. The price list does not show it and "
+    "the cost check in the plan is still open.",
+    "The exact address and any contact details are not in the project material. The flyer only says Wien, 2. Bezirk. "
+    "The district comes from the task, not from the price list.",
+    "Spelling Cafe Anna is taken from the price list. Confirm that it is the spelling you want. Some people would "
+    "write Café.",
+    "Start date: none is on the flyer. If the offer begins on a set date, add it.",
+    "Allergens are not on the flyer. Confirm that none are required on a flyer.",
+    "The flyer has no photo or logo. A logo can be added if you supply one.",
+]
+FIRST_FLYER_LIMITS = [
+    "The PDF was written by hand as plain PDF code. I checked its internal index by reading the file back. I did not "
+    "open it in a viewer or print it, so A5 fit and no cut-off text is by design, not by test.",
+    "Text is in the standard Helvetica font, black on white, with a border about 10 mm from the edge. It should read "
+    "well in black and white.",
+]
+FIRST_FLYER_PRIVATE = {
+    "use_attachments": ["Fruehstuecksflyer-Cafe-Anna-final.pdf (id 16)", "Fruehstuecksflyer-Cafe-Anna.txt (id 14)"],
+    "ignore_attachments": [
+        "id 13 and id 15 are earlier PDF copies with a wrong internal index. They may not open in every viewer. "
+        "I could not delete them.",
+    ],
+    "price_sources": {
+        "6,00 EUR Fruehstueck mit Ei": "Suggested price (range 5,90 to 6,50) from the offer and trial plan task.",
+    },
+}
+
+REVISED_FLYER = (
+    "New A5 flyer (one side, German) with its editable text is done: Frühstück mit Ei at 4,90 €, Montag bis Samstag, "
+    "8 bis 11 Uhr, offer contents unchanged. Words went from 40 to 30 (about a quarter fewer, not half, because the "
+    "required parts alone are about 23 words). I could not open the PDF in a viewer, so please look at it once before "
+    'printing. Use the two files ending "v2-final" (ids 19 and 20). Ids 17 and 18 are earlier copies of mine that I '
+    "could not delete; please ignore them. The earlier flyer is unchanged."
+)
+EGG_QUESTION = (
+    "Confirm that 4,90 is the price of the breakfast WITH egg. Today the price list has the breakfast without egg at "
+    "4,50 and the egg at 1,80, so 4,90 with egg would be only 0,40 above the small breakfast. If you meant the small "
+    "breakfast without egg, the flyer contents must change; I did not change them."
+)
+REVISED_FLYER_CHECKS = [
+    EGG_QUESTION,
+    "The other documents (price list, window, menu and online texts) still show 4,50 and 6,00 and need your decision.",
+    "Address and contact details: only 'Wien, 2. Bezirk' is known; no street, phone or web address was invented.",
+    "Spelling Cafe Anna (not Café) is taken from the price list.",
+    "No start date is on the flyer.",
+]
+REVISED_FLYER_LIMITS = [
+    "The PDF was written by hand as plain PDF code. I checked by calculation that the internal index and stored length "
+    "match (file size 1249 bytes) and that every line fits inside the border. I did not open it in a viewer or print "
+    "it, so A5 fit and no cut-off text are by calculation, not by test.",
+    "Standard Helvetica, black on white, frame about 10 mm from the page edge, no grey or colour, so it should read "
+    "well in black and white.",
+    "German checked by reading only, not by a native speaker.",
+]
+REVISED_FLYER_PRIVATE = {
+    "use_attachments": [
+        "Fruehstuecksflyer-Cafe-Anna-v2-final.pdf (id 19)", "Fruehstuecksflyer-Cafe-Anna-v2-final.txt (id 20)",
+    ],
+    "ignore_attachments": ["id 17 and id 18: earlier copies with a different closing line; could not be deleted"],
+    "word_count": {"old_flyer": 40, "new_flyer": 30},
+}
+
+CAKE_FILE = "Your cake calculator is ready: kuchenrechner.html."
+CAKE_NOTE = "\n\n".join((
+    "Save the file and double-click it. It opens in your browser. You do not need to install anything or be online.",
+    "Type the number of people, and the page shows which cakes to order.",
+    "In this page, a small cake feeds 8 people and a big cake feeds 16. I found no record that these numbers came from "
+    "you, so please treat them as an assumption. If your cakes are different, tell me and I will have the numbers "
+    "changed.",
+    "The page is not on the internet yet.",
+    "You tried 20 and 30 people yourself. We checked other numbers only by reading through the calculation, not by "
+    "trying them.",
+))
+CAKE_PRIVATE = {
+    "check_basis": {
+        "task": "t_32c90c89",
+        "outcome": "accepted_by_owner_with_remaining_tests_waived",
+        "independent_browser_pass": False,
+        "owner_tested": ["20 people", "30 people", "computer", "phone width"],
+        "not_tested": ["other numbers and wrong entries typed into the page", "use without internet"],
+    },
+    "cake_sizes": {"small": 8, "big": 16, "origin": "Stated in project specification t_135e2107."},
+}
+
+PRICES = (
+    "Semmel  0,60\nKornspitz  0,90\nWeiches Ei  1,80\nEierspeise aus drei Eiern  4,90\n"
+    "Frühstück klein (2 Semmeln, Butter, Marmelade, Kaffee)  4,50\nMarillenkuchen  3,80\nTopfenstrudel  4,20\n"
+    "Verlängerter  3,10\nMelange  3,40"
+)
+FLYER_TEXT = (
+    "CAFE ANNA\nWien, 2. Bezirk\n\nFrühstück mit Ei\n\n2 Semmeln, Butter,\nMarmelade, Kaffee\nund ein weiches Ei\n\n"
+    "4,90 €\n\nMontag bis Samstag, 8 bis 11 Uhr\n\nWir freuen uns auf Sie!"
+)
+
+UNTESTED = [results.NO_TEST]
+BARE = [results.NO_CHECKS, results.NO_LIMITS, results.NO_TEST]
+# Something was saved, but nothing tells whether it belongs to the current work.
+UNCONFIRMED = [results.UNCONFIRMED_NOTE, results.UNREADABLE_DETAILS, results.NO_TEST]
+QUESTION = "Is the price right?"
+LIMIT = "Not printed yet."
+DETAILS = {"owner_to_check_before_printing": [QUESTION], "limits": [LIMIT]}
+
+
+def _at(moment: str) -> float:
+    return datetime.fromisoformat(moment).timestamp()
+
+
+def _finish(project, title="Write the note", *, at=None, assignee="worker", claimed=True, **fields) -> str:
+    """One card done the way a worker finishes it, at the moment ``at``."""
+    with patch("time.time", return_value=time.time() if at is None else _at(at)), _board(project) as conn:
+        card = kanban_db.create_task(conn, title=title, project_id=project["id"], assignee=assignee)
+        if claimed:
+            assert kanban_db.claim_task(conn, card) is not None
+        assert kanban_db.complete_task(conn, card, **fields)
+    return card
+
+
+def _read(project) -> dict:
+    return results.read_owner_results(project["id"], project["board"])
+
+
+def _served(project, count) -> list[dict]:
+    """The finished work the Project serves: ``count`` tasks, and none left out."""
+    found = _read(project)
+    assert (len(found["results"]), found["omitted"]) == (count, 0), found
+    return found["results"]
+
+
+def _one(project) -> dict:
+    return _served(project, 1)[0]
+
+
+def _notes(project) -> list[list[str]]:
+    return [item["notes"] for item in _read(project)["results"]]
+
+
+# The owner's examples.
+
+
+def test_the_birthday_text_without_files_is_shown_once_in_german(project):
+    card = _finish(project, "Write a birthday note", at="2026-12-23T20:52:37Z", result=BIRTHDAY, summary=BIRTHDAY)
+    with _board(project) as conn:
+        key = work_item_keys(conn, [card])[card]["key"]
+
+    assert _one(project) == {
+        "title": "Write a birthday note", "work_key": key, "completed_at": "2026-12-23T20:52:37Z",
+        "notes": [BIRTHDAY], "checks": [], "limits": [], "warnings": BARE,
+    }
+
+
+def test_the_price_list_says_that_no_question_and_no_test_is_on_record(project):
+    _finish(project, "Make a clean German price list for printing", at="2026-12-23T21:59:57Z",
+            summary=PRICE_LIST, metadata={"limits": PRICE_LIST_LIMITS})
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == ([PRICE_LIST], [], PRICE_LIST_LIMITS)
+    assert item["warnings"] == [results.NO_CHECKS, results.NO_TEST]
+    assert item["completed_at"] == "2026-12-23T21:59:57Z"
+
+
+def test_the_first_flyer_shows_its_six_checks_and_two_limits_and_no_other_metadata(project):
+    _finish(project, "Write a small German breakfast flyer for printing", summary=FIRST_FLYER, metadata={
+        **FIRST_FLYER_PRIVATE, "owner_to_check_before_printing": FIRST_FLYER_CHECKS, "limits": FIRST_FLYER_LIMITS})
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"], item["warnings"]) == (
+        [FIRST_FLYER], FIRST_FLYER_CHECKS, FIRST_FLYER_LIMITS, UNTESTED)
+    shown = json.dumps(item, ensure_ascii=False)
+    for private in ("attachments", "final.pdf", "id 13", "price_sources", "Suggested price", "Fruehstueck"):
+        assert private not in shown
+
+
+def test_the_revised_flyer_hides_its_summary_and_keeps_the_egg_question_and_the_limits(project):
+    _finish(project, "Make the German breakfast flyer shorter and friendlier with the price 4,90",
+            summary=REVISED_FLYER, metadata={
+                **REVISED_FLYER_PRIVATE, "owner_to_check_before_printing": REVISED_FLYER_CHECKS,
+                "limits": REVISED_FLYER_LIMITS})
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == ([], REVISED_FLYER_CHECKS, REVISED_FLYER_LIMITS)
+    assert EGG_QUESTION in item["checks"]
+    assert item["warnings"] == [results.HIDDEN_NOTE, results.NO_TEST]
+    shown = json.dumps(item, ensure_ascii=False)
+    for private in ("€", "ids 19", "id 17", "v2-final", "word_count", "attachments"):
+        assert private not in shown
+
+
+def test_the_cake_note_loses_only_its_file_name_and_keeps_the_disputed_sizes_and_the_incomplete_tests(project):
+    _finish(project, "Give the owner the finished cake calculator file",
+            summary=f"{CAKE_FILE}\n\n{CAKE_NOTE}", metadata=CAKE_PRIVATE)
+
+    item = _one(project)
+
+    assert item["notes"] == [CAKE_NOTE]
+    assert item["warnings"] == [results.HIDDEN_NOTE, *BARE]
+    shown = json.dumps(item)
+    for private in ("kuchenrechner", "t_32c90c89", "t_135e2107", "waived", "check_basis", "origin"):
+        assert private not in shown
+
+
+def test_the_source_texts_keep_their_language_lines_and_blank_lines(project):
+    _finish(project, "Prices", at="2026-12-23T21:00:00Z", result=PRICES, summary="The price list as text.")
+    _finish(project, "Flyer", at="2026-12-23T22:00:00Z", result=FLYER_TEXT)
+
+    flyer, prices = _served(project, 2)
+
+    assert prices["notes"] == [PRICES, "The price list as text."]
+    # Only the paragraph with the euro sign is left out; the blank lines around it stay single.
+    assert flyer["notes"] == [FLYER_TEXT.replace("4,90 €\n\n", "")]
+    assert results.HIDDEN_NOTE in flyer["warnings"] and results.HIDDEN_NOTE not in prices["warnings"]
+
+
+def test_each_project_shows_its_own_work_and_no_later_note_changes_an_earlier_price(project):
+    """The test context: three separate Projects, prices are suggestions, and a file name proves no match."""
+    breakfast, cake = _bootstrap("Breakfast"), _bootstrap("Cake")
+    _finish(project, "Birthday", result=BIRTHDAY, summary=BIRTHDAY)
+    _finish(breakfast, "First flyer", at="2026-12-23T22:03:56Z", summary=FIRST_FLYER,
+            metadata={"owner_to_check_before_printing": FIRST_FLYER_CHECKS})
+    _finish(breakfast, "Revised flyer", at="2026-12-23T22:18:50Z", summary=REVISED_FLYER,
+            metadata={"owner_to_check_before_printing": REVISED_FLYER_CHECKS})
+    _finish(cake, "Cake", summary=CAKE_NOTE)
+    other = _finish(cake, "Another cake file", at="2026-12-23T21:00:00Z")
+    with _board(cake) as conn:
+        kanban_db.store_attachment_bytes(conn, other, "kuchenrechner.html", b"<html></html>")
+
+    revised, first = _served(breakfast, 2)
+
+    assert [item["notes"] for item in (first, revised)] == [[FIRST_FLYER], []]
+    assert "6,00 is the final price" in first["checks"][0] and "4,90" not in json.dumps(first)
+    assert "4,90 is the price" in revised["checks"][0]
+    assert _notes(project) == [[BIRTHDAY]]
+    assert sorted(_notes(cake)) == [[], [CAKE_NOTE]]
+    assert "kuchenrechner" not in json.dumps(_read(cake))
+
+
+# Which finished work, and which of its texts.
+
+
+def test_two_different_texts_are_both_shown_and_the_same_text_once(project):
+    _finish(project, "Two texts", at="2026-12-23T20:00:00Z", result=BIRTHDAY, summary="The birthday text is written.")
+    _finish(project, "One text", at="2026-12-23T19:00:00Z", result=f"\n{BIRTHDAY}\n\n", summary=BIRTHDAY)
+    _finish(project, "Same after hiding", at="2026-12-23T18:00:00Z",
+            result=f"{BIRTHDAY}\n\n4,90 €", summary=f"{BIRTHDAY}\n\n6,00 €")
+
+    assert _notes(project) == [[BIRTHDAY, "The birthday text is written."], [BIRTHDAY], [BIRTHDAY]]
+
+
+def test_without_a_matching_run_only_a_result_its_own_record_confirms_is_shown(project):
+    long_note = "Der Text ist lang. " * 60
+    confirmed = _finish(project, "Confirmed", at="2026-12-23T20:00:04Z", result=BIRTHDAY)
+    changed = _finish(project, "Changed later", at="2026-12-23T20:00:03Z", result=BIRTHDAY)
+    older = _finish(project, "Older record", at="2026-12-23T20:00:02Z", result=BIRTHDAY)
+    shortened = _finish(project, "Only a shortened event", at="2026-12-23T20:00:01Z", summary=long_note)
+    _execute(project, "DELETE FROM task_runs")
+    _execute(project, "UPDATE tasks SET result = ? WHERE id = ?", "Ein anderer Text.", changed)
+    _execute(project, "UPDATE task_events SET payload = NULL WHERE task_id = ?", older)
+    with _board(project) as conn:
+        event = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'completed'", (shortened,)).fetchone()[0])
+    assert confirmed and event["summary"].startswith("Der Text ist lang.")
+
+    found = {item["title"]: item for item in _read(project)["results"]}
+
+    assert {title: item["notes"] for title, item in found.items()} == {
+        "Confirmed": [BIRTHDAY], "Changed later": [], "Older record": [], "Only a shortened event": []}
+    assert found["Confirmed"]["warnings"] == BARE
+    # The shortened event is not shown, but it proves that a text was saved.
+    for title in ("Changed later", "Older record", "Only a shortened event"):
+        assert found[title]["warnings"] == [results.UNCONFIRMED_NOTE, *BARE]
+
+
+@pytest.mark.parametrize("text", [None, "", " \n\n "])
+def test_a_finished_card_without_a_note_says_so(project, text):
+    _finish(project, result=text, summary=text)
+
+    item = _one(project)
+
+    assert (item["notes"], item["warnings"]) == ([], [results.NO_NOTE, *BARE])
+
+
+def test_an_edited_result_replaces_the_text_of_the_completion(project):
+    card = _finish(project, result="Der alte Text.")
+    with _board(project) as conn:
+        assert kanban_db.edit_completed_task_result(conn, card, result=BIRTHDAY)
+    assert _notes(project) == [[BIRTHDAY]]
+
+    _execute(project, "DELETE FROM task_runs")
+
+    assert _notes(project) == [[BIRTHDAY]]
+
+
+def test_an_edit_after_the_approval_replaces_the_accepted_text(project):
+    """The edit is stored over the approval, so only what the edit itself wrote there is the owner's."""
+    with _board(project) as conn:
+        card = _handed_over(conn, project, "Edited", summary="Der alte Text.")
+        assert kanban_db.complete_task(conn, card, summary="Das Urteil.", metadata={"limits": ["Ein Urteil."]})
+        assert _notes(project) == [["Der alte Text."]]
+        assert kanban_db.edit_completed_task_result(conn, card, result=BIRTHDAY)
+        item = _one(project)
+        assert (item["notes"], item["checks"], item["limits"]) == ([BIRTHDAY], [QUESTION], [LIMIT])
+        assert kanban_db.edit_completed_task_result(
+            conn, card, result=BIRTHDAY, summary="Der Gruß ist jetzt länger.",
+            metadata={"owner_to_check_before_printing": [QUESTION, "Is the name right?"], "limits": ["Only read once."]})
+
+    item = _one(project)
+
+    assert item["notes"] == [BIRTHDAY, "Der Gruß ist jetzt länger."]
+    assert (item["checks"], item["limits"], item["warnings"]) == (
+        [QUESTION, "Is the name right?"], [LIMIT, "Only read once."], UNTESTED)
+
+
+@pytest.mark.parametrize("moment, shown, notes", [
+    (None, None, []), (0, "1970-01-01T00:00:00Z", [BIRTHDAY]), (-1, "1969-12-31T23:59:59Z", [BIRTHDAY]),
+], ids=["missing", "zero", "negative"])
+def test_a_broken_completion_time_loses_no_card(project, moment, shown, notes):
+    """Without the time nothing ties a run to this completion, so its text is not confirmed."""
+    card = _finish(project, summary=BIRTHDAY, metadata=DETAILS)
+    _execute(project, "UPDATE tasks SET completed_at = ? WHERE id = ?", moment, card)
+
+    item = _one(project)
+
+    assert (item["completed_at"], item["notes"]) == (shown, notes)
+    assert (item["checks"], item["limits"], item["warnings"]) == (
+        ([QUESTION], [LIMIT], UNTESTED) if notes else ([], [], UNCONFIRMED))
+
+
+def test_a_text_that_is_no_text_does_not_take_the_other_work_with_it(project):
+    broken = _finish(project, "Broken", at="2026-12-23T20:00:01Z", result="Kaputt")
+    _finish(project, "Good", at="2026-12-23T20:00:00Z", result=BIRTHDAY)
+    _execute(project, "UPDATE tasks SET result = CAST(X'4BFF6F' AS TEXT) WHERE id = ?", broken)
+
+    assert [item["title"] for item in _served(project, 2)] == ["Broken", "Good"]
+    assert _notes(project)[1] == [BIRTHDAY]
+
+
+def test_reopened_work_is_left_out_and_its_new_completion_never_shows_the_old_text(project):
+    with _board(project) as conn:
+        plan = kanban_db.create_task(conn, title="Plan", project_id=project["id"], assignee="worker")
+        card = kanban_db.create_task(
+            conn, title="Flyer", project_id=project["id"], assignee="worker", parents=[plan])
+        with patch("time.time", return_value=_at("2026-12-23T20:00:00Z")):
+            assert kanban_db.complete_task(conn, plan, summary="Der Plan steht.")
+            assert kanban_db.complete_task(conn, card, result="Der alte Text.", metadata={"limits": ["Alt."]})
+        assert sorted(_notes(project)) == [["Der Plan steht."], ["Der alte Text."]]
+        kanban_db.invalidate_descendants_for_parent_reopen(conn, plan, author="owner")
+
+    assert _notes(project) == [["Der Plan steht."]]
+
+    with _board(project) as conn, patch("time.time", return_value=_at("2026-12-23T21:00:00Z")):
+        kanban_db.recompute_ready(conn)
+        assert kanban_db.complete_task(conn, card)
+    finished_again = _read(project)["results"][0]
+    assert (finished_again["title"], finished_again["notes"], finished_again["limits"]) == ("Flyer", [], [])
+    assert finished_again["warnings"] == [results.NO_NOTE, *BARE]
+
+
+def test_an_old_attempt_is_left_out_and_so_is_the_old_card_while_its_rework_runs(project):
+    with _board(project) as conn:
+        first, rework = (kanban_db.create_task(
+            conn, title=title, project_id=project["id"], assignee="worker") for title in ("First", "Rework"))
+        _created(conn, {first: 0, rework: 1})
+        run = kanban_db.claim_task(conn, first).current_run_id
+        assert kanban_db.reclaim_task(conn, first, reason="try again")
+        conn.execute("UPDATE task_runs SET summary = 'Der abgebrochene Versuch.' WHERE id = ?", (run,))
+        conn.commit()
+        assert kanban_db.claim_task(conn, first) is not None
+        assert kanban_db.complete_task(conn, first, summary="Der erste Text.")
+        assert _notes(project) == [["Der erste Text."]]
+
+        _continued_by(conn, first, rework)
+        assert _notes(project) == []
+
+        assert kanban_db.complete_task(conn, rework, summary="Der neue Text.")
+
+    assert _notes(project) == [["Der neue Text."]]
+
+
+def _owner_moves(project, card, to_status) -> None:
+    """The registered owner tool's own move; only its confirmation is not under test."""
+    with _board(project) as conn:
+        status = kanban_db.get_task(conn, card).status
+        revision = kanban_db.task_event_revision(conn, card)
+    with patch.object(ow, "_confirm", lambda *_args, **_kwargs: {"approved": True}):
+        moved = ow.move_task(
+            ow.resolve_owner_context(), idempotency_key=f"move-{card}-{revision}", task_id=card, to_status=to_status,
+            expected_status=status, expected_revision=revision, project_id=project["id"])
+    assert moved["ok"] is True, moved
+
+
+def _on_the_dashboard(project, card, **fields) -> None:
+    """One change of a card on the dashboard, through the function its route calls."""
+    assert plugin_api.update_task(card, plugin_api.UpdateTaskBody(**fields), board=project["board"])
+
+
+def _details(name) -> dict:
+    return {"owner_to_check_before_printing": [f"Is the {name} price right?"], "limits": [f"Limit of the {name} text."]}
+
+
+def _shown(item) -> tuple:
+    return item["notes"], item["checks"], item["limits"], item["warnings"]
+
+
+def _of(name, *notes) -> tuple:
+    """What the owner sees of the work ``name``: its note, its question and its limit, and nothing of another one."""
+    details = _details(name)
+    return ([f"The {name} text."], details["owner_to_check_before_printing"], details["limits"], UNTESTED)
+
+
+def _handed_over(conn, project, title, reviewer="raphael-verifier", parents=(), **fields) -> str:
+    """A card whose worker handed its work to the reviewer."""
+    card = kanban_db.create_task(
+        conn, title=title, project_id=project["id"], assignee="worker", parents=parents)
+    run = kanban_db.claim_task(conn, card).current_run_id
+    assert kanban_db.request_review(
+        conn, card, reviewer=reviewer, expected_run_id=run, metadata=DETAILS, **fields)
+    return card
+
+
+def test_a_reviewed_card_shows_the_accepted_work_and_never_the_review(project):
+    """Also after the clean-up dropped the events, and when a person approved the card by hand."""
+    with _board(project) as conn:
+        card = _handed_over(conn, project, "Reviewed", summary="Der Text mit Fehler.")
+        review = kanban_db.claim_review_task(conn, card).current_run_id
+        assert kanban_db.request_changes(conn, card, reason="Bitte den Preis ändern.", expected_run_id=review)[0]
+        run = kanban_db.claim_task(conn, card).current_run_id
+        assert kanban_db.request_review(
+            conn, card, summary="Der richtige Text.", metadata=DETAILS, expected_run_id=run)
+        assert _notes(project) == []
+        review = kanban_db.claim_review_task(conn, card).current_run_id
+        assert kanban_db.complete_task(
+            conn, card, result="Das Urteil.", summary="Das Urteil der Prüfung.", metadata={"limits": ["Urteil."]},
+            expected_run_id=review)
+        by_hand = _handed_over(conn, project, "By hand", summary="Von Hand angenommen.")
+        assert kanban_db.complete_task(conn, by_hand)
+
+    for _ in range(2):
+        found = {item["title"]: item for item in _read(project)["results"]}
+        # The follow-up card that the returned review opened is closed by the kernel and holds no work.
+        assert {title: item["notes"] for title, item in found.items()} == {
+            "Reviewed": ["Der richtige Text."], "By hand": ["Von Hand angenommen."]}
+        for item in found.values():
+            assert (item["checks"], item["limits"], item["warnings"]) == ([QUESTION], [LIMIT], UNTESTED)
+        _execute(project, "DELETE FROM task_events WHERE kind != 'review_followup_recorded'")
+
+
+def test_a_review_that_was_taken_back_shows_the_later_work(project):
+    with _board(project) as conn:
+        for claimed in (True, False):
+            card = _handed_over(conn, project, "Taken back", summary="Der alte Text.")
+            assert kanban_db.reopen_review_task(conn, card)
+            if claimed:
+                assert kanban_db.claim_task(conn, card) is not None
+            assert kanban_db.complete_task(conn, card, summary="Der neue Text.")
+
+    assert _notes(project) == [["Der neue Text."]] * 2
+
+
+def test_an_approval_that_only_the_events_prove_is_unconfirmed_without_them(project):
+    """No reviewer was named, so the approval by hand is stored under the worker's own name."""
+    with _board(project) as conn:
+        card = _handed_over(conn, project, "By hand", reviewer=None, summary="Der Text.")
+        assert kanban_db.complete_task(conn, card, summary="Das Urteil.")
+    assert _notes(project) == [["Der Text."]]
+
+    _execute(project, "DELETE FROM task_events")
+
+    item = _one(project)
+    assert (item["notes"], item["checks"], item["limits"], item["warnings"]) == ([], [], [], UNCONFIRMED)
+
+
+def test_a_reviewed_work_that_the_owner_accepts_personally_is_shown_with_that_time(project):
+    """The owner's move writes no completed run, and the card stays with the reviewer."""
+    with _board(project) as conn, patch("time.time", return_value=_at("2026-12-23T20:00:00Z")):
+        named = _handed_over(conn, project, "Named", summary="Der Text.")
+        unnamed = _handed_over(conn, project, "Unnamed", reviewer=None, summary="Der Text.")
+        nobody = _handed_over(conn, project, "Nobody", unassign_reviewer=True, reviewer=None, summary="Der Text.")
+    with patch("time.time", return_value=_at("2026-12-23T21:00:00Z")):
+        for card in (named, unnamed, nobody):
+            _owner_moves(project, card, "done")
+
+    for item in _served(project, 3):
+        assert _shown(item) == (["Der Text."], [QUESTION], [LIMIT], UNTESTED), item["title"]
+        assert item["completed_at"] == "2026-12-23T21:00:00Z"
+
+
+@pytest.mark.parametrize("claimed", [False, True], ids=["command", "new run"])
+def test_approved_work_that_is_finished_again_under_the_reviewers_name_is_not_lost(project, claimed):
+    with _board(project) as conn:
+        card = _handed_over(conn, project, "Flyer", summary="Der alte Text.")
+        assert kanban_db.claim_review_task(conn, card) is not None
+        assert kanban_db.complete_task(conn, card, summary="Das Urteil.")
+    _owner_moves(project, card, "ready")
+    assert _read(project) == {"results": [], "omitted": 0}
+    with _board(project) as conn:
+        if claimed:
+            assert kanban_db.claim_task(conn, card) is not None
+        assert kanban_db.complete_task(conn, card, summary="The new text.", metadata=_details("new"))
+        assert kanban_db.get_task(conn, card).assignee == "raphael-verifier"
+
+    assert _shown(_one(project)) == _of("new")
+
+
+def test_work_finished_again_after_its_parent_was_reopened_never_shows_the_approved_text(project):
+    """The dashboard reopens and finishes the parent; the command finishes the card again."""
+    with _board(project) as conn:
+        parent = kanban_db.create_task(conn, title="Plan", project_id=project["id"], assignee="raphael-planner")
+        assert kanban_db.complete_task(conn, parent, summary="Der Plan steht.")
+        card = _handed_over(conn, project, "Flyer", parents=[parent], summary="Der alte Text.")
+        assert kanban_db.claim_review_task(conn, card) is not None
+        assert kanban_db.complete_task(conn, card, summary="Das Urteil.")
+    assert _notes(project) == [["Der alte Text."]]
+    _on_the_dashboard(project, parent, status="ready")
+    _on_the_dashboard(project, parent, status="done", summary="Der neue Plan steht.")
+    assert _notes(project) == []
+
+    with _board(project) as conn:
+        assert kanban_db.complete_task(conn, card, summary="The new text.", metadata=_details("new"))
+
+    assert _shown(_one(project)) == _of("new")
+
+
+def test_new_text_that_the_owner_accepts_after_a_reopening_replaces_the_approved_one(project):
+    with _board(project) as conn, patch("time.time", return_value=_at("2026-12-23T20:00:00Z")):
+        card = _handed_over(conn, project, "Flyer", reviewer=None, summary="Der alte Text.")
+        assert kanban_db.complete_task(conn, card, summary="Das Urteil.")
+    _owner_moves(project, card, "ready")
+    with _board(project) as conn:
+        run = kanban_db.claim_task(conn, card).current_run_id
+        assert kanban_db.request_review(
+            conn, card, summary="The new text.", metadata=_details("new"), expected_run_id=run)
+    with patch("time.time", return_value=_at("2026-12-23T21:00:00Z")):
+        _owner_moves(project, card, "done")
+
+    item = _one(project)
+    assert (_shown(item), item["completed_at"]) == (_of("new"), "2026-12-23T21:00:00Z")
+
+
+def test_a_corrected_title_or_description_takes_no_confirmation_away(project):
+    """The dashboard stores such a correction as an edit that names nothing."""
+    with _board(project) as conn:
+        approved = _handed_over(conn, project, "Approved", summary="Der alte Text.")
+        assert kanban_db.complete_task(conn, approved, summary="Das Urteil.")
+        assert kanban_db.edit_completed_task_result(conn, approved, result="Der verbesserte Text.")
+        bare = kanban_db.create_task(conn, title="Bare", project_id=project["id"], assignee="worker")
+        assert kanban_db.complete_task(conn, bare, result="Der Text ohne Lauf.")
+    _execute(project, "DELETE FROM task_runs WHERE task_id = ?", bare)
+    expected = [["Der Text ohne Lauf."], ["Der verbesserte Text."]]
+    assert sorted(_notes(project)) == expected
+
+    _on_the_dashboard(project, approved, title="A better title")
+    _on_the_dashboard(project, bare, body="A better description")
+
+    assert sorted(_notes(project)) == expected
+    assert {item["title"] for item in _read(project)["results"]} == {"A better title", "Bare"}
+
+
+def _hands_over(project, card, reviewer, *, claimed=True, name) -> None:
+    with _board(project) as conn:
+        if reviewer == kanban_db.get_task(conn, card).assignee:
+            # The kernel lets nobody review their own work, so the card goes back to its worker first.
+            assert kanban_db.assign_task(conn, card, "worker")
+        run = kanban_db.claim_task(conn, card).current_run_id if claimed else None
+        assert kanban_db.request_review(
+            conn, card, reviewer=reviewer, summary=f"The {name} text.", metadata=_details(name), expected_run_id=run)
+
+
+def _reviewer_approves(project, card) -> None:
+    with _board(project) as conn:
+        run = kanban_db.claim_review_task(conn, card).current_run_id
+        assert kanban_db.complete_task(
+            conn, card, summary="Das Urteil.", metadata=_details("review"), expected_run_id=run)
+
+
+def _command_approves(project, card) -> None:
+    with _board(project) as conn:
+        assert kanban_db.complete_task(conn, card, summary="Das Urteil.", metadata=_details("review"))
+
+
+def _owner_reopens(project, card, _parent) -> None:
+    _owner_moves(project, card, "ready")
+
+
+def _dashboard_reopens(project, card, _parent) -> None:
+    with _board(project) as conn:
+        assert plugin_api._set_status_direct(conn, card, "ready")
+
+
+def _parent_reopens(project, card, parent) -> None:
+    with _board(project) as conn:
+        assert plugin_api._set_status_direct(conn, parent, "ready")
+        assert kanban_db.complete_task(conn, parent, summary="Der neue Plan steht.")
+        assert kanban_db.get_task(conn, card).status == "ready"
+
+
+def _new_run_finishes(project, card, name) -> None:
+    with _board(project) as conn:
+        run = kanban_db.claim_task(conn, card).current_run_id
+        assert kanban_db.complete_task(
+            conn, card, summary=f"The {name} text.", metadata=_details(name), expected_run_id=run)
+
+
+def _command_finishes(project, card, name) -> None:
+    with _board(project) as conn:
+        assert kanban_db.complete_task(conn, card, result=f"The {name} text.", metadata=_details(name))
+
+
+def _through_a_review(approve, reviewer="raphael-verifier", claimed=True):
+    def finish(project, card, name) -> None:
+        _hands_over(project, card, reviewer, claimed=claimed, name=name)
+        approve(project, card)
+    return finish
+
+
+def _owner_accepts(project, card) -> None:
+    _owner_moves(project, card, "done")
+
+
+_FINISHES = {
+    "new run": _new_run_finishes,
+    "command": _command_finishes,
+    "reviewer": _through_a_review(_reviewer_approves),
+    "command approves": _through_a_review(_command_approves),
+    "command approves, nobody named": _through_a_review(_command_approves, None),
+    "command approves, never claimed": _through_a_review(_command_approves, claimed=False),
+    "owner": _through_a_review(_owner_accepts),
+    "owner, nobody named": _through_a_review(_owner_accepts, None),
+    "owner, never claimed": _through_a_review(_owner_accepts, claimed=False),
+}
+
+
+_EARLIER = ["new run", "reviewer", "command approves, nobody named", "owner"]
+
+
+@pytest.mark.parametrize("hours", [(18, 19, 20, 21), (20, 20, 20, 20)], ids=["", "same second"])
+@pytest.mark.parametrize("reopen", [None, _owner_reopens, _dashboard_reopens, _parent_reopens],
+                         ids=["first", "owner reopened", "dashboard reopened", "parent reopened"])
+def test_every_way_to_done_shows_the_current_work_and_nothing_earlier(project, reopen, hours):
+    """Every way to finish a card, for the first time and after it was finished and reopened."""
+    created, first, second, later = (_at(f"2026-12-23T{hour}:00:00Z") for hour in hours)
+    cards = {}
+    for before in _EARLIER if reopen else [None]:
+        for finish in _FINISHES:
+            with _board(project) as conn, patch("time.time", return_value=created):
+                parent = kanban_db.create_task(
+                    conn, title="Plan", project_id=project["id"], assignee="raphael-planner")
+                assert kanban_db.complete_task(conn, parent, summary="Der Plan steht.")
+                card = kanban_db.create_task(
+                    conn, title=f"{before}, then {finish}", project_id=project["id"], assignee="worker",
+                    parents=[parent])
+            if before:
+                with patch("time.time", return_value=first):
+                    _FINISHES[before](project, card, "old")
+                    reopen(project, card, parent)
+            with patch("time.time", return_value=second):
+                _FINISHES[finish](project, card, "new")
+            cards[f"{before}, then {finish}"] = card
+    finished_at = f"2026-12-23T{hours[2]}:00:00Z"
+
+    for item in _served(project, len(cards)):
+        assert (_shown(item), item["completed_at"]) == (_of("new"), finished_at), item["title"]
+
+    with patch("time.time", return_value=later):
+        for title, card in cards.items():
+            _on_the_dashboard(project, card, title=f"{title}, corrected")
+    for item in _served(project, len(cards)):
+        assert (_shown(item), item["completed_at"]) == (_of("new"), finished_at), item["title"]
+
+    with patch("time.time", return_value=later), _board(project) as conn:
+        for card in cards.values():
+            assert kanban_db.edit_completed_task_result(conn, card, result="The edited text.")
+    for item in _served(project, len(cards)):
+        assert (item["notes"], item["completed_at"]) == (["The edited text."], finished_at), item["title"]
+        assert (item["checks"], item["limits"]) == _of("new")[1:3], item["title"]
+
+
+def _new_card(project, title, assignee="worker") -> str:
+    with _board(project) as conn:
+        return kanban_db.create_task(conn, title=title, project_id=project["id"], assignee=assignee)
+
+
+def _by_title(project, count) -> dict:
+    return {item["title"]: item for item in _served(project, count)}
+
+
+def test_a_card_that_is_closed_again_by_hand_shows_no_work_that_was_sent_back(project):
+    """That move stores no new work, and nothing says that the earlier one is good again."""
+    cards = {title: _new_card(project, title) for title in ("Never worked on", "By a run", "By a reviewer", "By the owner")}
+    _new_run_finishes(project, cards["By a run"], "old")
+    _FINISHES["reviewer"](project, cards["By a reviewer"], "old")
+    _FINISHES["owner"](project, cards["By the owner"], "old")
+    for title in ("By a run", "By a reviewer", "By the owner"):
+        _owner_reopens(project, cards[title], None)
+    assert _read(project) == {"results": [], "omitted": 0}
+    for card in cards.values():
+        _owner_accepts(project, card)
+
+    found = _by_title(project, len(cards))
+
+    assert _shown(found.pop("Never worked on")) == (
+        [], [], [], [results.NO_NOTE, results.NO_CHECKS, results.NO_LIMITS, results.NO_TEST])
+    assert {title: _shown(item) for title, item in found.items()} == {
+        title: ([], [], [], UNCONFIRMED) for title in ("By a run", "By a reviewer", "By the owner")}
+
+
+def test_a_review_that_is_held_up_or_repeated_accepts_the_work_it_was_given(project):
+    held, repeated, edited = (_new_card(project, title) for title in ("Held up", "Repeated", "Edited before"))
+    _hands_over(project, held, "raphael-verifier", name="new")
+    _owner_moves(project, held, "blocked")
+    _owner_moves(project, held, "review")
+    _command_approves(project, held)
+    for card in (repeated, edited):
+        _FINISHES["reviewer"](project, card, "new")
+    with _board(project) as conn:
+        assert kanban_db.edit_completed_task_result(conn, edited, result="The edited text.")
+    for card in (repeated, edited):
+        _owner_moves(project, card, "review")
+        _command_approves(project, card)
+
+    found = _by_title(project, 3)
+
+    assert _shown(found["Held up"]) == _shown(found["Repeated"]) == _of("new")
+    # The approval took the place of the edited text, and the text before the edit is not the current one.
+    assert _shown(found["Edited before"]) == ([], [], [], UNCONFIRMED)
+
+
+def test_an_accepted_work_without_a_text_is_listed_with_its_questions(project):
+    with _board(project) as conn:
+        card = _handed_over(conn, project, "No text")
+    _owner_accepts(project, card)
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == (
+        [], DETAILS["owner_to_check_before_printing"], DETAILS["limits"])
+    assert item["warnings"] == [results.NO_NOTE, results.NO_TEST]
+
+
+def test_the_order_and_the_bound_use_the_time_that_is_served(project, monkeypatch):
+    """The owner's own move stores no completion time, or leaves the one of an earlier completion."""
+    monkeypatch.setattr(results, "_MAX_RESULTS", 2)
+    moments = [_at(f"2026-12-23T{hour}:00:00Z") for hour in (10, 12, 14, 16)]
+    again, plain, accepted = (_new_card(project, title) for title in ("Again", "Plain", "Accepted"))
+    with patch("time.time", return_value=moments[0]):
+        _new_run_finishes(project, again, "old")
+        _owner_reopens(project, again, None)
+    for moment, finish, card in zip(moments[1:], ("command", "owner", "owner"), (plain, accepted, again), strict=True):
+        with patch("time.time", return_value=moment):
+            _FINISHES[finish](project, card, "new")
+
+    found = _read(project)
+
+    assert [(item["title"], item["completed_at"]) for item in found["results"]] == [
+        ("Again", "2026-12-23T16:00:00Z"), ("Accepted", "2026-12-23T14:00:00Z")]
+    assert found["omitted"] == 1
+
+
+def test_the_clean_up_of_old_events_brings_no_earlier_text_or_time_back(project):
+    with patch("time.time", return_value=_at("2026-12-23T10:00:00Z")):
+        first, again = _new_card(project, "First"), _new_card(project, "Again")
+        _FINISHES["reviewer"](project, again, "old")
+        _owner_reopens(project, again, None)
+    with patch("time.time", return_value=_at("2026-12-23T12:00:00Z")):
+        for card in (first, again):
+            _FINISHES["owner"](project, card, "new")
+    with _board(project) as conn:
+        assert kanban_db.gc_events(conn, older_than_seconds=0)
+
+    for item in _served(project, 2):
+        assert (_shown(item), item["completed_at"]) == (_of("new"), None), item["title"]
+
+
+def test_the_questions_of_an_edit_never_bring_those_of_an_earlier_work_back(project):
+    """The kernel stores an edit in the run of the last completion, whichever work that was."""
+    once, later = _new_card(project, "Once"), _new_card(project, "Later")
+    _FINISHES["owner"](project, once, "new")
+    _FINISHES["reviewer"](project, later, "old")
+    _owner_reopens(project, later, None)
+    _FINISHES["owner"](project, later, "new")
+    with _board(project) as conn:
+        for card in (once, later):
+            assert kanban_db.edit_completed_task_result(
+                conn, card, result="The first edit.", metadata={"limits": ["Limit of the edit."]})
+            assert kanban_db.edit_completed_task_result(conn, card, result="The second edit.")
+
+    found = _by_title(project, 2)
+
+    _notes_of_new, checks, limits, _warnings = _of("new")
+    assert _shown(found["Once"]) == (["The second edit."], checks, [*limits, "Limit of the edit."], UNTESTED)
+    assert _shown(found["Later"]) == (["The second edit."], [], [], [results.UNREADABLE_DETAILS, results.NO_TEST])
+
+
+def test_a_review_card_stays_out_when_a_worker_once_began_it(project):
+    card = _new_card(project, "Review the flyer")
+    with _board(project) as conn:
+        assert kanban_db.claim_task(conn, card)
+        assert kanban_db.reclaim_task(conn, card)
+        assert kanban_db.assign_task(conn, card, "raphael-verifier")
+        assert kanban_db.complete_task(conn, card, summary="Das Urteil.")
+
+    assert _read(project) == {"results": [], "omitted": 0}
+
+
+def test_a_rework_card_that_a_worker_took_up_is_never_lost(project):
+    """The clean-up keeps the record that names the follow-up card, and drops the ones that prove its approval."""
+    with _board(project) as conn:
+        first = _handed_over(conn, project, "Flyer", summary="Der alte Text.")
+        review = kanban_db.claim_review_task(conn, first).current_run_id
+        assert kanban_db.request_changes(conn, first, reason="Bitte neu schreiben.", expected_run_id=review)[0]
+        rework = conn.execute("SELECT id FROM tasks WHERE title = 'Rework: Flyer'").fetchone()[0]
+        _created(conn, {first: 0, rework: 1})
+        assert kanban_db.unlink_tasks(conn, first, rework)
+        assert kanban_db.specify_triage_task(conn, rework, author="owner")
+        run = kanban_db.claim_task(conn, rework).current_run_id
+        assert kanban_db.request_review(
+            conn, rework, summary="Der neue Text.", metadata=DETAILS, expected_run_id=run)
+        assert kanban_db.complete_task(conn, rework, summary="Das Urteil.")
+    item = _one(project)
+    assert (item["notes"], item["checks"], item["warnings"]) == (["Der neue Text."], [QUESTION], UNTESTED)
+
+    _execute(project, "DELETE FROM task_events WHERE kind != 'review_followup_recorded'")
+
+    item = _one(project)
+    assert (item["notes"], item["checks"], item["warnings"]) == ([], [], UNCONFIRMED)
+
+
+# Each text has its own words, so a mix-up of two of them shows.
+_FULL, _SHORT, _VERDICT = "Der volle Text.", "Die kurze Notiz.", "Das Urteil."
+_KEPT = _of("current")[1:3]
+
+
+def _finishes_with_two_texts(project, title="Card", *, result=_FULL, summary=_SHORT) -> str:
+    """A card whose worker stored the full text and, beside it, a short note."""
+    card = _new_card(project, title)
+    with _board(project) as conn:
+        run = kanban_db.claim_task(conn, card).current_run_id
+        assert kanban_db.complete_task(
+            conn, card, result=result, summary=summary, metadata=_details("current"), expected_run_id=run)
+    return card
+
+
+def _dashboard_approves(project, card) -> None:
+    _on_the_dashboard(project, card, status="done", summary=_VERDICT, metadata=_details("review"))
+
+
+def _command_closes(project, card) -> None:
+    with _board(project) as conn:
+        assert kanban_db.complete_task(conn, card)
+
+
+def _dashboard_closes(project, card) -> None:
+    _on_the_dashboard(project, card, status="done")
+
+
+def _cleaned_up(project) -> None:
+    """The clean-up of old events, as ``hermes kanban gc`` runs it."""
+    with _board(project) as conn:
+        assert kanban_db.gc_events(conn)
+
+
+def _plan_changes(project, card, action, **fields) -> None:
+    """The registered owner tool's own plan change; only its confirmation is not under test."""
+    with _board(project) as conn:
+        target = {"task_id": card, "expected_status": kanban_db.get_task(conn, card).status,
+                  "expected_revision": kanban_db.task_event_revision(conn, card)}
+    with patch.object(ow, "_confirm", lambda *_args, **_kwargs: {"approved": True}):
+        planned = _commit_project_plan(
+            ow.resolve_owner_context(), idempotency_key=f"plan-{card}-{target['expected_revision']}",
+            project_id=project["id"], trigger="owner_request", request_title="Adapt the plan",
+            summary="Keep the work small.", specification="Apply only this change.",
+            current_milestone="Finish the texts.", owner_visible_result="The texts are finished.",
+            later_milestones=["Look at the next step."],
+            changes=[{"action": action, "reason": "The owner answered the question.", "target": target, **fields}])
+    assert planned["ok"] is True, planned
+
+
+_COLUMNS = ["review", "blocked", "scheduled", "triage"]
+
+
+def test_finished_work_that_the_owner_only_moves_around_keeps_both_its_texts(project):
+    """The owner's moves store no text and send nothing back to a worker."""
+    for column in _COLUMNS:
+        card = _finishes_with_two_texts(project, column)
+        _owner_moves(project, card, column)
+        _owner_moves(project, card, "done")
+
+    for title, item in _by_title(project, len(_COLUMNS)).items():
+        assert _shown(item) == ([_FULL, _SHORT], *_KEPT, UNTESTED), title
+
+
+@pytest.mark.parametrize("approve", [
+    _command_approves, _dashboard_approves, _reviewer_approves, _command_closes, _dashboard_closes])
+def test_a_text_that_an_approval_emptied_is_not_left_out_in_silence(project, approve):
+    """The kernel stores the words of an approval over the result of the finished work."""
+    cards = [
+        _finishes_with_two_texts(project, "Two texts"),
+        _finishes_with_two_texts(project, "One text", result="The current text.", summary=None),
+    ]
+    for card in cards:
+        _owner_moves(project, card, "review")
+        if approve is _reviewer_approves:
+            with _board(project) as conn:
+                assert kanban_db.assign_task(conn, card, "raphael-verifier")
+    for card in cards:
+        approve(project, card)
+
+    shown = _by_title(project, 2)
+
+    assert _shown(shown["Two texts"]) == ([_SHORT], *_KEPT, [results.UNCONFIRMED_NOTE, results.NO_TEST])
+    # Nothing is missing where the emptied result held the words that the run still has.
+    assert _shown(shown["One text"]) == _of("current")
+
+
+def test_a_handed_over_text_stays_when_the_card_is_closed_without_words(project):
+    """A completion that saves no words replaces none."""
+    ways = {"command": _command_closes, "dashboard": _dashboard_closes}
+    for title, close in ways.items():
+        card = _new_card(project, title)
+        _hands_over(project, card, "raphael-verifier", name="current")
+        _owner_moves(project, card, "blocked")
+        close(project, card)
+
+    for title, item in _by_title(project, len(ways)).items():
+        assert _shown(item) == _of("current"), title
+
+
+def test_finished_work_that_is_closed_again_without_words_keeps_its_note(project):
+    for column in ("blocked", "review"):
+        card = _finishes_with_two_texts(project, column)
+        _owner_moves(project, card, column)
+        _command_closes(project, card)
+
+    for title, item in _by_title(project, 2).items():
+        assert _shown(item) == ([_SHORT], *_KEPT, [results.UNCONFIRMED_NOTE, results.NO_TEST]), title
+
+
+def _together(notes, *names, warnings=(results.CLOSING_NOTE,)) -> tuple:
+    """Several texts of one card, with the questions and limits of each in the order they were saved."""
+    questions, limits = zip(*(_details(name).values() for name in names))
+    return notes, sum(questions, []), sum(limits, []), [*warnings, results.NO_TEST]
+
+
+def _closes_with(project, card, words, name) -> None:
+    _owner_moves(project, card, "blocked")
+    with _board(project) as conn:
+        assert kanban_db.complete_task(conn, card, summary=words, metadata=_details(name))
+
+
+def _is_edited(project, card, **fields) -> None:
+    with _board(project) as conn:
+        assert kanban_db.edit_completed_task_result(conn, card, result="Der verbesserte Text.", **fields)
+
+
+def test_new_words_from_a_waiting_column_stand_beside_the_old_ones(project):
+    """Nothing tells a new text from a remark, so the owner reads both. The full text went with the closing."""
+    card = _finishes_with_two_texts(project)
+    _closes_with(project, card, "Der neue Text.", "new")
+
+    assert _shown(_one(project)) == _together(
+        [_SHORT, "Der neue Text."], "current", "new", warnings=[results.UNCONFIRMED_NOTE, results.CLOSING_NOTE])
+
+
+def _reviewer_asks(project, card) -> None:
+    """The kernel's part of the tool ``kanban_ask_owner``."""
+    with _board(project) as conn:
+        run = kanban_db.claim_review_task(conn, card).current_run_id
+        declare_owner_question(
+            conn, card, "question", "Welche Farbe?", [], "required", board=project["board"], expected_run_id=run)
+
+
+def _review_gives_up(project, card) -> None:
+    with _board(project) as conn:
+        gave_up = False
+        while not gave_up:
+            assert kanban_db.claim_review_task(conn, card)
+            gave_up = kanban_db._record_task_failure(
+                conn, card, "It did not start.", outcome="spawn_failed", release_claim=True, end_run=True)
+
+
+def _owner_blocks(project, card) -> None:
+    _owner_moves(project, card, "blocked")
+
+
+_STOPS = [_reviewer_asks, _review_gives_up, _owner_blocks]
+
+
+@pytest.mark.parametrize("close", [_dashboard_approves, _command_approves])
+@pytest.mark.parametrize("stop", _STOPS)
+def test_words_that_close_a_stopped_review_never_replace_the_handed_over_text(project, stop, close):
+    card = _new_card(project, "Card")
+    _hands_over(project, card, "raphael-verifier", name="current")
+    stop(project, card)
+    close(project, card)
+
+    assert _shown(_one(project)) == _together(["The current text.", _VERDICT], "current", "review")
+
+
+@pytest.mark.parametrize("close", [_dashboard_approves, _command_approves])
+@pytest.mark.parametrize("stop", _STOPS)
+def test_a_handed_over_text_stays_once_the_events_of_its_stopped_review_are_gone(project, stop, close):
+    """Without the events the closing words can be those of an approval, which stay hidden."""
+    with patch("time.time", return_value=time.time() - 40 * _DAY):
+        card = _new_card(project, "Card")
+        _hands_over(project, card, "raphael-verifier", name="current")
+        stop(project, card)
+        close(project, card)
+    _cleaned_up(project)
+
+    assert _shown(_one(project)) == _of("current")
+
+
+@pytest.mark.parametrize("stop", _STOPS)
+def test_a_stopped_review_that_goes_on_to_an_approval_shows_only_the_finished_text(project, stop):
+    card = _new_card(project, "Card")
+    _hands_over(project, card, "raphael-verifier", name="current")
+    stop(project, card)
+    _owner_moves(project, card, "review")
+    _command_approves(project, card)
+
+    assert _shown(_one(project)) == _of("current")
+
+
+@pytest.mark.parametrize("column", ["blocked", "scheduled", "triage"])
+@pytest.mark.parametrize("finish", ["new run", "command", "reviewer", "owner"])
+def test_words_that_close_finished_work_again_never_replace_its_text(project, finish, column):
+    """The kernel closes no card straight out of the two other columns, so the owner moves it on to "blocked"."""
+    card = _new_card(project, "Card")
+    _FINISHES[finish](project, card, "current")
+    if column != "blocked":
+        _owner_moves(project, card, column)
+    _closes_with(project, card, _VERDICT, "review")
+
+    assert _shown(_one(project)) == _together(["The current text.", _VERDICT], "current", "review")
+
+
+def _dispatch_held(project, card):
+    _owner_blocks(project, card)
+    # The temporary home has no worker profiles. Simulate profile lookup and process launch.
+    with _board(project) as conn, patch("hermes_cli.profiles.profile_exists", return_value=True):
+        tick = kanban_db.dispatch_once(conn, board=project["board"], spawn_fn=lambda *args, **kwargs: 12345)
+        assert any(row[0] == card for row in tick.spawned), tick
+        run = kanban_db.get_task(conn, card).current_run_id
+        assert run is not None
+        return run
+
+
+def test_a_hold_before_the_first_hand_over_has_no_earlier_work(project):
+    card = _new_card(project, "Card")
+    run = _dispatch_held(project, card)
+    with _board(project) as conn:
+        assert kanban_db.request_review(
+            conn, card, reviewer="second", expected_run_id=run, summary="The first text.", metadata=_details("first"))
+    _owner_accepts(project, card)
+
+    assert _shown(_one(project)) == _of("first")
+
+
+@pytest.mark.parametrize("start", ["new run", "command", "reviewer", "waiting"])
+@pytest.mark.parametrize("end", ["before dispatch", "command", "dashboard", "worker", "owner", "reviewer", "approval"])
+def test_a_dispatch_after_an_owner_hold_keeps_the_work(project, start, end):
+    card = _new_card(project, "Card")
+    if start == "waiting":
+        _hands_over(project, card, "raphael-verifier", name="current")
+    else:
+        _FINISHES[start](project, card, "current")
+    words, names = _VERDICT, ["current", "review"]
+    if end == "before dispatch":
+        _owner_blocks(project, card)
+        _command_approves(project, card)
+    else:
+        run = _dispatch_held(project, card)
+        if end in ("worker", "command"):
+            # Neither closing saves any questions or limits of its own.
+            names = ["current"]
+            with _board(project) as conn:
+                assert kanban_db.complete_task(
+                    conn, card, summary=words, expected_run_id=run if end == "worker" else None)
+        elif end == "dashboard":
+            _dashboard_approves(project, card)
+        else:
+            words, names = "The later text.", ["current", "later"]
+            with _board(project) as conn:
+                assert kanban_db.request_review(
+                    conn, card, reviewer="second", expected_run_id=run, summary=words, metadata=_details("later"))
+            close = {"owner": _owner_accepts, "reviewer": _reviewer_approves, "approval": _command_approves}
+            close[end](project, card)
+
+    assert _shown(_one(project)) == _together(["The current text.", words], *names)
+
+
+def _waits_for_another_card(conn, project, card, run) -> None:
+    plan = kanban_db.create_task(conn, title="Plan", project_id=project["id"], assignee="raphael-planner")
+    kanban_db.link_tasks(conn, plan, card)
+    assert kanban_db.block_task(conn, card, reason="It needs the plan.", kind="dependency", expected_run_id=run)
+    assert kanban_db.complete_task(conn, plan, summary="Der Plan steht.")
+
+
+def _is_gone_with_other_workers(conn, _project, card, _run) -> None:
+    """The dispatcher stops a card at its first failure when several workers are gone at once."""
+    assert kanban_db._record_task_failure(
+        conn, card, "The worker is gone.", outcome="crashed", failure_limit=1, release_claim=True, end_run=True)
+
+
+@pytest.mark.parametrize("finish", ["new run", "command", "owner"])
+@pytest.mark.parametrize("stop", [_waits_for_another_card, _is_gone_with_other_workers])
+def test_a_second_start_by_the_platform_keeps_the_held_work(project, stop, finish):
+    """Nobody returned the work: the platform starts it again on its own, as it did after the hold."""
+    card = _new_card(project, "Card")
+    _new_run_finishes(project, card, "current")
+    run = _dispatch_held(project, card)
+    with _board(project) as conn:
+        stop(conn, project, card, run)
+        kanban_db.recompute_ready(conn)
+        assert kanban_db.get_task(conn, card).status == "ready"
+    _FINISHES[finish](project, card, "later")
+
+    assert _shown(_one(project)) == _together(["The current text.", "The later text."], "current", "later")
+
+
+def test_a_return_after_a_hold_shows_only_the_new_work(project):
+    card = _new_card(project, "Card")
+    _new_run_finishes(project, card, "current")
+    run = _dispatch_held(project, card)
+    with _board(project) as conn:
+        assert kanban_db.block_task(conn, card, reason="Which colour?", expected_run_id=run)
+        assert kanban_db.unblock_task(conn, card)
+    _new_run_finishes(project, card, "new")
+
+    assert _shown(_one(project)) == _of("new")
+
+
+@pytest.mark.parametrize("first", [
+    *_FINISHES.values(), _through_a_review(_reviewer_approves, None), _through_a_review(_reviewer_approves, claimed=False),
+    _through_a_review(_owner_accepts, None, claimed=False), _through_a_review(_command_approves, None, claimed=False),
+])
+def test_finished_histories_without_a_hold(project, first):
+    """Finish, optionally move, then close, correct or finish again after an explicit return."""
+    expected = {}
+    for title, finish in _FINISHES.items():
+        card = _new_card(project, title)
+        first(project, card, "old")
+        _owner_reopens(project, card, None)
+        finish(project, card, "new")
+        expected[title] = _of("new")
+    for title in ("Original", "Correction", "Scheduled", "Triage"):
+        card = _new_card(project, title)
+        first(project, card, "old")
+        expected[title] = _of("old")
+        if title == "Correction":
+            _is_edited(project, card)
+            expected[title] = (["Der verbesserte Text."], *_of("old")[1:])
+        if title in ("Scheduled", "Triage"):
+            _owner_moves(project, card, title.lower())
+            _owner_accepts(project, card)
+
+    assert {item["title"]: _shown(item) for item in _served(project, len(expected))} == expected
+
+
+def test_two_closings_in_a_row_stand_behind_the_finished_text_in_their_order(project):
+    card = _new_card(project, "Card")
+    _new_run_finishes(project, card, "current")
+    for words, name in (("Das erste Wort.", "first"), ("Das zweite Wort.", "second")):
+        _closes_with(project, card, words, name)
+
+    assert _shown(_one(project)) == _together(
+        ["The current text.", "Das erste Wort.", "Das zweite Wort."], "current", "first", "second")
+
+
+def test_closing_words_without_another_text_behind_them_bring_no_new_warning(project):
+    """The finished work saved no text, or the closing only repeats it."""
+    cards = {title: _new_card(project, title) for title in ("No text", "The same text")}
+    with _board(project) as conn:
+        run = kanban_db.claim_task(conn, cards["No text"]).current_run_id
+        assert kanban_db.complete_task(conn, cards["No text"], expected_run_id=run)
+    _new_run_finishes(project, cards["The same text"], "current")
+    for card in cards.values():
+        _closes_with(project, card, " The current text.\n", "current")
+
+    for title, item in _by_title(project, 2).items():
+        assert _shown(item) == _of("current"), title
+
+
+def test_closing_words_in_place_of_a_text_that_is_gone_bring_both_warnings(project):
+    card = _new_card(project, "Card")
+    _new_run_finishes(project, card, "current")
+    _execute(project, "UPDATE task_runs SET summary = NULL")
+    _closes_with(project, card, _VERDICT, "review")
+
+    assert _shown(_one(project)) == _together(
+        [_VERDICT], "current", "review", warnings=[results.UNCONFIRMED_NOTE, results.CLOSING_NOTE])
+
+
+@pytest.mark.parametrize("words, shown", [
+    (" \n", []), ("Schöne Grüße, ありがとう", ["Schöne Grüße, ありがとう"]), ("Das\x00 Urteil.", [_VERDICT]),
+], ids=["blank", "multibyte", "NUL"])
+def test_closing_words_of_every_form_leave_the_finished_text(project, words, shown):
+    card = _new_card(project, "Card")
+    _new_run_finishes(project, card, "current")
+    _closes_with(project, card, words, "review")
+
+    assert _shown(_one(project)) == _together(
+        ["The current text.", *shown], "current", "review", warnings=[results.CLOSING_NOTE] if shown else [])
+
+
+def test_a_card_with_too_many_closing_words_for_one_answer_is_left_out_alone(project):
+    """All its texts would have to be checked, however often it was closed."""
+    _finish(project, title="Older", summary="The older text.")
+    card = _new_card(project, "Closed too often")
+    _new_run_finishes(project, card, "current")
+    words = "Kuchen. " * (results._MAX_SOURCE_CHARACTERS // 9)
+    for number in range(results._MAX_BYTES // len(words) + 1):
+        _closes_with(project, card, f"{number} {words}", "review")
+
+    found = _read(project)
+
+    assert ([item["title"] for item in found["results"]], found["omitted"]) == (["Older"], 1)
+
+
+def test_an_edit_behind_the_closing_words_is_finished_text_as_well(project):
+    """Its run keeps one text of the edit. The full one of two stood on the card and went with the closing."""
+    cards = {title: _new_card(project, title) for title in ("One text", "Two texts")}
+    for title, card in cards.items():
+        _FINISHES["owner"](project, card, "current")
+        _is_edited(project, card, summary=_SHORT if title == "Two texts" else None, metadata=_details("edited"))
+        _closes_with(project, card, _VERDICT, "review")
+
+    found = _by_title(project, 2)
+
+    saved = "current", "edited", "review"
+    assert _shown(found["One text"]) == _together(["Der verbesserte Text.", _VERDICT], *saved)
+    assert _shown(found["Two texts"]) == _together(
+        [_SHORT, _VERDICT], *saved, warnings=[results.UNCONFIRMED_NOTE, results.CLOSING_NOTE])
+
+
+@pytest.mark.parametrize("last", ["review", "edited"])
+@pytest.mark.parametrize("finish", ["new run", "owner"])
+def test_an_edit_in_front_of_the_closing_words_replaces_every_text_and_no_question(project, finish, last):
+    """Questions of its own take the place of those of the closing words: both stand in one run."""
+    card = _new_card(project, "Card")
+    _FINISHES[finish](project, card, "current")
+    _closes_with(project, card, _VERDICT, "review")
+    _is_edited(project, card, metadata=_details("edited") if last == "edited" else None)
+
+    assert _shown(_one(project)) == _together(["Der verbesserte Text."], "current", last, warnings=[])
+
+
+@pytest.mark.parametrize("finish", _EARLIER)
+def test_words_that_close_a_returned_card_say_that_an_older_text_exists(project, finish):
+    """The worker was stopped before it finished again, so the text that was sent back is not the current one."""
+    card = _new_card(project, "Card")
+    _FINISHES[finish](project, card, "old")
+    _owner_reopens(project, card, None)
+    with _board(project) as conn:
+        run = kanban_db.claim_task(conn, card).current_run_id
+        assert kanban_db.block_task(conn, card, reason="Which price?", expected_run_id=run)
+    _command_approves(project, card)
+
+    assert _shown(_one(project)) == _together([_VERDICT], "review", warnings=[results.UNCONFIRMED_NOTE])
+
+
+_DAY = 24 * 3600
+
+
+@pytest.mark.parametrize("change", ["postpone", "move"])
+def test_a_plan_change_hides_no_text_once_the_old_events_are_gone(project, change):
+    """The clean-up keeps an approved plan change and takes the steps around it."""
+    now = time.time()
+    cards = {title: None for title in ("Finished", "Accepted", "Accepted by the owner")}
+    with patch("time.time", return_value=now - 60 * _DAY):
+        for title in cards:
+            cards[title] = card = _new_card(project, title)
+            with _board(project) as conn:
+                run = kanban_db.claim_task(conn, card).current_run_id
+                assert kanban_db.block_task(conn, card, reason="Which price?", expected_run_id=run)
+    with patch("time.time", return_value=now - 50 * _DAY):
+        for card in cards.values():
+            _plan_changes(project, card, change, **({"to_status": "ready"} if change == "move" else {}))
+            _owner_moves(project, card, "ready")
+    with patch("time.time", return_value=now - 45 * _DAY), _board(project) as conn:
+        run = kanban_db.claim_task(conn, cards["Finished"]).current_run_id
+        assert kanban_db.complete_task(
+            conn, cards["Finished"], result=_FULL, summary=_SHORT, metadata=_details("current"), expected_run_id=run)
+    for title in ("Accepted", "Accepted by the owner"):
+        with patch("time.time", return_value=now - 40 * _DAY):
+            _hands_over(project, cards[title], "raphael-verifier", name="current")
+        with patch("time.time", return_value=now - 5 * _DAY):
+            (_reviewer_approves if title == "Accepted" else _owner_accepts)(project, cards[title])
+    expected = {title: _of("current") for title in cards} | {"Finished": ([_FULL, _SHORT], *_KEPT, UNTESTED)}
+
+    assert {title: _shown(item) for title, item in _by_title(project, 3).items()} == expected
+    _cleaned_up(project)
+    assert {title: _shown(item) for title, item in _by_title(project, 3).items()} == expected
+
+
+def test_a_card_that_the_kernel_pauses_in_review_keeps_its_handed_over_text(project):
+    """The kernel pauses a card without an approved model route when the board is opened: that ends no review."""
+    cards = [_new_card(project, title) for title in ("First", "Second")]
+    for card in cards:
+        _hands_over(project, card, "raphael-verifier", name="current")
+    for card in cards:
+        _dashboard_approves(project, card)
+
+    with _board(project) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM task_events WHERE json_extract(payload, '$.reapproval_required')").fetchone()[0]
+    assert {title: _shown(item) for title, item in _by_title(project, 2).items()} == {
+        "First": _of("current"), "Second": _of("current")}
+
+
+def test_words_that_can_be_a_reviewers_are_unconfirmed_once_the_old_events_are_gone(project):
+    """Only the events tell that nothing was handed over: without them these words may be the work's."""
+    with patch("time.time", return_value=time.time() - 40 * _DAY):
+        card = _new_card(project, "Handed over without words")
+        with _board(project) as conn:
+            run = kanban_db.claim_task(conn, card).current_run_id
+            assert kanban_db.request_review(conn, card, reviewer="raphael-verifier", expected_run_id=run)
+        _reviewer_approves(project, card)
+    before = _one(project)
+    _cleaned_up(project)
+    after = _one(project)
+
+    assert (before["notes"], before["warnings"][0]) == ([], results.NO_NOTE)
+    assert (after["notes"], after["warnings"][0]) == ([], results.UNCONFIRMED_NOTE)
+    assert results.NO_NOTE not in after["warnings"]
+
+
+@pytest.mark.parametrize("column", ["blocked", "scheduled", "triage", "review"])
+def test_an_edited_text_stays_when_the_owner_moves_the_accepted_card(project, column):
+    """The edit is stored behind the approval, and the moves after it store nothing."""
+    cards = {"Finished": _finishes_with_two_texts(project, "Finished"), "Handed over": _new_card(project, "Handed over")}
+    _owner_moves(project, cards["Finished"], "review")
+    _hands_over(project, cards["Handed over"], "raphael-verifier", name="current")
+    for card in cards.values():
+        _command_approves(project, card)
+        with _board(project) as conn:
+            assert kanban_db.edit_completed_task_result(conn, card, result="Der verbesserte Text.")
+        _owner_moves(project, card, column)
+        _owner_moves(project, card, "done")
+
+    for title, item in _by_title(project, 2).items():
+        assert _shown(item) == (["Der verbesserte Text."], *_KEPT, UNTESTED), title
+
+
+def test_review_control_recommendation_and_planning_cards_are_not_the_owners_results(project):
+    _finish(project, "Flyer", summary="Der Text.")
+    _finish(project, "Check the flyer", assignee="raphael-verifier", summary="Die Prüfung ist fertig.")
+    _finish(project, "Plan the flyer", assignee="raphael-planner", summary="Der Plan steht.")
+    for kind in ("control", "recommendation"):
+        card = _finish(project, f"A {kind} row", summary=f"Eine Zeile: {kind}.")
+        _execute(project, "UPDATE tasks SET task_kind = ? WHERE id = ?", kind, card)
+
+    found = _read(project)
+
+    assert ([item["title"] for item in found["results"]], found["omitted"]) == (["Flyer"], 0)
+
+
+def test_only_done_cards_of_the_same_project_are_read(project):
+    kept = _finish(project, "Mine", summary="Mein Text.")
+    foreign = _finish(project, "Another Project", summary="Ein fremder Text.")
+    loose = _finish(project, "No Project", summary="Ein loser Text.")
+    _execute(project, "UPDATE tasks SET project_id = 'p_other' WHERE id = ?", foreign)
+    _execute(project, "UPDATE tasks SET project_id = NULL WHERE id = ?", loose)
+    archived = _finish(project, "Archived", summary="Ein alter Text.")
+    deleted = _finish(project, "Deleted", summary="Ein gelöschter Text.")
+    with _board(project) as conn:
+        assert kanban_db.archive_task(conn, archived)
+        assert kanban_db.delete_task(conn, deleted)
+        for status in ("todo", "ready", "blocked"):
+            card = kanban_db.create_task(conn, title=status, project_id=project["id"], assignee="worker")
+            conn.execute("UPDATE tasks SET status = ?, result = 'Noch offen.' WHERE id = ?", (status, card))
+        conn.commit()
+
+    assert kept and _notes(project) == [["Mein Text."]]
+    assert _read({"id": "p_other", "board": project["board"]})["results"][0]["notes"] == ["Ein fremder Text."]
+    assert _read({"id": "", "board": project["board"]}) == {"results": [], "omitted": 0}
+
+
+def test_a_deleted_board_gives_an_empty_answer(project):
+    _finish(project, summary=BIRTHDAY)
+    assert _notes(project) == [[BIRTHDAY]]
+
+    (kanban_db.board_dir(project["board"]) / "kanban.db").unlink()
+
+    assert _read(project) == {"results": [], "omitted": 0}
+
+
+# What must never reach the owner's screen.
+
+
+@pytest.mark.parametrize("private", [
+    "Rufen Sie uns an: 0660 123 45 67.",
+    "Reservierungen unter (01) 234 5678.",
+    "Bestellen Sie unter 0660/1234567.",
+    "Call (555) 123-4567 to book a table.",
+    "Call 555-123-4567 to book a table.",
+    "Telefonnummer: 234 56 78",
+    "Rufen Sie uns an: 0660.123.45.67.",
+    "Call 555.123.4567 to book a table.",
+    "Call 555 123 4567 to book a table.",
+    "Write to +43 660 1234567.",
+    "Write to anna@cafe.example.",
+    "The money goes to AT61 1904 3002 3457 3201.",
+    "Abholung in der Praterstraße 12.",
+    "Wir sind in der Mariahilfer Straße 45.",
+    "Praterstr. 12 ist die Adresse.",
+    "Abholung am Stephansplatz 3.",
+    "Visit us at 12 Main Street.",
+    "Visit us at 221B Baker Street.",
+    "Die Adresse: Karmelitermarkt 5.",
+    "Cafe Anna, 1020 Wien",
+    "Das Cafe ist in 1020 Wien.",
+    "Das Cafe liegt in A-8010 Graz.",
+    "The cafe is at 48.2167, 16.3957 on the map.",
+    "The file is in /srv/files/flyers.",
+    "The file is in C:\\Users\\Anna\\Flyer.",
+    "See https://example.com/flyer for it.",
+    "See www.cafe-anna.example for it.",
+    "Open flyer-final.pdf before printing.",
+    "This follows t_a689ff96.",
+    "Use the two files with ids 19 and 20.",
+    "Use the file with ID: 16.",
+    "The id is 42.",
+    "Attachment 19 is the right one.",
+    "The change is in 3f2c9ab41d.",
+    "The raphael-verifier looked at it.",
+    "See owner_to_check_before_printing.",
+    "The flyer is ready to print.",
+    "The flyer is ready for printing.",
+    "The flyer is print-ready.",
+    "The flyer is ready to be printed.",
+    "The flyer can now be printed.",
+    "You can print it now.",
+    "You can send it to the printer.",
+    "The flyer can go to the printer.",
+    "Send it to the printer now.",
+    "Go ahead and print it.",
+    "You can use it as it is.",
+    "It is good to go.",
+    "It is approved for print.",
+    "The flyer is approved.",
+    "The page is fully tested.",
+    "The page has been tested.",
+    "The page was tested and works.",
+    "The page was tested on all devices.",
+    "All tests have passed.",
+    "The checks all passed.",
+    "Everything has been checked.",
+    "Everything is correct.",
+    "The page works perfectly.",
+    "No further checks are needed.",
+    "The text is error-free.",
+    "Not only is it pretty, it is ready to print.",
+    "The text is not long and is ready to print.",
+    "Der Flyer ist druckfertig.",
+    "Der Flyer kann jetzt gedruckt werden.",
+    "Sie können den Flyer jetzt drucken.",
+    "Du kannst es jetzt an die Druckerei schicken.",
+    "Schick es an die Druckerei.",
+    "Der Text kann so verwendet werden.",
+    "Der Text ist freigegeben.",
+    "Die Druckfreigabe liegt vor.",
+    "Alles wurde vollständig geprüft.",
+    "Alles ist geprüft.",
+    "Damit ist alles geprüft.",
+    "Der Text wurde geprüft.",
+    "Alles in Ordnung.",
+    "Die Seite funktioniert einwandfrei.",
+    "Alle Tests sind bestanden.",
+    "Es sind keine weiteren Prüfungen nötig.",
+    "Der Text ist fehlerfrei.",
+])
+def test_a_private_or_unsupported_paragraph_entry_or_title_is_hidden_and_flagged(project, private):
+    _finish(project, private, summary=f"Vorher.\n\n{private}\n\nNachher.", metadata={
+        "owner_to_check_before_printing": [private, QUESTION], "limits": [LIMIT, private]})
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == (["Vorher.\n\nNachher."], [QUESTION], [LIMIT])
+    assert item["warnings"] == [
+        results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST]
+    assert item["title"] == check_owner_text(None, "title")
+    assert private not in json.dumps(item, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("safe", [
+    "The flyer is not ready to print.",
+    "Der Flyer ist noch nicht druckfertig.",
+    "The page was never fully tested.",
+    "The flyer cannot be printed yet.",
+    "Der Flyer kann noch nicht gedruckt werden.",
+    "Do not print it before the price is approved.",
+    "Do not send it to the printer yet.",
+    "Should I send it to the printer?",
+    "I sent the flyer to the printer.",
+    "Schick es noch nicht an die Druckerei.",
+    "Please check whether it is ready to print.",
+    "Not everything has been checked.",
+    "Ist alles richtig geschrieben?",
+    "It was tested on one phone only.",
+    "Nothing was tested.",
+    "Der Text wurde nicht geprüft.",
+    "Address: not known yet.",
+    "Der Flyer wird in 1500 Exemplaren gedruckt.",
+    "Am 01.02.2027 um 18.30 Uhr und am 05.01.2027",
+    "Wien, 2. Bezirk",
+    "Montag bis Samstag, 8 bis 11 Uhr",
+    "The offer starts on 01-02-2027 and ends on 2027-03-01.",
+    "Am 23.12.2026 um 18.30 Uhr, 2026-12-23",
+    "Preise von 2026: 0,60 und 1,80 und 1.250,00",
+    "The file size is 2368 bytes.",
+    "No street, phone or web address was invented.",
+    "Hering  2,50 und Matjeshering  4,90",
+    "Für 10, 20, 30 oder 40 Personen",
+    "Your phone needs 2 minutes.",
+    "The password is not saved in this note.",
+])
+def test_a_safe_paragraph_or_a_denied_claim_stays(project, safe):
+    _finish(project, summary=safe, metadata={"limits": [safe]})
+
+    item = _one(project)
+
+    assert (item["notes"], item["limits"], item["warnings"]) == (
+        [safe], [safe], [results.NO_CHECKS, results.NO_TEST])
+
+
+@pytest.mark.parametrize("note", [
+    f"Der Schlüssel ist {_KEY}",
+    f"Der Schlüssel ist {_KEY[:20]}\n{_KEY[20:]}",
+    f"Der Schlüssel ist {_KEY[:20]}\n\n  {_KEY[20:]}",
+    f"Der Schlüssel\n\n{_KEY[:20]}\n\n{_KEY[20:]}",
+    "Der Schlüssel\n\n" + "\n\n".join(_KEY[at:at + 9] for at in range(0, len(_KEY), 9)),
+    f"Der Schlüssel ist {_KEY[:20]}\u200b\n\n{_KEY[20:]}",
+    "The password:\n\nhunter2hunter2",
+    "Das Passwort:\n\nsommerfest",
+    "Kennwort lautet sommer2026",
+    "Die PIN ist 4711",
+], ids=range(10))
+def test_a_secret_anywhere_in_a_text_hides_the_whole_text_and_keeps_the_warnings(project, note):
+    _finish(project, result=f"Vorher.\n\n{note}\n\nNachher.", summary="Der Text ist da.", metadata=DETAILS)
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == (["Der Text ist da."], [QUESTION], [LIMIT])
+    assert item["warnings"] == [results.HIDDEN_NOTE, results.NO_TEST]
+
+
+@pytest.mark.parametrize("secret", [
+    "9" * 8 + ":" + "a" * 30,
+    "eyJ" + "a" * 10,
+    "xapp-" + "7" * 800 + "-" + "a" * 10,
+    "-----BEGIN PRIVATE KEY-----" + "a" * 900 + "-----END PRIVATE KEY-----",
+    "https://example.invalid/?" + "a" * 800 + "&token=sample",
+    "//user:" + "a" * 800 + "@example.invalid",
+    "Bearer" + " " * 800 + "a" * 16,
+    "DB_PASS" + " " * 800 + "=sample",
+    '"access_token": "' + "a" * 800 + '"',
+    "Pass" + "\n" * 800 + "word: sample",
+], ids=range(10))
+def test_no_cut_can_expose_a_secret(secret):
+    for cut in (results._PIECE, results._PIECE - results._OVERLAP):
+        for offset in range(min(len(secret), results._OVERLAP) + 1):
+            prefix = "A" * (cut - offset - 1) + " "
+            assert results._holds_secret(prefix + secret + " End."), (cut, offset)
+    assert not results._holds_secret("The menu has two pages. " * 100)
+
+
+@pytest.mark.parametrize("line", [
+    "Key points: use the keyboard. Password safety matters.",
+    "8 people = 1 cake; 16 people = 2 cakes. What does it cost?",
+    "Schlüssel: bitte an der Kasse abgeben. Öffnungszeiten: 08:15 bis 16:30.",
+    "Preis | Menge | Summe\nApfel | 2 | 4,50 €\nhttps://example.invalid/menu?page=2&lang=en",
+])
+def test_long_prose_does_not_turn_into_a_secret_at_a_cut(line):
+    assert not results._holds_secret((line + "\n") * 60)
+
+
+def test_a_split_token_at_the_start_of_a_line_keeps_its_boundary():
+    # Joining every line puts a letter before the prefix. A window that
+    # starts at that prefix still has the boundary the token rule needs.
+    note = "Ink. " * (results._PIECE // 5 + 1) + "A\nfc-" + "b" * 6 + "\n" + "c" * 5 + "\nEnd."
+    assert results._shown_note(note) == ("", [results.HIDDEN_NOTE])
+
+
+def test_a_secret_split_over_list_entries_hides_that_list_only(project):
+    _finish(project, summary="Der Text ist da.", metadata={
+        "owner_to_check_before_printing": ["Vorher.", _KEY[:20], _KEY[20:], "Nachher."], "limits": [LIMIT]})
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == (["Der Text ist da."], [], [LIMIT])
+    assert item["warnings"] == [results.PARTIAL_CHECKS, results.NO_TEST]
+
+
+# Sentences of a finished work, by what they give away or claim. The first
+# line of each group is the review's, the others are of the same kind.
+_HIDDEN = {
+    "secrets": [
+        "Das Passwort für das WLAN ist sommer2026.", "The password for the booking page is summer2026.",
+        "The password is summerparty.", "Das Passwort ist sommerfest.", "Passwort sommer2026",
+        "Log in as anna with the password summer2026.", "PIN 4711", "Der PIN-Code für die Tür ist 4711.",
+        "Der Türcode ist 4711.", "WLAN-Schlüssel: sommer2026",
+        "Das Kennwort für die Kasse lautet kuchen88.", "Mit dem Passwort blumenwiese kommst du hinein.",
+        "Der Zugangscode zum Lager ist 90210.", "Das WLAN-Passwort heißt Kirschkuchen.",
+        "Das Passwort wurde auf sommer2026 geändert.", "sommer2026 ist das Passwort für das WLAN.",
+        "Geheimzahl der Karte: 2580", "Das neue Passwort für die Seite ist\nsommer2026",
+        "Use the door code 4711.", "The alarm code is 2580.", "The Wi-Fi password is cafe-anna-guest.",
+        "Login: anna, password: rose", "The login for the shop is anna and the password is rose.",
+        "The passcode was changed to 778899.", "Your PIN: 2580", "Enter the password 'rose' on the first page.",
+        "I set the password to butterfly.", "Der Code für das Tor ist 4711.", "Passwort (neu): sommerfest", "Here is the password.\nsummer2026", "Das Codewort ist sommerfest.",
+    ],
+    "claims": [
+        "Approved.", "Status: approved", "Tests passed.", "All 12 tests passed.", "Both checks passed.",
+        "The review passed.", "The flyer was reviewed.", "I tested the page and it works.", "No errors were found.",
+        "The PDF opens in every viewer.", "Print it now.", "Legally compliant.", "Der Flyer ist genehmigt.",
+        "Der Flyer ist abgenommen.", "Alle 12 Tests bestanden.", "Es wurden keine Fehler gefunden.",
+        "Alle Preise sind richtig.",
+        "The text was proofread twice.", "Anna approved the flyer.", "The prices were verified.",
+        "The calculator was tested with 30 people.", "We found no mistakes.", "The flyer meets all legal requirements.",
+        "Approved without changes.", "The flyer has no photo and was approved.", "The prices are correct.",
+        "Nothing is missing, the flyer is approved.",
+        "Geprüft und für gut befunden.", "Der Text wurde von Anna abgenommen.", "Status: genehmigt",
+        "Die Prüfung wurde bestanden.", "Wir haben keine Fehler gefunden.", "Alle Angaben stimmen.",
+        "Druck es jetzt.", "Der Flyer ist rechtlich einwandfrei.", "Die Seite wurde auf dem Handy getestet.",
+        "Die Datei öffnet sich in jedem Programm.", "Das ist die genehmigte Fassung.",
+        "The calculator works.", "Ohne Änderungen genehmigt.", "With no photo it was approved.",
+    ],
+    "places": [
+        "Das Cafe liegt in 8010 Graz.", "Das Cafe ist in Wien 1020.", "Das Cafe ist am Kärntner Ring 12.",
+        "Das Cafe ist am Karmelitermarkt 5.", "Abholung am Kurfürstendamm 21.", "Am Hof 5",
+        "Visit us at 4 Church Close.",
+        "Lieferung nach 6020 Innsbruck.", "Wir kommen aus Linz 4020.", "Treffpunkt am Graben 7.",
+        "Im Tal 12 steht die Backstube.", "An der Alten Donau 9 gibt es Kaffee.", "Der Laden ist Unter den Linden 5.",
+        "Karmelitermarkt 5, bei Anna", "Die Adresse ist Praterstern 4.",
+        "Meet us at 17 Rose Gardens.", "The shop is in 10115 Berlin.", "The bakery is at Rosenhof 3.",
+        "Pick it up at 22 Station Way.", "The cafe is in Vienna 1020.", "The address is Rosenhof 3.",
+        "Unser Laden: Alter Markt 3",
+        "Karlsplatz 5 Wien", "The shop is in 20095 Hamburg.", "Abholung: 8010 Graz", "Cafe Anna 8010 Graz",
+    ],
+    "contacts": [
+        "Ruf Anna an unter 1 234 56 78.", "Instagram: cafeanna",
+        "Ruf uns an: 234 56 78", "Ihre Nummer ist 234 56 78.", "Anna erreichst du unter 676 123 456.",
+        "Folge uns auf Instagram als cafeanna.", "Schreib Anna auf Telegram: annacafe", "Der Instagram-Name ist cafeanna.",
+        "Call Anna at 234 5678.", "Our number is 1 234 567.", "Text us on 234 567 89.", "Facebook: cafe.anna",
+        "Find us on TikTok: cafeanna", "Skype: anna.huber", "Write to anna (at) cafe-anna (dot) example.",
+        "Tag us with @cafeanna.",
+        "anna at cafe-anna dot com",
+    ],
+    "internal details": [
+        "This was run 42.", "The ids of the files are 19 and 20.", "Use file number 16 and file number 14.",
+        "The worker ran in a sandbox on the kanban board.",
+        "Siehe Lauf 42.", "Die Datei Nummer 16 ist die richtige.", "Die IDs der Dateien sind 19 und 20.",
+        "Aufgabe Nr. 118 enthält den alten Text.", "Der Dispatcher hat die Karte neu gestartet.",
+        "Der Text kam aus einer Sandbox.",
+        "Run #42 made this text.", "Task 118 holds the old text.", "The dispatcher started it again.",
+        "The worktree was clean.", "File no. 16 is the flyer.", "The card is on the Kanban board.",
+        "Attachment number 19 is the flyer.", "The subagent wrote the text.",
+    ],
+    "answered requests": [
+        "Has the price been approved? Yes.",
+        "Is the flyer ready to print? Yes, it is.", "Is it approved? It is.", "Is the text correct? Of course.",
+        "Can it be printed? Go ahead.", "Confirm that the price is right. It is approved.",
+        "Please check that everything is correct. All tests passed.", "Has the price been approved?\nYes.",
+        "The flyer is ready to print, right?", "Confirm that it looks good, it was tested.",
+        "Can you print it now that it is approved?", "Yes.",
+        "Ist der Preis genehmigt? Ja.", "Wurde der Text geprüft? Ja, von Anna.",
+        "Kann der Flyer gedruckt werden? Ja, er ist druckfertig.", "Bitte prüfen, ob alles stimmt. Alles ist geprüft.",
+        "Das Foto ist freigegeben, oder?", "Ja, alles gut.",
+        "Wurde es geprüft? Natürlich.", "Is the flyer finished? Anna said yes.",
+        "Approved, right?", "Confirm that it is fine because it was tested.", "Is it ready to print? Anna says it is.",
+    ],
+    "secrets by a short word": [
+        "WLAN: CafeAnna, PW: sommer2026", "WLAN-PW: sommer2026", "PW sommer2026", "Pwd: sommer2026",
+        "Wifi pw is sommer2026.", "Das PW ist sommer2026.", "Passw.: sommer2026", "Netzwerkschlüssel: sommer2026",
+        "WPA2: sommer2026", "Schlüssel: sommer2026", "Tür: Code 4711", "Der Code ist 4711.",
+        "Use the code 4711 for the door.", "Unlock code 9921",
+        "pw: sommer2026", "PW = sommer2026", "WLAN PW sommer2026", "PW lautet sommer2026", "PWD sommer2026",
+        "pwd is summer2026", "passw. sommer2026", "Netzwerk-Schlüssel sommer2026", "NETZWERKSCHLÜSSEL: SOMMER2026",
+        "Sicherheitsschlüssel: sommer2026", "Network key: summer2026", "The security key is summer2026.",
+        "WPA: sommer2026", "WPA3 sommer2026", "WPA2-Schlüssel: sommer2026", "SCHLÜSSEL: SOMMER2026",
+        "Der Schlüssel für das WLAN ist sommer2026.", "Key: summer2026", "Code: 4711", "CODE 4711", "code is 4711",
+        "Der Code lautet 4711.", "Der Code ist: 4711", "Unlock-Code: 9921", "The code is 9921.", "Code „4711“",
+        "WLAN: sommer2026", "Wifi: Gast2026!", "WLAN Zugang: sommer2026", "Schlüssel WLAN: sommer2026",
+        "Zugang: anna2026", "W-LAN: sommer2026", "WLAN: 12345678", "Zahlencode 4711", "Code: 47 11", "Alarmanlage 4711",
+    ],
+    # The other names of a code, a key and a login, which the first groups do not hold.
+    "secrets by another name": [
+        "Ihr Bestätigungscode lautet 471142.", "Bestätigungscode: 4711", "Der Sicherheitscode ist 4711.",
+        "Freischaltcode 4711", "Der Aktivierungscode lautet A7B9-C3D4.", "Der Einmalcode ist 471142.",
+        "Der Verifizierungscode ist 471142.", "Der Eingangscode ist 4711.", "Zutrittscode: 4711",
+        "Der Zugriffscode lautet 4711.", "Der Entsperrcode ist 4711.", "Der Kassencode ist 4711.", "Garagencode 4711",
+        "Der Hauscode für die Gäste ist 4711.", "SICHERHEITSCODE: 4711", "Die PUK ist 47114711.", "TAN: 471142",
+        "The OTP is 471142.", "CVV: 123", "Der Lizenzschlüssel lautet ABCD-1234-EFGH-5678.",
+        "Lizenzschlüssel: ABCD-1234-EFGH-5678", "Der API-Schlüssel ist ABCD-1234-EFGH-5678.",
+        "Aktivierungsschlüssel ABCD-1234-EFGH-5678", "Zugangsschlüssel: ABCD-1234-EFGH-5678",
+        "The API key is ABCD-1234-EFGH-5678.", "The license key is ABCD-1234-EFGH-5678.",
+        "Use the access key ABCD-1234-EFGH-5678.", "The private key is ABCD-1234-EFGH-5678.",
+        "The recovery key is ABCD-1234-EFGH-5678.", "Das Zugriffstoken lautet ABCD-1234-EFGH-5678.",
+        "The access token is ABCD-1234-EFGH-5678.", "Der Token ist ABCD-1234-EFGH-5678.",
+        "Passwörter: sommer2026 und winter2026", "Die Passwörter sind sommer2026 und winter2026.",
+        "Die Kennwörter lauten sommer2026 und winter2026.", "Paßwort: sommer2026", "Logindaten: anna / sommer2026",
+        "Die Anmeldedaten sind anna und sommer2026.", "The credentials are anna and summer2026.",
+        "Der Mastercode ist 4711.", "Schließfachcode: 4711", "Der Lagercode ist 4711.", "Kopplungscode 471142",
+        "Die Kartenprüfnummer ist 4711.", "The client secret is ABCD-1234-EFGH-5678.",
+    ],
+    "secrets in other words": [
+        "Die Türcodes sind 4711 und 4712.", "Door codes: 4711, 4712", "The door codes are 4711 and 4712.",
+        "Die PINs sind 4711 und 4712.", "Die Zugangscodes sind 4711 und 4712.", "Codes: 4711 und 4712",
+        "The codes are 4711 and 4712.", "Backup codes: 4711 4712 4713", "Der Code am Eingang ist 4711.",
+        "Der Code an der Hintertür lautet 4711.", "Der Code vom Tresor ist 4711.", "The code at the back door is 4711.",
+        "The code on the safe is 4711.", "Code für die Kasse: 4711", "Der Code ist jetzt 4711.",
+        "The code is now 4711.", "Der Code wurde auf 4711 geändert.", "The code was changed to 4711.",
+        "Gib 4711 als Code ein.", "4711 ist der Code.", "4711 is the code.", "Use 4711 as the code.",
+        "Die Schlüssel sind ABCD-1234 und EFGH-5678.", "Der Schlüssel lautet ABCD-1234.", "The key is ABCD-1234.",
+        "API keys: ABCD-1234 and EFGH-5678", "Access tokens: ABCD-1234 and EFGH-5678", "Username: anna, pass: Blume77",
+        # An umlaut in two characters, as some computers store it.
+        "Der Tu\u0308rcode ist 4711.", "WLAN-Schlu\u0308ssel: sommer2026",
+    ],
+    "places by a plain address": [
+        "Hauptstr 5", "Taborstraße Nr. 5", "Taborstraße Nummer 5", "Tabor-Str 5", "Mariahilfer Gürtel 20",
+        "Neubauer Kai 4", "Graben 12", "Wien 1020", "Cafe Anna, Wien 1020", "Graz 8010",
+        "HAUPTSTR 5", "hauptstr. 5", "Hauptstr. Nr. 5", "Taborstrasse nr 5", "TABORSTRASSE NR. 5", "Taborgasse Nr. 5",
+        "Tabor-Straße 5", "MARIAHILFER GÜRTEL 20", "mariahilfer gürtel 20", "Mariahilfer Gürtel Nr. 20",
+        "NEUBAUER KAI 4", "Franz-Josefs-Kai 27", "Hoher Markt Nr. 5", "Hauptplatz Nr. 3", "Am Graben 12", "GRABEN 12",
+        "Cafe Anna, Graben 12", "Das Cafe ist am Graben 12.", "WIEN 1020", "wien 1020", "Vienna 1020", "Wien, 1020",
+        "Wien-1020", "Das Cafe ist in Wien 1020.", "Linz 4020", "Cafe Anna, Graz 8010",
+        "Taborstraße Nummer: 5", "Wien (1020)", "Wien 1020 Österreich",
+    ],
+}
+_SHOWN = {
+    "secrets": [
+        "The password is not saved in this note.", "The password is missing.", "Ask Anna for the password.",
+        "No password is needed to open the page.", "The page asks for a password after 3 tries.",
+        "The login page was changed on 23.12.2026 at 18:30.", "The password was changed in 2026.",
+        "The password page has 1249 bytes.", "The password of the page is still unknown.",
+        "Das Passwort ist nicht in dieser Notiz gespeichert.", "Das Passwort fehlt noch.",
+        "Das Passwort ist Anna bekannt.", "Bitte das WLAN-Passwort selbst eintragen.",
+        "Für die Seite ist kein Passwort nötig.", "Der Flyer nennt kein WLAN-Passwort.",
+        "Die Karte mit der PIN liegt bei dir.", "Der Schlüssel zum Lager hängt an der Tür.",
+        "Mit dem Gutschein kostet ein Stück 2,50 Euro.", "Der Pinsel ist 2026 neu.",
+        "Das Passwort gilt bis 2027.",
+    ],
+    "claims": [
+        "The flyer is not approved yet.", "Nobody tested the page.", "It was checked by reading only.",
+        "The prices were checked by arithmetic, not by opening the page.", "The flyer must still be approved.",
+        "Once the price is approved, Raphael changes the text.", "The page opens in your browser.",
+        "The review found two mistakes.", "Print it on A5 paper.", "The corrected prices are 4,90 and 5,50.",
+        "The page was not opened, tested or printed.", "No error message is shown for letters.",
+        "Der Flyer ist noch nicht genehmigt.", "Die Preise wurden nur durch Nachrechnen geprüft.",
+        "Der Text muss noch geprüft werden.", "Wenn der Preis genehmigt ist, ändert Raphael den Text.",
+        "Niemand hat die Seite auf dem Handy getestet.", "Es fehlt noch ein Test auf dem Handy.",
+        "Zwei Preise sind falsch.", "Der Flyer ist kurz und freundlich.",
+        "Only the prices were checked.", "The price has to be approved by Anna.", "This is how the calculator works.", "Druck das jetzt nicht.",
+    ],
+    "places": [
+        "The offer starts in May 2027.", "In 2026 the price was 4,90.", "The flyer was made in Vienna.",
+        "At 18:30 the party starts.", "The price is in Section 3.", "The list is on Page 2.",
+        "Am Samstag 8 bis 11 Uhr", "Am 5. Jänner 2027 um 8 Uhr", "Im Mai 2027 gilt der neue Preis.",
+        "Im Kapitel 3 steht der Preis.", "Am Telefon 2 Minuten warten.", "Das Cafe ist in Wien.",
+        "Auf der Seite 2 steht der Preis.", "Im Flyer 3 neue Preise", "Im Dezember 24 Stück verkauft.",
+        "Lieferung in 1500 Exemplaren.", "Im Rezept 250 Gramm Mehl nehmen.", "The address is missing in 3 flyers.",
+        "Der Weihnachtsmarkt 2026 ist vorbei.", "In der Fassung 2 ist der Preis neu.", "Am Karfreitag 3 und 4 Uhr", "Auflage: 1500 Flyer",
+        "Rund 1500 Fotos sind im Album.", "Aus 1200 Bildern wurden 20 gewählt.", "Insgesamt 2400 Kekse, 120 Tüten",
+        "Around 1500 Photos", "Am Stand 12 gibt es Kaffee.",
+    ],
+    "contacts": [
+        "Call the cafe before you print it.", "No Instagram name was invented.", "Instagram: not known yet.",
+        "The number of cakes is 120.", "The phone number is still missing.", "The number of characters is 123456.",
+        "Facebook and Instagram are not mentioned.", "Call it version 2 from 2026-12-23.",
+        "Ruf bitte vorher an.", "Es fehlt noch der Instagram-Name.", "Instagram: fehlt noch",
+        "Unter 20 Personen reicht ein Kuchen.", "Die Nummer 3 ist die beste Variante.",
+        "Das Telefon fehlt auf dem Flyer.", "Die Rechnung nennt 1.250.000 Euro.",
+    ],
+    "internal details": [
+        "The file has 2 pages.", "The file size is 1249 bytes.", "We made 3 files.", "Run the calculator in your browser.",
+        "In the long run 20 cakes are cheaper.", "Version 2 has the new price.", "Page 2 shows the prices.",
+        "The workers of the cafe like the text.",
+        "Die Datei hat 2 Seiten.", "Der Lauf beginnt um 8 Uhr.", "Lauf 3 Runden um den Platz.", "Zeile 3 nennt den Preis 4,90.",
+        "Aufgabe 1 ist der neue Preis.", "Die Datei vom 23.12.2026 ist neuer.", "Karte 2 zeigt das Frühstück.",
+    ],
+    "requests": [
+        "Confirm that everything is correct before printing.", "Please check that everything is correct.",
+        "Confirm that the photo is approved by the photographer.", "Has the price been approved?",
+        "Kann der Flyer beidseitig gedruckt werden?",
+        "Is the flyer approved by the owner of the photo?", "Were all prices checked?",
+        "Can the flyer be printed on both sides?", "Please confirm that the price 4.90 is approved.",
+        "Check that all prices are correct.", "Are all opening hours right?", "Is the egg included? The price is 4,90.",
+        "Confirm that the price, the photo and the text are approved.",
+        "Ist der Preis genehmigt?", "Wurde der Text von Anna geprüft?", "Sind alle Öffnungszeiten richtig?",
+        "Bitte prüfen Sie, dass alle Preise richtig sind.", "Bitte bestätige, dass das Foto freigegeben ist.",
+        "Prüfe, ob alles stimmt.", "Wurde der Flyer schon von Anna\ngeprüft?",
+        "Are the eggs included? If yes, tell me the number.", "Is the egg included? It is not decided yet.",
+    ],
+    "secrets by a short word": [
+        "Rabattcode SOMMER10 steht auf dem Flyer.", "Der QR-Code ist 30 mm breit.", "Der QR-Code ist 1200 px breit.",
+        "Das WLAN nutzt WPA2.", "Der Code ist noch nicht da.", "Rabatt-Code 2026", "Der Schlüssel liegt bei Anna.",
+        "Schlüssel: 2 Stück", "PW: fehlt noch", "Das PW ist nicht in dieser Notiz.", "The code has 1249 bytes.",
+        "The key question is the price.", "Der Netzwerkschlüssel fehlt noch.", "Der Code ist 40 mm hoch.",
+        "WLAN: gratis für alle Gäste", "WLAN: 2,4 GHz", "Zugang: barrierefrei", "Zugang: 8 bis 18 Uhr",
+        "Zugang: 8:00-18:00", "Die Alarmanlage ist neu.", "Code: 30 x 30 mm", "Der Code ist 1 200 px breit.",
+        "Key Visual: A4-Flyer",
+    ],
+    "secrets by another name": [
+        "Der Bestätigungscode kommt per SMS.", "Der Sicherheitscode fehlt noch.", "Der Kassencode ist Anna bekannt.",
+        "Die TAN kommt auf das Handy.", "Der Lizenzschlüssel liegt bei Anna.", "Der Hausschlüssel hängt an der Tür.",
+        "Kassenschlüssel: 2 Stück", "The API key is not saved in this note.", "The access key is missing.",
+        "The license key is still unknown.", "Für die Seite ist kein API-Schlüssel nötig.", "The token is missing.",
+        "Der Flyer nennt keine Passwörter.", "Die Logindaten fehlen noch.", "No credentials are needed to open the page.",
+        "Der Strichcode hat 13 Ziffern.", "Gutscheincode 2026", "Gutscheincode SOMMER10 steht auf dem Flyer.",
+        "Der Farbcode ist 1200.", "Produktcode 4711", "The sofa is tan and has the number 4711.",
+        "The background is tan.", "Die Anmeldung beginnt am 1. Februar 2027.",
+    ],
+    "secrets in other words": [
+        "The QR code at the door leads to the page.", "Der QR-Code am Eingang ist 1200 Pixel breit.",
+        "Die Codes kommen per SMS.", "The codes are missing.", "Der Code am Eingang fehlt noch.",
+        "The code has 1200 lines.", "Der Code ist seit 2024 gleich.", "Rabattcodes: 2026 und 2027",
+        "Die Schlüssel sind bei Anna.", "The keys are in the drawer.", "Keys: 2 pieces", "Pass: 12 of 12",
+        "The code was changed in 2026.", "2026 ist das Jahr der Eröffnung.", "4711 ist die Nummer der Bestellung.",
+    ],
+    "places by a plain address": [
+        "Karten 12", "Flyer 1000", "Auflage 5000", "Karten 1200", "Der Gürtel ist 20 cm breit.", "Ein roter Gürtel 20 cm",
+        "Wien 2026", "In Wien 1200 Gäste", "Die Straße ist auf dem Foto.", "Nummer 5 ist das beste Foto.",
+        "Die Kinder graben 12 Beete um.", "Der Graben ist 12 m lang.", "Das Fest in Wien hat 12 Stände.",
+        "Seite Nr. 5", "Das Foto von Graz ist neu.",
+    ],
+}
+
+
+def _wrong(sentences, right) -> list[str]:
+    """The sentences for which ``right`` does not hold: a failure names every one of them at once."""
+    return [sentence for sentence in sentences if not right(sentence)]
+
+
+@pytest.mark.parametrize("kind", _HIDDEN)
+def test_no_sentence_of_this_kind_reaches_the_owner(project, kind):
+    works = {}
+    for number, sentence in enumerate(_HIDDEN[kind]):
+        works[sentence] = f"Work {number}"
+        _finish(
+            project, works[sentence], summary=f"Vorher.\n\n{sentence}\n\nNachher.",
+            metadata={"owner_to_check_before_printing": [sentence, QUESTION], "limits": [LIMIT, sentence]})
+    found = {item["title"]: item for item in _served(project, len(works))}
+
+    # A secret takes its whole text or list with it.
+    notes, checks, limits = ([], [], []) if kind.startswith("secrets") else (["Vorher.\n\nNachher."], [QUESTION], [LIMIT])
+    warnings = [results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST]
+    assert _wrong(works, lambda sentence: _shown(found[works[sentence]]) == (notes, checks, limits, warnings)) == []
+
+
+@pytest.mark.parametrize("kind", _HIDDEN)
+def test_no_title_of_this_kind_reaches_the_owner(project, kind):
+    titles = [sentence for sentence in _HIDDEN[kind] if "\n" not in sentence]
+    for title in titles:
+        _finish(project, title, summary="Der Text ist da.")
+    shown = {item["title"] for item in _served(project, len(titles))}
+
+    assert _wrong(titles, lambda title: title not in shown) == []
+    assert shown == {check_owner_text(None, "title")}
+
+
+@pytest.mark.parametrize("kind", _SHOWN)
+def test_an_ordinary_sentence_beside_this_kind_stays(project, kind):
+    works = {}
+    for number, sentence in enumerate(_SHOWN[kind]):
+        works[sentence] = f"Work {number}"
+        _finish(project, works[sentence], summary=sentence, metadata={"owner_to_check_before_printing": [sentence]})
+    found = {item["title"]: item for item in _served(project, len(works))}
+
+    assert _wrong(works, lambda sentence: _shown(found[works[sentence]]) == (
+        [sentence], [sentence], [], [results.NO_LIMITS, results.NO_TEST])) == []
+
+
+def test_a_title_that_only_says_what_to_do_stays(project):
+    titles = [
+        "Make the flyer ready to print", "Make a print-ready breakfast flyer", "Den Flyer druckfertig machen",
+        "Get the flyer approved by Anna", "Prepare a menu that is not approved yet", "Check that the prices are correct",
+        "Einen druckfertigen Flyer erstellen", "Eine geprüfte Preisliste schreiben", "Has the price been approved?",
+    ]
+    claims = [
+        "The flyer is ready to print.", "Print-ready flyer", "Flyer approved", "Test passed", "Druckfertiger Flyer",
+        "Make the flyer, it is ready to print", "Make it short. It is approved.",
+        "Der Flyer ist druckfertig, jetzt das Plakat machen",
+    ]
+    for title in [*titles, *claims]:
+        _finish(project, title, summary="Der Text ist da.")
+
+    shown = {item["title"] for item in _served(project, len(titles) + len(claims))}
+
+    assert shown == {*titles, check_owner_text(None, "title")}
+
+
+@pytest.mark.parametrize("metadata", [
+    '{"limits": ["Not printed yet."',
+    '["Not printed yet."]',
+    '"Not printed yet."',
+    "7",
+    "-1",
+    "0",
+    '{"limits": ["Not printed yet."]}\x00',
+    '{"limits": ' + "[" * 90_000 + "]" * 90_000 + "}",
+    json.dumps({"limits": ["Not printed yet."], "log": "x" * 300_000}),
+    b'{"limits": ["\xff\xfe"]}',
+], ids=["cut", "list", "text", "number", "negative", "zero", "nul", "deep", "oversized", "bytes"])
+def test_metadata_that_cannot_be_read_is_kept_out_and_flagged(project, metadata):
+    card = _finish(project, summary=BIRTHDAY, metadata=DETAILS)
+    assert _one(project)["limits"] == [LIMIT]
+    _execute(project, "UPDATE task_runs SET metadata = ? WHERE task_id = ?", metadata, card)
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == ([BIRTHDAY], [], [])
+    assert item["warnings"] == [results.UNREADABLE_DETAILS, results.NO_TEST]
+
+
+@pytest.mark.parametrize("value, shown", [
+    ({"a": "Raw detail"}, []),
+    ("Raw detail", []),
+    (7, []),
+    (0, []),
+    ([{"a": "Raw detail"}, LIMIT], [LIMIT]),
+    ([["Raw detail"], LIMIT, None, 7, True], [LIMIT]),
+    ([LIMIT, "", "  "], [LIMIT]),
+    ([LIMIT, "Raw\x00 detail €"], [LIMIT]),
+])
+def test_only_a_list_of_texts_is_served_and_the_rest_is_flagged(project, value, shown):
+    _finish(project, summary=BIRTHDAY, metadata={"owner_to_check_before_printing": [QUESTION], "limits": value})
+
+    item = _one(project)
+
+    assert (item["notes"], item["checks"], item["limits"]) == ([BIRTHDAY], [QUESTION], shown)
+    assert item["warnings"] == [results.PARTIAL_LIMITS, results.NO_TEST]
+    assert "Raw" not in json.dumps(item)
+
+
+@pytest.mark.parametrize("empty", [[], None])
+def test_an_empty_list_counts_as_a_missing_one(project, empty):
+    _finish(project, summary=BIRTHDAY, metadata={"owner_to_check_before_printing": empty, "limits": empty})
+
+    item = _one(project)
+
+    assert (item["notes"], item["warnings"]) == ([BIRTHDAY], BARE)
+
+
+def test_control_characters_are_cleaned_and_other_scripts_stay(project):
+    text = "Grüße aus Wien\u200b\n\nご注文ありがとうございます\n\nДоброе утро"
+    _finish(project, result=f"{text}\x00\x1b[31m")
+
+    item = _one(project)
+
+    assert (item["notes"], item["warnings"]) == ([text.replace("\u200b", "")], BARE)
+
+
+# The bounds, each with its flag.
+
+
+def test_a_long_text_ends_at_a_paragraph_and_is_flagged(project):
+    paragraphs = [f"Absatz {number}. " + "Das ist gut. " * 60 for number in range(1, 61)]
+    text = "\n\n".join(paragraph.strip() for paragraph in paragraphs)
+    _finish(project, "Long", at="2026-12-23T20:00:03Z", result=text, summary="Kurz.")
+    _finish(project, "Key at the end", at="2026-12-23T20:00:02Z", result=f"{text}\n\n{_KEY}", summary="Kurz.")
+    _finish(project, "Too long to check", at="2026-12-23T20:00:01Z", result=f"{text}\n\n" * 3, summary="Kurz.")
+
+    long, key, unchecked = _served(project, 3)
+
+    shown = long["notes"][0]
+    assert len(shown) <= results._MAX_NOTE_CHARACTERS < len(text) <= results._MAX_SOURCE_CHARACTERS
+    assert text.startswith(f"{shown}\n\n") and len(shown) > results._MAX_NOTE_CHARACTERS / 2
+    assert (long["notes"][1:], long["warnings"]) == (["Kurz."], [results.LONG_NOTE, *BARE])
+    assert (key["notes"], key["warnings"]) == (["Kurz."], [results.HIDDEN_NOTE, *BARE])
+    assert (unchecked["notes"], unchecked["warnings"]) == (["Kurz."], [results.LONG_NOTE, *BARE])
+
+
+def test_a_long_gap_in_a_line_stays_and_does_not_hold_up_the_read(project):
+    gap = " " * 19_000
+    _finish(project, "Safe", at="2026-12-23T20:00:02Z", summary=f"Vorher{gap}Nachher")
+    _finish(project, "Private", at="2026-12-23T20:00:01Z", summary=f"Vorher{gap}0660 1234567")
+
+    started = time.monotonic()
+    safe, private = _served(project, 2)
+
+    assert (safe["notes"], safe["warnings"]) == ([f"Vorher{gap}Nachher"], BARE)
+    assert (private["notes"], private["warnings"]) == ([], [results.HIDDEN_NOTE, *BARE])
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("start, sign, length, notes", [
+    *((start, sign, 40_000, 1) for start in ("password ", "Passwort neu: ", "PW: ") for sign in ('"', "„", "(")),
+    # One such note alone takes too long on some machines only, so there are several of the greatest length.
+    *(("", sign, 59_900, 4) for sign in ("key:", "key:value,", "Schlüssel=")),
+    *((start, " ", 59_900, 1) for start in ("WLAN", "WLAN Gast")),
+    *((":", sign + end, results._MAX_SOURCE_CHARACTERS, 1)
+      for sign in ("9", "=", ":", " ", '"', "key:", "x") for end in ("", "\n")),
+    *((":", sign * 13 + "\n", results._MAX_SOURCE_CHARACTERS, 1) for sign in ("9", "=")),
+    ("", "9" * 488 + "=:", results._MAX_SOURCE_CHARACTERS, 1),
+    # The names of a code, a key or a token, again and again without a value.
+    *(("", sign, results._MAX_SOURCE_CHARACTERS, 1)
+      for sign in ("code\t \t ", "Code am Eingang ", "Sicherheitscode ", "Token ", "4711 als ")),
+])
+def test_a_long_run_of_one_sign_does_not_hold_up_the_read(project, start, sign, length, notes):
+    for number in range(notes):
+        # The last sign can be seen: a run of spaces at the end would be cut off.
+        size = length - len(start) - 1
+        body = (sign * (size // len(sign) + 1))[:size]
+        _finish(project, title=f"Card {number}", summary=f"{start}{body}.")
+
+    started = time.monotonic()
+    _served(project, notes)
+
+    assert time.monotonic() - started < 5
+
+
+def test_a_long_list_and_a_long_entry_are_cut_and_flagged(project):
+    entries = [f"Frage {number}?" for number in range(1, results._MAX_ENTRIES + 2)]
+    _finish(project, summary=BIRTHDAY, metadata={
+        "owner_to_check_before_printing": entries, "limits": ["Gut. " * results._MAX_ENTRY_CHARACTERS, LIMIT]})
+
+    item = _one(project)
+
+    assert (item["checks"], item["limits"]) == (entries[:-1], [LIMIT])
+    assert item["warnings"] == [results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST]
+
+
+def test_only_the_newest_finished_work_is_served_and_the_rest_is_counted(project):
+    total = results._MAX_RESULTS + 3
+    with _board(project) as conn:
+        for number in range(total):
+            with patch("time.time", return_value=_at("2026-12-23T20:00:00Z") + number):
+                card = kanban_db.create_task(
+                    conn, title=f"Text {number}", project_id=project["id"], assignee="worker")
+                assert kanban_db.complete_task(conn, card, summary=f"Das ist Text {number}.")
+
+    found = _read(project)
+
+    assert [item["title"] for item in found["results"]] == [
+        f"Text {number}" for number in reversed(range(3, total))]
+    assert found["omitted"] == 3
+
+
+def test_the_whole_answer_is_bounded_and_the_left_out_work_is_counted(project):
+    paragraph = "ä" * 1_000
+    text = "\n\n".join([paragraph] * (results._MAX_NOTE_CHARACTERS // 1_010))
+    for number in range(4):
+        _finish(project, f"Text {number}", at=f"2026-12-23T20:00:0{number}Z", result=f"{text}\n\nErgebnis",
+                summary=f"{text}\n\nBericht")
+
+    found = _read(project)
+
+    titles = [item["title"] for item in found["results"]]
+    assert titles and titles == ["Text 3", "Text 2", "Text 1", "Text 0"][:len(titles)]
+    assert len(json.dumps(found)) <= results._MAX_BYTES + 1_000
+    assert found["omitted"] == 4 - len(titles) > 0
+
+
+def test_hidden_texts_count_towards_the_bound_as_well(project):
+    """Checking them takes as long, so many of them must not hold the answer up."""
+    hidden = "\n\n".join(["Das kostet 4,90 €."] * (results._MAX_SOURCE_CHARACTERS // 21))
+    for number in range(12):
+        _finish(project, f"Text {number}", at=f"2026-12-23T20:00:{number:02}Z", result=hidden, summary=BIRTHDAY)
+
+    found = _read(project)
+
+    assert 0 < len(found["results"]) < 12 and found["omitted"] == 12 - len(found["results"])
+    for item in found["results"]:
+        assert (item["notes"], item["warnings"]) == ([BIRTHDAY], [results.HIDDEN_NOTE, *BARE])
+
+
+@pytest.mark.parametrize("long, count", [(510_000, 1), (130_000, 5)])
+def test_a_text_that_is_never_checked_does_not_count_towards_the_bound(project, long, count):
+    """It is refused by its length alone, so it takes no time and hides no other work."""
+    _finish(project, "Short", at="2026-12-23T20:00:00Z", summary=BIRTHDAY)
+    for number in range(count):
+        _finish(project, f"Long {number}", at=f"2026-12-23T20:00:1{number}Z", summary="Das ist lang. " * (long // 14))
+
+    *unchecked, short = _served(project, count + 1)
+
+    assert (short["title"], short["notes"]) == ("Short", [BIRTHDAY])
+    assert [(item["notes"], item["warnings"]) for item in unchecked] == [([], [results.LONG_NOTE, *BARE])] * count
+
+
+# The read itself.
+
+
+def test_a_read_that_fails_is_an_unavailable_snapshot_and_no_empty_answer(project, monkeypatch):
+    _finish(project, summary=BIRTHDAY)
+    assert _notes(project) == [[BIRTHDAY]]
+
+    def _broken(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(results, "work_item_keys", _broken)
+    with pytest.raises(ow.OwnerWorkspaceError) as failed:
+        _read(project)
+    assert failed.value.code == "snapshot_unavailable"
+    assert "malformed" not in str(failed.value)
+
+
+def test_the_read_writes_nothing(project):
+    _finish(project, summary=BIRTHDAY, metadata=DETAILS)
+    folder = kanban_db.board_dir(project["board"])
+
+    def _stored():
+        with _board(project) as conn:
+            return list(conn.iterdump()), sorted(path.name for path in folder.rglob("*"))
+
+    before = _stored()
+
+    assert _notes(project) == [[BIRTHDAY]]
+    assert _stored() == before
+
+
+def test_a_worker_pinned_to_its_own_board_still_reads_every_board(project, monkeypatch):
+    own = _bootstrap("Own Board")
+    _finish(project, summary=BIRTHDAY)
+    _finish(own, summary="Der eigene Text.")
+    home = get_hermes_home() / "profiles" / "worker"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(kanban_db.board_dir(own["board"]) / "kanban.db"))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", own["board"])
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_00000000")
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    assert (_notes(project), _notes(own)) == ([[BIRTHDAY]], [["Der eigene Text."]])
+
+
+def test_no_fixed_sentence_is_refused_or_clears_the_work():
+    sentences = [value for name, value in vars(results).items()
+                 if name.isupper() and name[0] != "_" and isinstance(value, str) and " " in value]
+    assert len(sentences) == len(set(sentences)) > 5
+    for sentence in sentences:
+        assert check_owner_text(sentence, "planner_prose") == sentence
+        assert results._shown_paragraph(sentence) == sentence
+
+
+@pytest.mark.asyncio
+async def test_only_a_client_that_names_the_capability_gets_the_finished_work(project):
+    """The real route: an old client's bytes stay, and planning_results stays a separate answer."""
+    _finish(project, "Birthday", summary=BIRTHDAY)
+    _finish(project, "Plan", assignee="raphael-planner", summary="Der Plan steht.")
+    named = f"capabilities={results.OWNER_RESULTS_CAPABILITY}"
+    planning = f"capabilities={PLANNING_RESULTS_CAPABILITY}"
+
+    with patch("time.time", return_value=time.time()):
+        old, foreign, longer, repeated, plan, both, served = [
+            body for body in await _bodies(
+                project, "", "capabilities=something_else", f"{named}_extra", f"{named}&{named}", planning,
+                f"{named},{PLANNING_RESULTS_CAPABILITY}", named)]
+
+    data = json.loads(served)["data"]
+    assert "owner_results" in data
+    assert [item["notes"] for item in data.pop("owner_results")["results"]] == [[BIRTHDAY]]
+    assert data == json.loads(old)["data"]
+    assert old == foreign == longer == repeated
+    assert "owner_results" not in json.loads(plan)["data"]
+    data = json.loads(both)["data"]
+    assert [item["title"] for item in data.pop("owner_results")["results"]] == ["Birthday"]
+    assert data == json.loads(plan)["data"]
+    assert [task["title"] for task in data["planning_results"]["tasks"]] == ["Plan"]

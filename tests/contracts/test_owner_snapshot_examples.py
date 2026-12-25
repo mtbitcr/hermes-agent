@@ -23,7 +23,9 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
-from hermes_cli import journeys_hold, kanban_db, owner_workspace as ow, projects_db
+from hermes_cli import (
+    journeys_hold, kanban_db, owner_results, owner_workspace as ow, projects_db,
+)
 from hermes_constants import get_hermes_home
 from tests.contracts import conftest as contract
 from tests.gateway.test_api_server_owner_suggestion_decisions import (  # noqa: F401  (owner is a fixture)
@@ -385,6 +387,54 @@ async def test_the_work_item_example_carries_current_and_earlier_attempts(
         assert {run["work_item"]["current"] for run in runs} == {True, False}
         ids = {source, rework, alone} | {card["id"] for card in cards}
         assert not any(task_id in json.dumps(runs) for task_id in ids)
+
+
+@pytest.mark.asyncio
+async def test_the_owner_results_example_carries_a_full_a_bare_and_a_partly_hidden_work(
+    owner, owner_payload_example,
+):
+    project = _project(owner, "Breakfast Pilot")
+    board, slug = project["board"], _slug(owner, project)
+    finished = {
+        "Write the breakfast flyer": {
+            "summary": "Der Flyer ist da.\n\nMontag bis Samstag, 8 bis 11 Uhr.",
+            "metadata": {
+                "owner_to_check_before_printing": ["Is 4,90 the right price?"],
+                "limits": ["Nobody has printed the flyer yet."],
+                "use_attachments": ["breakfast.pdf (id 3)"],
+            },
+        },
+        "Write the birthday note": {"result": "Alles Gute zum Geburtstag!"},
+        "Write the invitation": {"summary": "Die Einladung ist da.\n\nSee invitation.pdf."},
+    }
+    cards = []
+    for minute, (title, fields) in enumerate(finished.items()):
+        cards.append(_task(board, project, title))
+        with contextlib.closing(kanban_db.connect(board=board)) as conn, \
+                patch("time.time", return_value=contract.FROZEN_TIME + 60 * minute):
+            assert kanban_db.claim_task(conn, cards[-1]) is not None
+            assert kanban_db.complete_task(conn, cards[-1], **fields)
+
+    async with TestClient(TestServer(_app())) as client:
+        live = await _snapshot(client, slug, owner_results.OWNER_RESULTS_CAPABILITY)
+
+    saved = owner_payload_example(FAMILY, "owner_results", live)
+    for answer in (live, saved):
+        found = answer["body"]["data"]["owner_results"]
+        assert set(found) == {"results", "omitted"} and found["omitted"] == 0
+        invitation, birthday, flyer = found["results"]
+        for work in found["results"]:
+            assert set(work) == {
+                "title", "work_key", "completed_at", "notes", "checks", "limits", "warnings"}
+            assert owner_results.NO_TEST in work["warnings"]
+        assert (flyer["notes"], flyer["checks"], flyer["limits"]) == (
+            [finished[flyer["title"]]["summary"]], ["Is 4,90 the right price?"],
+            ["Nobody has printed the flyer yet."])
+        assert birthday["notes"] == ["Alles Gute zum Geburtstag!"]
+        assert {owner_results.NO_CHECKS, owner_results.NO_LIMITS} <= set(birthday["warnings"])
+        assert invitation["notes"] == ["Die Einladung ist da."]
+        assert owner_results.HIDDEN_NOTE in invitation["warnings"]
+        assert not any(private in json.dumps(found) for private in (*cards, ".pdf", "attachments"))
 
 
 def test_the_run_receipt_examples_carry_every_outcome_and_summary(owner_payload_example):
