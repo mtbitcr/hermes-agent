@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import logging
 from functools import cached_property
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
+from urllib.request import Request
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +44,8 @@ _WORK_NEEDS = {
 
 _DESIGN_TOOLS = "design_vision"  # The tool set of kanban_view_image and design_browser.
 _MACHINE_PLUGIN = frozenset({"raphael_workspace", "dashboard_auth/raphael_workspace"})
+
+_Rule = Callable[[], Any]  # Whether one rule or setting rules the use out.
 
 
 class _Settings:
@@ -86,95 +91,167 @@ def start_report(role: str, home: Path) -> dict[str, str]:
     return {
         "needs_folder": needs,
         "needs_machine": needs,
-        "machine": _can_use(_machine_ruled_out, role, settings),
-        "viewer": _can_use(_viewer_ruled_out, role, settings),
-        "browser": _can_use(_browser_ruled_out, role, settings),
+        "machine": _can_use(_machine_rules, role, settings),
+        "viewer": _can_use(_viewer_rules, role, settings),
+        "browser": _can_use(_browser_rules, role, settings),
         "pdf": UNKNOWN,  # No working writer is proven.
     }
 
 
-def _can_use(ruled_out: Callable[[str, _Settings], bool], role: str, settings: _Settings) -> str:
+def _can_use(
+    rules_of: Callable[[str, _Settings], list[_Rule]], role: str, settings: _Settings,
+) -> str:
     """``no`` when a rule or a setting rules the use out. Everything else stays unknown: a card, a
-    review, a preview or a live service would still decide, and an unreadable file proves nothing."""
-    try:
-        return NO if ruled_out(role, settings) else UNKNOWN
-    except Exception as exc:  # The text of the error can hold a path or a line of the file.
-        logger.warning("start report: a check of %s failed (%s)", role, type(exc).__name__)
-        return UNKNOWN
+    review, a preview or a live service would still decide, and an unreadable file proves nothing.
+    Each rule counts on its own, so one that cannot be decided hides no other that says no."""
+    failures: list[str] = []
+
+    def result(rule: _Rule) -> Any:
+        try:
+            return rule()
+        except Exception as exc:  # The text of the error can hold a path or a line of the file.
+            failures.append(type(exc).__name__)
+            return None
+
+    ruled_out = any(map(result, result(lambda: rules_of(role, settings)) or []))
+    if failures:
+        logger.warning("start report: a check of %s failed (%s)", role, failures[0])
+    return NO if ruled_out else UNKNOWN
 
 
-def _machine_ruled_out(role: str, settings: _Settings) -> bool:
-    """The role, the tool that requests a machine and the approved image. The card decides the
-    rest: only one with its own worktree gets a machine, and a designer's may list no files."""
+def _machine_rules(role: str, settings: _Settings) -> list[_Rule]:
+    """The role, the tool that requests a machine, and the image, the address and the protocol of
+    the service. The card decides the rest: only one with its own worktree gets a machine, and a
+    designer's may list no files."""
     from hermes_cli.config import cfg_get
     from hermes_constants import get_default_hermes_root
     from plugins.dashboard_auth.raphael_workspace import sandbox_dispatch
 
-    if role not in sandbox_dispatch.SANDBOX_PROFILES:
-        return True
-    plugins_off = _plain((settings.in_force.get("plugins") or {}).get("disabled"))
-    if isinstance(plugins_off, list) and not _MACHINE_PLUGIN.isdisjoint(plugins_off):
-        return True
-    if not _has_tool_set(settings.in_force, sandbox_dispatch.TOOLSET, on_by_default=True):
-        return True
+    host = _Settings(get_default_hermes_root())
 
-    # As ``_load_host_config`` finds it: one image for the host, and a role's own section only
-    # where the host has none. ``_resolve_connection`` goes on to read the key of the service.
-    missing = object()
-    host = _Settings(get_default_hermes_root()).in_force
-    section = cfg_get(host, "raphael", "sandbox", default=missing)
-    if section is missing:
-        section = cfg_get(settings.in_force, "raphael", "sandbox")
-    image = _plain(section.get("image")) if isinstance(section, dict) else None
-    return sandbox_dispatch._IMAGE_DIGEST_RE.fullmatch(str(image or "").strip()) is None
+    def plugin_is_off() -> bool:
+        listed = (settings.in_force.get("plugins") or {}).get("disabled")
+        # ``set`` as in the platform: an entry that a set cannot hold makes it drop the whole list.
+        return isinstance(listed, list) and not _MACHINE_PLUGIN.isdisjoint(set(listed))
+
+    def service(key: str) -> Any:
+        # As ``_load_host_config`` finds it: one section for the host, which counts as a whole, and
+        # a role's own only where the host has none.
+        missing = object()
+        section = cfg_get(host.in_force, "raphael", "sandbox", default=missing)
+        if section is missing:
+            section = cfg_get(settings.in_force, "raphael", "sandbox")
+        return _plain(section.get(key)) if isinstance(section, dict) else None
+
+    def image_is_not_pinned() -> bool:
+        image = str(service("image") or "").strip()
+        return sandbox_dispatch._IMAGE_DIGEST_RE.fullmatch(image) is None
+
+    return [
+        lambda: role not in sandbox_dispatch.SANDBOX_PROFILES,
+        plugin_is_off,
+        lambda: not _has_tool_set(settings.in_force, sandbox_dispatch.TOOLSET, on_by_default=True),
+        # The checks of ``_resolve_connection``, which goes on to read the key of the service.
+        image_is_not_pinned,
+        lambda: not str(service("domain") or "").strip(),
+        lambda: str(service("protocol") or "https").strip().lower() not in {"http", "https"},
+    ]
 
 
-def _viewer_ruled_out(role: str, settings: _Settings) -> bool:
+def _viewer_rules(role: str, settings: _Settings) -> list[_Rule]:
+    """The role, the tools for images, a board and, for the coding worker, a preview."""
     from tools import design_access
 
-    if role not in design_access.DESIGN_ROLES or not _has_tool_set(settings.in_force, _DESIGN_TOOLS):
-        return True
-    boards = settings.design.get("boards")
-    if not isinstance(boards, list) or not any(map(_names_a_board, boards)):
-        return True
-    # The coding worker sees only the preview of its own build. A sample card shows whether the
-    # settings hold the one address that such a preview can be below.
-    return role == design_access.BUILDER and not design_access._builder_host(
-        settings.design, "t", "t", None)
+    def no_board() -> bool:
+        boards = settings.design.get("boards")
+        return not isinstance(boards, list) or not any(map(_names_a_board, boards))
+
+    return [
+        lambda: role not in design_access.DESIGN_ROLES,
+        lambda: not _has_tool_set(settings.in_force, _DESIGN_TOOLS),
+        no_board,
+        lambda: role == design_access.BUILDER and not _preview_host(settings),
+    ]
 
 
-def _browser_ruled_out(role: str, settings: _Settings) -> bool:
-    """The viewer's rules, and an address for the browser and a page that it may open."""
-    from tools.design_url_policy import _allowed_hosts
+def _browser_rules(role: str, settings: _Settings) -> list[_Rule]:
+    """The viewer's rules, an address that the tool can connect to and a page that it may open."""
+    from tools import design_access
+    from tools.design_url_policy import _COUNTER_HOSTS, _allowed_hosts
+    from tools.url_safety import _BLOCKED_HOSTNAMES
 
-    if _viewer_ruled_out(role, settings):
+    def no_page() -> bool:
+        pages = settings.design.get("allowed_hosts")
+        if role == design_access.BUILDER:
+            pages = [_preview_host(settings)]
+        # The report looks no name up, so it knows only the hosts that ``design_url_refusal`` always
+        # blocks.
+        counters = tuple(f".{name}" for name in _COUNTER_HOSTS)
+        return not any(
+            (wildcard or host not in _BLOCKED_HOSTNAMES) and not f".{host}".endswith(counters)
+            for host, wildcard in _allowed_hosts(pages)
+        )
+
+    return [
+        *_viewer_rules(role, settings),
+        lambda: _never_connects(settings.design.get("cdp_url")),
+        no_page,
+    ]
+
+
+def _preview_host(settings: _Settings) -> str | None:
+    """The coding worker sees only the preview of its own build. A sample card shows where that is,
+    or None when the settings do not hold the one address that such a preview can be below."""
+    from tools import design_access
+
+    return design_access._builder_host(settings.design, "t", "t", None)
+
+
+def _never_connects(address: Any) -> bool:
+    """Whether ``design_browser_tool._discover`` gives up on ``address`` before any contact. It
+    wants a scheme that it knows and a host. Python's HTTP client checks the rest while it builds
+    the request, so the report builds one too, and sends nothing."""
+    try:
+        parts = urlsplit(address.strip() if isinstance(address, str) else "")
+        if parts.scheme.lower() not in {"http", "https", "ws", "wss"} or not parts.netloc:
+            return True
+        request = Request(f"http://{parts.netloc}{parts.path}/json/version?{parts.query}")
+        connection = HTTPConnection(request.host)
+        connection.putrequest("GET", request.selector, skip_host=True)
+        connection.putheader("Host", request.host)
+    except (ValueError, HTTPException):
         return True
-    address = settings.design.get("cdp_url")
-    return (
-        not isinstance(address, str) or not address.strip()
-        or not _allowed_hosts(settings.design.get("allowed_hosts"))
-    )
+    return False
 
 
 def _has_tool_set(settings: dict[str, Any], tool_set: str, *, on_by_default: bool = False) -> bool:
     """Whether a run gets ``tool_set``, one that the platform's default set does not include. A
     section of another type raises, as it does for a run."""
     from agent.skill_utils import parse_config_string_list
+    from hermes_cli.config import _ENV_REF_RE
 
     def entry(section: str, key: str) -> Any:
-        return _plain((settings.get(section) or {}).get(key))
+        return (settings.get(section) or {}).get(key)
 
+    # A denial works twice: on the names of the list, and on the tools that are left. The second
+    # holds whatever the list gives.
+    denied = entry("agent", "disabled_toolsets")
+    # In a list, a reference takes back none of the other entries. A text is taken apart only after
+    # its reference is filled in, so it is hidden as a whole.
+    if isinstance(denied, str) and _ENV_REF_RE.search(denied):
+        denied = None
+    denied = parse_config_string_list(denied)
+    names = {tool_set, "all", "*"}
+    if not names.isdisjoint(denied):
+        return False
     listed = entry("platform_toolsets", "cli")
-    given = {str(name) for name in listed} if isinstance(listed, list) else set()
+    given = {str(name) for name in _plain(listed)} if isinstance(listed, list) else set()
     # The tool set of a plugin is on until the role's tools were saved with it once.
     known = set(entry("known_plugin_toolsets", "cli") or [])
     if on_by_default and tool_set not in known:
         given.add(tool_set)
-    # A denial works twice: on the names of the list, and on the tools that are left.
-    denied = parse_config_string_list(entry("agent", "disabled_toolsets"))
     given.difference_update(name.strip() for name in denied)
-    names = {tool_set, "all", "*"}
-    return not names.isdisjoint(given) and names.isdisjoint(denied)
+    return not names.isdisjoint(given)
 
 
 def _names_a_board(entry: Any) -> bool:
