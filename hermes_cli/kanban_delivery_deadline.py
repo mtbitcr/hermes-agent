@@ -8,8 +8,9 @@ and passes the same grant, check, review and merge rules as any other.
 
 Each return is recorded in ``admission_deadline_returns``, in the ledger transaction that queues the entry, so a restart
 or a second pass finds it. The next time the same approval runs out of time, one card on the change's board, which no
-worker ever runs, carries the question. Its key names the parked turn, so one turn has one question. It closes without a
-return when the change is no longer valid. A new approval has no record and starts again.
+worker ever runs, carries the question. Its key names the parked turn, so one turn has one question. A worker can give a
+card of its own the same key, so only a card the queue made is the question. It closes without a return when the change
+is no longer valid. A new approval has no record and starts again.
 """
 
 from __future__ import annotations
@@ -181,10 +182,12 @@ def _key(entry: dict) -> str:
 def _question(entry: dict) -> tuple:
     """``(card, choice)`` of the question of this parked turn: its card, open or closed, and the owner's choice; None
     for what there is not."""
+    from hermes_cli import kanban_delivery as kd
     from hermes_cli.owner_questions import ANSWERED_EVENT
 
     with kb.connect_closing(db_path=_store(entry["board"])) as conn:
-        card = conn.execute("SELECT id, status FROM tasks WHERE idempotency_key = ?", (_key(entry),)).fetchone()
+        card = conn.execute("SELECT id, status FROM tasks WHERE idempotency_key = ? AND created_by = ?",
+                            (_key(entry), kd._REVIEW_CREATOR)).fetchone()
         answer = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
                               (card["id"], ANSWERED_EVENT)).fetchone() if card is not None else None
     return card, json.loads(answer["payload"])["choice"] if answer is not None else None
@@ -197,15 +200,18 @@ def _ask(entry: dict) -> None:
     from hermes_cli.owner_workspace import owner_title
 
     with kb.connect_closing(db_path=_store(entry["board"])) as conn, kb.write_txn(conn):
-        if conn.execute("SELECT 1 FROM tasks WHERE idempotency_key = ?", (_key(entry),)).fetchone() is not None:
+        if conn.execute("SELECT 1 FROM tasks WHERE idempotency_key = ? AND created_by = ?",
+                        (_key(entry), kd._REVIEW_CREATOR)).fetchone() is not None:
             return  # another pass asked meanwhile
         source = kb.get_task(conn, entry["source_task_id"])
         card = kb.create_task(conn, title=source.title.strip() or owner_title(source.title),
-                              created_by=kd._REVIEW_CREATOR, idempotency_key=_key(entry), board=entry["board"],
+                              created_by=kd._REVIEW_CREATOR, board=entry["board"],
                               tenant=source.tenant, owned_paths=[])
         # Decisions lists a card by its project, and create_task drops one that the profile of this process does not
-        # know: the change's own link is copied.
-        conn.execute("UPDATE tasks SET project_id = IFNULL(?, project_id) WHERE id = ?", (source.project_id, card))
+        # know: the change's own link is copied. The key is set here too: create_task would answer it with any open
+        # card that already has it, whoever made that card.
+        conn.execute("UPDATE tasks SET project_id = IFNULL(?, project_id), idempotency_key = ? WHERE id = ?",
+                     (source.project_id, _key(entry), card))
         hold_for_deadline(conn, card)
 
 

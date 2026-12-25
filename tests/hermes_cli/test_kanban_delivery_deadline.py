@@ -16,10 +16,10 @@ from types import SimpleNamespace
 import pytest
 
 from tests.hermes_cli.test_kanban_delivery_admission import (  # noqa: F401  (fixtures)
-    IMPLEMENTER, REPO, _admission, _approve, _approved, _events, _finish_reviews, _git, _launch_reviews, _ledger,
-    _merged_through, _move_main, _outside, _paused_config, _project_delivery, _pull_of, _raw, _registered,
-    _review_cards, _reviewer_launch, _rows_of, _set_ledger, _solo, _tick, _two_deliveries, _until_updated, armed,
-    board, exact, host, world,
+    IMPLEMENTER, REPO, _admission, _approve, _approved, _become, _events, _finish_reviews, _git, _launch_reviews,
+    _ledger, _merged_through, _move_main, _outside, _paused_config, _project_delivery, _pull_of, _raw, _registered,
+    _review_cards, _reviewer_launch, _rows_of, _set_ledger, _solo, _spawned_worker_env, _tick, _two_deliveries,
+    _until_updated, armed, board, exact, host, world,
 )
 
 OWNER = SimpleNamespace(profile="default", actor="owner")
@@ -986,6 +986,312 @@ def test_no_worker_runs_the_question_card(change):
     [row] = _raw(db, "SELECT status, assignee, claim_lock FROM tasks WHERE id = ?", card["id"])
     assert row == {"status": "archived", "assignee": None, "claim_lock": None}
     assert _raw(db, "SELECT id FROM task_runs WHERE task_id = ?", card["id"]) == []
+
+
+# --- a worker's card with the key of the question ------------------------------------------------------------------
+
+BUILDER = "raphael-claude-worker"  # a governed Project board takes cards only for profiles the model policy knows
+
+
+def _tool(name: str, args: dict) -> dict:
+    """What a worker's own tool answers, called through the registry as the worker calls it."""
+    from tools import kanban_ask_owner, kanban_tools  # noqa: F401  (each registers its tools)
+    from tools.registry import registry
+
+    answer = json.loads(registry.dispatch(name, args))
+    assert "error" not in answer, answer
+    return answer
+
+
+def _planted(db, entry) -> str:
+    """A worker of the change's board makes a card of its own with the real key of the turn ``entry``. The tool takes
+    the key from the worker, and the creator from the worker's environment."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    made = _tool("kanban_create", {
+        "title": "the pages of the shop", "assignee": BUILDER, "idempotency_key": deadline._key(entry)})
+    assert _raw(db, "SELECT title, created_by, idempotency_key AS key FROM tasks WHERE id = ?", made["task_id"]) == [
+        {"title": "the pages of the shop", "created_by": os.environ["HERMES_PROFILE"], "key": deadline._key(entry)}]
+    return made["task_id"]
+
+
+def _started(kb, root, db, name, card, monkeypatch) -> dict:
+    """The dispatcher claims ``card`` of the board ``name``. Returns the environment it gives the card's worker."""
+    (root / "profiles" / BUILDER).mkdir(parents=True, exist_ok=True)
+    conn = kb.connect(db_path=db)
+    try:
+        claimed = kb.claim_task(conn, card, claimer=f"{BUILDER}:1")
+    finally:
+        conn.close()
+    return _spawned_worker_env(kb, claimed, root / "work", name, monkeypatch)
+
+
+def _answered_there(kb, root, db, name, card, choice, monkeypatch) -> None:
+    """The worker of ``card`` asks the owner another question on it, and the owner answers ``choice``."""
+    with monkeypatch.context() as patched:
+        _become(_started(kb, root, db, name, card, monkeypatch), patched)
+        asked = _tool("kanban_ask_owner", {
+            "question": "Which page should I build first, the home page or the shop page?", "words": "optional",
+            "choices": [{"n": 1, "sentence": "Build the home page first."},
+                        {"n": 2, "sentence": "Build the shop page first."}]})
+    assert (asked["task_id"], asked["status"]) == (card, "blocked")
+    assert _answer(kb, db, choice) == "resumed"
+
+
+def _own(db) -> list:
+    """The cards of ``_questions`` that the queue made itself."""
+    from hermes_cli.kanban_delivery import _REVIEW_CREATOR
+
+    return [card for card in _questions(db) if card["created_by"] == _REVIEW_CREATOR]
+
+
+def _stored(db, card) -> list:
+    """All the board holds of ``card`` itself: its row and its events."""
+    return [_raw(db, "SELECT * FROM tasks WHERE id = ?", card),
+            _raw(db, "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", card)]
+
+
+def test_workers_card_with_the_key_does_not_stand_for_the_question(change):
+    """The key can be worked out, so an open card that has it proves nothing: the owner is asked all the same, once, on
+    the queue's own card and under the title of the change. The worker's card stays what it was."""
+    kb, db = change.kb, change.db
+    planted = _planted(db, _twice(kb, change.host, db))
+    before = _stored(db, planted)
+    for _ in range(4):
+        _pass(change)
+    assert len(_own(db)) == 1, "the owner was not asked on a card of the queue"
+    [card] = _own(db)
+    assert (card["title"], card["status"], card["assignee"]) == ("build solo", "blocked", None)
+    assert {asked: question["text"] for asked, question in _served(kb, db).items()} == {card["id"]: QUESTION}
+    assert _stored(db, planted) == before
+    assert _slim(change.root) == PARKED and len(_returns(change.root)) == 1
+
+
+@pytest.mark.parametrize("theirs, ours", [(1, 2), (2, 1)])
+def test_answer_on_a_workers_card_with_the_key_decides_nothing(change, monkeypatch, theirs, ours):
+    """The owner's choice ``theirs`` was about something else. The change waits for the answer to the queue's own
+    question, and that one, the other choice here, decides."""
+    kb, db = change.kb, change.db
+    planted = _planted(db, _twice(kb, change.host, db))
+    _answered_there(kb, change.root, db, "default", planted, theirs, monkeypatch)
+    for _ in range(3):
+        _pass(change)
+    assert _slim(change.root) == PARKED and len(_returns(change.root)) == 1
+    assert len(_own(db)) == 1, "the owner was not asked on a card of the queue"
+    [card] = _own(db)
+    assert {asked: question["text"] for asked, question in _served(kb, db).items()} == {card["id"]: QUESTION}
+    assert _answer(kb, db, ours) == "recorded"
+    for _ in range(3):
+        _pass(change)
+    assert (_slim(change.root), len(_returns(change.root))) == ((GRANTED, 2) if ours == 1 else (PARKED, 1))
+    assert [(asked["id"], asked["status"]) for asked in _own(db)] == [(card["id"], "archived")]
+    assert _raw(db, "SELECT id FROM tasks WHERE id = ? AND status = 'archived'", planted) == []
+
+
+@pytest.mark.parametrize("theirs", [1, 2])
+def test_answer_on_a_workers_card_does_not_touch_the_first_return(change, monkeypatch, theirs):
+    """Planted before the time runs out the first time, when the key of that turn can already be worked out: the change
+    goes back by itself all the same, once, and nobody is asked."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    kb, db = change.kb, change.db
+    [holder] = _ledger(change.root)
+    late = dict(holder, generation=holder["generation"] + 1)  # what the queue counts when the time runs out
+    _answered_there(kb, change.root, db, "default", _planted(db, late), theirs, monkeypatch)
+    assert deadline._key(_expire()) == deadline._key(late)
+    for _ in range(3):
+        _pass(change)
+    assert _slim(change.root) == GRANTED and len(_returns(change.root)) == 1
+    assert _own(db) == [] and _served(kb, db) == {}
+
+
+@pytest.mark.parametrize("asked", [False, True])
+def test_workers_card_with_the_key_does_not_close_with_the_change(change, asked):
+    """The change is no longer valid: the queue closes its own question, if it has one, and no card of a worker."""
+    kb, db = change.kb, change.db
+    planted = _planted(db, _twice(kb, change.host, db))
+    before = _stored(db, planted)
+    if asked:
+        _pass(change)
+        assert [card["status"] for card in _own(db)] == ["blocked"]
+    FAULTS["changed_commit"](change)
+    for _ in range(2):
+        _pass(change)
+    assert _stored(db, planted) == before
+    assert [card["status"] for card in _own(db)] == (["archived"] if asked else []) and _served(kb, db) == {}
+    assert _slim(change.root) == PARKED and len(_returns(change.root)) == 1
+
+
+@pytest.mark.parametrize("theirs, ours", [(1, 2), (2, 1)])
+def test_workers_card_made_after_the_question_changes_nothing(change, monkeypatch, theirs, ours):
+    """The tool makes no second card for a key that an open card has, so a worker's card follows the question only when
+    the tool looked right before the queue asked. The queue keeps to its own card and its answer, and asks no more."""
+    kb, db = change.kb, change.db
+    parked = _twice(kb, change.host, db)
+    new_id, first = kb._new_task_id, [lambda: _pass(change)]
+
+    def overtaken():  # between the tool's look for the key and its write
+        if first:
+            first.pop()()
+        return new_id()
+    with monkeypatch.context() as patched:
+        patched.setattr(kb, "_new_task_id", overtaken)
+        planted = _planted(db, parked)
+    [card] = _own(db)
+    assert {asked["id"] for asked in _questions(db)} == {card["id"], planted}
+    for _ in range(3):
+        _pass(change)
+    assert _own(db) == [card] and list(_served(kb, db)) == [card["id"]]
+    assert _answer(kb, db, ours) == "recorded"
+    _answered_there(kb, change.root, db, "default", planted, theirs, monkeypatch)
+    for _ in range(3):
+        _pass(change)
+    assert (_slim(change.root), len(_returns(change.root))) == ((GRANTED, 2) if ours == 1 else (PARKED, 1))
+    assert [(asked["id"], asked["status"]) for asked in _own(db)] == [(card["id"], "archived")]
+
+
+def test_only_a_card_of_the_queue_itself_is_its_question(change):
+    """Whatever stands as the creator of another card with the key, none at all included: its answer is not read, and
+    the queue makes a card of its own for the turn, once."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+    from hermes_cli.owner_questions import ANSWERED_EVENT
+
+    db, parked = change.db, _twice(change.kb, change.host, change.db)
+    for turn, creator in enumerate((
+            None, "", "0", "-1", "Kanban-Delivery", "kanban-delivery ", "kanban-delivery\0", "kanban-delivery\0x",
+            "看板-delivery"), start=-1):
+        entry = dict(parked, generation=turn)
+        planted = _planted(db, entry)
+        _raw(db, "UPDATE tasks SET created_by = ? WHERE id = ?", creator, planted)
+        _raw(db, "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, ?, ?, 1)", planted,
+             ANSWERED_EVENT, '{"choice": 1}')
+        assert deadline._question(entry) == (None, None), repr(creator)
+        for _ in range(2):
+            deadline._ask(entry)
+        [card] = [own for own in _own(db) if own["idempotency_key"] == deadline._key(entry)]
+        found, choice = deadline._question(entry)
+        assert (found["id"], found["status"], choice) == (card["id"], "blocked", None), repr(creator)
+
+
+def test_read_or_write_that_fails_asks_nothing_and_the_next_pass_asks_once(change, monkeypatch, caplog):
+    """The board does not say who made a card, first when the queue looks for its own, then when it looks again before
+    it asks; and it refuses the key of the card the queue made. That card would never be found again: none stays."""
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    db = change.db
+    planted = _planted(db, _twice(change.kb, change.host, db))
+    before = _raw(db, "SELECT * FROM tasks ORDER BY id")
+
+    def unreadable():
+        _raw(db, "ALTER TABLE tasks RENAME COLUMN created_by TO unreadable")
+
+    def readable():
+        _raw(db, "ALTER TABLE tasks RENAME COLUMN unreadable TO created_by")
+    unreadable()
+    assert deadline.released(REPO.lower()) == []
+    readable()
+    with monkeypatch.context() as patched:
+        _meanwhile(patched, "returned", unreadable)  # the last read before the queue asks
+        assert deadline.released(REPO.lower()) == []
+    readable()
+    for write in ("INSERT", "UPDATE"):  # however the key is written
+        _raw(db, f"CREATE TRIGGER refused_{write} BEFORE {write} ON tasks WHEN NEW.idempotency_key IS NOT NULL "
+                 "BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END")
+    assert deadline.released(REPO.lower()) == []
+    for write in ("INSERT", "UPDATE"):
+        _raw(db, f"DROP TRIGGER refused_{write}")
+    assert _raw(db, "SELECT * FROM tasks ORDER BY id") == before and _slim(change.root) == PARKED
+    for _ in range(2):
+        _pass(change)
+    [card] = _own(db)
+    assert list(_served(change.kb, db)) == [card["id"]] and card["id"] != planted
+    assert caplog.text.count("stays parked this pass") == 3  # each fault struck, and only the faults
+
+
+def test_question_of_the_version_before_is_found_and_its_answer_counts(change):
+    """That version gave ``create_task`` the key, with the same creator: open or answered, it is the question of its
+    turn, and no second one is asked."""
+    from hermes_cli import kanban_delivery as kd
+    from hermes_cli import kanban_delivery_deadline as deadline
+    from hermes_cli.owner_questions import hold_for_deadline
+
+    kb, db = change.kb, change.db
+
+    def asked_before(entry) -> str:
+        with kb.connect_closing(db_path=db) as conn, kb.write_txn(conn):
+            card = kb.create_task(conn, title="build solo", created_by=kd._REVIEW_CREATOR,
+                                  idempotency_key=deadline._key(entry), board="default", owned_paths=[])
+            hold_for_deadline(conn, card)
+        return card
+    first = asked_before(_twice(kb, change.host, db))
+    for _ in range(2):
+        _pass(change)
+    assert [(asked["id"], asked["status"]) for asked in _questions(db)] == [(first, "blocked")]
+    assert _answer(kb, db, 1) == "recorded"
+    _pass(change)
+    assert _slim(change.root) == GRANTED and len(_returns(change.root)) == 2
+    second = asked_before(_expire())
+    assert _answer(kb, db, 2) == "recorded"
+    for _ in range(2):
+        _pass(change)
+    assert _slim(change.root) == PARKED and len(_returns(change.root)) == 2 and _served(kb, db) == {}
+    assert [(asked["id"], asked["status"]) for asked in _questions(db)] == [
+        (first, "archived"), (second, "archived")]
+
+
+@pytest.mark.parametrize("theirs", [None, 1, 2])
+def test_owner_of_a_project_is_asked_whatever_a_worker_of_its_board_planted(exact, host, monkeypatch, theirs):
+    """On a governed Project board, through the list the owner opens. The card is made, and the queue runs, in the
+    environment the dispatcher gives a worker of that board: its board, file and card pinned, a profile home."""
+    from hermes_cli import owner_workspace as ow
+    from plugins.dashboard_auth.raphael_workspace import model_policy
+
+    facts = _project_delivery(exact, monkeypatch)
+    kb, root, name, ctx = facts["kb"], facts["root"], facts["board"], facts["ctx"]
+    db, home = facts["dbs"][name], root / "profiles" / BUILDER
+    # The fixtures give every profile the reviewer's model, which such a board refuses for a builder's card.
+    monkeypatch.setattr(ow, "resolve_task_assignment",
+                        lambda profile, tier: model_policy.task_assignment_for(profile, "anthropic", tier))
+    for pin in ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+        monkeypatch.delenv(pin)  # the dispatcher that starts a worker is pinned to no board itself
+    _tick(kb, host, db, name)
+    source = _ledger(root)[0]["source_task_id"]
+    conn = kb.connect(db_path=db)
+    try:
+        work = kb.create_task(conn, title="other work", assignee=BUILDER, board=name)
+    finally:
+        conn.close()
+    env = _started(kb, root, db, name, work, monkeypatch)
+    assert (env["HERMES_KANBAN_DB"], env["HERMES_KANBAN_BOARD"], env["HERMES_KANBAN_TASK"], env["HERMES_HOME"]) == (
+        str(db), name, work, str(home))
+    _admission(home, REPO)
+    _registered(db, source, exact[2], home=home)
+    _raw(db, "UPDATE tasks SET project_id = ? WHERE id = ?", facts["project_id"], source)
+    _expire(name)
+    _tick(kb, host, db, name)  # behind the other board's change now
+    _expire("zulu")
+    _tick(kb, host, db, name)
+    parked = _expire(name)
+    with monkeypatch.context() as worker:
+        _become(env, worker)
+        planted = _planted(db, parked)
+    if theirs is not None:
+        _answered_there(kb, root, db, name, planted, theirs, monkeypatch)
+    with monkeypatch.context() as worker:
+        _become(env, worker)
+        for _ in range(3):
+            _tick(kb, host, db, name)
+    assert [entry for entry in _slim(root) if entry[0] == name] == [(name, "parked", "progress_deadline")]
+    decisions = ow.list_owner_decisions(ctx, owner_answer=True)["data"]
+    assert [(asked["title"], asked["question"]["text"]) for asked in decisions] == [("build alpha", QUESTION)]
+    [card] = _own(db)
+    assert list(_served(kb, db)) == [card["id"]] and card["project_id"] == facts["project_id"]
+    assert _answer(kb, db, 2) == "recorded"
+    with monkeypatch.context() as worker:
+        _become(env, worker)
+        _tick(kb, host, db, name)
+    assert ow.list_owner_decisions(ctx, owner_answer=True)["data"] == []
+    assert [kept["board"] for kept in _returns(root)].count(name) == 1  # out of the queue, as the owner chose
 
 
 # --- other boards, other stores ------------------------------------------------------------------------------------
