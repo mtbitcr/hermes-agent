@@ -13054,10 +13054,49 @@ def _resolve_cron_project_slug(project: Optional[str]) -> Optional[str]:
     return slug
 
 
-def _create_cron_job_sync(body: CronJobCreate, profile: Optional[str] = None, idempotency_key: Optional[str] = None):
+_REPORT_APPROVAL_FORBIDDEN = "Only the signed-in owner can approve a Project report."
+# The store's own short refusals of an approved create (facts m2-r20, point 17).
+_REPORT_APPROVAL_DETAILS = (
+    "The owner approval needs one new agent report for the approved Project on one "
+    "explicit future date with a time zone offset, and an idempotency key.",
+    "The owner approval could not be accepted.",
+)
+
+
+def _create_cron_job_sync(
+    body: CronJobCreate,
+    profile: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    *,
+    approver: Any = None,
+):
+    """Create one cron job. ``approver`` is the route's verified interactive
+    session, passed only with the owner's explicit ``approve_project_report``
+    (facts m2-r20): the approval is minted under M4 and saved with the job."""
+    approval = body.approve_project_report
+    if approval is not None:
+        from hermes_cli import owner_workspace
+
+        try:  # who approves comes first: anyone else learns nothing more
+            owner = approver is not None and owner_workspace.report_approval_account(approver)
+        except Exception:
+            owner = None
+        if not owner:
+            raise HTTPException(status_code=403, detail=_REPORT_APPROVAL_FORBIDDEN)
     try:
         project_slug = _resolve_cron_project_slug(body.project)
         profile_name, profile_home = _cron_profile_home(profile)
+        grant = None
+        if approval is not None:
+            grant = owner_workspace.grant_project_report_approval(
+                session=approver,
+                namespace=profile_name,
+                project_id=approval.project_id,
+                lifecycle_revision=approval.lifecycle_revision,
+                slug=project_slug,
+            )
+            if grant is None:
+                raise HTTPException(status_code=403, detail=_REPORT_APPROVAL_FORBIDDEN)
         script = _normalize_dashboard_cron_script(body.script, profile_home)
         skills = _cron_string_list(body.skills)
         context_from = _cron_string_list(body.context_from)
@@ -13088,11 +13127,17 @@ def _create_cron_job_sync(body: CronJobCreate, profile: Optional[str] = None, id
             no_agent=no_agent,
             idempotency_key=idempotency_key,
             **({"project": project_slug} if project_slug else {}),
+            **({"owner_approval": grant} if grant is not None else {}),
         )
     except HTTPException:
         raise
     except Exception as e:
         _raise_if_cron_registration_error(e)
+        if approval is not None:
+            # Nothing private in the answer or the log: no trace, no cause.
+            _log.warning("POST /api/cron/jobs: owner approval refused (%s)", type(e).__name__)
+            detail = str(e) if str(e) in _REPORT_APPROVAL_DETAILS else _REPORT_APPROVAL_DETAILS[1]
+            raise HTTPException(status_code=400, detail=detail) from None
         _log.exception("POST /api/cron/jobs failed")
         raise HTTPException(status_code=400, detail=str(e))
 

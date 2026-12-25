@@ -8,6 +8,9 @@ import threading
 import pytest
 from fastapi import HTTPException
 
+from tests.cron.test_dated_project_binding import root, world  # noqa: F401  fixtures
+from tests.cron.test_report_approval import scheduler, served  # noqa: F401  fixtures
+
 
 @pytest.fixture()
 def isolated_profiles(tmp_path, monkeypatch):
@@ -1360,3 +1363,247 @@ def test_automations_machine_token_has_exact_native_cron_contour(
         for provider in providers:
             if previous[provider.name] is None:
                 restore_registration(provider.name, provider, None)
+
+
+# --------------------------------------------------------------------------
+# Review round 1, finding 3: the owner's approved dated report under profile
+# selection (facts m2-r20 points 6, 10, 13, 14 and 17). The served app, the
+# basic sign-in, the store and the root registry are real (fixtures shared
+# with tests/cron/test_report_approval.py); only the scheduler is faked.
+# --------------------------------------------------------------------------
+
+_OWNER_KEY = "owner-approved-" + "a" * 32
+_MACHINE_KEY = "automation-" + "d" * 64
+_PRIVATE = ("report_approvals", "approver_ref", "definition_sha256", "superseded")
+
+
+def _approved_body(project):
+    from datetime import timedelta
+
+    from cron import jobs as cron_jobs
+
+    run_at = (cron_jobs._hermes_now() + timedelta(days=1)).replace(microsecond=0).isoformat()
+    return {
+        "prompt": "Write the dated Project report.", "schedule": run_at, "name": "dated report",
+        "project": project["slug"], "enabled_toolsets": ["project_steward"],
+        "approve_project_report": {"project_id": project["id"], "lifecycle_revision": 0,
+                                   "step": "project_steward_snapshot", "required": True},
+    }
+
+
+def _store(home):
+    path = home / "cron" / "jobs.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+
+def _approved_in_worker(client, project):
+    body = _approved_body(project)
+    created = client.post(
+        "/api/cron/jobs?profile=worker_alpha", headers={"Idempotency-Key": _OWNER_KEY}, json=body,
+    )
+    assert created.status_code == 200, created.text
+    return created, body
+
+
+def _hides_the_receipt(text, receipt):
+    for name in _PRIVATE + (receipt["approver_ref"], receipt["definition_sha256"]):
+        assert name not in text
+
+
+def test_owner_approved_create_under_profile_selection_names_the_served_profile(
+    world, isolated_profiles, served, scheduler,
+):
+    """Profile selection: the profile the owner's request selects is the
+    receipt's namespace. The job, its replay metadata and its one receipt are
+    saved in that profile's store alone; the lookup proves it there and nowhere
+    else; actor and profile stay the owner executor's."""
+    from cron import report_approval as ra
+
+    a = world["A"]
+    created, _body = _approved_in_worker(served, a)
+    job = created.json()
+    assert job["profile"] == "worker_alpha"
+    assert _store(isolated_profiles["default"]) is None
+    data = _store(isolated_profiles["worker_alpha"])
+    [stored] = data["jobs"]
+    assert stored["id"] == job["id"] and stored["project"] == a["slug"]
+    assert stored["scheduled_run_at"] == stored["schedule"]["run_at"]  # PR 699's stamp kept
+    assert list(data["report_approvals"]) == [job["id"]]
+    entry = data["report_approvals"][job["id"]]
+    receipt = entry["receipt"]
+    assert entry["superseded"] is False
+    assert (receipt["namespace"], receipt["actor"], receipt["profile"]) == (
+        "worker_alpha", "default", "default")
+    assert (receipt["job_id"], receipt["project_id"], receipt["slug"]) == (job["id"], a["id"], a["slug"])
+    assert scheduler["registered"] == [job["id"]]
+    proof = ra.lookup_report_approval("worker_alpha", job["id"])
+    assert proof is not None
+    assert (proof.namespace, proof.actor, proof.profile) == ("worker_alpha", "default", "default")
+    assert ra.lookup_report_approval("default", job["id"]) is None
+    _hides_the_receipt(created.text, receipt)
+
+
+def test_profile_selected_put_with_protected_or_receipt_fields_is_refused_whole(
+    world, isolated_profiles, served, scheduler, monkeypatch,
+):
+    """Immutable fields under profile selection: a served PUT carrying the ID,
+    the date, the replay metadata, the map, its control fields or the
+    create-only action is refused with 400 as a unit, alone or beside an
+    allowed change. The store's bytes, the receipt and the proof stay; no
+    profile is notified; the refusal names no part of the record."""
+    from cron import report_approval as ra
+    from hermes_cli import web_server
+
+    a, b = world["A"], world["B"]
+    created, body = _approved_in_worker(served, a)
+    job_id = created.json()["id"]
+    worker_jobs = isolated_profiles["worker_alpha"] / "cron" / "jobs.json"
+    before = worker_jobs.read_bytes()
+    receipt = _store(isolated_profiles["worker_alpha"])["report_approvals"][job_id]["receipt"]
+    notified = []
+    monkeypatch.setattr(web_server, "_notify_cron_provider_for_profile", notified.append)
+
+    for field, value in (
+        ("id", "../escape"), ("created_at", "2020-01-01T00:00:00+00:00"), ("idempotency", None),
+        ("report_approvals", {job_id: {"receipt": receipt, "superseded": False}}),
+        ("receipt", receipt), ("superseded", False),
+        ("approve_project_report", body["approve_project_report"]),
+    ):
+        for updates in ({field: value}, {"project": b["slug"], "prompt": "Changed.", field: value}):
+            refused = served.put(
+                f"/api/cron/jobs/{job_id}?profile=worker_alpha", json={"updates": updates},
+            )
+            assert refused.status_code == 400, (field, refused.text)
+            for kept in receipt.values():
+                assert not isinstance(kept, str) or len(kept) < 12 or kept not in refused.text
+    assert worker_jobs.read_bytes() == before
+    assert notified == []
+    assert _store(isolated_profiles["default"]) is None
+    assert ra.lookup_report_approval("worker_alpha", job_id) is not None
+
+
+def test_profile_selected_approved_create_keeps_the_saved_job_answer_after_partial_registration(
+    world, isolated_profiles, served, monkeypatch,
+):
+    """Partial registration under profile selection: the provider, called
+    inside the selected profile, fails after the save. The answer is the
+    saved-job 424 with no private provider text; the profile holds one job and
+    its one receipt; the exact retry returns the same job, writes nothing and
+    registers it."""
+    from cron import jobs as cron_jobs
+    from cron import report_approval as ra
+    from cron.scheduler_provider import CronScheduler
+    from hermes_constants import get_hermes_home
+
+    worker_home = isolated_profiles["worker_alpha"]
+    seen = []
+    state = {"fail": True}
+
+    class FailingProvider(CronScheduler):
+        @property
+        def name(self):
+            return "recording"
+
+        def start(self, stop_event, **kw):
+            pass
+
+        def register_job(self, job):
+            seen.append((job["id"], get_hermes_home(), cron_jobs._current_cron_store().jobs_file))
+            if state["fail"]:
+                raise RuntimeError("private callback URL and token")
+
+    monkeypatch.setattr("cron.scheduler_provider.resolve_cron_scheduler", lambda: FailingProvider())
+    body = _approved_body(world["A"])
+    url = "/api/cron/jobs?profile=worker_alpha"
+    failed = served.post(url, headers={"Idempotency-Key": _OWNER_KEY}, json=body)
+
+    assert failed.status_code == 424, failed.text
+    detail = failed.json()["detail"]
+    data = _store(worker_home)
+    [stored] = data["jobs"]
+    assert set(detail) == {"error", "job_id", "job_saved", "scheduler_registered", "retry_create"}
+    assert (detail["job_id"], detail["job_saved"], detail["scheduler_registered"], detail["retry_create"]) == (
+        stored["id"], True, False, False)
+    assert "private callback URL and token" not in failed.text
+    assert list(data["report_approvals"]) == [stored["id"]]
+    receipt = data["report_approvals"][stored["id"]]["receipt"]
+    assert receipt["namespace"] == "worker_alpha"
+    _hides_the_receipt(failed.text, receipt)
+    assert seen == [(stored["id"], worker_home, worker_home / "cron" / "jobs.json")]
+    assert _store(isolated_profiles["default"]) is None
+    assert ra.lookup_report_approval("worker_alpha", stored["id"]) is not None
+
+    before = (worker_home / "cron" / "jobs.json").read_bytes()
+    state["fail"] = False
+    retried = served.post(url, headers={"Idempotency-Key": _OWNER_KEY}, json=body)
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["id"] == stored["id"]
+    assert (worker_home / "cron" / "jobs.json").read_bytes() == before
+    assert [job_id for job_id, _home, _file in seen] == [stored["id"], stored["id"]]
+    _hides_the_receipt(retried.text, receipt)
+
+
+def test_machine_replay_neither_uses_nor_gains_the_owner_approval(
+    world, isolated_profiles, served, scheduler, tmp_path,
+):
+    """Machine replay under profile selection, through the automations token's
+    exact native cron contour: the owner's approved request and its key cannot
+    be used (403 and 409, nothing written); the machine's own ordinary job never
+    gains the approval on replay, by the machine (403) or by the owner (409);
+    only the owner's one receipt exists and proves."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from cron import report_approval as ra
+    from hermes_cli.dashboard_auth import register_provider, token_auth
+    from hermes_cli.web_routers import cron as cron_routes
+    from plugins.dashboard_auth.raphael_workspace import AutomationsManageTokenProvider, token_store
+
+    cron_routes._register_automations_machine_routes()
+    token_dir = tmp_path / "machine-tokens"
+    token_dir.mkdir(mode=0o700)
+    token_path = token_dir / "automations.token"
+    token_store.issue(out_path=token_path, surface=token_store.AUTOMATIONS_SURFACE)
+    register_provider(AutomationsManageTokenProvider())  # cleared with the served fixture
+    bearer = {"Authorization": "Bearer " + token_path.read_text(encoding="utf-8").strip()}
+    app = FastAPI()
+    app.include_router(cron_routes.router)
+
+    @app.middleware("http")
+    async def machine_auth(request, call_next):
+        return await token_auth.token_auth_middleware(request, call_next)
+
+    created, body = _approved_in_worker(served, world["A"])
+    job_id = created.json()["id"]
+    worker_jobs = isolated_profiles["worker_alpha"] / "cron" / "jobs.json"
+    receipt = _store(isolated_profiles["worker_alpha"])["report_approvals"][job_id]["receipt"]
+    ordinary = {key: value for key, value in body.items() if key != "approve_project_report"}
+    url = "/api/cron/jobs?profile=worker_alpha"
+    with TestClient(app) as machine:
+        before = worker_jobs.read_bytes()
+        used = machine.post(url, headers={**bearer, "Idempotency-Key": _OWNER_KEY}, json=body)
+        assert used.status_code == 403, used.text
+        dropped = machine.post(url, headers={**bearer, "Idempotency-Key": _OWNER_KEY}, json=ordinary)
+        assert dropped.status_code == 409, dropped.text
+        assert worker_jobs.read_bytes() == before
+
+        own = machine.post(url, headers={**bearer, "Idempotency-Key": _MACHINE_KEY}, json=ordinary)
+        assert own.status_code == 200, own.text
+        after_own = worker_jobs.read_bytes()
+        again = machine.post(url, headers={**bearer, "Idempotency-Key": _MACHINE_KEY}, json=ordinary)
+        assert again.status_code == 200 and again.json()["id"] == own.json()["id"]
+        gained = machine.post(url, headers={**bearer, "Idempotency-Key": _MACHINE_KEY}, json=body)
+        assert gained.status_code == 403, gained.text
+    owner_replay = served.post(url, headers={"Idempotency-Key": _MACHINE_KEY}, json=body)
+    assert owner_replay.status_code == 409, owner_replay.text
+    assert worker_jobs.read_bytes() == after_own
+
+    data = _store(isolated_profiles["worker_alpha"])
+    assert sorted(job["id"] for job in data["jobs"]) == sorted([job_id, own.json()["id"]])
+    assert data["report_approvals"] == {job_id: {"receipt": receipt, "superseded": False}}
+    assert ra.lookup_report_approval("worker_alpha", own.json()["id"]) is None
+    assert ra.lookup_report_approval("worker_alpha", job_id) is not None
+    # The exact ordinary replay registers its own job again, as before.
+    assert scheduler["registered"] == [job_id, own.json()["id"], own.json()["id"]]
+    for response in (used, dropped, own, again, gained, owner_replay):
+        _hides_the_receipt(response.text, receipt)

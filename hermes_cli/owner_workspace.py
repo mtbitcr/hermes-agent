@@ -5592,7 +5592,10 @@ class DatedProjectScope:
 
     ``project_id`` None is the deny-all state: the run reads no Project.
     ``actor``/``profile`` are the trusted owner whose receipt proved it, and
-    ``saved_at`` is the job's creation instant in epoch seconds. ``ended`` is
+    ``saved_at`` is the job's creation instant in epoch seconds.
+    ``project_created_at`` is set only for a job whose owner approval receipt
+    (facts m2-r20) still names this slug: the Project row must have exactly
+    that creation time. ``ended`` is
     set when the fire ends, and ``cancel`` is the scheduler's own signal that
     the fire was cancelled or lost its claim: once either is set, every
     context copied from the run refuses, and none becomes unscoped.
@@ -5603,6 +5606,7 @@ class DatedProjectScope:
     actor: str = ""
     profile: str = ""
     saved_at: Optional[float] = None
+    project_created_at: Optional[int] = None
     ended: threading.Event = field(
         default_factory=threading.Event, compare=False, repr=False
     )
@@ -5845,7 +5849,9 @@ def _dated_binding_project_id(scope: DatedProjectScope) -> Optional[str]:
     entry; then the board's ownership record, which must be positively
     verified. No board is opened. A removal frees a slug for a new Project,
     and a re-created Project can carry the same derived ID, so the row must
-    also predate the job (``scope.saved_at``) by a whole second.
+    also predate the job (``scope.saved_at``) by a whole second, and, for the
+    selection an owner approval receipt names, have exactly the creation time
+    the receipt saved (``scope.project_created_at``).
     """
     if scope.saved_at is None:
         return None
@@ -5860,12 +5866,12 @@ def _dated_binding_project_id(scope: DatedProjectScope) -> Optional[str]:
             return None
         row = rows[0]
         project_id, created_at = row["id"], row["created_at"]
-        # Accepted limit (MASTER_PLAN item 287 (b), 2026-12-14): the predate
-        # check below trusts scope.saved_at, the stored job's created_at, which
-        # the signed-in owner can edit on the owner's dashboard. So an edited
-        # job can pass it for a Project re-created later under the same slug.
-        # Only the owner can make that edit, and the report goes to the owner.
-        # A separate later card adds trusted evidence to the stored job format.
+        # The predate check below trusts scope.saved_at, the stored job's
+        # created_at. No public update can change created_at (cron.jobs
+        # reserves it, facts m2-r20), and a job with an owner approval receipt
+        # must keep exactly the receipt's saved_at and, for the selection the
+        # receipt names, the Project's saved creation time. The trust boundary
+        # still excludes replacing the store file on the host.
         if (
             type(project_id) is not str
             or not _DATED_PROJECT_ID.fullmatch(project_id)
@@ -5874,6 +5880,10 @@ def _dated_binding_project_id(scope: DatedProjectScope) -> Optional[str]:
             or bool(row["archived"])
             or type(created_at) is not int
             or not 0 < created_at <= scope.saved_at - 1
+            or (
+                scope.project_created_at is not None
+                and created_at != scope.project_created_at
+            )
         ):
             return None
         receipts = conn.execute(
@@ -5919,6 +5929,10 @@ def resolve_dated_project_scope(
     run whose effective tools (``agent``) do not admit project_steward_snapshot
     is deny-all before any lookup. ``cancel`` is the scheduler's cancel and
     claim-loss signal for the fire, which the bound scope's every read checks.
+    A job saved with an owner approval receipt (facts m2-r20) must keep the
+    receipt's saved_at; while it still names the receipt's Project slug, the
+    Project must be the receipt's, with its saved creation time. An edited
+    Project selection runs under the ordinary checks alone.
     Never raises; the stored job is not changed.
     """
     schedule = job.get("schedule")
@@ -5934,20 +5948,177 @@ def resolve_dated_project_scope(
             saved = datetime.fromisoformat(saved_at)
             # Exactly as create_job stores it: aware, and no trailing text.
             if saved.tzinfo is not None and saved.isoformat() == saved_at:
+                from cron.jobs import stored_report_receipt
+
+                receipt = stored_report_receipt(job.get("id"))  # unreadable: raises, deny-all
+                if receipt is not None and receipt["saved_at"] != saved_at:
+                    return DatedProjectScope()
+                approved = receipt is not None and receipt["slug"] == slug
                 with _owner_executor_scope():
                     owner = resolve_owner_context()
                 claim = DatedProjectScope(
-                    None, slug, owner.actor, owner.profile, saved.timestamp()
+                    None, slug, owner.actor, owner.profile, saved.timestamp(),
+                    project_created_at=receipt["project_created_at"] if approved else None,
                 )
                 project_id = _dated_binding_project_id(claim)
-                if project_id is not None:
+                if project_id is not None and (
+                    not approved or project_id == receipt["project_id"]
+                ):
                     return DatedProjectScope(
                         project_id, slug, owner.actor, owner.profile, claim.saved_at,
-                        cancel=cancel,
+                        project_created_at=claim.project_created_at, cancel=cancel,
                     )
     except Exception:  # an unprovable binding reads no Project
         pass
     return DatedProjectScope()
+
+
+def report_approval_account(session: Any) -> Optional[str]:
+    """The user ID of ``session`` when it is a verified, unexpired session of
+    the one configured basic dashboard account (facts m2-r20, point 9); None
+    for any other caller, including a kanban worker."""
+    from hermes_cli.dashboard_auth import registry
+    from hermes_cli.dashboard_auth.base import Session
+
+    if os.environ.get("HERMES_KANBAN_TASK") or not isinstance(session, Session):
+        return None
+    provider = registry.get_provider("basic")
+    account = getattr(provider, "_username", None)
+    token = session.access_token
+    if (
+        getattr(provider, "name", None) != "basic"
+        or not isinstance(account, str) or not account
+        or session.provider != "basic"
+        or not isinstance(token, str) or not token
+    ):
+        return None
+    verified = provider.verify_session(access_token=token)
+    if (
+        not isinstance(verified, Session)
+        or verified.provider != "basic"
+        or not isinstance(verified.user_id, str)
+        or verified.user_id != session.user_id
+        or not secrets.compare_digest(verified.user_id.encode("utf-8"), account.encode("utf-8"))
+        or type(verified.expires_at) is not int
+        or verified.expires_at <= time.time()
+    ):
+        return None
+    return verified.user_id
+
+
+def _committed_report_project(
+    ctx: OwnerContext, project_id: str, slug: str, lifecycle_revision: Optional[int] = None,
+) -> bool:
+    """Whether the owner's committed Projects hold exactly one live Project
+    with this ID and slug (and, when given, this lifecycle revision)."""
+    matches = [
+        item for item in list_committed_projects(ctx, lifecycle_revision=True)
+        if item.get("project_id") == project_id
+        and item.get("slug") == slug
+        and not item.get("archived")
+        and (
+            lifecycle_revision is None
+            or (type(item.get("lifecycle_revision")) is int
+                and item["lifecycle_revision"] == lifecycle_revision)
+        )
+    ]
+    return len(matches) == 1
+
+
+def _report_project_created_at(project_id: str, slug: str) -> int:
+    """The creation time of the Project row ``project_id`` on ``slug`` in the
+    shared root registry, read only; anything ambiguous raises."""
+    with _dated_store(kanban_db.kanban_home() / "projects.db") as conn:
+        rows = conn.execute(
+            "SELECT id, slug, board_slug, archived, created_at FROM projects "
+            "WHERE slug = ? OR board_slug = ? OR id = ?",
+            (slug, slug, project_id),
+        ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("ambiguous Project")
+    row = rows[0]
+    created_at = row["created_at"]
+    if (
+        row["id"] != project_id or row["slug"] != slug or row["board_slug"] != slug
+        or bool(row["archived"]) or type(created_at) is not int or created_at <= 0
+    ):
+        raise ValueError("ambiguous Project")
+    return created_at
+
+
+def grant_project_report_approval(
+    *, session: Any, namespace: str, project_id: str, lifecycle_revision: int, slug: Any,
+):
+    """The owner's approval of one new dated report on one Project (facts
+    m2-r20), minted for ``create_job``; None when ``session`` is not the
+    signed-in owner. Actor and profile come from the owner executor's
+    identity, never from the request. The Project must be the owner's one
+    live committed Project with this ID, slug and lifecycle revision; its
+    creation time is read from the root registry. The grant's recheck, run
+    by ``create_job`` at the protected save, proves the same selection and
+    revision again under the board's register lock, and that the Project
+    predates the job by a whole second. A Project that does not match
+    raises ValueError; nothing is written here.
+    """
+    from cron import report_approval
+
+    user_id = report_approval_account(session)
+    if user_id is None:
+        return None
+    if type(slug) is not str or projects_db.normalize_slug(slug) != slug:
+        raise ValueError(report_approval.REFUSAL)
+    with _owner_executor_scope():
+        ctx = resolve_owner_context()
+        if not _committed_report_project(ctx, project_id, slug, lifecycle_revision):
+            raise ValueError(report_approval.REFUSAL)
+        created_at = _report_project_created_at(project_id, slug)
+    actor, profile = ctx.actor, ctx.profile
+
+    def recheck(saved: datetime) -> None:
+        with _owner_executor_scope():
+            owner = resolve_owner_context()
+            if (owner.actor, owner.profile) != (actor, profile) or not _committed_report_project(
+                owner, project_id, slug, lifecycle_revision
+            ):
+                raise ValueError(report_approval.REFUSAL)
+            claim = DatedProjectScope(
+                None, slug, actor, profile, saved.timestamp(), project_created_at=created_at,
+            )
+            with _dated_register_lock(slug):
+                if _dated_binding_project_id(claim) != project_id:
+                    raise ValueError(report_approval.REFUSAL)
+
+    return report_approval.grant_owner_approval(
+        actor=actor, profile=profile, provider="basic", user_id=user_id,
+        namespace=namespace, project_id=project_id, slug=slug,
+        project_created_at=created_at, lifecycle_revision=lifecycle_revision,
+        recheck=recheck,
+    )
+
+
+def verify_report_approval_owner(
+    *, actor: str, profile: str, project_id: str, slug: str,
+    project_created_at: int, saved_at: float,
+) -> bool:
+    """Card 2's check of a stored approval receipt against M4, read only:
+    the owner executor is still ``actor``/``profile``, whose committed
+    Projects hold exactly one live Project ``project_id`` on ``slug``, and
+    the binding proof (with the receipt's creation time and saved_at) still
+    names it under the board's register lock. False on any doubt."""
+    try:
+        with _owner_executor_scope():
+            owner = resolve_owner_context()
+            if (owner.actor, owner.profile) != (actor, profile):
+                return False
+            if not _committed_report_project(owner, project_id, slug):
+                return False
+            claim = DatedProjectScope(
+                None, slug, actor, profile, saved_at, project_created_at=project_created_at,
+            )
+            with _dated_register_lock(slug):
+                return _dated_binding_project_id(claim) == project_id
+    except Exception:
+        return False
 
 
 def _admits_project_snapshot(agent: Any) -> bool:
