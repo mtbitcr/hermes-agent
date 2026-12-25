@@ -1081,6 +1081,7 @@ def test_progress_deadline_parks_and_supplies_no_retry(exact, host, monkeypatch)
     _registered(db, tid, repo)
     _tick(kb, host, db, "default")
     [entry] = admission.slots(REPO.lower())
+    _return_used(root)
     conn = sqlite3.connect(admission.ledger_path())
     conn.execute("UPDATE admission SET progress_until = 0 WHERE id = ?", (entry["id"],))
     conn.commit()
@@ -1335,6 +1336,21 @@ def _set_ledger(sql: str, *args) -> None:
     conn = sqlite3.connect(admission.ledger_path())
     try:
         conn.execute(sql, args)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _return_used(root: Path) -> None:
+    """Each change in the queue has had its one return after a time-out (:mod:`hermes_cli.kanban_delivery_deadline`), so
+    the next time-out parks it and no pass brings it back."""
+    from hermes_cli import kanban_delivery_admission as admission
+    from hermes_cli import kanban_delivery_deadline as deadline
+
+    conn = sqlite3.connect(admission.ledger_path())
+    try:
+        for entry in _ledger(root):
+            deadline.record(conn, entry, entry["approval_run_id"], 1)
         conn.commit()
     finally:
         conn.close()
@@ -1884,6 +1900,7 @@ def test_no_clean_successor_write_after_the_deadline(exact, host, monkeypatch, t
 
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
+    _return_used(root)
     host.pass_ci(head)
     _move_main(_outside(tmp_path, gh["bare"]))
     real, fired = admission.admit, []
@@ -1912,6 +1929,7 @@ def test_park_holds_a_ready_review_of_the_parked_generation(exact, host, monkeyp
     host.pass_ci(a_head)
     _tick(kb, host, dbs["alpha"], "alpha")  # CI is green: A's review card, ready and not yet launched
     assert _review_cards(kb, dbs["alpha"], a_head) and host.of("review_start") == []
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     _tick(kb, host, dbs["beta"], "beta")
     assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -2446,6 +2464,7 @@ def test_audit_no_merge_after_pause_or_deadline_in_final_git_proof(exact, host, 
             if during == "pause":
                 kb.write_board_metadata("default", dispatch_paused_by_owner=True)
             else:
+                _return_used(root)
                 _set_ledger("UPDATE admission SET progress_until = 0")
         return answer
     monkeypatch.setattr(kd, "_merge_lock_path", lock_path)
@@ -2472,6 +2491,7 @@ def test_audit_successor_cannot_renew_while_read_crosses_deadline(exact, host, m
 
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
+    _return_used(root)
     host.pass_ci(head)
     _move_main(_outside(tmp_path, gh["bare"]))
     real_admit, real_row, crossed, inside = admission.admit, admission._row, [], []
@@ -3253,6 +3273,7 @@ def test_audit_holder_first_does_not_launch_review_after_deadline(exact, host, m
     _tick(kb, host, dbs["alpha"], "alpha")  # CI is green: A's review card, ready and not yet launched
     [card] = _review_cards(kb, dbs["alpha"], a_head)
     assert card["status"] == "ready" and host.of("review_start") == []
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     seen = _seen_by_post_tick(monkeypatch, dbs["alpha"], card["id"])
     _tick(kb, host, dbs["alpha"], "alpha")  # the holder's own board passes first
@@ -3336,6 +3357,7 @@ def test_c5f91ead_failed_first_push_is_read_back_then_prepared_or_parked(exact, 
     [a_start] = host.of("ci_start", _pull_of(host, a_tid))
     assert _contains(bare, moved, a_start["head"]) and _contains(bare, a_head, a_start["head"])
     assert _pull_of(host, b_tid) is None and _queue(root) == [("alpha", "active"), ("beta", "queued")]
+    _return_used(root)
     _c5_lapse(dbs, a_tid, deadline=True)
     _c5_rounds(kb, host, dbs, until=lambda: _pull_of(host, b_tid) is not None, rounds=3)
     assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -3384,6 +3406,8 @@ def test_c5f91ead_failed_pull_request_creation_is_read_back(exact, host, monkeyp
         monkeypatch.setattr(admission, "_swap", swap)
         _tick(kb, host, dbs["beta"], "beta")
         assert spoiled and _ledger(root)[0]["operation"] == f"pull_request:{generation}:{a_head}::sent"
+    if then in ("deadline", "write_fails"):
+        _return_used(root)
     _c5_lapse(dbs, a_tid, deadline=then in ("deadline", "write_fails"))
     _tick(kb, host, dbs["beta"], "beta")
     assert _ledger(root)[0]["operation"] == f"pull_request:{generation}:{a_head}::unissued"
@@ -3432,6 +3456,7 @@ def test_c5f91ead_failed_fast_forward_is_read_back_and_prepared_on_the_new_main(
     starts = [e["head"] for e in host.of("ci_start", number)]
     assert len(starts) == 2 and starts[0] == head and _contains(gh["bare"], second, starts[1])
     assert _pushes(host, f"delivery/{tid}") == starts and found.group(1) not in starts
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 1")
     _tick(kb, host, db, "default")
     [last] = _ledger(root)
@@ -3545,6 +3570,7 @@ def test_c5f91ead_unreadable_or_contradicting_read_back_keeps_the_slot(exact, ho
     assert _pushes(host, branch) == pushed and _pushes(host, f"delivery/{b_tid}") == []
     assert host.pulls == pulls and host.of("ci_start") == starts and not host.unhandled
     if read == "fails":  # the branch reads again: reconciling -> parked once the intent is settled
+        _return_used(root)
         healed.append(True)
         _c5_rounds(kb, host, dbs, until=lambda: _pull_of(host, b_tid) is not None)
         assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -3704,6 +3730,7 @@ def test_review_fence_refuses_while_another_delivery_holds_the_slot(exact, host,
     a_tid, a_head = facts["a"]
     _tick(kb, host, dbs["alpha"], "alpha")
     a_number, card = _ready_review(kb, host, dbs["alpha"], "alpha", a_tid, a_head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     _tick(kb, host, dbs["beta"], "beta")  # B's board first: A parked for its deadline, its card held, B granted
     assert [(e["board"], e["state"], e["reason"]) for e in _ledger(root)] == [
@@ -3734,6 +3761,7 @@ def test_review_fence_refuses_past_the_progress_deadline(exact, host, monkeypatc
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = ? WHERE id = ?", int(time.time()), entry["id"])
     asked, seen = _asked(monkeypatch), _seen_by_post_tick(monkeypatch, db, card["id"])
     with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
@@ -3912,6 +3940,7 @@ def test_review_fence_holds_under_the_workers_environment(exact, host, monkeypat
     boards = sorted(path.name for path in (root / "kanban" / "boards").iterdir())
     _tick(kb, host, dbs["alpha"], "alpha")
     a_number, a_card = _ready_review(kb, host, dbs["alpha"], "alpha", a_tid, a_head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE board = 'alpha'")
     asked = _asked(monkeypatch)
     with caplog.at_level("WARNING", logger="hermes_cli.kanban_delivery_admission"):
@@ -4261,6 +4290,7 @@ def test_review_fence_deadline_reached_during_its_reads_launches_nothing(exact, 
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
     until = int(time.time()) + 600
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = ? WHERE id = ?", until, entry["id"])
     clock, stopped, spawned = [until - 1], admission._stopped, []
 
@@ -4436,6 +4466,7 @@ def test_review_fence_refuses_a_governed_review_whose_delivery_is_unresolved(exa
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE id = ?", entry["id"])
     _tick(kb, host, db, "default")
     assert [(e["state"], e["reason"]) for e in _ledger(root)] == [("parked", "progress_deadline")]
@@ -4535,6 +4566,7 @@ def test_review_fence_launches_a_drained_review_with_or_without_its_receipts(exa
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     _set_ledger("UPDATE admission SET progress_until = 0 WHERE id = ?", entry["id"])
     _tick(kb, host, db, "default")
     assert [(e["state"], e["reason"]) for e in _ledger(root)] == [("parked", "progress_deadline")]
@@ -4641,6 +4673,7 @@ def test_review_fence_deadline_reached_during_the_worktree_preparation(exact, ho
     kb, root, repo, gh = exact
     db, tid, head, entry = _solo(kb, host, root, repo)
     number, card = _ready_review(kb, host, db, "default", tid, head)
+    _return_used(root)
     until, clock = _deadline_soon(monkeypatch, entry)
     prepare, spawned, prepared = kb._resolve_worktree_workspace, [], []
 
