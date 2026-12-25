@@ -119,7 +119,8 @@ _LEGACY_NAMES = _any_of(
 # stay compound names. "google" is left out because the owner connects Google
 # services such as Gmail, Calendar and Drive themselves; gemini, gemma and gcp
 # stay names, and a model named through Google, as in google:palm-2, stays
-# hidden by the "google_as_prefix" rule below.
+# hidden by the "google_as_prefix" rule below. Work names also allow the
+# company name Amazon. Prose still refuses that provider alias.
 _NAMES = [
     "aci", "actualcomputer", "alibaba", "amazon", "anthropic", "arcee", "aws",
     "azure", "bedrock", "chatgpt", "claude", "codex", "commandcode", "copilot", "dashscope",
@@ -303,7 +304,7 @@ _GROUPS = {
     },
     "model_names": {
         "name": _rule(
-            f"(?<!{_ALNUM})(?:{_any_of(_NAMES)}){_NAME_END}"
+            f"(?<!{_ALNUM})(?:{_any_of([name for name in _NAMES if name != 'amazon'])}){_NAME_END}"
         ),
         "compound_name": _rule(
             f"(?<!{_ALNUM})(?:{'|'.join(_joined(words) for words in _COMPOUND_NAMES)})"
@@ -398,9 +399,581 @@ _GROUPS = {
     },
 }
 
+# Owner decision 332 (2026-12-23) fixes false refusals in the owner app.
+# Work names can include business contacts, order numbers and short choices.
+# Both engines apply the Claude Design exception only to "model_names".
+# Keep that group common and check the Amazon alias separately in prose.
+#
+# The rules for names open the prose rules for commit ids, "/", host names,
+# at-signs and phone numbers, but only for the everyday forms. The rules are
+# closed: they name what an everyday form may hold, and any other sign, ending
+# or prefix keeps a name hidden. Each of them holds a match of a prose rule (or
+# a key that the platform masks), so none hides a name that was readable before.
+_LETTERS = f"A-Za-z{_STAND_IN_LETTER}"
+_NAME_CHARS = f"0-9{_LETTERS}\\u0660"
+_LOWER = f"a-z{_STAND_IN_LETTER}"
+_NO_LETTER = f"(?![{_LETTERS}])"
+_ANY = f"(?:{_SPACE}|{_NOT_SPACE})"
+# A name of more than 240 characters is refused, so no rule has to look further.
+_WORD_PART = f"{_NOT_SPACE}{{0,240}}"
+_OPENING_MARKS = "\"'(\\[*\\u00ab\\u00bb\\u2018-\\u201f"
+_CLOSING_MARKS = "\"'()\\],;:!?*\\u2026\\u00ab\\u00bb\\u2018-\\u201f"
+_CURRENCY = "$\\u00a3\\u20ac"
+_BEFORE_ENDING = f"(?<=[-{_NAME_CHARS}])"
+_TWO_LETTERS = f"{_ANY_LETTER}{{2}}"
+
+# Endings of public web addresses. An ending that is missing keeps the address
+# hidden, so endings that are also file, code or computer names (.py, .md, .ai,
+# .box, .dev) stand apart: they need "www." or a mail address before them.
+_PUBLIC_ENDINGS = (
+    "com net org eu info biz ac ae af ag al am ao ar at au aw ax az ba bb bd be bf bg bh bi bj bm "
+    "bn bo bs bt bw by bz ca cg ch ci ck cm cn co cu cv cw cy cz de dj dk dm dz ee eg es et fi fj "
+    "fk fo fr ga ge gf gg gh gi gl gm gn gp gq gr gt gu gw gy hk hm hn hr ht hu ie il im io iq ir is "
+    "it je jm jo jp ke kg kh ki km kn kp kr kw ky kz lb li lk lr ls lt lu lv ma mc me mg mh mn mp "
+    "mq mr mt mu mv mw mx my mz na ne nf ng ni nl no nr nu nz om pa pe pf pg ph pk pn pr pt pw qa "
+    "ro ru rw sa sb sd se sg si sk sl sn sr su sx sy sz tg th tj tl tn to tr tt tv tw tz ua ug uk "
+    "uy uz va ve vg vn vu wf ye yt za zm zw us "
+    "academy accountants agency alsace amsterdam apartments archi art asia auction auto autos baby "
+    "barcelona bayern beauty beer berlin bike bio boutique brussels builders bzh cab cafe camp "
+    "capetown capital cards care careers cars cat catering center charity church city cleaning "
+    "clinic clothing club coach coffee cologne community company construction consulting "
+    "contractors cooking corsica courses creditcard cruises dance dental dentist design diamonds "
+    "diet doctor dubai durban earth eco education energy engineer engineering enterprises "
+    "equipment estate eus events expert farm fashion film finance fish fishing fit fitness "
+    "flights florist flowers football foundation frl fun furniture gal gallery garden gent gifts "
+    "glass gmbh golf gratis green guitars hamburg haus health healthcare hockey holiday homes "
+    "horse hospital hotel house immo immobilien industries ink institute insure international irish "
+    "istanbul jetzt jewelry joburg juegos kaufen kim kitchen kiwi koeln land lawyer legal life "
+    "limo london love ltd luxury madrid market marketing mba melbourne memorial miami moda mom "
+    "moscow museum music nagoya nrw nyc online organic osaka paris parts party pet photo "
+    "photography photos physio pizza place plumbing plus poker pub quebec radio realty recipes "
+    "rehab reise reisen rent rentals repair rest restaurant rio rocks ruhr saarland salon sarl "
+    "school schule scot shoes shop shopping singles ski soccer solar solutions store storage "
+    "studio supplies supply surf surgery swiss sydney taipei tattoo tax taxi tennis theater "
+    "theatre tienda tips tires tirol tokyo tours town toys training travel university vacations "
+    "vegas versicherung vet viajes villas vin vlaanderen vodka voyage wales wedding wien wine "
+    "world yachts yoga yokohama zuerich"
+).split()
+_AMBIGUOUS_ENDINGS = (
+    "ai app as bar blog br cc cd cf cl cloud cr dev digital do ec email gd group gs id in la lc "
+    "link live ly mc md media mk ml mm mo mobi ms nc news np page pl pm pro ps py re rs sc sh site "
+    "sm so social software space ss st sv tc td team tech tf tk tm today vc vi website work ws"
+).split()
+_SERVICE_HOSTS = (
+    "ts.net myfritz.net fritz.net ddns.net dyndns.org dyndns.info duckdns.org dynv6.net no-ip.org "
+    "no-ip.com noip.com hopto.org zapto.org sytes.net synology.me myds.me diskstation.me "
+    "quickconnect.to myqnapcloud.com spdns.de selfhost.eu selfhost.de feste-ip.net nip.io sslip.io "
+    "ngrok.io ngrok.com amazonaws.com cloudfront.net azurewebsites.net windows.net cloudapp.net "
+    "googleusercontent.com herokuapp.com trycloudflare.com whatsapp.net g.us c.us "
+    "group.calendar.google.com"
+).split()
+# Labels that name a computer or an inner network, also below a public ending.
+_COMPUTER_LABELS = [
+    "ad", "backend", "cluster", "corp", "db", "dc", "dev", "exchange", "gateway", "gw", "host", "intern",
+    "internal", "intra", "intranet", "k8s", "lan", "ldap", "local", "localdomain", "localhost", "nas",
+    "node", "pc", "pod", "preprod", "priv", "private", "privat", "prod", "proxy", "redis", "router",
+    "server", "sql", "srv", "stage", "staging", "svc", "vm", "vpn", "worker",
+]
+
+
+def _each_length(words: list[str], before: str, after: str) -> str:
+    """``words`` in one lookaround for each length: a lookaround of varying
+    length is not portable."""
+    return "".join(
+        f"{before}(?:{'|'.join(word for word in words if len(word) == length)}){after}"
+        for length in sorted({len(word) for word in words})
+    )
+
+
+def _not_after(words: list[str], boundary: str) -> str:
+    """Not directly after one of ``words``, in either case, as a whole word."""
+    return "".join(
+        f"(?<!(?<![{boundary}])(?:{_any_of([word for word in words if len(word) == length])}))"
+        for length in sorted({len(word) for word in words})
+    )
+
+
+def _no_ending(endings: list[str]) -> str:
+    """After a dot: the last label is none of ``endings``, in lower case or, after
+    upper case, in upper case. An address in another script has its own ending."""
+    end = f"(?![_{_NAME_CHARS}-]))"
+    return (
+        _each_length(endings, "(?!", end)
+        + f"(?:(?<![0-9A-Z-]\\.)|{_each_length([word.upper() for word in endings], '(?!', end)})"
+        + f"(?:(?<![{_STAND_IN_LETTER}\\u0660-]\\.)|(?![{_STAND_IN_LETTER}]))"
+    )
+
+
+_NO_PUBLIC_ENDING = _no_ending(_PUBLIC_ENDINGS)
+_NO_ENDING = _no_ending(_PUBLIC_ENDINGS + _AMBIGUOUS_ENDINGS)
+# A dot may stand before it, as in .env.production.
+_HOST_START = f"(?<![_{_NAME_CHARS}@-])(?<![_{_NAME_CHARS}-]\\.)"
+_LAST_LABEL = f"[_{_NAME_CHARS}-]+(?!\\.[{_NAME_CHARS}])(?![_{_NAME_CHARS}-])"
+_HOST_PART = f"[._{_NAME_CHARS}-]{{0,240}}"
+_LOCAL_PART = f"[%+_{_NAME_CHARS}-]\\.?"
+# A title, an initial or an ordinal before a name: Dr.Müller, A.Huber, 1.Quartal.
+_ABBREVIATIONS = [
+    "co", "dipl", "dr", "fa", "fam", "fr", "hr", "ing", "kd", "mag", "mr", "mrs", "ms", "nr", "prof",
+    "st", "tel",
+]
+_NO_ABBREVIATION = _not_after(_ABBREVIATIONS, f"_{_NAME_CHARS}@.-") + "".join(
+    f"(?<!{_HOST_START}{part})" for part in ("[A-Z]", "[0-9]", "[0-9]{2}", "[0-9]{3}")
+)
+_POSSESSIVE = f"(?!['\\u2019]s(?![{_NAME_CHARS}]))"
+# A handle may end as a public address does, but not as a file or a computer.
+_NO_HANDLE_ENDINGS = _COMPUTER_LABELS + [
+    "arpa", "box", "cfg", "conf", "csv", "doc", "docx", "env", "go", "home", "htm", "html", "ini", "jpeg",
+    "jpg", "js", "json", "key", "log", "md", "net", "p12", "pdf", "pem", "png", "ps1", "py", "rs", "sh",
+    "toml", "ts", "tsx", "txt", "xls", "xlsx", "xml", "yaml", "yml", "zip",
+]
+# A number may follow one of these words directly: Nr.1234567, Rechnung:2026001.
+_NUMBER_WORDS = [
+    "nr", "no", "nummer", "number", "rechnung", "invoice", "order", "bestellung", "auftrag",
+    "angebot", "lieferschein", "kunde", "budget", "kosten", "preis", "umsatz",
+]
+_NO_NUMBER_WORD = _not_after(_NUMBER_WORDS, _LETTERS)
+_ID_PREFIXES = "CALL|CHAT|CRON|DELEG|FILE|HOOK|PROC|ROOM|RUN|SESS|TASK|USER|WORK"
+
+# Between a word and the number it names: marks, spaces and up to four of these.
+_NOT_NAME_CHAR = f"[^{_NAME_CHARS}]"
+_FILLER_WORDS = [
+    "a", "am", "an", "are", "as", "at", "auf", "aus", "bin", "bot", "by", "channel", "chat", "code",
+    "das", "der", "die", "for", "from", "group", "gruppe", "hash", "id", "ids", "im", "in", "is",
+    "ist", "kanal", "lautet", "mit", "neu", "new", "no", "now", "nr", "num", "number", "nummer", "of",
+    "on", "onto", "server", "sha", "the", "to", "user", "vom", "von", "war", "was", "with", "zu", "zum",
+]
+_UP_TO_THE_NUMBER = (
+    f"(?:{_NOT_NAME_CHAR}+(?:{_any_of(_FILLER_WORDS)})(?![{_NAME_CHARS}])){{0,4}}{_NOT_NAME_CHAR}*"
+)
+
+
+_YEAR = "(?:19[0-9]{2}|20[0-3][0-9])"
+# One group of 16 digits with a 0 in front is too long for a phone number.
+_NO_PHONE_NUMBER = "0[0-9]{15}"
+
+
+def _any_text(
+    document_words: list[str], phone_start: str = "(?=0)", other_digits: str = "[1-9][0-9]{0,240}"
+) -> str:
+    """Any text between a word and a number further on. The number of a document and a
+    phone number are stepped over as a whole, so neither is taken for that number."""
+    sign, gap = f"[^{_NAME_CHARS}+]", f"[{_SPACE_CHARS}()/.-]"
+    # 16 digits with a 0 in front are no phone number, so they can be that of a document.
+    first = "(?:[1-9]|0(?=[0-9]{15}))"
+    no_number = "".join(f"(?!{sign}{{{count}}}{first})" for count in range(4))
+    chain_ends = "".join(f"(?!{gap}{{{count}}}[0-9])" for count in (1, 2, 3))
+    # A phone number has at most 15 digits. It ends where the next group would bring it
+    # above, and not earlier: its own last group is not the number that is looked for.
+    next_group = f"{gap}{{1,3}}(?=[0-9])"
+    for count in range(14, 0, -1):
+        next_group = f"{gap}{{0,3}}(?:(?<![0-9])(?=[0-9]{{{16 - count}}})|[0-9]{next_group})"
+    phone = f"[0-9](?:(?:{gap}{{0,3}}[0-9]){{0,14}}(?![0-9]){chain_ends}|{next_group})"
+    no_document = _each_length([_cased(word) for word in document_words], "(?!", f"{_NO_LETTER})")
+    # The parts of a date, a time or a version are no phone number, also with a 0 in front.
+    # A year belongs to them, with the month before it and the number after it (2026/27).
+    dates = [f"[0-9]{{{day}}}\\.[0-9]{{{month}}}\\." for day in (1, 2) for month in (1, 2)]
+    dates.append("[0-9]{4}-[0-9]{2}-")
+    dates += [f"{_YEAR}(?![0-9])", *(f"[0-9]{{{month}}}[/.-]{_YEAR}(?![0-9])" for month in (1, 2))]
+    dates += [f"[0-9]{{{day}}}-[0-9]{{{month}}}-{_YEAR}(?![0-9])" for day in (1, 2) for month in (1, 2)]
+    after_year = f"(?<![0-9+]){_YEAR}/"
+    no_part = f"(?<![0-9][:.-])(?<!{after_year})"
+    is_part = (
+        f"(?:(?<=[0-9][:.-])|(?<={after_year})|{no_part}(?:{'|'.join(f'(?={date})' for date in dates)}))"
+    )
+    no_part += "".join(f"(?!{date})" for date in dates)
+    return (
+        f"(?:{sign}|\\+(?![0-9])|{no_document}[{_LETTERS}\\u0660][{_NAME_CHARS}]{{0,240}}(?![{_NAME_CHARS}])"
+        f"|(?:{_any_of(document_words)}){_NO_LETTER}(?:{sign}{{0,3}}{first}[0-9]{{0,240}}(?![0-9])|{no_number})"
+        f"|(?=[0-9+])(?:{is_part}[0-9]{{1,240}}(?![0-9])|(?:\\+|{phone_start}{no_part}){phone}"
+        f"|(?=[1-9]){no_part}(?:{other_digits})(?![0-9]))){{0,240}}?(?<![{_NAME_CHARS}])(?<![A-Z]-)"
+    )
+
+
+def _whole_words(words: list[str]) -> str:
+    return f"(?<![{_LETTERS}])(?:{_any_of(words)}){_NO_LETTER}"
+
+
+def _marked(letter: str, mark: str = "\\u0308") -> str:
+    """A letter with a mark. A name holds it as one sign or as the letter and the mark."""
+    return f"(?:\\u00aa|{_cased(letter)}{mark})"
+
+
+_KEY_IN_GERMAN = f"{_cased('schl')}(?:{_marked('u')}|{_cased('ue')}){_cased('ssel')}"
+_SECRET_WORDS = "|".join([
+    # Passwort, Passw\u00f6rter, password, Kennwort
+    f"(?:{_any_of(['passw', 'kennw'])})(?:{_cased('or')}|{_marked('o')}{_cased('r')})[DTdt]",
+    # The path etc/passwd at the end of a name shows no password.
+    f"{_cased('passwd')}(?:(?<!(?<!{_NOT_SPACE})etc/passwd)|(?={_ANY}))",
+    _any_of([
+        "passphrase", "passcode", "kennzahl", "credential", "zugangsdaten", "geheimzahl",
+        "geheimnummer",
+    ]),
+    f"(?:{_any_of(['zugangs', 'zugriffs', 'sicherheits', 'geheim', 'freischalt', 'aktivierungs'])}"
+    f"|{_any_of(['entsperr', 'netzwerk', 'lizenz', 'wlan-', 'wifi-'])}"
+    f"|{_cased('best')}{_marked('a')}{_cased('tigungs')})"
+    f"-?(?:{_any_of(['code', 'key'])}|{_KEY_IN_GERMAN})",
+    f"(?:{_any_of(['api', 'access', 'private', 'secret', 'security', 'verification'])}"
+    f"|{_any_of(['activation', 'license', 'licence', 'wifi', 'wlan'])})"
+    f"[{_SPACE_CHARS}_-]?(?:{_any_of(['key', 'code', 'token'])})",
+    _whole_words([
+        "pwd", "pin", "pins", "puk", "tan", "tans", "otp", "cvv", "cvc", "secret", "secrets", "token",
+        "tokens",
+    ]),
+])
+# A bar code, a post code or the code of an article is no access code.
+_CODE_WORDS = (
+    "".join(
+        f"(?<!{_cased(before)})"
+        for before in ("bar", "strich", "post", "zip", "zip ", "artikel", "qr-", "qr ")
+    )
+    + f"(?:{_any_of(['code', 'codes'])}){_NO_LETTER}"
+    f"|{_whole_words(['key', 'keys', 'pass', 'pw', 'user', 'users', 'benutzer', 'account', 'accounts'])}"
+    f"|{_whole_words(['logindaten', 'codewort', '2fa', 'wlan', 'safe', 'safes', 'recovery'])}"
+    f"|(?<![{_LETTERS}]){_cased('log')}[{_SPACE_CHARS}_-]{_cased('in')}{_NO_LETTER}"
+    # Login, Zugang and Zug\u00e4nge, also at the end of a longer word.
+    f"|{_cased('login')}[Ss]?{_NO_LETTER}"
+    f"|{_cased('zug')}(?:{_cased('ang')}|{_marked('a')}{_cased('nge')}){_NO_LETTER}"
+    f"|{_cased('codew')}{_marked('o')}{_cased('rter')}"
+    # Pa\u00dfwort, Pa\u00dfw\u00f6rter, mot de passe, contrase\u00f1a
+    f"|{_cased('pa')}\\u00aa{_cased('w')}(?:{_cased('or')}|{_marked('o')}{_cased('r')}){_cased('t')}"
+    f"|{_cased('mot')}[Ss]?[{_SPACE_CHARS}_-]{_cased('de')}[{_SPACE_CHARS}_-]{_cased('passe')}"
+    f"|{_cased('contrase')}{_marked('n', chr(92) + 'u0303')}[Aa]|{_KEY_IN_GERMAN}{_NO_LETTER}"
+    # Six letters of another script, each with or without a mark of its own, can be a
+    # word for a password, but not before an at sign or the next part of a host name.
+    f"|(?<![{_LETTERS}])(?:\\u00aa[\\u0300-\\u036f]?){{6}}{_NO_LETTER}"
+    f"[_{_NAME_CHARS}-]{{0,240}}(?![_{_NAME_CHARS}@-])(?!\\.[{_NAME_CHARS}])"
+)
+_CHAT_WORDS = "|".join([
+    f"(?<![{_LETTERS}])(?:{_any_of(['chat', 'telegram', 'discord', 'slack', 'mattermost', 'matrix'])}"
+    f"|{_any_of(['signal', 'whatsapp', 'wechat', 'viber', 'threema', 'messenger', 'channel'])}"
+    f"|{_any_of(['kanal', 'guild', 'thread'])})[{_LETTERS}]{{0,12}}",
+    _whole_words([
+        "tg", "wa", "session", "sitzung", "sitzungs", "job", "proc", "process", "prozess",
+    ]),
+    f"(?<![{_LETTERS}])(?:{_any_of(['user', 'nutzer', 'benutzer', 'message', 'msg', 'nachrichten'])}"
+    f"|{_any_of(['room', 'raum', 'server', 'group', 'gruppen', 'member', 'bot', 'worker', 'agent'])}"
+    f"|{_any_of(['task', 'run', 'request', 'response', 'event', 'trace'])})"
+    f"[{_SPACE_CHARS}_-]?{_cased('id')}[Ss]?{_NO_LETTER}",
+])
+_ACCOUNT_WORDS = _whole_words([
+    "user", "nutzer", "benutzer", "room", "raum", "server", "group", "gruppe", "member", "bot",
+    "account",
+])
+_TO_A_CHAT_ID = _any_text(
+    _NUMBER_WORDS,
+    "(?:(?=0)|(?<![A-Z]-)(?=[1-9][0-9])(?![0-9]{6}))",
+    "[1-9](?:[0-9]{5,240})?|(?<=[A-Z]-)[1-9][0-9]{1,4}",
+)
+_COMMIT_WORD_END = f"(?:-?(?:{_any_of(['id', 'nr', 'nummer', 'number', 'hash'])}))?{_NO_LETTER}"
+_COMMIT_WORDS = "|".join([
+    f"(?<![{_LETTERS}])(?:{_any_of(['commit', 'commits', 'changeset', 'changelist', 'revision'])}"
+    f"|{_any_of(['revisions', 'rev', 'release', 'releases', 'version', 'versions', 'build', 'builds'])}"
+    f"|{_any_of(['hash', 'sha', 'head', 'merge', 'cherry-pick', 'cherry pick', 'checkout', 'rebase'])}"
+    f"|{_any_of(['revert', 'reset', 'rollback', 'tag', 'branch', 'patch', 'diff', 'git', 'deploy'])}"
+    f"|{_any_of(['deployed', 'deployment', 'merged', 'merges', 'reverted', 'reverts', 'squash'])}"
+    f"|{_any_of(['pipeline', 'snapshot', 'backport', 'cherry-picked', 'cherry picked', 'pull request'])}"
+    f"|{_any_of(['pull-request', 'hotfix', 'ref', 'checksum'])}|(?:{_any_of(['pr', 'ci'])})(?!-))"
+    f"{_COMMIT_WORD_END}",
+    f"(?<![{_LETTERS}])(?:{_cased('head')}[~\\^][0-9]{{0,3}}|{_cased('git')} [a-z-]{{2,16}}{_NO_LETTER})",
+    f"(?<![{_LETTERS}]){_cased('sha')}-?(?:1|256|512)(?![0-9])",
+    f"(?<![{_NAME_CHARS}])[Vv][0-9]{{1,3}}(?:\\.[0-9]{{1,3}}){{0,4}}(?![0-9])(?!\\.[0-9])",
+])
+# These count only directly before the number.
+_COMMIT_LETTERS = f"(?<![{_LETTERS}])(?:[rv]|V(?=[0-9])){_COMMIT_WORD_END}"
+# 2.1.0-8545550 or 2.1 (8545550), but no date with a full year and no phone number.
+_VERSION_BEFORE_A_NUMBER = (
+    f"(?<![{_NAME_CHARS}.+])(?!0[0-9])[0-9]{{1,3}}(?:\\.[0-9]{{1,3}}){{1,4}}(?:[+-]|{_SPACE}?\\()"
+)
+_CARD_WORDS = (
+    f"(?:{_any_of(['karte', 'card', 'cards', 'kartennummer', 'visa', 'mastercard', 'maestro', 'amex'])})"
+    f"{_NO_LETTER}"
+)
+_CARD_GROUPS = "[0-9]{4}(?:[ -][0-9]{4}){3}"
+# The keys that the platform masks (agent/redact.py): what follows, and after which prefixes.
+_KNOWN_KEYS = {
+    "[0-9A-Z_a-z-]{10,}": [
+        "sk-", "fal_", "bb_live_", "am_", "pypi-", "glpat-", "gloas-", "gldt-", "glcbt-", "glptt-",
+        "glft-", "glimt-", "glagent-", "glsoat-", "glffct-", "glwt-", "GR1348941", "SG.",
+    ],
+    "[0-9A-Za-z]{10,}": [
+        "gho_", "ghp_", "ghr_", "ghs_", "ghu_", "sk_live_", "sk_test_", "rk_live_", "pplx-", "fc-",
+        "tvly-", "hsk-", "hf_", "r8_", "npm_", "dop_v1_", "doo_v1_", "exa_", "gsk_", "syt_",
+        "retaindb_", "mem0_", "brv_", "ntn_",
+    ],
+    "[0-9A-Z_a-z]{10,}": ["github_pat_", "sk_"],
+    "[0-9A-Za-z-]{10,}": ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"],
+    "[0-9]{1,9}-[0-9A-Za-z-]{10,}": ["xapp-"],
+    "[0-9A-Z_a-z-]{30,}": ["AIza"],
+    "[0-9A-Za-z]{30,}": ["xai-", "fw-", "fw_", "fpk_"],
+    "[.0-9A-Z_a-z-]{10,}": ["glrt-", "glrtr-"],
+    "[0-9=A-Z_a-z-]{20,}": ["gAAAA"],
+    "[0-9A-Z]{16}": ["AKIA"],
+    "[0-9A-Za-z-]{8,}": ["pk-lf-"],
+}
+# Other services, and a session token, which may stand anywhere.
+_MORE_KEY_PREFIXES = [
+    "eyJ", "whsec_", "GOCSPX-", "shpat_", "lin_api_", "figd_", "nfp_", "sbp_", "live_", "test_", "ASIA",
+]
+
+
+def _prefixes(words: list[str]) -> str:
+    return "|".join(words).replace(".", "\\.")
+
+
+# A short or cut key: a prefix and four signs. It is marked at its first sign,
+# because an address or a number may lie inside the key.
+_SHORT_KEY = f"(?<![{_NAME_CHARS}])(?:" + "|".join(
+    f"(?=(?:{_prefixes(same)})[0-9A-Z_a-z-]{{4}})"
+    for prefixes in [[*sum(_KNOWN_KEYS.values(), []), *_MORE_KEY_PREFIXES]]
+    for length in sorted({len(prefix) for prefix in prefixes})
+    for same in [[prefix for prefix in prefixes if len(prefix) == length]]
+) + "|(?=sq0[a-z]{3}-[0-9A-Z_a-z-]{4}))"
+# A key without a known prefix: 16 signs with a digit before a letter and a small
+# letter before a capital one. Each part finds only the first such place.
+_KEY_SIGN = "[+/0-9A-Z_a-z-]"
+_KEY_RUN = f"(?<!{_KEY_SIGN})(?={_KEY_SIGN}{{16}})"
+_TO_A_DIGIT = f"(?:(?![0-9][A-Za-z]){_KEY_SIGN}){{0,240}}[0-9](?=[A-Za-z])"
+_TO_A_CAPITAL = f"(?:(?![a-z][A-Z]){_KEY_SIGN}){{0,240}}[a-z](?=[A-Z])"
+_BOTH_PLACES = f"(?:{_TO_A_DIGIT}{_TO_A_CAPITAL}|{_TO_A_CAPITAL}{_TO_A_DIGIT})"
+_SECRET_SIGNS = (
+    f"(?:{_SECRET_WORDS}|{_CODE_WORDS}|(?<![0-9]{{4}}[ -])(?={_CARD_GROUPS})|{_SHORT_KEY}"
+    f"|{_KEY_RUN}{_BOTH_PLACES})"
+)
+# The words agent/redact.py takes for the name of a secret before ":" or "=".
+_ASSIGNED_NAMES = (
+    f"(?:(?<![A-Za-z])(?:{_cased('api')}[ ._-]?{_cased('key')}"
+    f"|{_any_of(['token', 'secret', 'passwd', 'password', 'credential'])})"
+    "|(?<=[a-z])(?:Token|Secret|Password|Credential)|(?<=api)Key)[Ss]?(?![A-Za-z])"
+)
+# "***" is what the platform left of a secret in a name that was stored before.
+_NOT_MASKED = f"(?!\\*\\*\\*(?!{_NOT_SPACE}))"
+_NOT_A_LOOKUP = f"(?!os\\.getenv)(?!os\\.environ)(?!process\\.env)(?!\\$ENV\\{{){_NOT_MASKED}"
+# What the prose rules refuse and the rules for names may open. A run with seven
+# digits or letters a to f counts at its first digit.
+_OPENED_FOR_NAMES = [
+    "/", f"{_BEFORE_ENDING}\\.{_TWO_LETTERS}", _GROUPS["addresses"]["at_sign"]["pattern"],
+    f"(?<![0-9])[0-9]{_HEX}{{6}}",
+    *(f"(?<=[A-Fa-f]{{{before}}})[0-9]{_HEX}{{{6 - before}}}" for before in range(1, 7)),
+    _GROUPS["web_addresses"]["www_host"]["pattern"],
+    *(
+        f"(?<!{_ALNUM}){_cased('amazon')}{end}"
+        for end in ("[0-9]", f"(?!{_ALNUM})", f"[Ss](?!{_ALNUM})", f"[Ee][Ss](?!{_ALNUM})")
+    ),
+]
+# Only these signs start such a detail, so a search steps from one to the next.
+_FIRST_SIGNS = "./0-9@AWaw\\ufe6b\\uff20"
+_OPENED = f"(?=[{_FIRST_SIGNS}])(?:{'|'.join(f'(?={detail})' for detail in _OPENED_FOR_NAMES)})"
+_NOT_OPENED = "".join(f"(?!{detail})" for detail in _OPENED_FOR_NAMES)
+_ON_TO_AN_OPENED = (
+    f"[^{_FIRST_SIGNS}]{{0,240}}(?:[{_FIRST_SIGNS}][^{_FIRST_SIGNS}]{{0,240}}){{0,240}}?{_OPENED}"
+)
+_TO_AN_OPENED = f"(?:{_NOT_OPENED}{_KEY_SIGN}){{0,240}}{_OPENED}"
+_GROUPS.update({
+    "prose_amazon": {
+        "amazon": _rule(f"(?<!{_ALNUM}){_cased('amazon')}{_NAME_END}"),
+    },
+    "name_model_names": {
+        "amazon_model": _rule(
+            f"(?<!{_ALNUM}){_cased('amazon')}(?:(?:[Ee]?[Ss])?[/:_-]|[0-9]|[{_SPACE_CHARS}._-]+"
+            f"(?:(?:{_any_of(['aws', 'bedrock', 'nova', 'titan', 's3', 'sagemaker', 'lex', 'polly'])}"
+            f"|{_any_of(['rekognition', 'comprehend', 'textract', 'transcribe', 'codewhisperer'])}"
+            f"|{_any_of(['kendra', 'ec2', 'rds', 'dynamodb', 'lambda', 'cloudfront'])}"
+            f"|{_joined(['web', 'services'])}){_NAME_END}|[Qq](?!{_ALNUM})))"
+        ),
+    },
+    "name_commit_ids": {
+        "full_commit_id": _GROUPS["commit_ids"]["full_commit_id"],
+        "letters_only": _rule(f"(?<!{_ALNUM})[A-Fa-f]{{7,240}}(?!{_ALNUM})"),
+        # Letters and digits of a commit id in one run. A short unit after a
+        # number (1000000EUR) and an upper-case prefix (RE20260012) stay.
+        "mixed_hex_run": _rule(
+            f"(?<!{_ALNUM})(?={_HEX}{{7}})(?:[A-Fa-f]+[0-9]|[0-9]{{1,6}}[A-Fa-f])"
+            f"|(?<!{_ALNUM})[0-9]{{7,240}}(?:[A-Fa-f]{{1,240}}(?!{_ANY_LETTER})|[A-Za-z]{{5}}"
+            "|[A-Za-z]{1,4}[0-9_])"
+            f"|(?<=[G-Zg-z{_STAND_IN_LETTER}])(?={_HEX}{{7}})"
+            "(?:[A-F]{0,240}[a-f][A-Fa-f]{0,240}[0-9]|[A-F]{0,240}[0-9]{1,240}[A-Fa-f])"
+        ),
+        # A number of seven digits can be a commit or an invoice. The word before it decides.
+        "commit_number": _rule(
+            f"(?:{_COMMIT_WORDS}|{_COMMIT_LETTERS}){_UP_TO_THE_NUMBER}(?:(?={_HEX}{{7}})[A-Fa-f]{{0,60}}[0-9]"
+            f"|{_GROUPS['commit_ids']['hex_word']['pattern']})"
+            f"|(?:{_COMMIT_WORDS}){_any_text(_NUMBER_WORDS)}(?:[1-9][0-9]{{6}}|{_NO_PHONE_NUMBER})"
+            f"|{_VERSION_BEFORE_A_NUMBER}[0-9]{{7}}"
+            f"|[0-9]{{7}}{_NOT_NAME_CHAR}+(?:{_any_of(['commit', 'changeset', 'sha'])}){_NO_LETTER}"
+        ),
+    },
+    # A number of seven digits or more is readable alone, with a sign for money,
+    # as a phone number and after a word or an upper-case prefix for a document.
+    "name_numbers": {
+        "too_long": _rule("[0-9]{20}|\\+[0-9]{16}|[A-Z]-?[0-9]{13}"),
+        "after_letters": _rule(
+            f"(?<=[{_LOWER}]){_NO_NUMBER_WORD}[0-9]{{7}}|[A-Z]{{6}}-?[0-9]{{7}}"
+            f"|[_0-9{_LOWER}][A-Z]{{1,5}}-?(?:[0-9]{{1,4}}-){{0,2}}[0-9]{{7}}"
+            f"|(?<!{_ALNUM})(?:{_ID_PREFIXES})-[0-9]{{7}}"
+            f"|[^#{_NAME_CHARS}{_OPENING_MARKS}{_SPACE_CHARS}][A-Z]{{1,5}}-?[0-9]{{7}}"
+        ),
+        "after_letters_and_a_mark": _rule(
+            f"(?<=[{_LETTERS}]){_NO_NUMBER_WORD}[.:#][.:#-]?[0-9]{{7}}"
+            f"|(?<=[{_LOWER}]){_NO_NUMBER_WORD}-[.:#-]?[0-9]{{7}}"
+            f"|[_{_LETTERS}][0-9]{{1,6}}-[0-9]{{7}}|[{_NAME_CHARS}][{_OPENING_MARKS}]{{1,3}}[0-9]{{7}}"
+        ),
+        "after_another_mark": _rule(
+            f"[^#.:+/{_CURRENCY}{_NAME_CHARS}{_OPENING_MARKS}{_SPACE_CHARS}-][0-9]{{7}}"
+            f"|(?<![{_NAME_CHARS}])[.:-]{{1,3}}[0-9]{{7}}|[0-9][:#][0-9]{{7}}|[0-9]{{6}}-[0-9]{{7}}"
+            f"|[^{_OPENING_MARKS}{_SPACE_CHARS}]\\+[0-9]{{7}}|[^0-9]/[0-9]{{7}}"
+            f"|[^{_LETTERS}{_OPENING_MARKS}{_SPACE_CHARS}][#{_CURRENCY}][0-9]{{7}}"
+            f"|[{_LETTERS}][{_CURRENCY}][0-9]{{7}}|(?<=[0-9])"
+            + "".join(f"(?<!(?<![{_NAME_CHARS}])0[0-9]{{{count}}})" for count in range(1, 5))
+            + "\\.[0-9]{7}"
+        ),
+        "before_another_mark": _rule(
+            f"[0-9]{{7}}(?:[^.@/%{_CURRENCY}{_NAME_CHARS}{_CLOSING_MARKS}{_SPACE_CHARS}-]"
+            f"|[^,.@/%{_CURRENCY}{_NAME_CHARS}{_SPACE_CHARS}-][.{_CLOSING_MARKS}]{{0,3}}[_{_NAME_CHARS}]"
+            f"|[.,](?:[_{_LETTERS}]|[0-9]{{3}})|-(?:[_{_LETTERS}]|[0-9]{{5}}|[0-9]{{1,4}}[_{_LETTERS}-])"
+            f"|/(?![0-9])|[%{_CURRENCY}][^.{_CLOSING_MARKS}{_SPACE_CHARS}])"
+        ),
+        "in_a_word_with_a_code_sign": _rule(
+            f"[_=~&<>|{{}}\\\\^`]{_WORD_PART}[0-9]{{7}}|[0-9]{{7}}{_WORD_PART}[_=~&<>|{{}}\\\\^`]"
+        ),
+    },
+    "name_paths": {
+        "drive_letter": _GROUPS["host_paths"]["drive_letter"],
+        "other_separator": _rule(_GROUPS["host_paths"]["separator"]["pattern"].replace("/", "")),
+        # One slash between two words, two numbers or a price and its unit stays.
+        "slash_outside_words": _rule(f"(?<![{_NAME_CHARS}])/|/(?![{_NAME_CHARS}])"),
+        "two_slashes": _rule(f"/[^/{_SPACE_CHARS}]{{0,240}}/"),
+        "another_sign_before_a_slash": _rule(
+            f"[^{_NAME_CHARS}{_OPENING_MARKS}{_CURRENCY}{_SPACE_CHARS}-]{_WORD_PART}/"
+            f"|[{_CURRENCY}](?![0-9]){_WORD_PART}/"
+            f"|[{_NAME_CHARS}-][{_OPENING_MARKS}{_CURRENCY}]{_WORD_PART}/"
+        ),
+        "another_sign_after_a_slash": _rule(
+            f"/{_WORD_PART}(?:[^.{_NAME_CHARS}{_CLOSING_MARKS}{_SPACE_CHARS}-]"
+            f"|[.{_CLOSING_MARKS}][_{_NAME_CHARS}-])"
+        ),
+        # Long parts, letters mixed with digits or random case are no words.
+        "slash_in_a_code": _rule(
+            f"[{_NAME_CHARS}-]{{31}}/|/[{_NAME_CHARS}-]{{31}}"
+            f"|(?:[{_LOWER}]{{1,30}}[A-Z]{{1,30}}){{4}}[{_NAME_CHARS}-]{{0,60}}/"
+            f"|/[{_NAME_CHARS}-]{{0,60}}(?:[{_LOWER}]{{1,30}}[A-Z]{{1,30}}){{4}}"
+            f"|(?<![{_NAME_CHARS}-])(?=[{_NAME_CHARS}-]{{7}})"
+            f"(?:[{_LETTERS}-]{{1,60}}[0-9\\u0660]|[0-9\\u0660]{{1,60}}[{_LETTERS}])[{_NAME_CHARS}-]{{0,60}}/"
+            f"|/(?=[{_NAME_CHARS}-]{{7}})(?:[{_LETTERS}-]{{1,60}}[0-9\\u0660]|[0-9\\u0660]{{1,60}}[{_LETTERS}])"
+        ),
+    },
+    "name_web_addresses": {
+        "mail_link": _GROUPS["web_addresses"]["mail_link"],
+        "host_name_look_alike_dot": _GROUPS["web_addresses"]["host_name_look_alike_dot"],
+        "ip_address": _GROUPS["web_addresses"]["ip_address"],
+        "localhost": _GROUPS["web_addresses"]["localhost"],
+        # A word with dots is a web address only with a known public ending:
+        # notes.txt, nas.home and sqlite3.OperationalError have none.
+        "no_public_ending": _rule(
+            f"{_HOST_START}(?!{_cased('www')}\\.)[_{_NAME_CHARS}-]+(?:\\.[_{_NAME_CHARS}-]+)*?{_BEFORE_ENDING}"
+            f"(?:{_NO_ABBREVIATION}\\.|\\.(?![A-Z{_STAND_IN_LETTER}]))(?={_TWO_LETTERS}){_NO_PUBLIC_ENDING}"
+            # The product writes this reserved name in its own examples.
+            f"(?:(?<!{_HOST_START}example\\.)|(?!test(?![_{_NAME_CHARS}-]))){_LAST_LABEL}(?!@{_NOT_SPACE})"
+            f"|{_BEFORE_ENDING}\\.{_TWO_LETTERS}[_{_NAME_CHARS}-]{{0,62}}(?:\\.[_{_NAME_CHARS}-]+){{0,8}}?"
+            f"\\.(?!{_TWO_LETTERS}){_LAST_LABEL}(?!@{_NOT_SPACE})"
+        ),
+        "no_public_ending_after_www": _rule(
+            f"{_HOST_START}{_cased('www')}\\.(?:(?={_ALNUM})|(?={_TWO_LETTERS}))(?:[_{_NAME_CHARS}-]+\\.)*?"
+            f"{_NO_ENDING}(?:(?<!example\\.)|(?!test(?![_{_NAME_CHARS}-]))){_LAST_LABEL}(?!@{_NOT_SPACE})"
+        ),
+        # When two more parts follow, a word for a computer also counts between hyphens,
+        # with a number and one letter after it. A provider names a line after its four numbers.
+        "computer_name": _rule(
+            f"(?<![{_NAME_CHARS}-])(?:{_any_of(_COMPUTER_LABELS)})[0-9-]{{0,4}}\\.{_TWO_LETTERS}"
+            f"|(?<![{_NAME_CHARS}])(?:{_any_of(_COMPUTER_LABELS)})(?:[0-9\\u0660]{{1,63}}[{_LETTERS}]?)?"
+            f"(?:-[_{_NAME_CHARS}-]{{0,62}})?\\.[_{_NAME_CHARS}-]{{1,63}}\\.{_TWO_LETTERS}"
+            f"|(?<![{_NAME_CHARS}-])(?:{_any_of(_SERVICE_HOSTS).replace('.', chr(92) + '.')})(?![{_NAME_CHARS}-])"
+            f"|[0-9]{{7}}[{_NAME_CHARS}-]{{0,60}}\\.{_TWO_LETTERS}"
+            f"|(?<![0-9])[0-9]{{1,3}}(?:[.-][0-9]{{1,3}}){{3}}(?![0-9]){_HOST_PART}\\.{_TWO_LETTERS}"
+        ),
+        # The name of a program part starts with the ending: com.example.shop.
+        "program_name": _rule(
+            f"{_HOST_START}(?:com|org|net|io|edu|gov|java|javax|sun)\\.{_TWO_LETTERS}"
+        ),
+        "another_sign_next_to_a_host": _rule(
+            f"[^._@{_NAME_CHARS}{_OPENING_MARKS}{_SPACE_CHARS}-]{_HOST_PART}{_BEFORE_ENDING}\\.{_TWO_LETTERS}"
+            f"|[{_NAME_CHARS}][{_OPENING_MARKS}]{{1,3}}{_HOST_PART}{_BEFORE_ENDING}\\.{_TWO_LETTERS}"
+            f"|{_HOST_START}[{_NAME_CHARS}.-]{{0,240}}_{_HOST_PART}{_BEFORE_ENDING}\\."
+            f"(?={_TWO_LETTERS}){_LAST_LABEL}(?!@{_NOT_SPACE})"
+            f"|{_BEFORE_ENDING}\\.{_TWO_LETTERS}{_HOST_PART}(?:[^._@{_NAME_CHARS}{_CLOSING_MARKS}{_SPACE_CHARS}-]"
+            f"|{_POSSESSIVE}[{_CLOSING_MARKS}][.{_CLOSING_MARKS}]{{0,3}}[_{_NAME_CHARS}])"
+        ),
+    },
+    "name_addresses": {
+        "chat_mention": _GROUPS["addresses"]["chat_mention"],
+        # A handle (@bakerywien) and a mail address with a known ending stay.
+        "another_at_sign": _rule(
+            f"[\\ufe6b\\uff20](?={_NOT_SPACE})|@(?={_NOT_SPACE})(?![_{_NAME_CHARS}])"
+            f"|@{_HOST_PART}(?:[^._{_NAME_CHARS}{_CLOSING_MARKS}{_SPACE_CHARS}-]"
+            f"|{_POSSESSIVE}[{_CLOSING_MARKS}][.{_CLOSING_MARKS}]{{0,3}}[_{_NAME_CHARS}])"
+            f"|[^%+._{_NAME_CHARS}{_OPENING_MARKS}{_SPACE_CHARS}-][%+._{_NAME_CHARS}-]{{0,240}}@(?={_NOT_SPACE})"
+            f"|[{_NAME_CHARS}][{_OPENING_MARKS}][%+._{_NAME_CHARS}{_OPENING_MARKS}-]{{0,240}}@(?={_NOT_SPACE})"
+        ),
+        "mail_without_a_public_ending": _rule(
+            f"{_LOCAL_PART}@(?:[_{_NAME_CHARS}-]+(?![_{_NAME_CHARS}-])(?!\\.[{_NAME_CHARS}])"
+            f"|[{_NAME_CHARS}.-]{{0,240}}_"
+            f"|{_HOST_PART}\\.{_NO_ENDING}(?:(?<!example\\.)|(?!test(?![_{_NAME_CHARS}-]))){_LAST_LABEL})"
+        ),
+        "handle_of_a_file_or_a_chat": _rule(
+            f"(?<![%+_{_NAME_CHARS}-])@{_HOST_PART}(?:[0-9]{{7}}"
+            f"|\\.(?:{_any_of(_NO_HANDLE_ENDINGS)})(?![_{_NAME_CHARS}-]))"
+        ),
+        # Phone numbers start with 0 or +, numbers of a chat or a session do not.
+        # Further on, a short group of digits before the number makes it a phone number too.
+        "chat_number": _rule(
+            f"(?:{_CHAT_WORDS}){_UP_TO_THE_NUMBER}(?<!\\+)(?:[1-9][0-9]{{6}}|[A-Z]{{1,2}}[0-9]{{7}})"
+            f"|{_ACCOUNT_WORDS}{_UP_TO_THE_NUMBER}(?<!\\+)[1-9][0-9]{{8}}"
+            f"|(?:{_CHAT_WORDS}){_NO_LETTER}{_TO_A_CHAT_ID}"
+            f"(?:[1-9][0-9]{{6}}|[A-Z][0-9]{{7}}|{_NO_PHONE_NUMBER})"
+            f"|{_ACCOUNT_WORDS}{_TO_A_CHAT_ID}(?:[1-9][0-9]{{8}}|{_NO_PHONE_NUMBER})"
+        ),
+    },
+    "name_secrets": {
+        # The keys that the platform masks (agent/redact.py), hidden here as a
+        # whole: a masked key still shows its first and last characters.
+        "known_key": _rule(
+            "(?<![0-9A-Z_a-z-])(?:"
+            + "|".join(f"(?:{_prefixes(words)}){signs}" for signs, words in _KNOWN_KEYS.items())
+            + ")(?![0-9A-Z_a-z-])"
+            "|eyJ[0-9A-Z_a-z-]{10}"
+        ),
+        # "token=..." and "API key: ...", where the platform masks the value.
+        "assigned_secret": _rule(
+            f"(?<![^\\n])[ \\t]*(?:export[ \\t]+)?[-.0-9A-Z_a-z]{{0,60}}?{_ASSIGNED_NAMES}"
+            f"[-.0-9_]{{0,20}}(?:=|:[ \\t]*(?![\"'])){_NOT_A_LOOKUP}[^&{_SPACE_CHARS}]"
+            f"|[0-9A-Za-z]_(?:{_any_of(['key', 'pass', 'pw', 'token', 'secret', 'password'])}"
+            f"|{_any_of(['passwd', 'credential', 'auth'])})"
+            f"{_SPACE}*={_SPACE}*{_NOT_A_LOOKUP}{_NOT_SPACE}"
+            "|(?<![0-9A-Z_a-z])(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDENTIAL|AUTH)"
+            f"{_SPACE}*={_SPACE}*{_NOT_A_LOOKUP}{_NOT_SPACE}"
+            f"|(?:[Aa]uthorization|AUTHORIZATION):{_SPACE}*{_NOT_MASKED}[^\"'{_SPACE_CHARS}]"
+        ),
+        # Next to a word for a secret, a card number or a key every other detail
+        # may be part of the secret. It can also lie inside the key.
+        "secret_word": _rule(
+            f"(?<!{_ANY})(?:{_NOT_OPENED}{_ANY}){{0,240}}?(?:{_SECRET_SIGNS}{_ON_TO_AN_OPENED}"
+            f"|{_OPENED}{_ANY}{{0,240}}?{_SECRET_SIGNS}|{_KEY_RUN}(?:{_TO_AN_OPENED}{_BOTH_PLACES}"
+            f"|{_TO_A_DIGIT}{_TO_AN_OPENED}{_TO_A_CAPITAL}|{_TO_A_CAPITAL}{_TO_AN_OPENED}{_TO_A_DIGIT}))"
+        ),
+        # A card number may follow the word Nr. or number.
+        "payment_card_number": _rule(
+            f"{_CARD_WORDS}{_UP_TO_THE_NUMBER}[0-9]{{13}}"
+            f"|{_CARD_WORDS}{_any_text(_NUMBER_WORDS[4:])}(?:[1-9][0-9]{{12}}|{_NO_PHONE_NUMBER})"
+        ),
+    },
+})
+
+_NAME_GROUPS = [
+    "secrets", "native_ids", "name_commit_ids", "name_numbers", "name_paths", "name_web_addresses",
+    "name_addresses", "name_secrets", "exception_text", "model_names", "name_model_names",
+]
 _TEXT_GROUPS = [
     "secrets", "native_ids", "commit_ids", "host_paths", "web_addresses",
-    "addresses", "exception_text", "model_names",
+    "addresses", "exception_text", "model_names", "prose_amazon",
 ]
 
 
@@ -428,8 +1001,8 @@ _CASES = [
     ("title", "Ship the thing", True),
     ("title", "Caf\xe9 na\xefve \u65e5\u672c\u8a9e", True),
     ("title", "Ship the thing \U0001f680", True),
-    ("title", "Plan the A/B test", False),
-    ("title", "Order 12345678 for the shop", False),
+    ("title", "Plan the A/B test", True),
+    ("title", "Order 12345678 for the shop", True),
     ("title", "Retry https://api.example.com/v1/sync?token=***&page=2", False),
     ("title", "Mirror https://***@git.example.com/repo.git", False),
     ("title", "x" * 240, True),
@@ -440,9 +1013,9 @@ _CASES = [
     ("title", "Archive /srv/placeholder", False),
     ("title", "Archive /srv/\nplaceholder", False),
     ("title", "Open ~/notes.txt", False),
-    ("title", "Email owner@example.test the plan", False),
-    ("title", "Ask @placeholder_owner about the room", False),
-    ("title", "Call +15550100 about the room", False),
+    ("title", "Email owner@example.test the plan", True),
+    ("title", "Ask @placeholder_owner about the room", True),
+    ("title", "Call +15550100 about the room", True),
     ("title", "Fix KeyError: 'name' in the importer", False),
     ("title", "Use Claude Opus for the draft", False),
     ("title", "   ", False),
@@ -604,8 +1177,8 @@ _CASES = [
     ("title", "Open config\uff0fsettings.py", False),
     ("title", "Open D:notes.txt", False),
     ("title", "Use https://example.test/help", False),
-    ("title", "Visit www.example.test today", False),
-    ("title", "Read example.test today", False),
+    ("title", "Visit www.example.test today", True),
+    ("title", "Read example.test today", True),
     ("title", "Publish revision 0a1b2c3", False),
     ("title", "Publish revision abcdefa", False),
     ("title", "Use Azure for the draft.", False),
@@ -662,19 +1235,8 @@ _CASES += [
         ("Order a custom cake", True),
         ("Reset the router", True),
         ("Nous avons r\xe9serv\xe9 la salle", True),
-        ("Read example.fr today", False),
-        ("Read example.at today", False),
-        ("Read example.cz today", False),
-        ("Read \u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444 today", False),
-        ("Read \u4f8b\u3048.jp today", False),
-        ("Ask **@placeholder_owner** to confirm.", False),
-        ("Ask .@placeholder_owner to confirm.", False),
-        ("Ask @\xe9quipe to confirm.", False),
-        ("Ask @\u0418\u0432\u0430\u043d to confirm.", False),
-        ("Ask \u0438\u0432\u0430\u043d@\u043f\u043e\u0447\u0442\u0430.\u0440\u0444 to confirm.", False),
         ("Ask \uff20placeholder_owner to confirm.", False),
         ("Ask \ufe6bplaceholder_owner to confirm.", False),
-        ("Read example\n.fr today", False),
         ("Read example\u3002com today", False),
         ("Read example\uff0ecom today", False),
         ("Read example\uff61com today", False),
@@ -694,10 +1256,107 @@ _CASES += [
     )
     for kind in ("title", "project_name", "planner_prose")
 ]
+# Prose still hides bare domains, mail and handles.
+_CASES += [
+    (kind, text, kind != "planner_prose")
+    for text in (
+        "Read example.fr today",
+        "Read example.at today",
+        "Read example.cz today",
+        "Read \u043f\u0440\u0438\u043c\u0435\u0440.\u0440\u0444 today",
+        "Read \u4f8b\u3048.jp today",
+        "Ask **@placeholder_owner** to confirm.",
+        "Ask .@placeholder_owner to confirm.",
+        "Ask @\xe9quipe to confirm.",
+        "Ask @\u0418\u0432\u0430\u043d to confirm.",
+        "Ask \u0438\u0432\u0430\u043d@\u043f\u043e\u0447\u0442\u0430.\u0440\u0444 to confirm.",
+        "Read example\n.fr today",
+    )
+    for kind in ("title", "project_name", "planner_prose")
+]
 # Title and project name only: planner prose refuses every at-sign and emoji.
 _CASES += [
     (kind, text, passes)
     for text, passes in (
+        ("Preisliste 2026/27", True),
+        ("Set up 24/7 phone booking", True),
+        ("Write texts for A/B test", True),
+        ("Send invoice 2026001 to Anna", True),
+        ("Rechnung 20261223", True),
+        ("Call Anna: +43 660 1234567", True),
+        ("Call 06601234567", True),
+        ("Call +43-660-1234567", True),
+        ("Mail info+news@my-shop.at", True),
+        ("Publish the page on bakery-wien.at", True),
+        ("Write to office@bakery.at", True),
+        ("Post on Instagram @bakerywien", True),
+        ("Paket-Nr. 1234567 suchen", True),
+        ("Prüfe Dr.Müller", True),
+        ("Sell the gift box on Amazon", True),
+        ("Order 1234567890123456789", True),
+        ("Call +15550100 about the room", True),
+        ("Publish revision abcdefa", False),
+        ("Commit cdaadcc", False),
+        ("Commit 8545550", False),
+        ("Rechnung 8545550", True),
+        ("Wien/Berlin.", True),
+        ("Help desk 24/7.", True),
+        ("Termin:Mai", True),
+        ("Tel:0664 1234567", True),
+        ("server1:8080", True),
+        ("Open file:notes", True),
+        ("Review Claude Design", True),
+        ("Meet at 12:30", True),
+        ("Use 1234567xyz", True),
+        ("Fix password: placeholder", False),
+        ("See task_123456", False),
+        ("See t_0000\nabcd", False),
+        ("Revision 123456a", False),
+        ("Revision ABCDEF1", False),
+        ("Revision 0a1b\n2c3", False),
+        ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", False),
+        ("11111111111111111111", False),
+        ("Visit https://bakery.at", False),
+        ("mailto:office@bakery.at", False),
+        ("bakery.at/menu", False),
+        ("bakery.at:443", False),
+        ("bakery.at?item=1", False),
+        ("bakery.at#menu", False),
+        ("user:pass@bakery.at", False),
+        ("localhost", False),
+        ("worker:8080", True),
+        ("123:8080", True),
+        ("user@dev-server", False),
+        ("bakery.internal", False),
+        ("staff.local", False),
+        ("Use Amazon Web Services", False),
+        ("Use Amazon2", False),
+        ("192.0.2.1", False),
+        ("2001:db8::1", True),
+        ("[::1]", True),
+        ("2001:db8:0:1:2:3:4:5", True),
+        ("Open /tmp", False),
+        ("Open (/tmp)", False),
+        ("Open ~/notes", False),
+        ("Open C:notes", False),
+        ("Open src/lib/main", False),
+        ("Open src\\main", False),
+        ("Open src∕main", False),
+        ("Open src/main.py", False),
+        ("Open ./main", False),
+        ("Send to -1234567", False),
+        ("Ping <@U012AB3CD>", False),
+        ("Fix KeyError: 'name'", False),
+        ("Ask AWS", False),
+        ("Use bedrock", False),
+        ("Use amazon-bedrock", False),
+        ("Use AmazonBedrock", True),
+        ("Use amazon.nova", False),
+        ("Use Amazon Titan", False),
+        ("Use Amazon/preview", False),
+        ("Use GPT-5", False),
+        ("Call @bakerywien about p_0000abcd", False),
+        ("Use eyJplaceholder.placeholder", False),
         ("Meet @ 5pm", True),
         ("Ship the thing \U0001F680", True),
     )
@@ -779,11 +1438,11 @@ OWNER_TEXT_POLICY: dict[str, Any] = {
         "groups": _GROUPS,
         "kinds": {
             "title": _kind(
-                _TEXT_GROUPS, characters=False, join_wrapped_lines=True,
+                _NAME_GROUPS, characters=False, join_wrapped_lines=True,
                 word_stand_ins=True, max_length=240,
             ),
             "project_name": _kind(
-                _TEXT_GROUPS, characters=False, join_wrapped_lines=True,
+                _NAME_GROUPS, characters=False, join_wrapped_lines=True,
                 word_stand_ins=True, max_length=160,
             ),
             "stop_reason_decision": _STOP_REASON,
@@ -799,7 +1458,8 @@ OWNER_TEXT_POLICY: dict[str, Any] = {
             "compound_names": _COMPOUND_NAMES,
             "everyday_words": _EVERYDAY_WORDS,
             "how": (
-                "A name or compound name is refused in any letter case, bare, with "
+                "Titles and project names allow Amazon alone. Otherwise a name "
+                "or compound name is refused in any letter case, bare, with "
                 "version digits attached and with a plural ending; any character "
                 "other than an ASCII letter or digit is a boundary. An everyday "
                 "word stays readable in its ordinary lowercase use; it is refused "
@@ -942,7 +1602,7 @@ def _matches(pattern: re.Pattern[str], form: str, passed: dict[int, int]) -> boo
     return match is not None
 
 
-def check_owner_text(text: Any, kind: str) -> str:
+def check_owner_text(text: Any, kind: str, *, rules_of: str | None = None) -> str:
     """Return ``text`` when the policy lets the owner see it as ``kind``.
 
     Otherwise return the kind's fixed sentence, whole: for text that is not a
@@ -955,9 +1615,12 @@ def check_owner_text(text: Any, kind: str) -> str:
     given, and the model-name rules pass over exactly those in every form, so
     no form makes a line break pass for their one space or takes one of them
     away by joining the next line to Design. The length bound counts code
-    points of ``text`` as given. An unknown ``kind`` raises :class:`KeyError`.
+    points of ``text`` as given. ``rules_of`` names another kind whose rules are
+    used instead. An unknown ``kind`` raises :class:`KeyError`.
     """
     spec, patterns = _KINDS[kind]
+    if rules_of:
+        patterns = _KINDS[rules_of][1]
     sentence = _SENTENCES[kind]
     if spec["fixed"] or not isinstance(text, str) or not text.strip():
         return sentence
