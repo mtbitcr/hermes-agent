@@ -97,6 +97,7 @@ from hermes_cli import kanban_owned_file_grant
 from hermes_cli import kanban_provider_stops as _provider_stops
 from hermes_cli.gitlock import clear_stale_index_lock
 from hermes_cli.kanban_archived_followups import archive_recorded_review_followups
+from hermes_cli.kanban_follow_on_scope import bound_unproven_start
 from hermes_cli.kanban_handover_guard import refuse_early, rollback_task_branch
 from hermes_cli.kanban_merge_gate import named_carrier, parent_satisfies
 from hermes_cli.kanban_recommendation_closure import (
@@ -24516,6 +24517,7 @@ def claim_task(
                 "read_only_scope_enforced",
                 {"source": "claim", "assignee": scope["assignee"]},
             )
+        bound_unproven_start(conn, task_id)
         # Structural invariant: never transition ready -> running while any
         # parent does not satisfy it yet. This is the single enforcement point
         # regardless of which writer (create_task, link_tasks, unblock_task,
@@ -28485,6 +28487,7 @@ def _request_changes_within_txn(
             # The reviewed card's own recorded tier, read after any raise this
             # verdict recorded; a card without one gives an item without one.
             risk_tier=task_row["risk_tier"],
+            owned_paths=[],  # a record: the rework runs on the reviewed card, which has its own list back
         )
         # The item belongs to the reviewed card's Project: the owner surfaces
         # select a Project's cards by ``project_id``, so without it the item
@@ -28493,10 +28496,7 @@ def _request_changes_within_txn(
         # it cannot resolve, and the reviewer's profile need not hold that
         # store — so the id is copied from the reviewed card as a fact the
         # kernel already proved, not resolved again.
-        conn.execute(
-            "UPDATE tasks SET project_id = ? WHERE id = ?",
-            (task_row["project_id"], followup_id),
-        )
+        conn.execute("UPDATE tasks SET project_id = ? WHERE id = ?", (task_row["project_id"], followup_id))
     _append_event(
         conn,
         task_id,
