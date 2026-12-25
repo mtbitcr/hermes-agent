@@ -1660,7 +1660,7 @@ def test_review_returned_card_owns_the_files_after_the_owners_yes(scene, paths):
     assert "changes_requested" in returned
     item = kb.get_task(scene.conn, returned["review_followup_recorded"]["followup_task_id"])
     assert kb.child_ids(scene.conn, card.id) == [item.id]
-    assert (item.status, item.project_id, item.owned_paths) == ("triage", scene.project["project_id"], None)
+    assert (item.status, item.project_id, item.owned_paths) == ("triage", scene.project["project_id"], [])
 
     scene.ask(card, paths)
     assert json.loads(scene.state(card)["owned"]) == [_CODE]

@@ -13,8 +13,12 @@ import yaml
 from hermes_cli import kanban_db, owner_project_review as review, owner_workspace, projects_db
 from hermes_cli import owner_project_review_record as records, owner_project_summary_events as events
 from hermes_cli.kanban_recommendation_closure import same_review_work
+from hermes_cli.owner_text import check_owner_text
 from tests.hermes_cli.test_owner_project_review_plans import _approved_plan, _logical_state
-from tests.hermes_cli.test_owner_project_review_record import _written_at, root  # noqa: F401
+from tests.hermes_cli.test_owner_project_review_record import (  # noqa: F401
+    REFUSED_NAMES, _board, _card, _decide, _refusals, _suggestion, _written_at, root,
+)
+from tests.hermes_cli.test_owner_project_review_result import _frozen_body, _open_review, _quiet_project
 from tests.hermes_cli.test_owner_workspace import _bootstrap_board, _commit_project_plan, _owner_move, _with_approver, ctx  # noqa: F401
 from tests.gateway.test_api_server_owner_review_advice import app as snapshot_app
 from tests.gateway.test_kanban_watchers_review_tick import _Loop, _drive
@@ -1062,3 +1066,134 @@ def test_archived_rework_is_not_recreated_from_a_comment_before_the_archive(root
     # Ended work with no recorded owner decision stays settled as a whole: the older comment reopens nothing.
     assert observed["advice"] is None, observed
     assert observed["brief"]["next_step"] == observed["summary"]["next_action"] == "Keep the visit plan.", observed
+
+
+# A name that the text check refuses is the fixed sentence for a hidden title in the plan hint, and the hint is stored.
+_HIDDEN = check_owner_text(None, "title")
+
+
+def _known_work(root, project, title):
+    """Open work with a comment of the day: the news opens the review, and advice may name the work."""
+    with _written_at(NOW - 60), _board(root, project.board_slug) as board:
+        task_id = _card(board, project, title)
+        kanban_db.add_comment(board, task_id, "default", "The guests come one week later.")
+        return _reference(board, task_id)
+
+
+def _harvest_plan(root, project, task_id, changes, pairs=()):
+    """The planner proposes the changes, the next tick harvests its result, and the stored next step is read back."""
+    decided = [item["id"] for item in review._frozen_sources(_frozen_body(task_id))[0]["suggestions"]]
+    payload = {
+        "summary": {"outcome": "The plan is ready.", "next_action": "Keep the plan.", "owner_decision": None},
+        "brief": {"headline": "The plan is ready.", "what_changed": "Book the room remains open.",
+                  "next_step": "Keep the plan.", "needs_you": None},
+        "classification": [{"item": item, "class": "answered", "evidence": [f"suggestions:{item}"]} for item in decided],
+        "proposed_closures": [],
+        "plan_proposal": {"request_title": "Revise the plan", "summary": "Revise the work of the plan.",
+                          "specification": "Revise the work of the plan.", "current_milestone": "Prepare the visit.",
+                          "owner_visible_result": "The plan is ready.", "later_milestones": [], "changes": changes},
+        **({"plan_suggestions": list(pairs)} if pairs else {}),
+    }
+    with _board(root, "project-summaries") as board:
+        assert kanban_db.claim_task(board, task_id) is not None
+        assert kanban_db.complete_task(board, task_id, summary="Reviewed the plan.", metadata={"project_review": payload})
+    review.review_tick(NOW + 1)
+    with projects_db.connect_closing(root / "projects.db") as registry:
+        brief, summary = (read(registry, project.id) for read in (projects_db.get_project_review_brief, projects_db.get_project_summary))
+    assert brief is None or brief["next_step"] == summary["next_action"]
+    return brief and brief["next_step"]
+
+
+@pytest.mark.parametrize("title", [*REFUSED_NAMES, "Torte für 45 € 🎂", "Torte\x00liefern"])
+def test_a_refused_new_title_is_the_fixed_sentence_in_the_stored_hint(root, monkeypatch, caplog, title):
+    # The title reaches the hint as the planner wrote it, without the present cleaning in front of it.
+    monkeypatch.setattr(owner_workspace, "owner_title", lambda value: value)
+    project = _quiet_project(root)
+    _known_work(root, project, "Order the flowers")
+    assert review.review_tick(NOW) == 1
+
+    hint = _harvest_plan(root, project, _open_review(root, project), [{"action": "add", **_ADD, "title": title}])
+
+    assert _refusals(caplog) == []
+    assert hint == f"Ask Raphael in the Project chat to add {_HIDDEN}."
+
+
+# The last title passes on its own. After a word of the hint, its first word reads as the name of a product.
+@pytest.mark.parametrize("title", [*REFUSED_NAMES, "Custom cake for Anna"])
+def test_a_refused_title_of_known_work_is_the_fixed_sentence_in_the_stored_hint(root, monkeypatch, caplog, title):
+    monkeypatch.setattr(owner_workspace, "owner_title", lambda value: value)
+    project = _quiet_project(root)
+    target = _known_work(root, project, title)
+    assert review.review_tick(NOW) == 1
+    task_id = _open_review(root, project)
+    # The previous version froze the title as it is, so the hint meets it also in an input from before the update.
+    with _board(root, "project-summaries") as board, kanban_db.write_txn(board):
+        board.execute("UPDATE tasks SET body=replace(body, ?, ?) WHERE id=?", (_HIDDEN, title, task_id))
+    assert title in [item["title"] for item in review._frozen_sources(_frozen_body(task_id))[0]["tasks"]]
+
+    hint = _harvest_plan(root, project, task_id, [{"action": "postpone", "reason": "The guests come later.", "target": target}])
+
+    assert _refusals(caplog) == []
+    assert hint == f"Ask Raphael in the Project chat to postpone {_HIDDEN}."
+
+
+@pytest.mark.parametrize("label", [*REFUSED_NAMES, "Custom cake for Anna"])
+def test_a_refused_suggestion_label_is_the_fixed_sentence_in_the_stored_hint(root, monkeypatch, caplog, label):
+    monkeypatch.setattr(owner_workspace, "owner_title", lambda value: value)
+    project = _quiet_project(root)
+    with _written_at(NOW - 60), _board(root, project.board_slug) as board:
+        suggestion = _suggestion(board, project, label, "guest-table")
+        _decide(board, suggestion, "accepted", "The guests need it.")
+    assert review.review_tick(NOW) == 1
+
+    hint = _harvest_plan(root, project, _open_review(root, project), [{"action": "add", **_ADD, "title": "Send the invitations"}],
+                         [{"change": 0, "suggestion": suggestion}])
+
+    assert _refusals(caplog) == []
+    assert hint == f"Ask Raphael in the Project chat to add Send the invitations for your accepted suggestion {_HIDDEN}."
+
+
+@pytest.mark.parametrize("titles, named", [
+    # Cut to the width of a hint, the end of the first title reads as a code.
+    (("Ask every guest of the summer party for some honest feedback about the food", "Send the invitations"),
+     f"add {_HIDDEN}; add Send the invitations"),
+    # After a word of the hint, its first word reads as the name of a product.
+    (("Custom cake for Anna", "Send the invitations"), f"add {_HIDDEN}; add Send the invitations"),
+    # The next word of the hint reads as the password.
+    (("New password:", "Send the invitations"), f"add {_HIDDEN}; add Send the invitations"),
+    # Each title fits every other hint. Only the two together read as a line of a program, so no title can stay.
+    (("Meet at noon (shop", "bread:1:2)"), f"add {_HIDDEN}; add {_HIDDEN}"),
+])
+def test_titles_that_pass_alone_and_not_in_their_hint_do_not_stop_the_review(root, caplog, titles, named):
+    """The present cleaning is in place: the owner may use these titles today."""
+    assert [owner_workspace.owner_title(title) for title in titles] == list(titles)
+    assert [check_owner_text(title, "planner_prose") for title in titles] == list(titles)
+    project = _quiet_project(root)
+    _known_work(root, project, "Order the flowers")
+    assert review.review_tick(NOW) == 1
+
+    hint = _harvest_plan(root, project, _open_review(root, project), [{"action": "add", **_ADD, "title": title} for title in titles])
+
+    assert _refusals(caplog) == []
+    assert hint == f"Ask Raphael in the Project chat to {named}."
+
+
+def test_a_hint_with_ordinary_names_is_stored_word_for_word(root, caplog):
+    """The expected hint is the one of the code before names were checked."""
+    project = _quiet_project(root)
+    target = _known_work(root, project, "Einladung (Entwurf) – Müller")
+    with _written_at(NOW - 60), _board(root, project.board_slug) as board:
+        suggestion = _suggestion(board, project, "Blumen für die Tische", "guest-table")
+        _decide(board, suggestion, "accepted", "The guests need it.")
+    assert review.review_tick(NOW) == 1
+
+    hint = _harvest_plan(root, project, _open_review(root, project), [
+        {"action": "postpone", "reason": "The guests come later.", "target": target},
+        {"action": "add", **_ADD, "title": "Brötchen, Kuchen & Kaffee für das Sommerfest der ganzen Familie bestellen"},
+        {"action": "add", **_ADD, "title": "Rosen kaufen"},
+    ], [{"change": 2, "suggestion": suggestion}])
+
+    assert _refusals(caplog) == []
+    # The planned suggestion comes first, and the long title is cut to its width.
+    assert hint == ("Ask Raphael in the Project chat to add Rosen kaufen for your accepted suggestion Blumen für die Tische; "
+                    "postpone Einladung (Entwurf) – Müller; add Brötchen, Kuchen & Kaffee für das Sommerfest der ganzen Fam….")
