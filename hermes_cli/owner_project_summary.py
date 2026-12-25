@@ -237,6 +237,15 @@ def _task_body(snapshot: dict, covered: events.Cursors) -> str:
     )
 
 
+def _quotable(name: str, kind: str) -> str:
+    """``name`` when the summary may quote it, else the fixed sentence of its ``kind``.
+
+    The app shows names that ``parse_summary_result`` refuses in the writer's text, so a writer that quoted one lost
+    the whole summary. The check is therefore the parser's own, in full: ``kind`` only picks the sentence.
+    """
+    return name if check_owner_text(name, "planner_prose") == name else check_owner_text(None, kind)
+
+
 def _key_prefix(project_id: str) -> str:
     """The front of every request key of the Project: the creator and the Project id."""
     return f"{CREATED_BY}:{project_id}:"
@@ -517,11 +526,16 @@ def _open_summary_task(
         logger.warning("project summary: no steward snapshot for Project %s (%s)", project.id, exc.code)
         _record_failure_before_publishing(registry, project.id, now)
         return False
+    # This reading is the task's own: the app makes a new one each time and goes on showing the real names.
+    snapshot["project"]["name"] = _quotable(snapshot["project"]["name"], "project_name")
+    for part in ("progress", "needs_attention", "decisions_needed", "active_work", "stale_candidates"):
+        for entry in snapshot[part]:
+            entry["title"] = _quotable(entry["title"], "title")
 
     # No time box is passed: the kernel pins it for a route-locked card (_pin_new_card).
     task_id = kanban_db.create_task(
         board,
-        title=TITLE_PREFIX + project.name,
+        title=TITLE_PREFIX + _quotable(project.name, "project_name"),
         body=_task_body(snapshot, reading.batch.cursors),
         assignee=PLANNING_ROLE,
         created_by=CREATED_BY,
