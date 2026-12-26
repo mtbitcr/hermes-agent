@@ -6173,39 +6173,203 @@ class TestResponsesEndpoint:
         finally:
             reopened.close()
 
-    def test_retention_bounds_the_table_without_evicting_live_authority(self):
-        conversation = "raphael-owner-" + "b" * 32
-        live = "resp_live_owner_proposal"
-        store = ResponseStore(max_size=10)
-        store.put(live, {
-            "response": {"id": live, "created_at": 1},
-            "conversation_history": [{
-                "role": "assistant",
-                "content": json.dumps(_owner_new_proposal()),
-            }],
-        })
-        assert store.reserve_owner_response(
-            "default", "scope", "live-key", "fp", conversation, live,
-        )[0] == "new"
-        assert store.set_conversation(
-            conversation, live, owner_proposal=True, profile="default",
-        ) is True
-        store.complete_owner_response(
-            "default", "scope", "live-key", live, {"id": live}, None,
+    @staticmethod
+    def _seed_owner_sweep_rows(store, count, *, head_columns_set):
+        """``count`` old reply records and ``count`` conversations, one each.
+
+        ``head_columns_set=False`` leaves the proposal/claim columns NULL (the
+        empty-fields shape production has); ``True`` fills them, the shape in
+        which an old record is eligible for the retired search.
+        """
+        store._conn.executemany(
+            "INSERT INTO conversations (profile, name, response_id, "
+            "proposal_response_id, claimed_response_id) "
+            "VALUES ('default', ?, ?, ?, ?)",
+            [
+                (
+                    f"raphael-owner-{n:032x}", f"resp_head_{n}",
+                    f"resp_prop_{n}" if head_columns_set else None,
+                    f"resp_claim_{n}" if head_columns_set else None,
+                )
+                for n in range(count)
+            ],
         )
+        store._conn.executemany(
+            "INSERT INTO owner_response_idempotency (profile, session_scope, "
+            "idempotency_key, fingerprint, conversation, response_id, state, "
+            "created_at) VALUES ('default', 'scope', ?, 'fp', 'c', ?, "
+            "'completed', 1)",
+            [(f"key_{n}", f"resp_old_{n}") for n in range(count)],
+        )
+        store._conn.commit()
+
+    @staticmethod
+    def _owner_idempotency_keys(store):
+        return sorted(
+            row[0] for row in store._conn.execute(
+                "SELECT idempotency_key FROM owner_response_idempotency"
+            )
+        )
+
+    @pytest.mark.parametrize("head_columns_set", [False, True])
+    def test_the_minute_sweep_does_not_search_the_reply_records(
+        self, adapter, head_columns_set,
+    ):
+        """The sweep runs on the event loop: with one record and one conversation
+        for each owner request, a search through both stood still for 8 seconds
+        once a minute (2,017 records, 1,359 conversations, 2026-12-26).
+        """
+        store = adapter._response_store
+        self._seed_owner_sweep_rows(store, 300, head_columns_set=head_columns_set)
+        steps = 0
+
+        def count():
+            nonlocal steps
+            steps += 1
+
+        store._conn.set_progress_handler(count, 1000)
+        try:
+            adapter._sweep_orphaned_runs_once(time.time())
+        finally:
+            store._conn.set_progress_handler(None, 0)
+
+        assert steps < 10  # thousands of steps of SQLite with the search
+        assert len(self._owner_idempotency_keys(store)) == 300
+
+    def test_the_minute_sweep_never_deletes_from_the_reply_records(self, adapter):
+        store = adapter._response_store
+        self._seed_owner_sweep_rows(store, 5, head_columns_set=True)
+        statements = []
+        store._conn.set_trace_callback(statements.append)
+        try:
+            adapter._sweep_orphaned_runs_once(time.time())
+        finally:
+            store._conn.set_trace_callback(None)
+
+        assert not [
+            s for s in statements
+            if "DELETE" in s.upper() and "owner_response_idempotency" in s
+        ]
+
+    def test_the_minute_sweep_keeps_reply_records_with_empty_fields(self, adapter):
+        store = adapter._response_store
+        # Conversations with empty proposal/claim fields, and records as an
+        # older version stored them: no replay body, no session, still reserved,
+        # multibyte and NUL text in the key.
+        store._conn.executemany(
+            "INSERT INTO conversations (profile, name, response_id) "
+            "VALUES ('default', ?, ?)",
+            [("raphael-owner-" + "e" * 32, "resp_head_empty")],
+        )
+        keys = ["clé-日本語-🙂", "nul\x00key", "", "reserved-old"]
+        store._conn.executemany(
+            "INSERT INTO owner_response_idempotency (profile, session_scope, "
+            "idempotency_key, fingerprint, conversation, response_id, state, "
+            "replay_json, session_id, created_at) "
+            "VALUES ('default', 'scope', ?, 'fp', 'c', ?, ?, NULL, NULL, ?)",
+            [
+                (keys[0], "resp_a", "completed", 1),
+                (keys[1], "resp_b", "completed", 0),
+                (keys[2], "resp_c", "reserved", 1),
+                (keys[3], "resp_d", "reserved", 2),
+            ],
+        )
+        store._conn.commit()
+        before = self._owner_idempotency_keys(store)
+
+        adapter._sweep_orphaned_runs_once(time.time())
+        adapter._sweep_orphaned_runs_once(time.time() + 7 * 24 * 3600)
+
+        assert self._owner_idempotency_keys(store) == before
+        assert len(before) == len(keys)
+
+    def test_the_minute_sweep_runs_with_no_records_and_no_conversations(self, adapter):
+        adapter._sweep_orphaned_runs_once(time.time())
+
+        assert self._owner_idempotency_keys(adapter._response_store) == []
+
+    @pytest.mark.parametrize("head_columns_set", [False, True])
+    def test_a_repeated_request_still_gets_its_stored_reply_after_the_sweep(
+        self, adapter, head_columns_set,
+    ):
+        store = adapter._response_store
+        conversation = "raphael-owner-" + "d" * 32
+        finished = "resp_finished_turn"
         assert store.reserve_owner_response(
-            "default", "scope", "old-key", "fp",
-            conversation, "resp_long_finished_turn",
+            "default", "scope", "old-key", "fp", conversation, finished,
         )[0] == "new"
+        store.put(finished, {"response": {"id": finished, "created_at": 1}})
+        store.complete_owner_response(
+            "default", "scope", "old-key", finished, {"id": finished}, "sess-1",
+        )
+        # A later reply moved the conversation on, so ``finished`` is no longer
+        # its head; every old record is far past the retention age.
+        store._conn.execute(
+            "INSERT INTO conversations (profile, name, response_id, "
+            "proposal_response_id, claimed_response_id) "
+            "VALUES ('default', ?, 'resp_newer_head', ?, ?)",
+            (
+                conversation,
+                "resp_p" if head_columns_set else None,
+                "resp_c" if head_columns_set else None,
+            ),
+        )
+        store._conn.execute("UPDATE owner_response_idempotency SET created_at = 1")
+        store._conn.commit()
 
-        store.purge_owner_response_idempotency(time.time() + 1)
+        adapter._sweep_orphaned_runs_once(time.time() + 3 * 24 * 3600)
 
-        assert store.reserve_owner_response(
-            "default", "scope", "live-key", "fp", conversation, "resp_retry",
-        )[0] == "replay"
         assert store.reserve_owner_response(
             "default", "scope", "old-key", "fp", conversation, "resp_retry",
-        )[0] == "new"
+        ) == ("replay", {"id": finished}, "sess-1")
+        assert store.lookup_owner_response(
+            "default", "scope", "old-key", "fp", conversation,
+        ) == ("replay", {"id": finished}, "sess-1")
+
+    def test_the_minute_sweep_keeps_its_other_steps_in_order(self, adapter):
+        events = []
+        real_store = adapter._response_store
+
+        class RecordingStore:
+            def __getattr__(self, name):
+                target = getattr(real_store, name)
+                if not callable(target):
+                    return target
+
+                def call(*args, **kwargs):
+                    if name == "purge_run_idempotency":
+                        events.append((
+                            name,
+                            "run-stale-stream" in adapter._run_streams,
+                            "run-stale-status" in adapter._run_statuses,
+                            "run-live-status" in adapter._run_statuses,
+                        ))
+                    else:
+                        events.append(name)
+                    return target(*args, **kwargs)
+
+                return call
+
+        now = time.time()
+        adapter._response_store = RecordingStore()
+        adapter._run_streams["run-stale-stream"] = MagicMock()
+        adapter._run_streams_created["run-stale-stream"] = now - 10_000
+        adapter._run_statuses["run-stale-status"] = {
+            "status": "completed", "updated_at": now - 100_000,
+        }
+        adapter._run_statuses["run-live-status"] = {
+            "status": "running", "updated_at": now - 100_000,
+        }
+        adapter._heartbeat_owner_job_leases = lambda: events.append("heartbeat")
+        adapter._recover_orphaned_owner_jobs = lambda: events.append("recover")
+
+        adapter._sweep_orphaned_runs_once(now)
+
+        assert events == [
+            ("purge_run_idempotency", False, False, True),
+            "heartbeat",
+            "recover",
+        ]
 
     def test_mapping_refuses_a_predecessor_that_moved_while_the_turn_ran(self):
         """The same assertion is re-compared when the reply is finally mapped."""
