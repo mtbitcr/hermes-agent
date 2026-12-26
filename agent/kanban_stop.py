@@ -226,6 +226,14 @@ def kanban_work_ended(
     for name, result in _calls_with_results(messages):
         if isinstance(result, str):
             result = result.removeprefix(_CORRUPTION_MARKER_LINE)
+        # Accepted limit d: the owner has already chosen a design, and in the next run the worker makes
+        # the same design offer again. The board writes nothing and the run goes on, but the answer is a
+        # success (with "declared": false), and for the reminder it counts here as a handover. The worker
+        # gets no reminder in that run while this answer stands in the conversation. So when a question of
+        # that run was refused and the worker ends without a stop, the question does not reach the owner.
+        # The dispatcher then tries the card again, unless the run uploaded a file or was the card's last try.
+        # The owner accepted this limit on 2026-12-26. It ends when this rule also reads "declared", as _ok
+        # in tools/kanban_tools.py does for the note.
         if name in if_accepted and _accepted(result):
             return True
         if name in unless_refused and not _refused(result, executor_texts):
