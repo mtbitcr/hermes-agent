@@ -221,7 +221,7 @@
     },
     "decisions_needed": [
       {
-        "reason": "the provider account has no API credentials",
+        "reason": "Raphael cannot go on with this work in the way it was planned. What should it do? 1. Find another way that needs nothing more from me. 2. Leave out the part that does not work, and finish the rest.",
         "state": "Waiting for your answer",
         "title": "Connect the provider",
         "waiting_since": "2026-09-21T14:13:20Z"

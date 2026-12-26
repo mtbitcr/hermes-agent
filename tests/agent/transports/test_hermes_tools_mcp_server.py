@@ -1,17 +1,21 @@
 """Tests for the hermes-tools-as-MCP server module surface.
 
 We don't run a live MCP session in unit tests — that requires the codex
-subprocess + client + an event loop. These tests pin the static
-contract: the module imports, the EXPOSED_TOOLS list is sane, and the
-build helper assembles a server when the SDK is present.
+subprocess + client + an event loop. Check the static contract and
+exercise a dispatcher worker's handoff through the in-process endpoint.
 """
 
 from __future__ import annotations
 
 import inspect
+import json
 from typing import get_args
 
+import pytest
+
+from tests.tools.test_kanban_ask_owner import ASK, _every_row, worker  # noqa: F401
 from agent.transports.hermes_tools_mcp_server import (
+    _build_server,
     _signature_from_schema,
 )
 
@@ -110,6 +114,23 @@ class TestModuleSurface:
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_worker_can_call_the_question_tool_named_by_the_block_refusal(worker):
+    from tools.registry import invalidate_check_fn_cache
+
+    invalidate_check_fn_cache()
+    endpoint = _build_server()
+    names = {tool.name for tool in await endpoint.list_tools()}
+    before = _every_row(worker.stores)
+    refusal = await endpoint.call_tool("kanban_block", {"kind": "needs_input", "reason": "Which size?"})
+    assert "kanban_ask_owner" in json.loads(refusal.content[0].text)["error"]
+    assert _every_row(worker.stores) == before
+    assert {"kanban_block", "kanban_ask_owner"} <= names
+    reply = await endpoint.call_tool("kanban_ask_owner", ASK)
+    result = json.loads(reply.content[0].text)
+    assert (result["status"], result["block_kind"]) == ("blocked", "needs_input")
 
 
 class TestMain:
