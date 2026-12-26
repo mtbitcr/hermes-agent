@@ -4710,29 +4710,6 @@ class ResponseStore:
         )
         self._conn.commit()
 
-    @_response_store_locked
-    def purge_owner_response_idempotency(self, older_than: float) -> None:
-        """Bound retention without evicting live owner authority.
-
-        A record is only dropped once it is old AND its response is no longer
-        the conversation's head, its outstanding proposal, or a claim — i.e.
-        once replaying it could not grant authority over anything. An owner who
-        comes back to a still-open proposal therefore still replays it.
-        """
-        self._conn.execute(
-            "DELETE FROM owner_response_idempotency WHERE created_at < ? "
-            "AND response_id NOT IN ("
-            "  SELECT response_id FROM conversations "
-            "  WHERE profile = owner_response_idempotency.profile "
-            "  UNION SELECT proposal_response_id FROM conversations "
-            "  WHERE profile = owner_response_idempotency.profile "
-            "  UNION SELECT claimed_response_id FROM conversations "
-            "  WHERE profile = owner_response_idempotency.profile"
-            ")",
-            (older_than,),
-        )
-        self._conn.commit()
-
     @staticmethod
     def _queued_run_status_json(run_id: str, created_at: float) -> str:
         return json.dumps(
@@ -16247,7 +16224,6 @@ class APIServerAdapter(BasePlatformAdapter):
         for run_id in stale_statuses:
             self._run_statuses.pop(run_id, None)
         self._response_store.purge_run_idempotency(now - 24 * 60 * 60)
-        self._response_store.purge_owner_response_idempotency(now - 24 * 60 * 60)
         # Heartbeat BEFORE recovery, so work this process is still driving can
         # never be reaped by its own sweep.
         self._heartbeat_owner_job_leases()
