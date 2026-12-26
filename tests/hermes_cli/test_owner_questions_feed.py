@@ -1943,7 +1943,8 @@ def test_no_other_stop_shows_the_fixed_choices(owner):
     assert all(choice["sentence"] not in shown for choice in _NEXT_CHOICES)
 
 
-# Decisions shows at most 500 characters of the reason of a suggestion. The tool takes up to 4000.
+# Decisions shows the reason of a suggestion whole, or this sentence if it is missing or has more than 500 UTF-16 units.
+# The tool names that limit, but its handler does not check it, and the store takes up to 4000 characters.
 _SUGGESTED = "Raphael has suggested a capability change for your review."
 _KEY = "sk-" + "a1b2c3d4" * 6
 
@@ -2005,60 +2006,45 @@ async def test_the_reason_of_a_suggestion_stays_whole_up_to_500_characters(serve
 
 
 @pytest.mark.asyncio
-async def test_a_longer_reason_of_a_suggestion_ends_after_the_last_whole_sentence_that_fits(served):
-    """The count is in UTF-16 units, as in the released app. A fixed sentence stands where no sentence fits."""
+async def test_a_longer_reason_of_a_suggestion_is_replaced_whole(served):
+    """No part of it is shown: a full stop inside a sentence looks like its end. The app counts UTF-16 units."""
     first, more = _sentence(300), _sentence(400)
-    cake = "\U0001f382"  # One character of two units.
-    cakes = f"{cake * 200}."
+    fits_without_its_mask = f'{_sentence(489)} TOKEN="ab"'
+    assert len(fits_without_its_mask) == 500 < len(kb.redact_review_value(fits_without_its_mask))
     cases = {
-        "501 with an end that fits": (f"{first} {_sentence(200)}", first),
-        "an end exactly at 500": (f"{first} {_sentence(199)} {more}", f"{first} {_sentence(199)}"),
-        "an end at 501": (f"{first} {_sentence(200)} {more}", first),
-        "no end that fits": (f"{_sentence(501)} {more}", _SUGGESTED),
-        "no end": (_sentence(4000, ""), _SUGGESTED),
-        "two units each, an end at 500": (f"{cakes} Photos {cake * 45}. {more}", f"{cakes} Photos {cake * 45}."),
-        "two units each, an end at 501": (f"{cakes} Cookies {cake * 45}. {more}", cakes),
-        "600 units in 300 characters": (cake * 300, _SUGGESTED),
-        "a key at the limit": (f"{first} {_sentence(190, '')} {_KEY} is the key. {more}", first),
-        "NUL": (f"{first} New\x00 photos. {more}", f"{first} New\x00 photos."),
-        "line breaks": (f"{first}\n\nNew photos.\n{more}", f"{first} New photos."),
+        # Each holds a full stop that does not end its sentence.
+        "vs.": f"{first} We compared Claude vs. Gemini {more}",
+        "Dr.": f"{first} The photos are by Dr. Smith {more}",
+        "Mr.": f"{first} The photos are by Mr. Smith {more}",
+        "a list on one line": f"{first} 1. New photos 2. New prices 3. New texts {more}",
+        "Step 8.": f"{first} Step 8. Order new photos {more}",
+        "Option 7.": f"{first} Option 7. Wait for new photos {more}",
+        "a German date": f"{first} Seit dem 3. Oktober fehlen Fotos {more}",
+        "incl.": f"{first} It costs 40 euros incl. VAT {more}",
+        # A whole sentence that fits is not shown alone either.
+        "an end that fits": f"{first} {_sentence(200)}",
+        "an end exactly at 500": f"{first} {_sentence(199)} {more}",
+        "501 characters": _sentence(501),
+        "4000 characters without an end": _sentence(4000, ""),
+        "600 units in 300 characters": "\U0001f382" * 300,
+        "line breaks": f"{first}\n\nNew photos.\n{more}",
+        "NUL": f"{first} New\x00 photos. {more}",
+        "too long with its key masked": f"{first} {_sentence(190, '')} {_KEY} is the key.",
+        "too long only with its mask": fits_without_its_mask,
     }
-    made = _suggest(_project(served), {case: reason for case, (reason, _shown) in cases.items()})
-    assert await _served_reasons(served, made) == {case: shown for case, (_reason, shown) in cases.items()}
+    made = _suggest(_project(served), cases)
+    assert await _served_reasons(served, made) == dict.fromkeys(cases, _SUGGESTED)
 
 
 @pytest.mark.asyncio
-async def test_a_longer_reason_of_a_suggestion_does_not_end_inside_a_sentence(served):
-    """A wrong end is a cut in the middle again. A missed end only shows less."""
-    first, more = _sentence(300), _sentence(400)
-    shown = {
-        "Is it free?": "Is it free?",
-        "Order it now!": "Order it now!",
-        "Wait\u2026": "Wait\u2026",
-        'The baker said "yes."': 'The baker said "yes."',
-        "(It is free.)": "(It is free.)",
-        "Der B\u00e4cker sagte \u201eJa.\u201c": "Der B\u00e4cker sagte \u201eJa.\u201c",
-        "It is free. (The photos": "It is free.",
-        "It began in 2024.": "It began in 2024.",
-        # The next word starts with a lower-case letter or a digit.
-        "It costs approx. five euros": "",
-        "It costs approx. 5 euros": "",
-        "It costs approx. (about five) euros": "",
-        "The page asks \u201eWer?\u201c und": "",
-        # The word before holds another full stop. These two end exactly at the limit.
-        _sentence(199, " e.g."): "",
-        _sentence(199, " i.e."): "",
-        # One letter is an abbreviation or an initial.
-        "Fotos helfen, z. B.": "",
-        "The photos are by J.": "",
-        # The number of a list item belongs to the text behind it.
-        "It helps twice: 1. New photos. 2.": "",
-        "It helps twice\n1. New photos\n2.": "",
-    }
-    made = _suggest(_project(served), {tail: f"{first} {tail} {more}" for tail in shown})
-    assert await _served_reasons(served, made) == {
-        tail: f"{first} {whole}".rstrip() for tail, whole in shown.items()
-    }
+async def test_the_tool_names_the_longest_reason_of_a_suggestion_that_decisions_shows(served):
+    """A worker knows the limit only from the tool. Any other number there costs the owner the reason."""
+    rationale = registry.get_schema("kanban_recommend")["parameters"]["properties"]["rationale"]
+    limit = rationale["maxLength"]
+    longest = _sentence(limit)
+    made = _suggest(_project(served), {"longest": longest, "one more": _sentence(limit + 1)})
+    assert await _served_reasons(served, made) == {"longest": longest, "one more": _SUGGESTED}
+    assert str(limit) in rationale["description"].split()
 
 
 @pytest.mark.asyncio
@@ -2070,7 +2056,7 @@ async def test_a_key_in_an_older_suggestion_is_masked_before_its_reason_is_measu
     assert len(masked) <= 500 < len(fits) and _KEY not in masked
     cases = {
         "fits": (fits, masked),
-        "too long": (f"{first}\n{_sentence(190, '')} {_KEY} is the key. {_sentence(400)}", first),
+        "too long": (f"{first}\n{_sentence(190, '')} {_KEY} is the key. {_sentence(400)}", _SUGGESTED),
     }
     project = _project(served)
     made = _suggest(project, dict.fromkeys(cases))

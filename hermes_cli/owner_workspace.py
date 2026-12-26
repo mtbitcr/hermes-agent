@@ -4380,26 +4380,14 @@ def _owner_decision_ref(
     return "decision_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
-# A sentence ends at a mark and its closing quotes or brackets, before a space. The group is the next letter or digit.
-# A wrong end cuts a text in the middle, a missed one only shows less. So a full stop does not count after a word with
-# another one (``e.g.``), after one letter (``z. B.``) or after the number of a list item, which has no word before it.
-_SENTENCE_END = re.compile(
-    r"""(?:[!?…]|(?<=\w )[^\w\s]*\d+\.|(?<!\S)(?![^\w\s]*(?:\d+|[^\W\d_])\.)[^\s.]+\.)"""
-    r"""[)\]}"'”’“‘»«›‹]*(?=\s+[\W_]*(\w?))"""
-)
-
-
 def _owner_decision_reason(value: Any, *, fallback: str) -> str:
-    """Redact text already intended for owner review. A text over the limit ends after its last sentence that fits."""
+    """Redact text already intended for owner review. An empty text or one over the limit is replaced whole."""
     from agent.redact import redact_sensitive_text
 
-    text = redact_sensitive_text(str(value or ""), force=True)
-    ends = [end.end() for end in _SENTENCE_END.finditer(text) if not (end[1].islower() or end[1].isdigit())]
-    for end in (len(text), *reversed(ends)):
-        line = " ".join(text[:end].split())
-        # The released app counts UTF-16 units in the reason.
-        if len(line.encode("utf-16-le")) <= 2 * owner_questions.MAX_QUESTION_LENGTH:
-            return line or fallback
+    line = " ".join(redact_sensitive_text(str(value or ""), force=True).split())
+    # The released app counts UTF-16 units in the reason.
+    if line and len(line.encode("utf-16-le")) <= 2 * owner_questions.MAX_QUESTION_LENGTH:
+        return line
     return fallback
 
 

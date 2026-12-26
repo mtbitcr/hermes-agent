@@ -4707,10 +4707,10 @@ KANBAN_RECOMMEND_SCHEMA = {
             },
             "rationale": {
                 "type": "string",
-                "maxLength": 4000,
+                "maxLength": 500,
                 "description": (
-                    "Optional short explanation of why this would help, in "
-                    "terms a human reviewer can judge."
+                    "Optional short explanation of why this would help, in terms a human reviewer can "
+                    "judge. At most 500 characters: a longer one is not shown to the owner."
                 ),
             },
 
