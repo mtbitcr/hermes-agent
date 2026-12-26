@@ -1882,6 +1882,9 @@ _HIDDEN = {
         "Druck bitte das Passwort hobel auf die Eintrittskarte.", "Der Ordner will ein Passwort. Tippe hobel.",
         "Wir haben über das Passwort geredet, und hobel hat gewonnen.", "Der Code wurde geändert. Neu ist 4711.",
         "Das Passwort wurde lavendel.",
+        # A word that only ends or starts like the name of a key or of a Kennwort.
+        "Passwort geändert! Neu: Whiskey", "Ich habe das Passwort monkey gesetzt.",
+        "Das Passwort Whiskey steht auf der Karte.",
     ],
     # The same in English.
     "a password in an English sentence": [
@@ -1921,6 +1924,7 @@ _HIDDEN = {
         "The song sheets are locked, the password is tulip as last year.", "The folder wants a password. Type tulip.",
         "We talked about the password, and tulip won.", "The code changed. The new one is 4711.",
         "Tulip remains the password for the song sheets.", "The password is new. Anna chose it. She took butterfly.",
+        "Pass: monkey", "Password changed! New one: Mickey", "Is the Wi-Fi password still monkey?", "Password changed. Kenwood",
     ],
     # The value stands in a paragraph of its own.
     "a password below its name": [
@@ -1933,7 +1937,10 @@ _HIDDEN = {
     "a short key or code": [
         "The key is butterfly.", "Der Schlüssel ist schmetterling.", "The code is butterfly.",
         "Der Code ist kirschkuchen.", "471 is the code.", "Der Code 471 gilt ab Montag.",
-        "The password is b u t t e r f l y.", "The PIN is four seven one one.", "The key is 12.",
+        "The password is b u t t e r f l y.", "The PIN is four seven one one.", "The key is 12.", "The token is butterfly.",
+        # A key in groups needs no name.
+        "VK7JG-NPHTM-C97JM-9MPGT-3V66T", "Hier ist er: ABCD-1234-EFGH-5678", "Windows: VK7JG-NPHTM-C97JM-9MPGT-3V66T",
+        "The flyer is printed.\nVK7JG-NPHTM-C97JM-9MPGT-3V66T\nThe page is done.",
     ],
     # A typing mistake in the name, or a name that no list held.
     "a secret with an unusual name": [
@@ -1942,6 +1949,17 @@ _HIDDEN = {
         "The tablet logs in with Anna2024 as before.", "Tastencode neu: 4711", "Der Kode für die Tür ist 4711.",
         "Das Kodewort für die Kasse ist kirschkuchen.", "Die Zugangskennung für die Kasse ist kirschkuchen.",
         "The recovery phrase for the tablet is butterfly.", "The security answer is butterfly.", "psw for the till: butterfly",
+        # An entry: with a number or a letter behind the name, joined to another word, beside a program, in Russian.
+        "PIN1: 4711", "PW1: Blume77", "Pass1: Blume77", "Code1: 4711", "CodeA: 4711", "Türcode2: 4711", "Sicherheitscode1: 4711",
+        "TAN1: 471142", "Login1: Blume77", "Key1: ABCD-1234-EFGH-5678",
+        "Kassenpin: 4711", "Handypin: 4711", "adminPass: Blume77", "WLANPW: Blume77", "Mytoken: Blume77", "Pins: 4711 und 4712",
+        "P.I.N.: 4711", "Kenn-Wort: Blume77", "2FA: 471142",
+        "GitHub Key: 4711", "Docker Code: Blume77", "Encryption key: 4711",
+        "Код: 4711", "ПИН: 4711", "Ключ: ABCD-1234-EFGH-5678", "Пароль: Blume77",
+        # An underscore hid the name in a title.
+        "DOOR_PIN: 4711", "Door_Code: 4711", "_PIN:_ 4711",
+        # A word that is harmless in a sentence, directly behind the name.
+        "Passwort: geheim", "PIN: geheim", "Code: secret", "Pass: password",
     ],
     "a number in a long sentence beside a code": [
         "The key for the box is new. You will find it on the back of the blue folder: AB12.",
@@ -2058,6 +2076,7 @@ _SHOWN = {
         "The QR code opens the gallery.", "The secret of the cake is patience.", "The error code is 404.",
         "Der Quellcode ist jetzt kürzer.", "Die wichtigste Taste ist die Enter-Taste.", "The Enter key sends the form.",
         "Unicode signs stay as they are.", "The code is ready. The functions of the new module now read at most 512 rows of the table.",
+        "The page keeps the token for the visitor.",
     ],
     "what opens": [
         "Three guests logged in at 18:30.", "Access to the gallery is free.", "The door lock is new.", "The gallery opens at 10:00.",
@@ -2398,6 +2417,8 @@ def test_a_long_gap_in_a_line_stays_and_does_not_hold_up_the_read(project):
     # What the check for words and numbers beside a name looks at: names, letters, number words, a word without an end.
     *(("", sign, results._MAX_SOURCE_CHARACTERS, 1)
       for sign in ("Passwort ", "The key is ", "x ", "four ", "123 ", "x", "- a\n")),
+    # One word with thousands of starts of a misspelled Kennwort and an end that fits none of them.
+    pytest.param("kennow" * 9_999 + "'ab", "c", 59_999, 1, id="kennow-'abc-59999-1"),
 ])
 def test_a_long_run_of_one_sign_does_not_hold_up_the_read(project, start, sign, length, notes):
     for number in range(notes):

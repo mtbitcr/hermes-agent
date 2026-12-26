@@ -411,7 +411,15 @@ _NAMES_A_SECRET = re.compile(
     r"|\b[^\W\d_]{3,20}codes?\b|\b[^\W\d_]{0,20}kodes?\b"
     r"|\b(?:user\w*|benutzer\w*|anna)\b[^.!?\n]{0,40}?\bpass\b"
     # A token and the key of an interface are never an ordinary word, and the texts about programs are full of them.
-    rf"|(?!(?:\w{0,20}|api[- ]|access[- ])tokens?\b|(?:api|access|private|secret|client|app)[- ]|login)(?:{_OTHER_NAMES.pattern.removeprefix('(?i)')})"
+    rf"|(?!(?:\w{{0,20}}|api[- ]|access[- ])tokens?\b|(?:api|access|private|secret|client|app)[- ]|login)(?:{_OTHER_NAMES.pattern.removeprefix('(?i)')})"
+)
+# In front of a colon, an equals sign or a dash a name also counts with a number behind it, joined to another word,
+# beside the words of a program and in Russian: "PIN1: 4711", "Kassenpin: 4711", "adminPass: Blume77", "GitHub key: 4711".
+_LABEL = re.compile(
+    r"(?i)(?<![^\W_])(?:[^\W\d_]{2,20}(?:pins?(?=[^\n]{0,60}\d)|pw|(?-i:P)ass|codes?|schlüssel|(?-i:K)eys?|tokens?|secrets?)"
+    r"|pins?|puks?|tans?|otps?|2fa|tokens?|secrets?|passphrases?|cv[cv]|log-?ins?|(?:zugangs|anmelde|benutzer)daten|p\.i\.n\.?|pwd?|pass|codes?|keys?|kenn-w[oö]rt|schlüssel"
+    r"|(?<!qr-)(?<!qr )(?:пароль|пин(?:-?код)?|код|ключ)(?:\s[^\W\d_]{1,20}){0,3})"
+    r"[ _-]?(?:\d{0,2}|(?-i:[A-Z]))[*_\"')\]]{0,4}\s{0,3}(?:[:=]|[–-]\s)"
 )
 _NAMES_A_LOGIN = re.compile(r"(?i)\blog-?ins?\b|\bcredentials?\b|\b(?:zugangs|log-?in|anmelde|benutzer)[- ]?daten\b")
 _MORE_THAN_ONE = re.compile(r"(?i)w[öo]rte?rn?\b|words\b|daten\b|credentials\b|(?:codes|pins|logins|keys|schlüssel)\b")
@@ -477,6 +485,8 @@ _SPELLED_OUT = re.compile(
 )
 _ALPHABETIC = re.compile(r"[^\W\d_]+(?:['’][^\W\d_]+)?")
 _LISTED_WORD = re.compile(rf"(?i)(?:{_LISTED}|{_LISTED_TOO})\Z")
+# A word that only ends like the name of a key, or only starts like a misspelled Kennwort, is none: "monkey", "Kenwood".
+_ONLY_LIKE_A_NAME = re.compile(r"(?!pass|master)[^\W\d_]+keys?\Z|[^\W\d_]*kenn?o?w(?![oö]rt(?!h))[^\W\d_]")
 # Words that name a thing. A password can be one of them as well, so each is known only behind an article or the like:
 # "the gallery", but not "the password is gallery".
 _KNOWN_THINGS = frozenset("""
@@ -561,6 +571,12 @@ _SHORT_SECRETS = [re.compile(f"(?i){pattern}") for pattern in (
     r"\b\d{3}\s(?:is|ist|as|als)\s(?:(?:the|der|your|our|dein|unser)\s)?(?:code|key|schlüssel)\b",
     rf"(?:{_A_CODE})\s(?!(?:20[0-6]|30[1-8]|4[0-2]\d|451|50[0-4])\b)\d{{3}}{_NO_AMOUNT}",
     rf"(?:{_A_KEY})\s{_IS}\s\d{{2,3}}{_NO_AMOUNT}",
+    # A key in groups needs no name: "VK7JG-NPHTM-C97JM-9MPGT-3V66T".
+    r"(?-i:(?<![\w-])(?=[A-Z\d-]{0,60}\d)(?=[A-Z\d-]{0,60}[A-Z])[A-Z\d]{4,6}(?:-[A-Z\d]{4,6}){3,}(?![\w-]))",
+    # Words that are harmless in a sentence and a common password directly behind a name: "Passwort: geheim".
+    rf"(?:{_LABEL.pattern.removeprefix('(?i)')}|(?:passwor[dt]|paßwort|kennwort|passphrase|secret)[*_\"')\]]{{0,4}}\s{{0,3}}(?:[:=]|[–-]\s))"
+    r"\s{0,3}[*_`\"'(\[]{0,4}(?:geheim|secret|private?|simple|hidden|enter|online|morgen|deutsch|username|faster|sauber|teste|diese"
+    r"|(?:my|new|no)?(?:pass?w[oea]?r?[dt]?s?|pass(?:code)?|psswrd|kennwort|masterkey))\b[^\w\n]{0,6}\Z",
 )]
 # The owner accepts that a number in parts stays readable when the text is only that and its name.
 _NAME_AND_PARTS = re.compile(r"(?i)\A\s*(?:PIN|\w*code):?\s(?:\d\d[ -]\d\d|\d{4}[a-z])\s*\Z")
@@ -1327,7 +1343,7 @@ def _can_be_the_value(sentence: str, also_words: bool = True) -> bool:
             ready = False
         else:
             if len(word) > 2 and not (
-                    word in _KNOWN_WORDS or _LISTED_WORD.match(word) or any(
+                    word in _KNOWN_WORDS or _LISTED_WORD.match(word) or not _ONLY_LIKE_A_NAME.match(word) and any(
                         name.search(match[0]) for name in (_NAMES_A_SECRET, _NAMES_A_LOGIN, _CODE_NAME, _KEY_NAME))):
                 return True
             ready = joined and word in _OF_A_THING and (ready or before in _BEFORE_A_THING)
@@ -1338,7 +1354,7 @@ def _can_be_the_value(sentence: str, also_words: bool = True) -> bool:
 def _names_a_secret(sentence: str) -> int:
     """2 when the sentence names a password, a PIN or a login, 1 for a code or a key of any kind, otherwise 0."""
     text = _NO_SECRET_NAME.sub(" ; ", sentence)
-    if _NAMES_A_SECRET.search(text):
+    if _NAMES_A_SECRET.search(text) or _LABEL.search(text):
         return 2
     if _OF_A_PROGRAM.search(text):
         return 0
@@ -1391,4 +1407,6 @@ def _shown_title(value: Any) -> str:
     checked = unicodedata.normalize("NFC", title)
     claims = _INSTRUCTION.match(checked) is None and _clears_the_work(checked)
     hidden = claims or _is_private(checked) or _holds_secret(checked) or _tell_a_secret([checked])
+    # An underscore hides the name in a title: "DOOR_PIN: 4711".
+    hidden = hidden or _tell_a_secret([checked.replace("_", " ")])
     return check_owner_text(None, "title") if hidden else title
