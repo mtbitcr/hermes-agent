@@ -1137,6 +1137,45 @@ def test_a_check_that_waited_before_astra_starts_on_its_own_route(
         kb.mint_policy_lock("raphael-verifier", "openai-codex", model, effort, tier)
 
 
+@pytest.mark.parametrize("tier", ["routine", "deep"])
+@pytest.mark.parametrize(("effort", "risk", "responsibility"), [
+    ("high", 1, None), ("max", 2, None), ("max", 1, "R12"),
+], ids=["tier-1", "tier-2", "security"])
+@pytest.mark.parametrize("states", [["active"], ["active", "rolled_back"]], ids=["active", "undone"])
+def test_a_check_that_waited_on_a_later_approved_sol_version_starts_on_its_own_route(
+    kanban_home, openai_verifier, states, effort, risk, responsibility, tier,
+):
+    """Only the owner's record names this version: the code before the switch
+    ran the reviewer on it, so the check it stored still starts, undone or not."""
+    model = "gpt-6.2.1-sol"
+    for previous, current, marks in (
+        ("gpt-6.1-sol", "gpt-6.2-sol", ["active"]), ("gpt-6.2-sol", model, states),
+    ):
+        for state in marks:
+            mp.apply_model_update_record({
+                "provider": "openai-codex", "from_model": previous, "to_model": current,
+                "decision_ref": current, "approved_at": "2026-12-01T00:00:00Z", "state": state,
+            })
+    old = (model, effort, _sealed("raphael-verifier", "openai-codex", model, effort, tier))
+    with kb.connect() as conn:
+        task_id = _locked_card(
+            conn, "raphael-verifier", tier, risk_tier=risk, responsibility=responsibility,
+            owned_paths=[],
+        )
+        conn.execute(
+            "UPDATE tasks SET model_override = ?, reasoning_effort = ?, model_policy_lock = ? WHERE id = ?",
+            (*old, task_id),
+        )
+        assert kb.claim_task(conn, task_id, claimer=kb._claimer_id()) is not None
+        row = _row(conn, task_id)
+
+    assert (row["status"], row["pinned_effort"]) == ("running", effort)
+    assert (row["model_override"], row["reasoning_effort"], row["model_policy_lock"]) == old
+    assert kb.task_policy_lock_error(row) is None
+    with pytest.raises(ValueError):
+        kb.mint_policy_lock("raphael-verifier", "openai-codex", model, effort, tier)
+
+
 def _card_sealed_before(conn, assignee, model, effort, risk_tier) -> str:
     """A routine card as the earlier kernel wrote it: its tier, the route it
     pinned then, and that route's seal."""

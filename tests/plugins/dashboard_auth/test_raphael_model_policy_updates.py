@@ -33,10 +33,15 @@ from plugins.dashboard_auth.raphael_workspace.model_policy import (
     admitted_profile_ids,
     admitted_provider_ids,
     assignment_for,
+    configured_assignment_for,
     mint_policy_lock,
     policy_lock_error,
     project_options_payload,
+    resolve_task_assignment,
+    strict_configured_assignment_for,
     task_assignment_for,
+    validate_assignment,
+    validate_runtime_assignment,
 )
 
 _TIERS = ("routine", "deep")
@@ -571,6 +576,205 @@ def test_a_later_decision_moves_the_version_an_earlier_one_introduced():
 
 
 # ---------------------------------------------------------------------------
+# The reviewer left the Sol family: each approved Sol version stays history
+# ---------------------------------------------------------------------------
+
+_REVIEWER = ("raphael-verifier", "openai-codex")
+_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_SOL_NEXT = ("openai-codex", "gpt-6.2-sol", "gpt-6.2.1-sol")
+_SOL_OTHER = ("openai-codex", "gpt-6.2-sol", "gpt-6.2.2-sol")
+_ASTRA_NEXT = ("openai-codex", "gpt-6.3-astra", "gpt-6.4-astra")
+
+# The owner's record as the code before the switch stored it. The reviewer ran
+# on every version an entry names, the undone ones included.
+_SOL_HISTORIES = {
+    "active": (_entry(_SOL), _entry(_SOL_NEXT, decision_ref="decision-2")),
+    "undone": (
+        _entry(_SOL),
+        _entry(_SOL_NEXT, decision_ref="decision-2", state="rolled_back"),
+    ),
+    "undone-then-another": (
+        _entry(_SOL),
+        _entry(_SOL_NEXT, decision_ref="decision-2", state="rolled_back"),
+        _entry(_SOL_OTHER, decision_ref="decision-3"),
+    ),
+    "all-undone": (
+        _entry(_SOL, state="rolled_back"),
+        _entry(_SOL_NEXT, decision_ref="decision-2", state="rolled_back"),
+    ),
+}
+
+
+def _verifies(*route) -> bool:
+    return policy_lock_error(_stored_lock(*route), *route) is None
+
+
+def _mintable(route) -> bool:
+    try:
+        mint_policy_lock(*route)
+    except ValueError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("tier", _TIERS)
+@pytest.mark.parametrize("effort", ["high", "max"])
+@pytest.mark.parametrize("history", sorted(_SOL_HISTORIES))
+def test_a_reviewer_lock_on_each_approved_sol_version_outlives_the_switch_to_astra(
+    history, effort, tier
+):
+    entries = _SOL_HISTORIES[history]
+    _write_record(*entries)
+
+    for model in ("gpt-6.1-sol", *(entry["to_model"] for entry in entries)):
+        route = (*_REVIEWER, model, effort, tier)
+        assert policy_lock_error(_stored_lock(*route), *route) is None, model
+        with pytest.raises(ValueError):
+            mint_policy_lock(*route)
+
+    current = task_assignment_for(*_REVIEWER, tier)
+    assert (current.model, current.reasoning_effort) == ("gpt-6.3-astra", "xhigh")
+    assert assignment_for(*_REVIEWER) == current
+
+
+@pytest.mark.parametrize("tier", _TIERS)
+@pytest.mark.parametrize("stray", [
+    pytest.param((*_REVIEWER, "gpt-6.2.2-sol", "max"), id="no-entry-names-it"),
+    pytest.param((*_REVIEWER, "gpt-6.2.1-sol", "xhigh"), id="the-effort-of-astra"),
+    pytest.param((*_REVIEWER, "gpt-6.2.1-sol", "medium"), id="an-effort-no-tier-pins"),
+    pytest.param(("raphael-verifier", "anthropic", "gpt-6.2.1-sol", "max"), id="second-route"),
+    pytest.param(("raphael-builder", "openai-codex", "gpt-6.2.1-sol", "max"), id="builder-task-only"),
+    pytest.param(("raphael-claude-worker", "openai-codex", "gpt-6.2.1-sol", "max"), id="worker-task-only"),
+])
+def test_the_sol_history_verifies_only_on_the_reviewer_lane_it_belongs_to(stray, tier):
+    _write_record(*_SOL_HISTORIES["active"])
+    # Beside a lock the same record keeps valid, so the refusal is the route's.
+    assert _verifies(*_REVIEWER, "gpt-6.2.1-sol", "max", tier)
+
+    assert not _verifies(*stray, tier)
+    with pytest.raises(ValueError):
+        mint_policy_lock(*stray, tier)
+
+
+_IGNORED_SOL_STEPS = {
+    "no-decision-ref": {
+        key: value for key, value in _entry(_SOL_NEXT).items() if key != "decision_ref"
+    },
+    "blank-decision-ref": _entry(_SOL_NEXT, decision_ref="  "),
+    "unknown-state": _entry(_SOL_NEXT, state="pending"),
+    "role-named": _entry(_SOL_NEXT, profile="raphael-verifier"),
+    "effort-named": _entry(_SOL_NEXT, reasoning_effort="max"),
+    "nul-in-the-model": _entry(("openai-codex", "gpt-6.2-sol", "gpt-6.2.1-sol\x00")),
+    "multibyte-model": _entry(("openai-codex", "gpt-6.2-sol", "gpt-6.2.1-söl")),
+    "starts-from-a-version-never-reached": _entry(
+        ("openai-codex", "gpt-6.0.9-sol", "gpt-6.2.1-sol")
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_IGNORED_SOL_STEPS))
+def test_an_entry_the_record_ignores_gives_the_reviewer_no_sol_version(case):
+    entry = _IGNORED_SOL_STEPS[case]
+    _write_record(_entry(_SOL), entry, _entry(_SOL_OTHER, decision_ref="decision-3"))
+
+    for tier in _TIERS:
+        for effort in ("high", "max"):
+            # The record was read: the step beside the ignored one counts.
+            assert _verifies(*_REVIEWER, "gpt-6.2.2-sol", effort, tier)
+            for model in (entry["to_model"], "gpt-6.2.1-sol"):
+                assert not _verifies(*_REVIEWER, model, effort, tier)
+
+
+@pytest.mark.parametrize("tier", _TIERS)
+def test_astra_and_sol_versions_stay_valid_side_by_side_and_only_the_newest_astra_mints(tier):
+    before = (*_REVIEWER, "gpt-6.3-astra", "xhigh", tier)
+    sealed = mint_policy_lock(*before)
+
+    first, second = _SOL_HISTORIES["active"]
+    _write_record(first, _entry(_ASTRA_NEXT, decision_ref="decision-astra"), second)
+
+    assert policy_lock_error(sealed, *before) is None
+    models = (
+        "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2.1-sol", "gpt-6.3-astra", "gpt-6.4-astra",
+    )
+    routes = [(*_REVIEWER, model, effort, tier) for model in models for effort in _EFFORTS]
+    # Each family keeps the efforts its own lane had, and never the other's.
+    assert {route[2:4] for route in routes if _verifies(*route)} == {
+        *((model, effort) for model in models[:3] for effort in ("high", "max")),
+        *((model, "xhigh") for model in models[3:]),
+    }
+    assert {route[2:4] for route in routes if _mintable(route)} == {("gpt-6.4-astra", "xhigh")}
+
+
+def test_one_check_of_a_reviewer_lock_reads_the_record_exactly_one_time(monkeypatch):
+    """The present route and the Sol history come from the same entries, so an
+    Undo that lands during the check cannot give it two states of the record."""
+    _write_record(*_SOL_HISTORIES["active"])
+    route = (*_REVIEWER, "gpt-6.2.1-sol", "max", "deep")
+    lock = _stored_lock(*route)
+    file_reads = _count_calls(monkeypatch, "_load_model_updates")
+
+    assert policy_lock_error(lock, *route) is None
+    assert len(file_reads) == 1
+
+
+@pytest.mark.parametrize("history", ["active", "undone"])
+def test_a_reviewer_saved_on_an_approved_sol_version_reads_back_and_takes_no_new_work(history):
+    profile, provider = _REVIEWER
+    model = "gpt-6.2.1-sol"
+    _write_record(*_SOL_HISTORIES[history])
+    reads = (configured_assignment_for, strict_configured_assignment_for)
+
+    _native_route(profile, provider, model, effort="max")
+    receipt = validate_runtime_assignment(profile, provider, model, "max", disable_fallbacks=True)
+    for route in (*(read(profile) for read in reads), receipt):
+        assert (
+            route.profile, route.provider, route.model, route.reasoning_effort, route.recommended,
+        ) == (profile, provider, model, "max", False)
+    # Readable is not selectable: no new task, and it cannot be saved again.
+    for tier in _TIERS:
+        with pytest.raises(ValueError):
+            resolve_task_assignment(profile, tier)
+    with pytest.raises(ValueError):
+        validate_assignment(profile, provider, model, "max", disable_fallbacks=True)
+
+    # A risk pin was never the saved route, nor the history of an unpinned run.
+    for effort in ("high", "xhigh"):
+        _native_route(profile, provider, model, effort=effort)
+        for read in reads:
+            with pytest.raises(ValueError):
+                read(profile)
+        with pytest.raises(ValueError):
+            validate_runtime_assignment(profile, provider, model, effort, disable_fallbacks=True)
+
+
+def test_a_sol_version_approved_after_the_switch_opens_nothing_for_the_reviewer():
+    """Why the record needs no mark of the switch: a later Sol entry verifies
+    for the reviewer too, but nothing can mint, save or start on it."""
+    profile, provider = _REVIEWER
+    model = "gpt-6.2.1-sol"
+    for entry in _SOL_HISTORIES["active"]:
+        model_policy.apply_model_update_record(entry)
+    # The update is in force for the roles that still run on Sol.
+    planner = ("raphael-planner", provider, model, "max", "deep")
+    assert policy_lock_error(mint_policy_lock(*planner), *planner) is None
+
+    for tier in _TIERS:
+        assert not [
+            effort for effort in _EFFORTS
+            if _mintable((profile, provider, model, effort, tier))
+        ]
+        assert task_assignment_for(profile, provider, tier).model == "gpt-6.3-astra"
+    for effort in _EFFORTS:
+        with pytest.raises(ValueError):
+            validate_assignment(profile, provider, model, effort, disable_fallbacks=True)
+    _native_route(profile, provider, model)
+    for tier in _TIERS:
+        with pytest.raises(ValueError):
+            resolve_task_assignment(profile, tier)
+
+
+# ---------------------------------------------------------------------------
 # The record's boundary: only a version, inside the same provider
 # ---------------------------------------------------------------------------
 
@@ -699,6 +903,54 @@ def test_unreadable_record_fails_closed_and_refuses_writes(case):
         with pytest.raises(EnrollmentUnavailable):
             model_policy.apply_model_update_record(update)
     assert _snapshot(path) == unreadable
+
+
+def _assert_the_reviewer_keeps_only_the_sol_locks_named_in_code() -> None:
+    for tier in _TIERS:
+        for effort in ("high", "max"):
+            for model in ("gpt-6.1-sol", "gpt-6.2-sol"):
+                assert _verifies(*_REVIEWER, model, effort, tier)
+            assert not _verifies(*_REVIEWER, "gpt-6.2.1-sol", effort, tier)
+
+
+_NO_SOL_STEP = {
+    "missing": lambda path: None,
+    "empty-file": lambda path: path.write_bytes(b""),
+    "no-entries": lambda path: path.write_text(
+        json.dumps({"version": 1, "updates": []}), encoding="utf-8"
+    ),
+    "nul-bytes": lambda path: path.write_bytes(b"\x00" * 16),
+    "multibyte-text": lambda path: path.write_text("Prüfung → später ✓", encoding="utf-8"),
+    **_UNREADABLE,
+}
+
+
+@pytest.mark.parametrize("case", sorted(_NO_SOL_STEP))
+def test_without_a_readable_record_the_reviewer_keeps_only_the_sol_locks_named_in_code(case):
+    path = _write_record(*_SOL_HISTORIES["active"])
+    assert _verifies(*_REVIEWER, "gpt-6.2.1-sol", "max", "deep")
+
+    path.unlink()
+    _NO_SOL_STEP[case](path)
+
+    _assert_the_reviewer_keeps_only_the_sol_locks_named_in_code()
+
+
+def test_a_record_read_that_raises_leaves_the_reviewer_only_the_sol_locks_named_in_code(
+    monkeypatch,
+):
+    path = _write_record(*_SOL_HISTORIES["active"])
+    assert _verifies(*_REVIEWER, "gpt-6.2.1-sol", "max", "deep")
+    real_read_text = Path.read_text
+
+    def refuse_the_record(self, *args, **kwargs):
+        if self == path:
+            raise OSError("the disk refused the read")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", refuse_the_record)
+
+    _assert_the_reviewer_keeps_only_the_sol_locks_named_in_code()
 
 
 # ---------------------------------------------------------------------------

@@ -799,6 +799,77 @@ async def test_check_5_a_real_update_moves_exactly_the_roles_the_card_named(team
     assert other["title"] == TITLE_B
 
 
+def _codex_account_lists(monkeypatch, model: str) -> None:
+    """Only the provider's reply and the sign-in are stubbed; the account reader above them runs as deployed."""
+    class Reply:
+        status_code = 200
+
+        def json(self):
+            return {"models": [{"slug": model, "priority": 1}]}
+
+    monkeypatch.setattr("hermes_cli.auth.resolve_codex_runtime_credentials", lambda **_: {"api_key": "test"})
+    monkeypatch.setattr("httpx.get", lambda url, **_: Reply())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("versions", [
+    ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2.1-sol"),
+    ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2.1-sol", "gpt-6.2.2-sol"),
+], ids=["saved-on-6.2", "saved-on-6.2.1"])
+async def test_a_sol_update_waits_until_the_reviewer_is_saved_on_astra(team, owner, monkeypatch, versions):
+    """Right after the release the reviewer is still saved on a Sol version. That
+    route can be read but not saved again, so the team's Sol update, and its
+    undo, change nothing until the operator saves the reviewer on Astra."""
+    from tests.hermes_cli.test_kanban_risk_tier_pins import _sealed
+    from tests.hermes_cli.test_owner_model_updates_removed_board import _audit
+
+    *_, saved_on, newer = versions
+    for previous, current in zip(versions[:-2], versions[1:-1]):
+        model_policy.apply_model_update_record({
+            "provider": "openai-codex", "from_model": previous, "to_model": current,
+            "decision_ref": current, "approved_at": "2026-12-01T00:00:00Z", "state": "active",
+        })
+    _write_default_route("openai-codex", saved_on, "max")
+    _write_route(PLANNER, "openai-codex", saved_on, "max")
+    # The role guard refuses this save now, so the file is written as the old release left it.
+    (get_profile_dir(VERIFIER) / "config.yaml").write_text(yaml.safe_dump({
+        "model": {"provider": "openai-codex", "default": saved_on},
+        "agent": {"reasoning_effort": "max"},
+        "fallback_providers": [],
+    }), encoding="utf-8")
+    _clear()
+    _codex_account_lists(monkeypatch, newer)
+    project = _project(owner)
+
+    def stored() -> tuple[dict[str, bytes], bytes | None]:
+        return {role: (get_profile_dir(role) / "config.yaml").read_bytes() for role in ALL}, _record_bytes()
+
+    before = stored()
+    async with TestClient(TestServer(_app())) as client:
+        _suggestion(project, subject(saved_on, newer, "2026-12", "openai-codex"))
+        [item] = await _cards(client)
+        refused = await _update(client, item["decision_ref"])
+        assert (refused.status, (await refused.json())["error"]["code"]) == (409, "model_update_not_applied")
+        assert updates.undo_last_model_update(audit=_audit) == {"state": "not_applied"}
+        assert stored() == before
+        _clear()
+        for read in (model_policy.configured_assignment_for, model_policy.strict_configured_assignment_for):
+            route = read(VERIFIER)
+            assert (route.model, route.reasoning_effort, route.recommended) == (saved_on, "max", False)
+
+        _write_route(VERIFIER, "openai-codex", "gpt-6.3-astra", "xhigh")
+        _clear()
+        _suggestion(project, subject(saved_on, newer, "2027-01", "openai-codex"))
+        [item] = await _cards(client)
+        assert (await _update(client, item["decision_ref"])).status == 200
+
+    _clear()
+    assert [_configured_model(role) for role in (CEO, PLANNER, VERIFIER)] == [newer, newer, "gpt-6.3-astra"]
+    for effort in ("high", "max"):
+        check = (VERIFIER, "openai-codex", saved_on, effort, "deep")
+        assert model_policy.policy_lock_error(_sealed(*check), *check) is None
+
+
 @pytest.mark.asyncio
 async def test_a_second_card_after_a_real_update_reads_the_record_of_the_first(team, owner):
     project = _project(owner)

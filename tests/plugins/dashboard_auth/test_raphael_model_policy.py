@@ -1435,25 +1435,37 @@ def machine_route_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_verifier_switch_from_superseded_sol_via_anthropic_to_openai(machine_route_env):
+@pytest.mark.parametrize(("saved_on", "later_update"), [
+    ("gpt-6.2-sol", None), ("gpt-6.2.1-sol", "active"), ("gpt-6.2.1-sol", "rolled_back"),
+])
+async def test_verifier_switch_from_superseded_sol_via_anthropic_to_openai(
+    machine_route_env, saved_on, later_update,
+):
     profile = "raphael-verifier"
     home = machine_route_env.home
     request = _machine_request()
     request.url.path = f"/api/profiles/{profile}/model"
     revision = web_server._write_profile_model(
-        home, "openai-codex", "gpt-6.2-sol", reasoning_effort="max", disable_fallbacks=True,
+        home, "openai-codex", saved_on, reasoning_effort="max", disable_fallbacks=True,
     )
-    for provider, previous, current in (
-        ("openai-codex", "gpt-6.1-sol", "gpt-6.2-sol"),
-        ("anthropic", "claude-opus-5-5", "claude-opus-5-6"),
+    for provider, previous, current, states in (
+        ("openai-codex", "gpt-6.1-sol", "gpt-6.2-sol", ["active"]),
+        ("anthropic", "claude-opus-5-5", "claude-opus-5-6", ["active"]),
+        # An Undo marks an entry that was active first.
+        ("openai-codex", "gpt-6.2-sol", "gpt-6.2.1-sol",
+         {None: [], "active": ["active"], "rolled_back": ["active", "rolled_back"]}[later_update]),
     ):
-        model_policy.apply_model_update_record({
-            "provider": provider, "from_model": previous, "to_model": current,
-            "state": "active", "decision_ref": provider, "approved_at": "2026-12-26T00:00:00Z",
-        })
-    assert assignment_for("raphael-planner", "openai-codex").model == "gpt-6.2-sol"
-    old = configured_assignment_for(profile)
-    assert (old.model, old.reasoning_effort, old.recommended) == ("gpt-6.2-sol", "max", False)
+        for state in states:
+            model_policy.apply_model_update_record({
+                "provider": provider, "from_model": previous, "to_model": current,
+                "state": state, "decision_ref": current, "approved_at": "2026-12-26T00:00:00Z",
+            })
+    assert assignment_for("raphael-planner", "openai-codex").model == (
+        "gpt-6.2.1-sol" if later_update == "active" else "gpt-6.2-sol"
+    )
+    for read in (configured_assignment_for, model_policy.strict_configured_assignment_for):
+        old = read(profile)
+        assert (old.model, old.reasoning_effort, old.recommended) == (saved_on, "max", False)
     with pytest.raises(ValueError):
         resolve_task_assignment(profile, "routine")
 
