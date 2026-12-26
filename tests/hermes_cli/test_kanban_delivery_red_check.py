@@ -24,7 +24,7 @@ from tests.hermes_cli.test_kanban_delivery_review_cards import (  # noqa: F401  
 )
 from tests.hermes_cli.test_kanban_delivery_review_return import (
     BUILDER, CONTINUED, KEPT, UNLOCKABLE, _branch, _branches, _branching, _changes_requested, _checkout_elsewhere,
-    _claimed_apart, _clone, _copied, _governed, _held, _legacy, _ready, _registered, _run,
+    _claimed_apart, _clone, _copied, _governed, _held, _legacy, _ran, _ready, _registered, _reviewed, _run,
 )
 
 FLAKY = ("tests/tools/test_zombie_process_cleanup.py::TestDelegationCleanup::"
@@ -334,6 +334,21 @@ def test_a_governed_sources_red_check_continuation_is_claimable_on_its_builders_
     (claimed,) = _raw(db, CONTINUED, tid)
     assert (claimed["id"], claimed["status"], claimed["base_commit"]) == (item["id"], "running", head)
     assert (claimed["branch_name"], _git(Path(claimed["workspace_path"]), "rev-parse", "HEAD")) == (_branch(tid, head), head)
+
+
+def test_red_check_after_astra_review_uses_the_builder_receipt(red):
+    kb, root, repo, gh = red
+    db = kb.kanban_db_path()
+    tid, head = _ready(red, tier=1)
+    model = _reviewed(kb, tid, "deep")
+    _ran(db, tid, BUILDER, 100, "anthropic", model, "high")
+    _ran(db, tid, REVIEWER, 200, "openai-codex", "gpt-6.3-astra", "xhigh")
+    gh["tests"] = [UNLISTED]
+    _tick(kb)
+    item, = _raw(db, CONTINUED, tid)
+    assert (item["assignee"], item["status"], item["model_override"]) == (BUILDER, "ready", model)
+    assert item["reasoning_effort"] == item["pinned_effort"] == "high"
+    assert kb.task_policy_lock_error(item) is None
 
 
 @pytest.mark.parametrize("route", ["lock_only", "provider_only", "blank_tier", "unknown_effort"])

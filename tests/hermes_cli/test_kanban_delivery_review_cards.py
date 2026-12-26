@@ -19,17 +19,19 @@ from tests.hermes_cli.test_kanban_delivery_publish_step import _approved, _event
 
 CHECK = "All required checks pass"
 OLDER, NEWER = 106302476821, 106302813422  # the check suites of two CI runs of one head, the older first
-ROUTE = {"provider_override": "openai-codex", "model_override": "gpt-6.1-sol", "reasoning_effort": "max"}
+ROUTE = {"provider_override": "openai-codex", "model_override": "gpt-6.3-astra", "reasoning_effort": "xhigh"}
 PAGED = {"check_runs": "/check-runs"}
 
 
 def _policy_route(monkeypatch, route):
-    """The team policy resolves the review route to ``route``."""
+    """The team policy resolves the review route to ``route``. Each other role keeps its own route on that provider."""
     from plugins.dashboard_auth.raphael_workspace import model_policy
 
-    monkeypatch.setattr(model_policy, "resolve_task_assignment", lambda profile, tier: model_policy.ModelAssignment(
-        profile=profile, provider=route["provider_override"], model=route["model_override"], model_label="policy",
-        reasoning_effort=route["reasoning_effort"]))
+    review = model_policy.ModelAssignment(
+        profile=REVIEWER, provider=route["provider_override"], model=route["model_override"], model_label="policy",
+        reasoning_effort=route["reasoning_effort"])
+    monkeypatch.setattr(model_policy, "resolve_task_assignment", lambda profile, tier: review if profile == REVIEWER
+                        else model_policy.task_assignment_for(profile, review.provider, tier))
 
 
 @pytest.fixture
@@ -170,7 +172,9 @@ def test_the_recorded_tier_alone_decides_the_cards_of_the_exact_head(world, tier
         effort = pinned_reasoning_effort(tier, card["responsibility"])
         assert card["risk_tier"] == (2 if tier is None else tier)
         assert card["max_runtime_seconds"] == pinned_time_box_seconds("review")
-        assert card["pinned_effort"] == card["reasoning_effort"] == effort
+        assert card["pinned_effort"] == effort
+        assert {field: card[field] for field in ROUTE} == ROUTE
+        assert kb.task_policy_lock_error(card) is None
         assert not card["requires_review"] and card["owned_paths"] == "[]"
 
 
@@ -215,7 +219,9 @@ def test_tiers_0_and_1_each_keep_exactly_one_combined_card(world, tier):
 
 def test_security_review_pins_max_on_an_admitted_high_route(world, monkeypatch):
     kb, root, repo, gh = world
-    _policy_route(monkeypatch, dict(ROUTE, reasoning_effort="high"))
+    _policy_route(monkeypatch, {
+        "provider_override": "anthropic", "model_override": "claude-opus-5-5", "reasoning_effort": "high",
+    })
     _ready(world, tier=2)
     _tick(kb)
 

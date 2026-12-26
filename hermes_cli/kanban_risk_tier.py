@@ -75,10 +75,9 @@ def recovered_root_risk_tier(recorded: Optional[int], derived: int) -> int:
     return derived
 
 
-# The only efforts a card is ever pinned at. The model policy admits exactly
-# these next to each other on a lane's own model, and nothing wider.
+# The card keeps its risk pin when a role with a fixed effort takes over.
 PINNED_EFFORTS = ("high", "max")
-# Responsibility "Security review" runs at max whatever its tier (decision 6).
+# Security review pins max at every tier. A fixed route still uses its own effort.
 SECURITY_REVIEW_RESPONSIBILITY = "R12"
 
 
@@ -92,16 +91,15 @@ def pinned_reasoning_effort(tier: Optional[int], responsibility: Optional[str]) 
     return "high"
 
 
+def uses_risk_effort(approved: Optional[str]) -> bool:
+    """An approved effort outside the risk scale stays fixed across tiers."""
+    return approved in PINNED_EFFORTS
+
+
 def raised_reasoning_effort(
     pinned_effort: Optional[str], tier: int, responsibility: Optional[str],
 ) -> Optional[str]:
-    """The effort a raise to *tier* re-pins the role holding a card at, or None
-    when it re-pins nothing.
-
-    A card pinned at creation (its ``pinned_effort`` recorded) runs every later
-    run at the effort its new tier pins, whichever verdict follows the raise
-    (decision 1). A card without that record keeps each role's own effort.
-    """
+    """Update the card pin on a raise. Cards from before the pins keep no pin."""
     if pinned_effort is None:
         return None
     return pinned_reasoning_effort(tier, responsibility)

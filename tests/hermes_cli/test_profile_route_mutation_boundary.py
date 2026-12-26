@@ -34,8 +34,8 @@ _ADMITTED = {
     "fallback_providers": [],
 }
 _VERIFIER_ADMITTED = {
-    "model": {"provider": "openai-codex", "default": "gpt-6.1-sol"},
-    "agent": {"reasoning_effort": "max"},
+    "model": {"provider": "openai-codex", "default": "gpt-6.3-astra"},
+    "agent": {"reasoning_effort": "xhigh"},
     "fallback_providers": [],
 }
 
@@ -126,7 +126,7 @@ def test_an_enrolled_profile_stays_governed_even_when_it_has_drifted():
         )
     # An admitted route is still accepted, which is how a drifted role recovers.
     _scoped_save("raphael-verifier", _VERIFIER_ADMITTED)
-    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.1-sol"
+    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.3-astra"
 
 
 def test_an_unenrolled_default_profile_on_the_same_model_stays_native():
@@ -172,7 +172,7 @@ def test_unadmitted_route_is_refused_at_the_shared_boundary(override):
     with pytest.raises(ValueError, match="unadmitted Raphael model assignment"):
         _scoped_save("raphael-verifier", {**_VERIFIER_ADMITTED, **override})
     # The admitted route survived; nothing half-applied.
-    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.1-sol"
+    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.3-astra"
 
 
 def test_a_deep_task_lane_is_not_a_valid_base_route():
@@ -183,7 +183,7 @@ def test_a_deep_task_lane_is_not_a_valid_base_route():
     Accepting the deep lane as a base route would erase the routine/deep
     separation. (This pair is used because the current matrix really does give
     it a deep lane that differs from its base route; the verifier's OpenAI deep
-    work now stays on its base GPT-6.1 Sol / max route, so it can no longer
+    work now stays on its base GPT-6.3 Astra / xhigh route, so it can no longer
     show this.)
     """
     base = {
@@ -232,7 +232,7 @@ def test_a_deep_task_lane_is_not_a_valid_base_route():
                 "model": {"provider": "openai-codex", "default": model},
                 "agent": {"reasoning_effort": effort},
             })
-        assert _written("raphael-verifier")["model"]["default"] == "gpt-6.1-sol"
+        assert _written("raphael-verifier")["model"]["default"] == "gpt-6.3-astra"
 
 
 def test_unrelated_config_writes_do_not_enter_the_guard(monkeypatch):
@@ -245,7 +245,7 @@ def test_unrelated_config_writes_do_not_enter_the_guard(monkeypatch):
 
     monkeypatch.setattr(ow, "fence_effective_task_routes", _never)
     _scoped_save("raphael-verifier", {**_VERIFIER_ADMITTED, "agent": {
-        "reasoning_effort": "max", "max_turns": 40,
+        "reasoning_effort": "xhigh", "max_turns": 40,
     }})
     assert _written("raphael-verifier")["agent"]["max_turns"] == 40
 
@@ -290,7 +290,7 @@ def test_single_key_writers_reach_the_same_boundary(round_trip):
         hermes_config.save_shared_config_key(
             path, "model.default", "gpt-5.6-terra", round_trip=round_trip,
         )
-    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.1-sol"
+    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.3-astra"
     # An unrelated key still writes normally.
     hermes_config.save_shared_config_key(
         path, "display.timestamps", True, round_trip=round_trip,
@@ -316,7 +316,7 @@ def test_config_set_reaches_the_boundary(monkeypatch):
             hermes_config.set_config_value("model.default", "gpt-5.6-terra")
     finally:
         reset_hermes_home_override(token)
-    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.1-sol"
+    assert _written("raphael-verifier")["model"]["default"] == "gpt-6.3-astra"
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +328,7 @@ def test_route_revision_changes_only_with_the_effective_route():
     _scoped_save("raphael-verifier", _VERIFIER_ADMITTED)
     first = _revision("raphael-verifier")
     _scoped_save("raphael-verifier", {**_VERIFIER_ADMITTED, "agent": {
-        "reasoning_effort": "max", "max_turns": 40,
+        "reasoning_effort": "xhigh", "max_turns": 40,
     }})
     assert _revision("raphael-verifier") == first
 

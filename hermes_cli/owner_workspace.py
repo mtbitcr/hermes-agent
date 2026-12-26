@@ -97,6 +97,7 @@ from hermes_cli.kanban_risk_tier import (
     parse_risk_tier,
     pinned_reasoning_effort,
     recovered_root_risk_tier,
+    uses_risk_effort,
 )
 from hermes_cli.owner_design_choices import decision_design_options, recent_design_choices
 from hermes_cli.owner_named_inputs import (
@@ -1292,7 +1293,8 @@ def _graph_root_route(tasks: list[dict], root_assignee: str) -> dict:
 def _graph_root_pin(root_route: dict, root_assignee: str, risk_tier: Optional[int]) -> dict:
     """The root's route pinned at *risk_tier*: its effort, sealed again (P5)."""
     pin = dict(root_route)
-    pin["reasoning_effort"] = pinned_reasoning_effort(risk_tier, None)
+    if uses_risk_effort(pin["reasoning_effort"]):
+        pin["reasoning_effort"] = pinned_reasoning_effort(risk_tier, None)
     pin["model_policy_lock"] = kanban_db.mint_policy_lock(
         root_assignee, pin["provider_override"], pin["model_override"],
         pin["reasoning_effort"], pin["execution_tier"],

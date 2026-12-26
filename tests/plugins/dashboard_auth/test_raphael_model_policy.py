@@ -51,7 +51,7 @@ from plugins.dashboard_auth.raphael_workspace.model_policy import (
             "Claude Sonnet 5.5 + Claude Code", "max",
         ),
         ("raphael-builder", "anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", "max"),
-        ("raphael-verifier", "openai-codex", "gpt-6.1-sol", "GPT-6.1 Sol", "max"),
+        ("raphael-verifier", "openai-codex", "gpt-6.3-astra", "GPT-6.3 Astra", "xhigh"),
         ("raphael-verifier", "anthropic", "claude-opus-5-5", "Claude Opus 5.5", "max"),
         ("raphael-planner", "openai-codex", "gpt-6.1-sol", "GPT-6.1 Sol", "max"),
         ("default", "openai-codex", "gpt-6.1-sol", "GPT-6.1 Sol", "max"),
@@ -129,6 +129,7 @@ _OPUS_55_WORKER = ("claude-opus-5-5", "Claude Opus 5.5 + Claude Code", "max")
 _SONNET_55 = ("claude-sonnet-5-5", "Claude Sonnet 5.5", "max")
 _SONNET_55_WORKER = ("claude-sonnet-5-5", "Claude Sonnet 5.5 + Claude Code", "max")
 _SOL_61 = ("gpt-6.1-sol", "GPT-6.1 Sol", "max")
+_ASTRA_63 = ("gpt-6.3-astra", "GPT-6.3 Astra", "xhigh")
 _APPROVED_ROUTES = {
     ("default", "anthropic"): (_OPUS_55, _OPUS_55),
     ("raphael-planner", "anthropic"): (_OPUS_55, _OPUS_55),
@@ -138,7 +139,7 @@ _APPROVED_ROUTES = {
     ("raphael-business", "anthropic"): (
         ("claude-sonnet-5-5", "Claude Sonnet 5.5", "high"), _OPUS_55,
     ),
-    ("raphael-verifier", "openai-codex"): (_SOL_61, _SOL_61),
+    ("raphael-verifier", "openai-codex"): (_ASTRA_63, _ASTRA_63),
     ("raphael-verifier", "anthropic"): (_OPUS_55, _OPUS_55),
     ("default", "openai-codex"): (_SOL_61, _SOL_61),
     ("raphael-planner", "openai-codex"): (_SOL_61, _SOL_61),
@@ -182,12 +183,13 @@ def test_the_matrix_admits_no_new_role_provider_pairs():
 
 
 def test_preserved_efforts_survive_the_migration():
-    """Base/task work stays at max; business routine stays at high."""
+    """Only the OpenAI verifier and routine Anthropic business work differ from max."""
     for profile, provider in _APPROVED_ROUTES:
         if (profile, provider) == ("raphael-business", "anthropic"):
             continue
-        assert assignment_for(profile, provider).reasoning_effort == "max"
-        assert task_assignment_for(profile, provider, "routine").reasoning_effort == "max"
+        expected = "xhigh" if (profile, provider) == ("raphael-verifier", "openai-codex") else "max"
+        assert assignment_for(profile, provider).reasoning_effort == expected
+        assert task_assignment_for(profile, provider, "routine").reasoning_effort == expected
     business = task_assignment_for("raphael-business", "anthropic", "routine")
     assert (business.model, business.reasoning_effort) == ("claude-sonnet-5-5", "high")
     business_deep = task_assignment_for("raphael-business", "anthropic", "deep")
@@ -455,12 +457,17 @@ def test_role_wide_model_update_does_not_move_the_task_only_route():
             assert model_policy.policy_lock_error(_sealed(*moved), *moved) is not None, step
 
         # The update still moves every role-wide route that ran its from-model.
+        for planner in (
+            assignment_for("raphael-planner", provider),
+            task_assignment_for("raphael-planner", provider, tier),
+        ):
+            assert (planner.model, planner.reasoning_effort) == (decision["to_model"], "max"), step
         for verifier in (
             assignment_for("raphael-verifier", provider),
             task_assignment_for("raphael-verifier", provider, tier),
         ):
             assert (verifier.model, verifier.reasoning_effort) == (
-                decision["to_model"], "max",
+                "gpt-6.3-astra", "xhigh",
             ), step
 
     for claude in (
@@ -481,7 +488,7 @@ def test_role_wide_model_update_does_not_move_the_task_only_route():
 def test_independent_review_recommends_openai_and_admits_only_the_claude_security_lane(tier):
     """The verifier stays independent of the builder's lane.
 
-    The OpenAI route remains the recommended one (GPT-6.1 Sol / max for routine
+    The OpenAI route remains the recommended one (GPT-6.3 Astra / xhigh for routine
     and deep work alike); the named Claude Security lane
     resolves to Claude Opus 5.5 / max on every tier and is never presented as
     recommended, and a Sonnet lane is refused.
@@ -498,7 +505,7 @@ def test_independent_review_recommends_openai_and_admits_only_the_claude_securit
         model_policy.mint_policy_lock(
             "raphael-verifier", "anthropic", "claude-sonnet-5", "max", tier,
         )
-    expected = ("gpt-6.1-sol", "max")
+    expected = ("gpt-6.3-astra", "xhigh")
     verifier = task_assignment_for("raphael-verifier", "openai-codex", tier)
     assert verifier.recommended is True
     assert (verifier.provider, verifier.model, verifier.reasoning_effort) == (
@@ -548,6 +555,8 @@ def _sealed(
 # deep lane and the routine lanes Sonnet 5.5 replaced), each on the
 # role/provider/tier it was admitted for.
 _HISTORICAL_ROUTES = [
+    *(("raphael-verifier", "openai-codex", model, "max", tier)
+      for model in ("gpt-6.1-sol", "gpt-6.2-sol") for tier in ("routine", "deep")),
     ("default", "anthropic", "claude-opus-5", "max", "routine"),
     ("default", "anthropic", "claude-opus-5", "max", "deep"),
     ("raphael-designer", "anthropic", "claude-opus-5", "max", "routine"),
@@ -578,6 +587,8 @@ _HISTORICAL_ROUTES = [
 # their base efforts: high next to max on the role's own model, so max on
 # business's high lane. Seal history only, never a route or a run's history.
 _PINNED_HISTORICAL_ROUTES = [
+    *(("raphael-verifier", "openai-codex", model, "high", tier)
+      for model in ("gpt-6.1-sol", "gpt-6.2-sol") for tier in ("routine", "deep")),
     ("raphael-claude-worker", "anthropic", "claude-opus-5-5", "high", "routine"),
     ("raphael-builder", "anthropic", "claude-opus-5-5", "high", "routine"),
     ("raphael-business", "anthropic", "claude-sonnet-5", "max", "routine"),
@@ -620,7 +631,7 @@ def test_a_pinned_historical_seal_grants_no_other_authority(
 @pytest.mark.parametrize("route", [
     ("raphael-business", "anthropic", "claude-sonnet-5-5", "high", "routine"),
     ("raphael-business", "openai-codex", "gpt-5.6-terra", "max", "deep"),
-    ("raphael-verifier", "openai-codex", "gpt-6.1-sol", "max", "deep"),
+    ("raphael-verifier", "openai-codex", "gpt-6.3-astra", "xhigh", "deep"),
     ("raphael-builder", "anthropic", "claude-sonnet-5-5", "max", "routine"),
 ])
 def test_a_current_route_mints_the_same_seal_it_validates(route):
@@ -660,17 +671,17 @@ def test_a_tampered_or_foreign_seal_still_fails_closed():
 
 @pytest.mark.parametrize("lane", sorted(model_policy._ASSIGNMENTS))
 @pytest.mark.parametrize("tier", ["routine", "deep"])
-def test_a_card_seal_admits_high_next_to_max_on_every_admitted_lane(lane, tier):
-    """Risk tiers pin a card at high or max (decisions 5 and 6), on the lane's
-    own model only: no other effort, model or route becomes mintable."""
+def test_a_card_seal_admits_only_the_efforts_for_its_lane(lane, tier):
+    """The OpenAI reviewer has a fixed effort. All other routes allow the risk pin."""
     profile, provider = lane
     model = task_assignment_for(profile, provider, tier).model
-    for effort in ("high", "max"):
+    allowed = {"xhigh"} if lane == ("raphael-verifier", "openai-codex") else {"high", "max"}
+    for effort in allowed:
         route = (profile, provider, model, effort, tier)
         lock = model_policy.mint_policy_lock(*route)
         assert lock == _sealed(*route)
         assert model_policy.policy_lock_error(lock, *route) is None
-    for effort in ("none", "minimal", "low", "medium", "xhigh", "ultra"):
+    for effort in {"none", "minimal", "low", "medium", "high", "max", "xhigh", "ultra"} - allowed:
         route = (profile, provider, model, effort, tier)
         with pytest.raises(ValueError):
             model_policy.mint_policy_lock(*route)
@@ -771,7 +782,8 @@ def test_removed_lanes_are_not_exposed_as_selectable_options():
                 "slug": "openai-codex",
                 "authenticated": True,
                 "models": [
-                    "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra",
+                    "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol",
+                    "gpt-6-astra", "gpt-6.3-astra",
                     "gpt-5.6-terra",
                 ],
             },
@@ -791,11 +803,11 @@ def test_removed_lanes_are_not_exposed_as_selectable_options():
     assert by_slug["anthropic"]["assignment"]["recommended"] is False
     assert by_slug["anthropic"]["models"] == ["claude-opus-5-5"]
     assert by_slug["openai-codex"]["assignment"]["recommended"] is True
-    assert by_slug["openai-codex"]["models"] == ["gpt-6.1-sol"]
-    assert by_slug["openai-codex"]["task_routes"]["routine"]["model"] == "gpt-6.1-sol"
-    assert by_slug["openai-codex"]["task_routes"]["deep"]["model"] == "gpt-6.1-sol"
+    assert by_slug["openai-codex"]["models"] == ["gpt-6.3-astra"]
+    assert by_slug["openai-codex"]["task_routes"]["routine"]["model"] == "gpt-6.3-astra"
+    assert by_slug["openai-codex"]["task_routes"]["deep"]["model"] == "gpt-6.3-astra"
     assert (
-        by_slug["openai-codex"]["task_routes"]["deep"]["reasoning_effort"] == "max"
+        by_slug["openai-codex"]["task_routes"]["deep"]["reasoning_effort"] == "xhigh"
     )
 
 
@@ -922,11 +934,11 @@ def test_new_work_uses_the_provider_currently_selected_for_its_role(
         "gpt-6.1-sol",
         "max",
     )
-    # The verifier's deep work on the same provider stays on the same route.
+    _on_disk_route(monkeypatch, tmp_path, "openai-codex", "gpt-6.3-astra", "xhigh")
     verifier_deep = resolve_task_assignment("raphael-verifier", "deep")
     assert (
         verifier_deep.provider, verifier_deep.model, verifier_deep.reasoning_effort
-    ) == ("openai-codex", "gpt-6.1-sol", "max")
+    ) == ("openai-codex", "gpt-6.3-astra", "xhigh")
 
 
 def _on_disk_route(
@@ -973,6 +985,8 @@ _SUPERSEDED_CONFIGURED_ROUTES = [
     ("default", "openai-codex", "gpt-6-sol", "max"),
     ("raphael-planner", "openai-codex", "gpt-6-sol", "max"),
     ("raphael-verifier", "openai-codex", "gpt-6-sol", "max"),
+    ("raphael-verifier", "openai-codex", "gpt-6.1-sol", "max"),
+    ("raphael-verifier", "openai-codex", "gpt-6.2-sol", "max"),
 ]
 
 
@@ -1418,6 +1432,62 @@ def machine_route_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         ),
     )
     return SimpleNamespace(home=home, registry=registry, audits=audits)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("saved_on", "later_update"), [
+    ("gpt-6.2-sol", None), ("gpt-6.2.1-sol", "active"), ("gpt-6.2.1-sol", "rolled_back"),
+])
+async def test_verifier_switch_from_superseded_sol_via_anthropic_to_openai(
+    machine_route_env, saved_on, later_update,
+):
+    profile = "raphael-verifier"
+    home = machine_route_env.home
+    request = _machine_request()
+    request.url.path = f"/api/profiles/{profile}/model"
+    revision = web_server._write_profile_model(
+        home, "openai-codex", saved_on, reasoning_effort="max", disable_fallbacks=True,
+    )
+    for provider, previous, current, states in (
+        ("openai-codex", "gpt-6.1-sol", "gpt-6.2-sol", ["active"]),
+        ("anthropic", "claude-opus-5-5", "claude-opus-5-6", ["active"]),
+        # An Undo marks an entry that was active first.
+        ("openai-codex", "gpt-6.2-sol", "gpt-6.2.1-sol",
+         {None: [], "active": ["active"], "rolled_back": ["active", "rolled_back"]}[later_update]),
+    ):
+        for state in states:
+            model_policy.apply_model_update_record({
+                "provider": provider, "from_model": previous, "to_model": current,
+                "state": state, "decision_ref": current, "approved_at": "2026-12-26T00:00:00Z",
+            })
+    assert assignment_for("raphael-planner", "openai-codex").model == (
+        "gpt-6.2.1-sol" if later_update == "active" else "gpt-6.2-sol"
+    )
+    for read in (configured_assignment_for, model_policy.strict_configured_assignment_for):
+        old = read(profile)
+        assert (old.model, old.reasoning_effort, old.recommended) == (saved_on, "max", False)
+    with pytest.raises(ValueError):
+        resolve_task_assignment(profile, "routine")
+
+    for provider, model, effort in (
+        ("anthropic", "claude-opus-5-6", "max"),
+        ("openai-codex", "gpt-6.3-astra", "xhigh"),
+    ):
+        native = {"providers": [{"slug": provider, "authenticated": True, "models": [model]}]}
+        option, = project_options_payload(native, profile=profile)["providers"]
+        route = option["assignment"]
+        assert option["models"] == [model]
+        result = await profile_routes.update_profile_model_endpoint(
+            profile, ProfileModelUpdate(
+                provider=provider, model=route["model"], reasoning_effort=route["reasoning_effort"],
+                disable_fallbacks=True, expected_revision=revision,
+            ), request,
+        )
+        revision = result["revision"]
+        saved = configured_assignment_for(profile)
+        assert (saved.provider, saved.model, saved.reasoning_effort) == (provider, model, effort)
+        for tier in ("routine", "deep"):
+            assert resolve_task_assignment(profile, tier) == saved
 
 
 @pytest.mark.asyncio
@@ -2421,7 +2491,7 @@ def test_a_concurrent_batch_rollback_never_erases_the_other_batch(
 _ROOT_ACCOUNT_TOKEN = "root-shared-codex-access"
 _OTHER_ACCOUNT_TOKEN = "profile-own-codex-access"
 _ACCOUNT_CATALOGS = {
-    _ROOT_ACCOUNT_TOKEN: ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-terra"],
+    _ROOT_ACCOUNT_TOKEN: ["gpt-6.3-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-terra"],
     _OTHER_ACCOUNT_TOKEN: ["gpt-5.6-terra"],
 }
 
@@ -2491,12 +2561,13 @@ def codex_accounts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         }
 
     def _profile(name: str) -> Path:
+        verifier = name == "raphael-verifier"
         home = get_profile_dir(name)
         home.mkdir(parents=True, exist_ok=True)
         (home / "config.yaml").write_text(
             yaml.safe_dump({
-                "model": {"provider": "openai-codex", "default": "gpt-6.1-sol"},
-                "agent": {"reasoning_effort": "max"},
+                "model": {"provider": "openai-codex", "default": "gpt-6.3-astra" if verifier else "gpt-6.1-sol"},
+                "agent": {"reasoning_effort": "xhigh" if verifier else "max"},
                 "fallback_providers": [],
             }),
             encoding="utf-8",
@@ -2534,7 +2605,7 @@ def _codex_models(payload: dict) -> list:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("profile", "expected"), [
-    ("raphael-verifier", {"gpt-6.1-sol"}),
+    ("raphael-verifier", {"gpt-6.3-astra"}),
     ("raphael-planner", {"gpt-6.1-sol"}),
 ])
 async def test_owner_models_read_lists_the_shared_account_it_actually_runs_on(
@@ -2609,6 +2680,7 @@ async def test_a_role_with_its_own_grant_never_reads_the_root_account(codex_acco
     assert _ROOT_ACCOUNT_TOKEN not in codex_accounts.asked_with
     assert "gpt-6-astra" not in _codex_models(role_read)
     assert "gpt-6.1-sol" not in _codex_models(role_read)
+    assert "gpt-6.3-astra" not in _codex_models(role_read)
     assert own_auth.read_bytes() == own_bytes
 
 

@@ -2071,23 +2071,27 @@ def test_rate_limited_run_summary_names_the_usage_limit_and_its_reset():
     assert set(limited) == set(crashed)
 
 
-def test_task_route_pin_distinguishes_unlocked_from_invalid():
+@pytest.mark.parametrize("role, model, effort", [
+    ("raphael-planner", "gpt-6.1-sol", "max"),
+    ("raphael-verifier", "gpt-6.3-astra", "xhigh"),
+])
+def test_task_route_pin_distinguishes_unlocked_from_invalid(role, model, effort):
     locked = {
-        "assignee": "raphael-verifier",
+        "assignee": role,
         "provider_override": "openai-codex",
-        "model_override": "gpt-6.1-sol",
-        "reasoning_effort": "MAX",
+        "model_override": model,
+        "reasoning_effort": effort.upper(),
         "execution_tier": "routine",
         "model_policy_lock": kanban_db.mint_policy_lock(
-            "raphael-verifier", "openai-codex", "gpt-6.1-sol", "max", "routine",
+            role, "openai-codex", model, effort, "routine",
         ),
     }
     assert ow.owner_task_route_pin(locked) == ow.OwnerTaskRoutePin(
         valid=True,
-        profile="raphael-verifier",
+        profile=role,
         provider="openai-codex",
-        model="gpt-6.1-sol",
-        reasoning_effort="max",
+        model=model,
+        reasoning_effort=effort,
     )
     # An unlocked (manual / pre-lock) task has no pin and keeps the older
     # role-level check.
@@ -2101,8 +2105,7 @@ def test_task_route_pin_distinguishes_unlocked_from_invalid():
         {"provider_override": ""},
         {"model_override": "gpt-5.6-terra"},
         {"execution_tier": None},
-        # ``default`` is independently admitted for this exact route, so the
-        # route still resolves and only the role-bound digest catches the edit.
+        # The planner shares its route with default. Only the role-bound digest catches that edit.
         {"assignee": "default"},
         {"model_policy_lock": "bogus:v1:" + "a" * 64},
         {"model_policy_lock": "raphael:v99:" + "a" * 64},

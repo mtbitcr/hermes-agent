@@ -344,6 +344,20 @@ def _decision_ref(task_id):
     return "decision_" + hashlib.sha256(f"raphael-owner\x00recommendation\x00{task_id}".encode()).hexdigest()[:32]
 
 
+def test_monthly_check_finds_a_newer_astra_review_model(world):
+    role, provider = "raphael-verifier", "openai-codex"
+    route = model_policy.assignment_for(role, provider)
+    newer = "gpt-6.4-astra"
+    fake = Fake(
+        routes=[(role, provider, route.model, route.reasoning_effort, "routine")],
+        lists={(provider, "codex"): [route.model, newer, "gpt-6.5-sol"]},
+    )
+    receipt = _run(world, fake)
+    assert _results(receipt) == [("gpt-6.3-astra", newer, "passed")]
+    assert receipt["result"] == "filed"
+    assert [call[3] for call in fake.probe_calls] == ["xhigh"]
+
+
 def test_higher_version_passing_all_three_checks_files_one_suggestion_and_one_receipt(world):
     fake = Fake(
         routes=[(PLANNER, "anthropic", OPUS, "max", "routine"), (DESIGNER, "anthropic", OPUS, "max", "routine")],

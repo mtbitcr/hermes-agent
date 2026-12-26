@@ -42,7 +42,8 @@ ASTRA_MODEL_IDS: frozenset[str] = frozenset({"gpt-6-astra", "gpt-6-astra-900k"})
 # rejects none and minimal, so a disable request floors at low instead of reaching the wire.
 # GPT-6.2 Sol speaks the same set: the OpenAI developer documentation (read 2026-11-19) lists
 # low..max for it and says it rejects none.
-_CODEX_NO_DISABLE_MODEL_IDS: frozenset[str] = frozenset({"gpt-6.1-sol", "gpt-6.2-sol"})
+# GPT-6.3 Astra speaks it too: the owner's decision of 2026-12-26 names low..max and no none.
+_CODEX_NO_DISABLE_MODEL_IDS: frozenset[str] = frozenset({"gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.3-astra"})
 
 #: xAI Responses — Grok 4.6+ accepts xhigh; older Grok tops out at high.
 XAI_GROK46_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")

@@ -377,6 +377,154 @@ def _assert_next_review_holds_the_raise(conn, tid: str, before, pinned: bool) ->
     assert kb.task_policy_lock_error(row) is None
 
 
+def test_astra_review_keeps_its_lock_when_a_raise_survives_a_failed_verdict(reviewing, monkeypatch):
+    monkeypatch.setattr(
+        mp, "configured_assignment_for",
+        lambda role: mp.assignment_for(role, "openai-codex" if role == "raphael-verifier" else "anthropic"),
+    )
+    conn, tid, head, review = reviewing(1)
+    before = _row(conn, tid)
+    assert (before["model_override"], before["reasoning_effort"]) == ("gpt-6.3-astra", "xhigh")
+    assert before["pinned_effort"] == "high"
+    monkeypatch.setattr(kb, "KANBAN_ATTACHMENT_MAX_BYTES", 64)
+    out = _dispatch({"findings": [_finding(head)], "risk_tier": 2})
+    assert "attachment exceeds" in out["error"]
+    after = _row(conn, tid)
+    assert (after["risk_tier"], after["pinned_effort"], after["reasoning_effort"]) == (2, "max", "xhigh")
+    assert after["model_policy_lock"] == before["model_policy_lock"]
+    assert kb.task_policy_lock_error(after) is None
+
+
+@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6.2-sol"])
+def test_a_review_started_before_astra_keeps_its_route_when_it_raises(reviewing, model):
+    """The row as the previous version stored it for a running tier-1 review."""
+    from tests.hermes_cli.test_kanban_risk_tier_pins import _sealed
+
+    conn, tid, head, review = reviewing(1)
+    old = ("openai-codex", model, "high", _sealed("raphael-verifier", "openai-codex", model, "high", "routine"))
+    conn.execute(
+        "UPDATE tasks SET provider_override = ?, model_override = ?, reasoning_effort = ?, "
+        "model_policy_lock = ? WHERE id = ?", (*old, tid),
+    )
+    conn.execute(_ABORT_DELIVERED)
+    conn.commit()
+
+    out = _dispatch({"findings": [_finding(head)], "risk_tier": 2})
+
+    assert "simulated storage fault" in out["error"]
+    row = _row(conn, tid)
+    assert (row["status"], row["risk_tier"], row["pinned_effort"]) == ("running", 2, "max")
+    assert (
+        row["provider_override"], row["model_override"], row["reasoning_effort"], row["model_policy_lock"],
+    ) == old
+    assert kb.task_policy_lock_error(row) is None
+
+
+@pytest.mark.parametrize("tier", ["routine", "deep"])
+@pytest.mark.parametrize("states", [["active"], ["active", "rolled_back"]], ids=["active", "undone"])
+def test_a_review_running_on_a_later_approved_sol_version_raises_and_returns_the_change(
+    reviewing, states, tier,
+):
+    """Only the owner's record names this version. The raise leaves the running
+    review on its route, and the findings then take the change back to the
+    builder on the builder's own route, at the effort of the raised risk."""
+    from tests.hermes_cli.test_kanban_risk_tier_pins import _sealed
+
+    conn, tid, head, review = reviewing(1)
+    model = "gpt-6.2.1-sol"
+    for previous, current, marks in (
+        ("gpt-6.1-sol", "gpt-6.2-sol", ["active"]), ("gpt-6.2-sol", model, states),
+    ):
+        for state in marks:
+            mp.apply_model_update_record({
+                "provider": "openai-codex", "from_model": previous, "to_model": current,
+                "decision_ref": current, "approved_at": "2026-12-01T00:00:00Z", "state": state,
+            })
+    old = ("openai-codex", model, "high", _sealed("raphael-verifier", "openai-codex", model, "high", tier))
+    conn.execute(
+        "UPDATE tasks SET provider_override = ?, model_override = ?, reasoning_effort = ?, "
+        "model_policy_lock = ?, execution_tier = ? WHERE id = ?", (*old, tier, tid),
+    )
+    conn.execute(_ABORT_DELIVERED)
+    conn.commit()
+
+    out = _dispatch({"findings": [_finding(head)], "risk_tier": 2})
+
+    assert "simulated storage fault" in out["error"]
+    row = _row(conn, tid)
+    assert (row["status"], row["risk_tier"], row["pinned_effort"]) == ("running", 2, "max")
+    assert (
+        row["provider_override"], row["model_override"], row["reasoning_effort"], row["model_policy_lock"],
+    ) == old
+    assert kb.task_policy_lock_error(row) is None
+
+    conn.execute("DROP TRIGGER abort_delivered")
+    conn.commit()
+    out = _dispatch({"findings": [_finding(head)]})
+
+    assert out.get("outcome") == "handed_back", out
+    row = _row(conn, tid)
+    own = mp.task_assignment_for(IMPLEMENTER, "anthropic", tier)
+    assert (row["assignee"], row["provider_override"], row["model_override"]) == (
+        IMPLEMENTER, own.provider, own.model,
+    )
+    assert row["reasoning_effort"] == row["pinned_effort"] == "max"
+    assert kb.task_policy_lock_error(row) is None
+
+
+@pytest.mark.parametrize("record", [
+    None, b"", b'{"version": 1, "updates": []}\x00', '{"version": 1, "updates": ["höchst"]}'.encode(),
+    "directory", "previous-version",
+], ids=["missing", "empty", "nul", "multibyte", "read-raises", "previous-version"])
+def test_an_astra_raise_does_not_depend_on_the_model_update_record(reviewing, monkeypatch, record):
+    """The raise reads the approved route, and that reads the update record."""
+    monkeypatch.setattr(
+        mp, "configured_assignment_for",
+        lambda role: mp.assignment_for(role, "openai-codex" if role == "raphael-verifier" else "anthropic"),
+    )
+    conn, tid, head, review = reviewing(1)
+    before = _row(conn, tid)
+    path = reviewing.root / "raphael" / "model_policy_updates.json"
+    path.parent.mkdir(exist_ok=True)
+    if record == "directory":
+        path.mkdir()
+    elif record == "previous-version":
+        path.write_text(json.dumps({"version": 1, "updates": [{
+            "provider": "openai-codex", "from_model": "gpt-6.1-sol", "to_model": "gpt-6.2-sol",
+            "decision_ref": "card-1", "approved_at": "2026-12-01T00:00:00Z", "state": "active",
+        }]}), encoding="utf-8")
+    elif record is not None:
+        path.write_bytes(record)
+    conn.execute(_ABORT_DELIVERED)
+    conn.commit()
+
+    out = _dispatch({"findings": [_finding(head)], "risk_tier": 2})
+
+    assert "simulated storage fault" in out["error"]
+    row = _row(conn, tid)
+    assert (row["risk_tier"], row["pinned_effort"]) == (2, "max")
+    assert (row["model_override"], row["reasoning_effort"]) == ("gpt-6.3-astra", "xhigh")
+    assert row["model_policy_lock"] == before["model_policy_lock"]
+    assert kb.task_policy_lock_error(row) is None
+
+
+def test_an_astra_raise_that_cannot_be_recorded_changes_nothing(reviewing, monkeypatch):
+    monkeypatch.setattr(
+        mp, "configured_assignment_for",
+        lambda role: mp.assignment_for(role, "openai-codex" if role == "raphael-verifier" else "anthropic"),
+    )
+    conn, tid, head, review = reviewing(1)
+    before = _snapshot(conn, tid), _row(conn, tid)["pinned_effort"]
+    conn.execute(_ABORT_DELIVERED.replace("'review_findings_delivered'", "'risk_tier_raised'"))
+    conn.commit()
+
+    out = _dispatch({"findings": [_finding(head)], "risk_tier": 2})
+
+    assert "simulated storage fault" in out["error"]
+    assert (_snapshot(conn, tid), _row(conn, tid)["pinned_effort"]) == before
+    assert before[1] == "high"
+
+
 @PINNED_OR_LEGACY
 def test_a_raise_on_a_repeat_block_holds_for_the_next_review(reviewing, monkeypatch, pinned):
     conn, tid, head, review = reviewing(1, pinned=pinned)
