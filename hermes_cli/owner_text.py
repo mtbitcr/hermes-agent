@@ -209,7 +209,8 @@ def _rule(pattern: str) -> dict[str, str]:
 _STAND_IN_LETTER = rf"{_PASSWORD_LETTERS}\u00aa\u0130\u0131\u017f\u212a"
 _STAND_IN = f"[{_STAND_IN_LETTER}\\u0660]"
 # The Russian word at the end of a longer Russian word is no label, like the English
-# word at the end of an English one.
+# word at the end of an English one. A capital first letter starts a new word, so there
+# the word is a label: key_value_secret takes Пароль without this check.
 _NO_RUSSIAN_WORD_BEFORE = f"(?<![{_STAND_IN_LETTER}])"
 _ANY_LETTER = f"[A-Za-z{_STAND_IN_LETTER}]"
 _LOOK_ALIKE_DOTS = r"\u2024\u3002\ufe12\ufe52\uff0e\uff61"
@@ -253,7 +254,7 @@ _GROUPS = {
         "key_value_secret": _rule(
             f"(?<!{_WORD})(?:{_cased('api')}[_-]?{_cased('key')}"
             f"|{_any_of(['secret', 'password', 'passwd'])}"
-            f"|{_german_labels()}|{_NO_RUSSIAN_WORD_BEFORE}{_RUSSIAN_LABEL}"
+            f"|{_german_labels()}|{_NO_RUSSIAN_WORD_BEFORE}{_RUSSIAN_LABEL}|Пароль"
             f"|{_cased('access')}[_-]?{_cased('token')})"
             f"{_SPACE}*[:=]{_SPACE}*{_NOT_SPACE}"
         ),

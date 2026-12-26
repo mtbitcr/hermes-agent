@@ -92,6 +92,8 @@ _PASSWORD_WORDS = [
     ("kennwort", "password"), ("Kennwort", "Password"), ("KENNWORT", "PASSWORD"),
     ("paßwort", "password"), ("Paßwort", "Password"), ("PAẞWORT", "PASSWORD"),
     ("пароль", "password"), ("Пароль", "Password"), ("ПАРОЛЬ", "PASSWORD"),
+    # The capital first letter starts a new word directly after another Russian word.
+    ("МойПароль", "МойPassword"),
 ]
 _PASSWORD_FORMS = [
     # Signs, quotation marks, breaks, two values and a JSON field.
@@ -142,6 +144,12 @@ def test_each_password_word_gives_the_answers_of_the_english_word(word, english)
         ("dbPasswort=Violet42!", "dbPassword=Violet42!"),
         ("dbПароль=Violet42!", "dbPassword=Violet42!"),
         ("Hauptkennwort: neu", "Mainpassword: neu"),
+        # The capital first letter starts a new word, also directly after a letter outside ASCII.
+        # The checked text keeps the "р" of СуперПароль, because it is a letter of the word itself.
+        ("МойПароль: Violet42!", "МойPassword: Violet42!"),
+        ("ВайфайПароль=Violet42!", "ВайфайPassword=Violet42!"),
+        ("MenüПароль: Violet42!", "MenüPassword: Violet42!"),
+        ("СуперПароль: Violet42!", "СуперPassword: Violet42!"),
         # The Russian word in a longer Russian word is like the English word in an English one.
         ("суперпароль: текст", "superpassword: text"),
         ("СУПЕРПАРОЛЬ = page", "SUPERPASSWORD = page"),
@@ -201,6 +209,15 @@ def test_a_password_the_previous_version_stored_or_showed_is_hidden(word):
         assert ow.owner_stop_reason(text, fallback="refused") == "refused"
         with contextlib.suppress(ow.OwnerWorkspaceError):  # The writer may also refuse the title.
             assert "Violet42" not in ow._native_owner_title(text, "title")
+
+
+@pytest.mark.parametrize("text", ["МойПароль: Violet42!", "ВайфайПароль=Violet42!", "MenüПароль: Violet42!"])
+def test_a_stored_password_after_a_capital_letter_inside_a_word_is_hidden(text):
+    # The previous version stored such titles and names and showed them as they are.
+    assert ow.owner_title(text) == _SENTENCES["title"]
+    assert ow.owner_project_name(text) == _SENTENCES["project_name"]
+    for kind in ("planner_prose", "stored_failure"):
+        assert check_owner_text(text, kind) == _SENTENCES[kind]
 
 
 def test_a_missing_or_empty_text_gives_the_sentence_of_its_kind():
