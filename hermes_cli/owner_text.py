@@ -69,6 +69,19 @@ _HEX = "[0-9A-Fa-f]"
 _ALNUM = "[0-9A-Za-z]"
 _WORD = "[0-9A-Z_a-z]"
 
+# Keep these letters distinct so that the rules can recognize the exact labels.
+# Other rules must still treat them like the letter stand-in.
+_PASSWORD_LETTERS = "ßẞпарольПАРОЛЬ"
+_OTHER_LETTER = rf"[\u00aa{_PASSWORD_LETTERS}]"
+_RUSSIAN_LABEL = "[Пп][Аа][Рр][Оо][Лл][Ьь]"
+
+
+def _german_labels(folds: dict[str, str] | None = None) -> str:
+    return f"{_any_of(['passwort', 'kennwort'], folds)}|{_cased('pa')}[ßẞ]{_cased('wort')}"
+
+
+_PASSWORD_LABELS = f"{_german_labels()}|{_RUSSIAN_LABEL}"
+
 # Stop reasons keep the answers they had before this policy (plan C3), which
 # Python's Unicode-aware \b, \w, \d and \s and its re.IGNORECASE decided. The
 # word stand-ins (see "word_stand_ins" below) reduce every letter and digit
@@ -76,8 +89,8 @@ _WORD = "[0-9A-Z_a-z]"
 # exactly those answers in both engines. Case-insensitive Python also lets
 # U+0130 and U+0131 match "i", U+017F "s" and U+212A "k".
 _LEGACY_FOLDS = {"i": r"\u0130\u0131", "k": r"\u212a", "s": r"\u017f"}
-_LEGACY_WORD = r"[0-9A-Z_a-z\u00aa\u0130\u0131\u0660\u017f\u212a]"
-_LEGACY_ALNUM = r"[0-9A-Za-z\u00aa\u0130\u0131\u0660\u017f\u212a]"
+_LEGACY_WORD = rf"[0-9A-Z_a-z{_PASSWORD_LETTERS}\u00aa\u0130\u0131\u0660\u017f\u212a]"
+_LEGACY_ALNUM = rf"[0-9A-Za-z{_PASSWORD_LETTERS}\u00aa\u0130\u0131\u0660\u017f\u212a]"
 _LEGACY_DIGIT = r"[0-9\u0660]"
 _LEGACY_LETTER = r"[A-Za-z\u0130\u0131\u017f\u212a]"
 _LEGACY_LETTER_OR_DIGIT = r"[0-9A-Za-z\u0130\u0131\u017f\u212a]"
@@ -90,6 +103,7 @@ _LEGACY_EDGE = (
 _LEGACY_SECRET_NAMES = (
     f"(?:{_cased('api', _LEGACY_FOLDS)}[_-]?{_cased('key', _LEGACY_FOLDS)}"
     f"|{_any_of(['secret', 'password', 'passwd'], _LEGACY_FOLDS)}"
+    f"|{_german_labels(_LEGACY_FOLDS)}|{_RUSSIAN_LABEL}"
     f"|{_cased('access', _LEGACY_FOLDS)}[_-]?{_cased('token', _LEGACY_FOLDS)})"
 )
 _LEGACY_MODEL_FAMILIES = _any_of(
@@ -193,8 +207,12 @@ def _rule(pattern: str) -> dict[str, str]:
 
 # The word stand-ins ("word_stand_ins" below) turn every other letter and
 # digit into U+00AA or U+0660, so these classes reach letters of any script.
-_STAND_IN_LETTER = r"\u00aa\u0130\u0131\u017f\u212a"
+_STAND_IN_LETTER = rf"{_PASSWORD_LETTERS}\u00aa\u0130\u0131\u017f\u212a"
 _STAND_IN = f"[{_STAND_IN_LETTER}\\u0660]"
+# The Russian word at the end of a longer Russian word is no label, like the English
+# word at the end of an English one. A capital first letter starts a new word, so there
+# the word is a label: key_value_secret takes Пароль without this check.
+_NO_RUSSIAN_WORD_BEFORE = f"(?<![{_STAND_IN_LETTER}])"
 _ANY_LETTER = f"[A-Za-z{_STAND_IN_LETTER}]"
 _LOOK_ALIKE_DOTS = r"\u2024\u3002\ufe12\ufe52\uff0e\uff61"
 _NAME_JOINER = f"[{_SPACE_CHARS}._-]*"
@@ -237,6 +255,7 @@ _GROUPS = {
         "key_value_secret": _rule(
             f"(?<!{_WORD})(?:{_cased('api')}[_-]?{_cased('key')}"
             f"|{_any_of(['secret', 'password', 'passwd'])}"
+            f"|{_german_labels()}|{_NO_RUSSIAN_WORD_BEFORE}{_RUSSIAN_LABEL}|Пароль"
             f"|{_cased('access')}[_-]?{_cased('token')})"
             f"{_SPACE}*[:=]{_SPACE}*{_NOT_SPACE}"
         ),
@@ -596,13 +615,14 @@ def _whole_words(words: list[str]) -> str:
 
 def _marked(letter: str, mark: str = "\\u0308") -> str:
     """A letter with a mark. A name holds it as one sign or as the letter and the mark."""
-    return f"(?:\\u00aa|{_cased(letter)}{mark})"
+    return f"(?:{_OTHER_LETTER}|{_cased(letter)}{mark})"
 
 
 _KEY_IN_GERMAN = f"{_cased('schl')}(?:{_marked('u')}|{_cased('ue')}){_cased('ssel')}"
 _SECRET_WORDS = "|".join([
     # Passwort, Passw\u00f6rter, password, Kennwort
     f"(?:{_any_of(['passw', 'kennw'])})(?:{_cased('or')}|{_marked('o')}{_cased('r')})[DTdt]",
+    _RUSSIAN_LABEL,
     # The path etc/passwd at the end of a name shows no password.
     f"{_cased('passwd')}(?:(?<!(?<!{_NOT_SPACE})etc/passwd)|(?={_ANY}))",
     _any_of([
@@ -636,12 +656,12 @@ _CODE_WORDS = (
     f"|{_cased('zug')}(?:{_cased('ang')}|{_marked('a')}{_cased('nge')}){_NO_LETTER}"
     f"|{_cased('codew')}{_marked('o')}{_cased('rter')}"
     # Pa\u00dfwort, Pa\u00dfw\u00f6rter, mot de passe, contrase\u00f1a
-    f"|{_cased('pa')}\\u00aa{_cased('w')}(?:{_cased('or')}|{_marked('o')}{_cased('r')}){_cased('t')}"
+    f"|{_cased('pa')}{_OTHER_LETTER}{_cased('w')}(?:{_cased('or')}|{_marked('o')}{_cased('r')}){_cased('t')}"
     f"|{_cased('mot')}[Ss]?[{_SPACE_CHARS}_-]{_cased('de')}[{_SPACE_CHARS}_-]{_cased('passe')}"
     f"|{_cased('contrase')}{_marked('n', chr(92) + 'u0303')}[Aa]|{_KEY_IN_GERMAN}{_NO_LETTER}"
     # Six letters of another script, each with or without a mark of its own, can be a
     # word for a password, but not before an at sign or the next part of a host name.
-    f"|(?<![{_LETTERS}])(?:\\u00aa[\\u0300-\\u036f]?){{6}}{_NO_LETTER}"
+    f"|(?<![{_LETTERS}])(?:{_OTHER_LETTER}[\\u0300-\\u036f]?){{6}}{_NO_LETTER}"
     f"[_{_NAME_CHARS}-]{{0,240}}(?![_{_NAME_CHARS}@-])(?!\\.[{_NAME_CHARS}])"
 )
 _CHAT_WORDS = "|".join([
@@ -743,8 +763,8 @@ _SECRET_SIGNS = (
 # The words agent/redact.py takes for the name of a secret before ":" or "=".
 _ASSIGNED_NAMES = (
     f"(?:(?<![A-Za-z])(?:{_cased('api')}[ ._-]?{_cased('key')}"
-    f"|{_any_of(['token', 'secret', 'passwd', 'password', 'credential'])})"
-    "|(?<=[a-z])(?:Token|Secret|Password|Credential)|(?<=api)Key)[Ss]?(?![A-Za-z])"
+    f"|{_any_of(['token', 'secret', 'passwd', 'password', 'credential'])}|{_PASSWORD_LABELS})"
+    "|(?<=[a-z])(?:Token|Secret|Password|Passwort|Paßwort|Kennwort|Пароль|Credential)|(?<=api)Key)[Ss]?(?![A-Za-z])"
 )
 # "***" is what the platform left of a secret in a name that was stored before.
 _NOT_MASKED = f"(?!\\*\\*\\*(?!{_NOT_SPACE}))"
@@ -947,9 +967,10 @@ _GROUPS.update({
             f"(?<![^\\n])[ \\t]*(?:export[ \\t]+)?[-.0-9A-Z_a-z]{{0,60}}?{_ASSIGNED_NAMES}"
             f"[-.0-9_]{{0,20}}(?:=|:[ \\t]*(?![\"'])){_NOT_A_LOOKUP}[^&{_SPACE_CHARS}]"
             f"|[0-9A-Za-z]_(?:{_any_of(['key', 'pass', 'pw', 'token', 'secret', 'password'])}"
-            f"|{_any_of(['passwd', 'credential', 'auth'])})"
+            f"|{_any_of(['passwd', 'credential', 'auth'])}|{_PASSWORD_LABELS})"
             f"{_SPACE}*={_SPACE}*{_NOT_A_LOOKUP}{_NOT_SPACE}"
-            "|(?<![0-9A-Z_a-z])(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDENTIAL|AUTH)"
+            "|(?<![0-9A-Z_a-z])(?:API_?KEY|KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASS|PW|CREDENTIAL|AUTH"
+            f"|PASSWORT|PA[ßẞ]WORT|KENNWORT|{_NO_RUSSIAN_WORD_BEFORE}ПАРОЛЬ)"
             f"{_SPACE}*={_SPACE}*{_NOT_A_LOOKUP}{_NOT_SPACE}"
             f"|(?:[Aa]uthorization|AUTHORIZATION):{_SPACE}*{_NOT_MASKED}[^\"'{_SPACE_CHARS}]"
         ),
@@ -1000,6 +1021,19 @@ _PROSE = _kind(
 # (kind, text, whether the text passes); a refused text expects its kind's sentence.
 _CASES = [
     ("title", "Ship the thing", True),
+    ("title", "WLAN Passwort: Violet42!", False),
+    ("project_name", "E-Mail-Kennwort=Violet42!", False),
+    ("stop_reason_decision", "Paßwort: Violet42!", False),
+    ("stop_reason_receipt", "ПАРОЛЬ: Violet42!", False),
+    ("planner_prose", "Пароль: Violet42!", False),
+    ("stored_failure", "WLAN-Passwort: Violet42!", False),
+    ("retry_reason", "Passwort vergessen: neue Seite", True),
+    ("automation_start", "Страница про пароль", True),
+    ("title", "Привет: текст", True),
+    ("title", "Menüpasswort: Violet42!", False),
+    ("title", "пароль@bakery.at", False),
+    ("stop_reason_receipt", "Paſſwort: Violet42!", False),
+    ("planner_prose", "суперпароль: текст", True),
     ("title", "Caf\xe9 na\xefve \u65e5\u672c\u8a9e", True),
     ("title", "Ship the thing \U0001f680", True),
     ("title", "Plan the A/B test", True),
@@ -1430,7 +1464,7 @@ OWNER_TEXT_POLICY: dict[str, Any] = {
         # "digit_categories" by "digit", one of the "letter_categories" by
         # "letter"; every other character stays. Only the check uses this form.
         "word_stand_ins": {
-            "kept": "\u0130\u0131\u017f\u212a",
+            "kept": "\u0130\u0131\u017f\u212a" + _PASSWORD_LETTERS,
             "digit": "\u0660",
             "digit_categories": ["Nd"],
             "letter": "\u00aa",

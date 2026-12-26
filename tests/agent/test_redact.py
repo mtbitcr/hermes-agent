@@ -1,6 +1,8 @@
 """Tests for agent.redact -- secret masking in logs and output."""
 
+import json
 import logging
+from urllib.parse import quote
 
 import pytest
 
@@ -237,6 +239,102 @@ class TestEnvLookupPreserved:
 
 
 
+
+
+@pytest.mark.parametrize("word", ["passwort", "Kennwort", "Paßwort", "PAẞWORT", "ПАРОЛЬ", "пАрОлЬ"])
+def test_translated_password_labels(word):
+    for template in (
+        "%s: Violet42!", "%s='Violet42!'", "WLAN-%s: Violet42!", "E-Mail-%s=Violet42!",
+        'app.%s="Violet42!"', "db_%s=Violet42!", '{"%s": "Violet42!"}',
+        '{"password": "Other43!", "%s": "Violet42!"}', "mode=test&%s=Violet42!",
+    ):
+        text = template % word
+        assert redact_sensitive_text(text) == text.replace("Violet42!", "***").replace("Other43!", "***")
+
+
+# Each word for a password with the English word in the same letter case.
+_PASSWORD_WORDS = [
+    ("passwort", "password"), ("Passwort", "Password"), ("PASSWORT", "PASSWORD"),
+    ("kennwort", "password"), ("Kennwort", "Password"), ("KENNWORT", "PASSWORD"),
+    ("paßwort", "password"), ("Paßwort", "Password"), ("PAẞWORT", "PASSWORD"),
+    ("пароль", "password"), ("Пароль", "Password"), ("ПАРОЛЬ", "PASSWORD"),
+]
+_PASSWORD_FORMS = [
+    # Signs, quotation marks, breaks, two values and JSON fields.
+    "{}: Violet42!", "{} : Violet42!", "{}:Violet42!", "{}=Violet42!", "{} = Violet42!", "{}='Violet42!'",
+    '{}="Violet42!"', "{}: 'Violet42!'", "  {}: Violet42!", "export {}=Violet42!", "Kasse\n{}: Violet42!",
+    "{}:\nViolet42!", "{}=\nViolet42!", "{}: Violet\n42!", "{0}: Violet42!\n{0}=Other43!", "{}=correct-horse-battery-staple",
+    '{{"{}": "Violet42!"}}', '{{"{}" : "Violet42!", "user": "anna"}}', '{{"WLAN-{}": "Violet42!"}}',
+    # What stands before the word or directly after it.
+    "WLAN {}: Violet42!", "WLAN-{}: Violet42!", "WLAN_{}=Violet42!", "WLAN_{}: Violet42!", "E-Mail-{}=Violet42!",
+    "app.{}=Violet42!", "app.{}: Violet42!", "{}.app=Violet42!", "db_{} = Violet42!", "Büro-{}: Violet42!",
+    "кафе-{}: Violet42!", "кафе_{}=Violet42!", "3{}=Violet42!", "٣{}=Violet42!", "{}2=Violet42!", "{}s: Violet42!",
+    "{}_neu=Violet42!", "{}hilfe: neu", "{}hilfe=neu",
+    # Form bodies, URLs and code.
+    "user=anna&{}=Violet42!", "{}=Violet42!&user=anna", "WLAN-{}=Violet42!&code=Other43!",
+    "app.{}=Violet42!&code=Other43!", "user=anna&{}2=Violet42!&code=Other43!", "{}=os.getenv('X')",
+    "https://shop.example/x?{}=Violet42!&page=1",
+    # Empty, zero, negative, NUL, multibyte and masked values.
+    "{}", "{}:", "{}=", "{}: ", "{}: 0", "{}: -5", "{}=0", "{}: \x00", "{}=Vio\x00let42", "{}: пример", "{}=🌷", "{}: ***",
+    # Sentences.
+    "I have {}=Violet42! and more", "das {}: Violet42!", "{} Violet42!", "{} ist Sommer2026", "{} vergessen: neue Seite",
+    "Seite über {}-Sicherheit schreiben", "Страница про {}", "Write a page about {} safety",
+]
+
+
+@pytest.mark.parametrize(("word", "english"), _PASSWORD_WORDS)
+def test_each_password_word_gives_the_mask_of_the_english_word(word, english):
+    for form in _PASSWORD_FORMS:
+        masked = redact_sensitive_text(form.format(english)).replace(english, word)
+        assert redact_sensitive_text(form.format(word)) == masked
+    for text in ("{}\n{}: Violet42!", "{}\n{}=Violet42!"):  # The line is wrapped inside the word.
+        shown = [
+            "Violet42" in redact_sensitive_text(text.format(name[:cut], name[cut:]))
+            for name in (word, english)
+            for cut in (2, 4)
+        ]
+        assert shown[:2] == shown[2:]
+
+
+@pytest.mark.parametrize(
+    ("text", "english"),
+    [
+        ("Hauptpasswort.x=page", "mainpassword.x=page"),
+        ("dbPasswort.x=page", "dbPassword.x=page"),
+        ("dbПароль.x=page", "dbPassword.x=page"),
+        # The Russian word in a longer Russian word is like the English word in an English one.
+        ("суперпароль: page", "superpassword: page"),
+        ("суперпароль.x=page", "superpassword.x=page"),
+        ("СуперПароль.x=page", "SuperPassword.x=page"),
+        ("СуперПАРОЛЬ=page", "SuperPASSWORD=page"),
+        ("СУПЕРПАРОЛЬ=page", "SUPERPASSWORD=page"),
+        # Glued to Latin letters it is no label (an accepted limit).
+        ("myпароль: page", "mypassword: page"),
+    ],
+)
+def test_a_password_word_in_a_longer_word_gives_the_mask_of_the_english_word(text, english):
+    assert ("page" in redact_sensitive_text(text)) == ("page" in redact_sensitive_text(english))
+
+
+@pytest.mark.parametrize("word", ["password", "Passwort", "Kennwort", "paßwort", "Paßwort", "PAẞWORT", "пароль", "ПАРОЛЬ"])
+def test_a_password_is_masked_in_every_spelling_of_the_field_name(word):
+    # json.dumps and URLs write a letter outside ASCII as an escape.
+    fields = {"user": "anna", word: "Violet42!"}
+    assert redact_sensitive_text(json.dumps(fields)) == json.dumps({**fields, word: "***"})
+    for name in (word, quote(word)):
+        url = f"https://shop.example/login?{name}=Violet42&page=1"
+        assert "Violet42" not in redact_sensitive_text(url, redact_url_credentials=True)
+
+
+def test_a_missing_or_empty_text_stays_as_it_is():
+    assert redact_sensitive_text(None) is None
+    assert redact_sensitive_text("", force=True) == ""
+
+
+@pytest.mark.parametrize("word", ["password", "Passwort", "Kennwort", "Paßwort", "Пароль"])
+def test_a_log_record_shows_no_password_after_the_word(word):
+    record = logging.LogRecord("shop", logging.INFO, "", 0, "WLAN-%s: %s", (word, "Violet42!"), None)
+    assert RedactingFormatter("%(message)s").format(record) == f"WLAN-{word}: ***"
 
 
 class TestJsonFields:
@@ -754,6 +852,25 @@ class TestConfigKeyRedosResistance:
     dotted segments took ~30ms and doubled every ~4 segments; 100 segments
     would effectively hang the redactor (it runs on every log line).
     """
+
+    def test_repeated_password_word_stays_fast(self):
+        import time
+
+        text = "Passwort" * 400 + "=page"
+        started = time.perf_counter()
+        assert redact_sensitive_text(text) == "Passwort" * 400 + "=***"
+        assert time.perf_counter() - started < 2.0
+
+    @pytest.mark.parametrize("word", ["passwort", "Kennwort", "PAẞWORT", "пароль"])
+    def test_long_run_with_signs_between_the_words_stays_fast(self, word):
+        import time
+
+        for run in (f"{word}.", f"{word}_", f"x.{word}", f"{word}=1&", f'"{word}":', f"{word}: "):
+            for end in (" end", "=", " a_b.c=1"):
+                started = time.perf_counter()
+                redact_sensitive_text(run * 100 + end, force=True, redact_url_credentials=True)
+                assert time.perf_counter() - started < 2.0, (run, end)
+        assert "page" not in redact_sensitive_text(f"{word}." * 100 + "x=page")
 
     def test_long_dotted_run_completes_fast(self):
         import time
