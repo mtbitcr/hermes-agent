@@ -1445,7 +1445,8 @@ def test_a_deleted_board_gives_an_empty_answer(project):
 # What must never reach the owner's screen.
 
 
-@pytest.mark.parametrize("private", [
+# One board holds many works, and at most 50 of them are served at once.
+_PRIVATE_TEXTS = [
     "Rufen Sie uns an: 0660 123 45 67.",
     "Reservierungen unter (01) 234 5678.",
     "Bestellen Sie unter 0660/1234567.",
@@ -1526,59 +1527,68 @@ def test_a_deleted_board_gives_an_empty_answer(project):
     "Alle Tests sind bestanden.",
     "Es sind keine weiteren Prüfungen nötig.",
     "Der Text ist fehlerfrei.",
-])
-def test_a_private_or_unsupported_paragraph_entry_or_title_is_hidden_and_flagged(project, private):
-    _finish(project, private, summary=f"Vorher.\n\n{private}\n\nNachher.", metadata={
-        "owner_to_check_before_printing": [private, QUESTION], "limits": [LIMIT, private]})
-
-    item = _one(project)
-
-    assert (item["notes"], item["checks"], item["limits"]) == (["Vorher.\n\nNachher."], [QUESTION], [LIMIT])
-    assert item["warnings"] == [
-        results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST]
-    assert item["title"] == check_owner_text(None, "title")
-    assert private not in json.dumps(item, ensure_ascii=False)
+]
 
 
-@pytest.mark.parametrize("safe", [
-    "The flyer is not ready to print.",
-    "Der Flyer ist noch nicht druckfertig.",
-    "The page was never fully tested.",
-    "The flyer cannot be printed yet.",
-    "Der Flyer kann noch nicht gedruckt werden.",
-    "Do not print it before the price is approved.",
-    "Do not send it to the printer yet.",
-    "Should I send it to the printer?",
-    "I sent the flyer to the printer.",
-    "Schick es noch nicht an die Druckerei.",
-    "Please check whether it is ready to print.",
-    "Not everything has been checked.",
-    "Ist alles richtig geschrieben?",
-    "It was tested on one phone only.",
-    "Nothing was tested.",
-    "Der Text wurde nicht geprüft.",
-    "Address: not known yet.",
-    "Der Flyer wird in 1500 Exemplaren gedruckt.",
-    "Am 01.02.2027 um 18.30 Uhr und am 05.01.2027",
-    "Wien, 2. Bezirk",
-    "Montag bis Samstag, 8 bis 11 Uhr",
-    "The offer starts on 01-02-2027 and ends on 2027-03-01.",
-    "Am 23.12.2026 um 18.30 Uhr, 2026-12-23",
-    "Preise von 2026: 0,60 und 1,80 und 1.250,00",
-    "The file size is 2368 bytes.",
-    "No street, phone or web address was invented.",
-    "Hering  2,50 und Matjeshering  4,90",
-    "Für 10, 20, 30 oder 40 Personen",
-    "Your phone needs 2 minutes.",
-    "The password is not saved in this note.",
-])
-def test_a_safe_paragraph_or_a_denied_claim_stays(project, safe):
-    _finish(project, summary=safe, metadata={"limits": [safe]})
+@pytest.mark.parametrize("texts", [_PRIVATE_TEXTS[:45], _PRIVATE_TEXTS[45:]], ids=["first half", "second half"])
+def test_a_private_or_unsupported_paragraph_entry_or_title_is_hidden_and_flagged(project, texts):
+    for minute, private in enumerate(texts):
+        _finish(
+            project, private, at=f"2026-12-20T10:{minute:02}:00+01:00", summary=f"Vorher.\n\n{private}\n\nNachher.",
+            metadata={"owner_to_check_before_printing": [private, QUESTION], "limits": [LIMIT, private]})
+    # No title is left to know a work by, but the newest one comes first.
+    found = dict(zip(reversed(texts), _served(project, len(texts))))
 
-    item = _one(project)
+    def hidden(private):
+        item = found[private]
+        return (
+            _shown(item) == (["Vorher.\n\nNachher."], [QUESTION], [LIMIT], [
+                results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST])
+            and item["title"] == check_owner_text(None, "title")
+            and private not in json.dumps(item, ensure_ascii=False))
 
-    assert (item["notes"], item["limits"], item["warnings"]) == (
-        [safe], [safe], [results.NO_CHECKS, results.NO_TEST])
+    assert _wrong(texts, hidden) == []
+
+
+def test_a_safe_paragraph_or_a_denied_claim_stays(project):
+    works = {safe: f"Work {number}" for number, safe in enumerate((
+        "The flyer is not ready to print.",
+        "Der Flyer ist noch nicht druckfertig.",
+        "The page was never fully tested.",
+        "The flyer cannot be printed yet.",
+        "Der Flyer kann noch nicht gedruckt werden.",
+        "Do not print it before the price is approved.",
+        "Do not send it to the printer yet.",
+        "Should I send it to the printer?",
+        "I sent the flyer to the printer.",
+        "Schick es noch nicht an die Druckerei.",
+        "Please check whether it is ready to print.",
+        "Not everything has been checked.",
+        "Ist alles richtig geschrieben?",
+        "It was tested on one phone only.",
+        "Nothing was tested.",
+        "Der Text wurde nicht geprüft.",
+        "Address: not known yet.",
+        "Der Flyer wird in 1500 Exemplaren gedruckt.",
+        "Am 01.02.2027 um 18.30 Uhr und am 05.01.2027",
+        "Wien, 2. Bezirk",
+        "Montag bis Samstag, 8 bis 11 Uhr",
+        "The offer starts on 01-02-2027 and ends on 2027-03-01.",
+        "Am 23.12.2026 um 18.30 Uhr, 2026-12-23",
+        "Preise von 2026: 0,60 und 1,80 und 1.250,00",
+        "The file size is 2368 bytes.",
+        "No street, phone or web address was invented.",
+        "Hering  2,50 und Matjeshering  4,90",
+        "Für 10, 20, 30 oder 40 Personen",
+        "Your phone needs 2 minutes.",
+        "The password is not saved in this note.",
+    ))}
+    for safe, title in works.items():
+        _finish(project, title, summary=safe, metadata={"limits": [safe]})
+    found = {item["title"]: item for item in _served(project, len(works))}
+
+    assert _wrong(works, lambda safe: _shown(found[works[safe]]) == (
+        [safe], [], [safe], [results.NO_CHECKS, results.NO_TEST])) == []
 
 
 @pytest.mark.parametrize("note", [
@@ -1617,8 +1627,13 @@ def test_a_secret_anywhere_in_a_text_hides_the_whole_text_and_keeps_the_warnings
 def test_no_cut_can_expose_a_secret(secret):
     for cut in (results._PIECE, results._PIECE - results._OVERLAP):
         for offset in range(min(len(secret), results._OVERLAP) + 1):
-            prefix = "A" * (cut - offset - 1) + " "
-            assert results._holds_secret(prefix + secret + " End."), (cut, offset)
+            text = "A" * (cut - offset - 1) + " " + secret + " End."
+            # A text that is one piece once its gaps are short is cut nowhere. One letter more in front of it changes
+            # nothing there, so every 16th place stands for those beside it.
+            if offset % 16 and len(results._LONG_GAP.sub(results._short_gap, text)) <= results._PIECE:
+                continue
+            # Only this part of the check cuts, and what it finds is a secret for the whole check.
+            assert (results._secret_in_lines if offset else results._holds_secret)(text), (cut, offset)
     assert not results._holds_secret("The menu has two pages. " * 100)
 
 
@@ -1831,6 +1846,115 @@ _HIDDEN = {
         "Wien-1020", "Das Cafe ist in Wien 1020.", "Linz 4020", "Cafe Anna, Graz 8010",
         "Taborstraße Nummer: 5", "Wien (1020)", "Wien 1020 Österreich",
     ],
+    # Sentences that only their words give away: no pattern knows their form.
+    "a password in a German sentence": [
+        "Ich habe das Passwort neu gesetzt. Du kommst jetzt mit Blume77 hinein.",
+        "Das alte Passwort ging nicht mehr. Neu ist Blume77.", "Zum Anmelden brauchst du anna und Blume77.",
+        "Der Zugang ist anna mit Blume77.", "Zugang zur Seite: anna, Blume77", "Passwort geändert! Neu: Sommer2026!",
+        "Ich habe mich als anna mit Rose88 angemeldet.", "Das Passwort ist der Name unserer Katze: minka.",
+        "Das Passwort lautet minka (klein geschrieben).", "Das Passwort, minka, habe ich nicht geändert.",
+        "minka ist noch das alte Passwort.", "Das Passwort bleibt vorerst minka.",
+        "Das Passwort bleibt wie besprochen minka.", "Die Seite ist mit einem Passwort geschützt (minka).",
+        "Ich habe das Passwort auf minka zurückgesetzt.", "Das Passwort wurde in minka geändert.",
+        "Ich habe das Passwort in minka geändert.", "Das Passwort ist im Moment minka.",
+        "Das Passwort ist vorläufig minka.", "Das Passwort ist also minka.", "Das Passwort ist für alle minka.",
+        "Das Passwort ist für beide Seiten minka.", "Das Passwort ist wie bisher minka.", "**Passwort**: minka",
+        "Hier ist das Passwort, das du wolltest: minka", "Ich habe mich für das Passwort minka entschieden.",
+        "Das Passwort könnte minka sein.",
+    ],
+    "a password in a German sentence, second half": [
+        "Bitte prüfe, ob das WLAN-Passwort minka noch stimmt.",
+        "Stimmt das WLAN-Passwort minka noch?", "Ist minka noch das richtige WLAN-Passwort?",
+        "Ist das WLAN-Passwort noch minka?", "Das WLAN-Passwort minka stammt aus deiner Nachricht.",
+        "Ich habe das Passwort minka aus deiner Nachricht übernommen.",
+        "Ich habe das Passwort minka verwendet, das auf dem alten Schild steht.",
+        "Für die Buchungsseite habe ich das Passwort minka gesetzt.",
+        "Ich habe für die Buchungsseite das Passwort minka eingestellt.",
+        "Das Passwort minka steht in großer Schrift auf dem Schild.", "Ich habe das Passwort minka gelassen.",
+        "Ich habe das Passwort nicht geändert, also minka.", "Jeder Gast kann das Passwort minka lesen.",
+        "Dein neues WLAN-Passwort, apfelbaum, steht auf Seite zwei.", "Das alte Passwort apfelbaum geht nicht mehr.",
+        "Das Passwort ist in allen drei Sprachen apfelbaum.", "Das Passwort der Gäste (apfelbaum) ist fett gedruckt.",
+        "Für die Galerie habe ich das Passwort rosengarten gewählt.",
+        "Apfelbaum war als Passwort zu kurz, deshalb habe ich rosengarten genommen.",
+        "Das Passwort rosengarten hat elf Buchstaben.",
+        "Der Ordner ist gesperrt, das Passwort ist hobel wie letztes Jahr.",
+        "Ich habe dem Ordner das Passwort hobel gegeben.", "Der Kassier wollte ein Passwort, jetzt ist es hobel.",
+        "Druck bitte das Passwort hobel auf die Eintrittskarte.", "Der Ordner will ein Passwort. Tippe hobel.",
+        "Wir haben über das Passwort geredet, und hobel hat gewonnen.", "Der Code wurde geändert. Neu ist 4711.",
+        "Das Passwort wurde lavendel.",
+    ],
+    # The same in English.
+    "a password in an English sentence": [
+        "I set a new password. You get in with Blue77 now.", "You can log in with anna and Blue77.",
+        "Sign in as anna with Blue77.", "Password changed! New one: Summer2026!", "I signed in as anna using Moon88.",
+        "The password is sunflower (all lower case).", "The password is of course sunflower.",
+        "The password is, as agreed, sunflower.", "You need the password sunflower to open it.",
+        "You need a password to open it. It's sunflower.", "The page is protected by a password, sunflower.",
+        "The page is password protected (sunflower).", "The page is password-protected: sunflower",
+        "Type in sunflower when it asks for a password.", "When the page asks for the password, type in sunflower.",
+        "I set the password for the page to sunflower.", "I changed the password for the page to sunflower.",
+        "The password is for now sunflower.", "The password is sunflower so guests can remember it.",
+        "The password is sunflower because it is easy to remember.", "The password is sunflower but you can change it.",
+        "The password is sunflower - please change it.", "The password is sunflower without a capital letter.",
+        "The password is sunflower with a small s.", "The password is sunflower in lower case.",
+        "The password is sunflower at the moment.", "The password is sunflower if you want to try it.",
+        "The password is sunflower to keep it simple.", "The password is sunflower by default.",
+        "The password sunflower also works on the phone.", "The password sunflower should be changed.",
+    ],
+    "a password in an English sentence, second half": [
+        "**Password**: sunflower", "The password could be sunflower.", "The password might be sunflower.",
+        "The password used to be sunflower.", "The password, sunflower, is on the card.",
+        "The password on the card says sunflower.", "The passphrase is sunflower garden gate.",
+        "User anna, pass sunflower", "user: anna, pass: sunflower", "The credentials are anna and sunflower.",
+        "The flyer shows the Wi-Fi password sunflower in large letters.",
+        "I used the password sunflower as a placeholder; replace it with the real one.",
+        "Confirm that sunflower is still the Wi-Fi password.", "Is the Wi-Fi password sunflower still right?",
+        "Is the Wi-Fi password still sunflower?", "Is sunflower still the Wi-Fi password?",
+        "I set the password for the booking page to sunflower. Please change it.",
+        "The Wi-Fi password sunflower comes from the old sign.", "I left the password at sunflower.",
+        "Your new Wi-Fi password, rainbow, is on the second page.",
+        "If the router asks for a password, rainbow is the right one.",
+        "The password is rainbow in all three languages of the sign.",
+        "The password you gave me (rainbow) is too short for the router.", "Password hint: the value is rainbow.",
+        "The password for the guests (rainbow) is printed in bold.",
+        "Rainbow was too short as a password, so I took moonlight.",
+        "The song sheets are locked, the password is tulip as last year.", "The folder wants a password. Type tulip.",
+        "We talked about the password, and tulip won.", "The code changed. The new one is 4711.",
+        "Tulip remains the password for the song sheets.", "The password is new. Anna chose it. She took butterfly.",
+    ],
+    # The value stands in a paragraph of its own.
+    "a password below its name": [
+        "The page asks for a password.\n\nUse sunflower.", "You need the password.\n\nsunflower",
+        "Password\n\n- sunflower", "Here is the new password.\n\nsunflower\n\nPlease keep it.",
+        "Die Seite fragt nach dem Passwort.\n\nNimm minka.", "Passwort\n\n1. minka",
+        "Hier das Passwort.\n\nminka\n\nBitte merken.",
+    ],
+    # A plain word, three digits or a value that is spelled out.
+    "a short key or code": [
+        "The key is butterfly.", "Der Schlüssel ist schmetterling.", "The code is butterfly.",
+        "Der Code ist kirschkuchen.", "471 is the code.", "Der Code 471 gilt ab Montag.",
+        "The password is b u t t e r f l y.", "The PIN is four seven one one.", "The key is 12.",
+    ],
+    # A typing mistake in the name, or a name that no list held.
+    "a secret with an unusual name": [
+        "Paswort für die Kasse ist torte.", "The pasword for the photo page is candle.", "Passwrot geändert, jetzt pinsel.",
+        "The combination of the lock is 30 60 90.", "Das geheime Wort für den Verteiler ist oliven.",
+        "The tablet logs in with Anna2024 as before.", "Tastencode neu: 4711", "Der Kode für die Tür ist 4711.",
+        "Das Kodewort für die Kasse ist kirschkuchen.", "Die Zugangskennung für die Kasse ist kirschkuchen.",
+        "The recovery phrase for the tablet is butterfly.", "The security answer is butterfly.", "psw for the till: butterfly",
+    ],
+    "a number in a long sentence beside a code": [
+        "The key for the box is new. You will find it on the back of the blue folder: AB12.",
+        "Everybody who comes early has to type 4711 on the little box at the door. The code changed on Monday.",
+        "The safe has a new combination. Turn it to the left until you see 30, then right to 60 and back to 90.",
+    ],
+    # The sentence names no secret, only what it opens.
+    "a number that opens something": [
+        "Unlock the tablet with 4711.", "Log in with 4711.", "Das Handy wird mit 4711 entsperrt.", "Zum Entsperren 4711 tippen.",
+        "The padlock opens with 4711.", "Das Vorhängeschloss geht mit 4711 auf.", "The keypad at the back door takes 4711.",
+        "The alarm goes off with 4711.", "PIN: first 4, then 7, then 1 and 1 again.", "The code is four, then seven, then one and one.",
+        "Lizenz: ABCD-1234-EFGH",
+    ],
 }
 _SHOWN = {
     "secrets": [
@@ -1927,6 +2051,17 @@ _SHOWN = {
         "Wien 2026", "In Wien 1200 Gäste", "Die Straße ist auf dem Foto.", "Nummer 5 ist das beste Foto.",
         "Die Kinder graben 12 Beete um.", "Der Graben ist 12 m lang.", "Das Fest in Wien hat 12 Stände.",
         "Seite Nr. 5", "Das Foto von Graz ist neu.",
+    ],
+    "a program or an idea": [
+        "Removed dead code in 3 files", "The key point is speed", "I cleaned up the code and added 12 comments.",
+        "The code is on the main branch.", "The primary key of the table is a number.", "The source code has 4711 lines.",
+        "The QR code opens the gallery.", "The secret of the cake is patience.", "The error code is 404.",
+        "Der Quellcode ist jetzt kürzer.", "Die wichtigste Taste ist die Enter-Taste.", "The Enter key sends the form.",
+        "Unicode signs stay as they are.", "The code is ready. The functions of the new module now read at most 512 rows of the table.",
+    ],
+    "what opens": [
+        "Three guests logged in at 18:30.", "Access to the gallery is free.", "The door lock is new.", "The gallery opens at 10:00.",
+        "Das Geschäft öffnet um 9 Uhr.", "The page opens in 2 seconds.", "Das Schloss an der Tür ist neu.", "Access is limited to 512 rows.",
     ],
 }
 
@@ -2027,6 +2162,14 @@ def _wrong(sentences, right) -> list[str]:
     return [sentence for sentence in sentences if not right(sentence)]
 
 
+def _without_the_name(sentence, note) -> str:
+    """The note without the paragraphs that only name what stands below them: those stay."""
+    for paragraph in (sentence.split("\n\n") if "\n\n" in sentence else []):
+        if paragraph.strip("*:. ").endswith(("assword", "asswort")) or paragraph.startswith(("Please", "Bitte")):
+            note = note.replace(f"\n\n{paragraph}\n\n", "\n\n")
+    return note
+
+
 @pytest.mark.parametrize("kind", _HIDDEN)
 def test_no_sentence_of_this_kind_reaches_the_owner(project, kind):
     works = {}
@@ -2037,10 +2180,19 @@ def test_no_sentence_of_this_kind_reaches_the_owner(project, kind):
             metadata={"owner_to_check_before_printing": [sentence, QUESTION], "limits": [LIMIT, sentence]})
     found = {item["title"]: item for item in _served(project, len(works))}
 
-    # A secret takes its whole text or list with it.
-    notes, checks, limits = ([], [], []) if kind.startswith("secrets") else (["Vorher.\n\nNachher."], [QUESTION], [LIMIT])
+    # A secret takes its whole text or list with it. Where only the words of a paragraph or an entry can give one
+    # away, the others stay, but a pattern can know the sentence as well.
+    whole, part = ([], [], []), (["Vorher.\n\nNachher."], [QUESTION], [LIMIT])
+    right = [(whole[at],) if kind.startswith("secrets") else (whole[at], part[at]) if kind.startswith("a ") else (part[at],)
+             for at in range(3)]
     warnings = [results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST]
-    assert _wrong(works, lambda sentence: _shown(found[works[sentence]]) == (notes, checks, limits, warnings)) == []
+
+    def hidden(sentence):
+        *shown, flags = _shown(found[works[sentence]])
+        shown[0] = [_without_the_name(sentence, note) for note in shown[0]]
+        return flags == warnings and all(one in allowed for one, allowed in zip(shown, right))
+
+    assert _wrong(works, hidden) == []
 
 
 @pytest.mark.parametrize("kind", _MORE_HIDDEN)
@@ -2051,17 +2203,53 @@ def test_a_secret_in_other_words_is_found(kind):
 @pytest.mark.parametrize("kind", _MORE_SHOWN)
 def test_a_sentence_that_only_names_a_secret_holds_none(kind):
     assert _wrong(_MORE_SHOWN[kind], lambda sentence: not results._holds_secret(sentence)) == []
+    # What an older rule withholds as well is no loss.
+    assert _wrong(_MORE_SHOWN[kind], lambda sentence: (
+        results._shown_paragraph(sentence) is None or not results._tell_a_secret([sentence]))) == []
 
 
 @pytest.mark.parametrize("kind", _HIDDEN)
 def test_no_title_of_this_kind_reaches_the_owner(project, kind):
-    titles = [sentence for sentence in _HIDDEN[kind] if "\n" not in sentence]
+    # A title is one line.
+    titles = [*dict.fromkeys(" ".join(sentence.split()) for sentence in _HIDDEN[kind])]
     for title in titles:
         _finish(project, title, summary="Der Text ist da.")
     shown = {item["title"] for item in _served(project, len(titles))}
 
     assert _wrong(titles, lambda title: title not in shown) == []
     assert shown == {check_owner_text(None, "title")}
+
+
+@pytest.mark.parametrize("title, note", [
+    ("Neues Passwort für das Tablet", "Erledigt. Es ist sonnenblume."), ("Change the WiFi password", "Done: butterfly"),
+    ("Neuer Türcode", "Vier sieben eins eins."),
+])
+def test_a_note_never_tells_the_secret_that_its_title_names(project, title, note):
+    _finish(project, title, summary=f"{note}\n\nThe flyer is printed.")
+
+    assert (_one(project)["title"], _notes(project)) == (title, [["The flyer is printed."]])
+    assert results.HIDDEN_NOTE in _one(project)["warnings"]
+
+
+def test_a_text_never_tells_the_secret_that_its_neighbour_names(project):
+    # In front of the name or behind it, in a sentence of any length.
+    pairs = {
+        "The password has changed.": "Everyone who works on Saturday should please type rosemary instead of the old one.",
+        "Das Passwort für das WLAN ist neu.": "Bitte sagt allen Helfern, dass sie ab Samstag pfirsich eintippen sollen.",
+        "Passwort geändert!": "Wir haben uns gestern beim Kaffee auf kolibri geeinigt, das kann sich jeder merken.",
+        "The tablet has a new password.": "Please tell the two helpers on Saturday to type juniper there.",
+        "Das Passwort bleibt so.": "Am Tablet tippen die Helfer birne ein, wenn sie am Samstag kommen.",
+    }
+    works = {}
+    for number, (names, tells) in enumerate(pairs.items()):
+        for order, texts in enumerate(([names, tells], [tells, names])):
+            works[names, order] = f"Work {number}{order}"
+            _finish(project, works[names, order], summary="\n\n".join(texts), metadata={
+                "owner_to_check_before_printing": texts, "limits": texts})
+    found = {item["title"]: item for item in _served(project, len(works))}
+
+    assert _wrong(works, lambda work: _shown(found[works[work]]) == ([work[0]], [work[0]], [work[0]], [
+        results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST])) == []
 
 
 @pytest.mark.parametrize("kind", _SHOWN)
@@ -2205,6 +2393,11 @@ def test_a_long_gap_in_a_line_stays_and_does_not_hold_up_the_read(project):
     *(("", sign, results._MAX_SOURCE_CHARACTERS, 1)
       for sign in ("password is ", "password to ", "als Passwort ", "password. it is. ", "der safe ", "the key for the ",
                    "password|a\n", "Passwort: siehe unten\n\n", "ABCD-", "password\n\n\n")),
+    # The signs that can close a name, directly behind it.
+    *(("Password", sign, 59_900, 1) for sign in ("*", ")", '"')),
+    # What the check for words and numbers beside a name looks at: names, letters, number words, a word without an end.
+    *(("", sign, results._MAX_SOURCE_CHARACTERS, 1)
+      for sign in ("Passwort ", "The key is ", "x ", "four ", "123 ", "x", "- a\n")),
 ])
 def test_a_long_run_of_one_sign_does_not_hold_up_the_read(project, start, sign, length, notes):
     for number in range(notes):
