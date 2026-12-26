@@ -30,6 +30,23 @@ _EXECUTOR_TEXTS = (
     "Error executing tool", "Error: Invalid JSON arguments",
     "[Tool execution cancelled", "[Tool execution skipped", "Skipped: ",
 )
+# What the platform writes in the place of an old result (agent/context_compressor.py), one line for
+# each form: the marker of a duplicate; the marker of a cleared result; a summary, which starts with
+# the name of a tool, and that can be another tool than the one that was called; the stub that a full
+# compaction leaves of a long result. The guard may open no file, and a first import of the writers
+# opens files, so this is its own copy of their texts, as is the next one.
+_REWRITTEN_RESULT = re.compile(
+    r"\[Duplicate tool output — same content as a more recent call\]"
+    r"|\[Old tool output cleared to save context space\]"
+    r"|\[[\w.:-]+\] "
+    r"|\[[\w.:-]+ output demoted at compaction "
+)
+# The line that the repair of broken JSON arguments puts in front of a result (run_agent.py). For a
+# call without a result it stands alone, without the line break.
+_CORRUPTION_MARKER_LINE = (
+    "[hermes-agent: tool call arguments were corrupted in this session and "
+    "have been dropped to keep the conversation alive. See issue #15236.]\n"
+)
 
 _DEFAULT_MAX_ATTEMPTS = 2
 
@@ -152,12 +169,18 @@ def kanban_work_ended(
     A call of ``unless_refused`` ends the work also with an unclear result or none, but not with the
     tools' error form or a text that starts like one of ``executor_texts``. The dispatcher gives no
     such texts, because a timeout does not say whether the board was written. A call of
-    ``if_accepted`` ends the work only with a success."""
+    ``if_accepted`` ends the work only with a success.
+
+    A result that the platform has rewritten counts as refused, although its text is gone: only a
+    result of at least 200 characters is rewritten, and an accepted answer of these tools is shorter.
+    Known limit: it can reach that length when the platform has put a budget notice behind it."""
     for name, result in _calls_with_results(messages):
+        if isinstance(result, str):
+            result = result.removeprefix(_CORRUPTION_MARKER_LINE)
         if name in if_accepted and _accepted(result):
             return True
         if name in unless_refused and "error" not in _leading_object(result):
-            if not (isinstance(result, str) and result.startswith(executor_texts)):
+            if not (isinstance(result, str) and (result.startswith(executor_texts) or _REWRITTEN_RESULT.match(result))):
                 return True
     return False
 
