@@ -30,6 +30,7 @@ from tests.plugins.test_kanban_workspace_machine_read import (  # noqa: F401  (w
 FAMILY = "workspace_machine"
 QUERY = f"?board={BOARD}"
 RESET_AT = 1_790_179_200  # two hours after the runs below end
+START_ENTRIES = {"needs_folder", "needs_machine", "machine", "viewer", "browser", "pdf"}
 
 
 def _capability(source: str) -> dict:
@@ -82,6 +83,18 @@ def _record_run(conn, task_id: str, outcome: str, metadata: dict) -> int:
 def _read(surface: dict, path: str, query: str = QUERY) -> dict:
     response = _get(surface, f"/api/plugins/kanban{path}", query=query)
     return {"status": response.status_code, "body": response.json()}
+
+
+def _role_starts(answer: dict) -> dict[str, dict | None]:
+    """The list of roles as a client must read it: each role by name with its ``start`` block, or
+    None for a role without one."""
+    roles = answer["body"]["profiles"]
+    assert all(set(role) - {"start"} == {"name", "description"} for role in roles)
+    starts = {role["name"]: role.get("start") for role in roles}
+    for start in filter(None, starts.values()):
+        assert set(start) == START_ENTRIES
+        assert set(start.values()) <= {"yes", "no", "unknown"}
+    return starts
 
 
 def test_the_workspace_machine_examples_carry_every_route_state_and_error(
@@ -147,6 +160,9 @@ def test_the_workspace_machine_examples_carry_every_route_state_and_error(
     saved = {kind: owner_payload_example(FAMILY, kind, answer) for kind, answer in live.items()}
 
     assert live["task_runs"]["body"]["runs"] == run_ids
+    without = [name for name, start in _role_starts(live["profiles"]).items() if start is None]
+    assert not without, f"the report is missing for {without}"
+    assert saved["profiles"] == live["profiles"]
     for answers in (live, saved):
         columns = answers["board"]["body"]["columns"]
         names = [column["name"] for column in columns]
@@ -192,3 +208,18 @@ def test_the_workspace_machine_examples_keep_to_every_closed_vocabulary():
     """The saved Workspace machine examples, read together, take every value of
     each row of the table; the fixture holds each one to its row."""
     contract.assert_closed_vocabularies_covered(FAMILY)
+
+
+def test_a_list_of_roles_from_before_the_start_block_is_read_as_well():
+    """``start`` is optional: the stored answer of the previous version had none."""
+    path = contract.OWNER_PAYLOADS / FAMILY / "profiles.json"
+    answer = json.loads(path.read_text(encoding="utf-8"))
+    starts = _role_starts(answer)
+    assert starts and all(starts.values()), "the report is missing in the stored example"
+
+    first, *others = answer["body"]["profiles"]
+    del first["start"]
+    assert _role_starts(answer) == {**starts, first["name"]: None}
+    for role in others:
+        del role["start"]
+    assert _role_starts(answer) == dict.fromkeys(starts)

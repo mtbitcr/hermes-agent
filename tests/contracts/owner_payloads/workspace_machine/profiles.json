@@ -3,11 +3,27 @@
     "profiles": [
       {
         "description": "",
-        "name": "default"
+        "name": "default",
+        "start": {
+          "browser": "no",
+          "machine": "no",
+          "needs_folder": "no",
+          "needs_machine": "no",
+          "pdf": "unknown",
+          "viewer": "no"
+        }
       },
       {
         "description": "",
-        "name": "coder"
+        "name": "coder",
+        "start": {
+          "browser": "no",
+          "machine": "no",
+          "needs_folder": "unknown",
+          "needs_machine": "unknown",
+          "pdf": "unknown",
+          "viewer": "no"
+        }
       }
     ]
   },
