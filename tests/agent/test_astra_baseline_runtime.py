@@ -115,10 +115,11 @@ def test_picker_revalidates_cached_astra_and_never_injects_saved_entitlement(mon
     assert model in models.cached_provider_model_ids(provider)
 
 
-@pytest.mark.parametrize("requested,sent", [("max", "max"), ("none", "low")])
+@pytest.mark.parametrize("requested,sent", [
+    ("max", "max"), ("none", "low"), ("xhigh", "xhigh"), ("low", "low"), ("medium", "medium"), ("high", "high"),
+])
 def test_gpt62_sol_reaches_the_wire_as_gpt61_sol_does(requested, sent):
-    """The transport reads the same effort table: GPT-6.2 Sol keeps max (the legacy set sent xhigh)
-    and a disable request floors at low, as for GPT-6.1 Sol."""
+    """Sol and Astra keep each effort from low to max. A request with the effort "none" goes out as low."""
     from agent.transports.codex import ResponsesApiTransport
 
     params = dict(
@@ -128,6 +129,20 @@ def test_gpt62_sol_reaches_the_wire_as_gpt61_sol_does(requested, sent):
     )
     sent_by_model = {
         model: ResponsesApiTransport().build_kwargs(model=model, **params)["reasoning"]["effort"]
-        for model in ("gpt-6.1-sol", "gpt-6.2-sol")
+        for model in ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.3-astra")
     }
-    assert sent_by_model == {"gpt-6.1-sol": sent, "gpt-6.2-sol": sent}
+    assert sent_by_model == {"gpt-6.1-sol": sent, "gpt-6.2-sol": sent, "gpt-6.3-astra": sent}
+
+
+@pytest.mark.parametrize("config", [{"enabled": False}, {"enabled": False, "effort": "xhigh"}])
+def test_reasoning_switched_off_leaves_the_reasoning_field_out(config):
+    """Reasoning that is switched off is not the effort "none": the request says nothing about reasoning."""
+    from agent.transports.codex import ResponsesApiTransport
+
+    for model in ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.3-astra"):
+        kwargs = ResponsesApiTransport().build_kwargs(
+            model=model, messages=[{"role": "user", "content": "Hi"}], tools=[],
+            is_codex_backend=True, reasoning_config=config,
+            base_url="https://chatgpt.com/backend-api/codex", provider="openai-codex",
+        )
+        assert "reasoning" not in kwargs, model

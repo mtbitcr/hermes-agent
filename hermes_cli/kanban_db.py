@@ -119,6 +119,7 @@ from hermes_cli.kanban_risk_tier import (
     raised_reasoning_effort,
     requires_independent_review,
     review_run_box_seconds,
+    uses_risk_effort,
 )
 from hermes_cli.kanban_run_metadata_merge import merge_edited_run_metadata, strip_kernel_keys
 from hermes_cli.kanban_schedule_stop import capture_worker, stop_after_commit
@@ -333,23 +334,20 @@ def _pin_new_card(
 
     Only a card with a route lock is pinned; a CLI or other unlocked card keeps
     what its creator passed. The time box follows the card's kind of work, and
-    a build is always reviewed (owner decision 4). The effort follows the
-    card's risk tier, a new card without one counting as tier 2 (owner
-    decision 3), and is sealed again on the same model. The tier the card
-    counts as is returned for its writer to record. ``pinned_effort`` is the
-    effort pinned here, recorded with the row so a review round trip keeps it;
-    it is None for an unlocked card. Only new cards are pinned here. The rules
-    live in :mod:`hermes_cli.kanban_risk_tier`.
+    a build is always reviewed (owner decision 4). A missing tier counts as 2.
+    Record the risk pin separately so a fixed review effort cannot change
+    the builder's effort on return. Unlocked cards have no pin.
     """
     if lock is None:
         return effort, lock, max_runtime_seconds, requires_review, risk_tier, None
     kind = card_work_kind(assignee, owned_paths, execution_tier, integrates_parent_heads)
     tier = effective_risk_tier(risk_tier)
     pinned = pinned_reasoning_effort(tier, responsibility)
-    if pinned != effort:
-        lock = mint_policy_lock(assignee, provider, model, pinned, execution_tier)
+    if uses_risk_effort(effort) and pinned != effort:
+        effort = pinned
+        lock = mint_policy_lock(assignee, provider, model, effort, execution_tier)
     return (
-        pinned, lock, pinned_time_box_seconds(kind),
+        effort, lock, pinned_time_box_seconds(kind),
         requires_review or requires_independent_review(assignee, kind), tier,
         pinned,
     )
@@ -21595,17 +21593,14 @@ def _live_policy_route_assignments(
     re-pin: the owner approved review for this exact card, so handing it to the
     reviewer and back is approved work, not a silent re-route.
 
-    A card pinned at creation (its pinned_effort is recorded) keeps the
-    effort its current tier pins, on the new role's model, so the round trip
-    never moves it back to the role's base effort and a raised tier re-pins.
-    A card without that record, also one with a tier recorded before the pins,
-    keeps each role's own effort (:mod:`hermes_cli.kanban_risk_tier`).
+    A fixed route keeps its approved effort. Other routes use the current
+    risk tier if the card has a pin. Older cards keep each role's own effort.
     """
     policy = _model_policy()
     tier = policy.normalize_execution_tier(row["execution_tier"])
     assignment = policy.resolve_task_assignment(target, tier)
     effort = assignment.reasoning_effort
-    if row["pinned_effort"] is not None:
+    if row["pinned_effort"] is not None and uses_risk_effort(effort):
         effort = pinned_reasoning_effort(row["risk_tier"], row["responsibility"])
     lock = mint_policy_lock(
         target,
@@ -28681,9 +28676,8 @@ def submit_review_findings(
     tier (:func:`hermes_cli.kanban_risk_tier.check_raise`): a lowering is an
     ``error`` before anything is written, with no verdict. A raise is written
     with one ``risk_tier_raised`` event before the verdict, together with the
-    re-pin of the role holding a card pinned at creation
-    (:func:`hermes_cli.kanban_risk_tier.raised_reasoning_effort`), so every
-    later run, after any verdict, runs at the raised tier's effort.
+    new effort pin for a card pinned at creation. Fixed routes keep their
+    own effort. The next risk-based route uses the new pin after any verdict.
     """
     document = build_review_findings_document(findings, candidate_digest=candidate_digest)
     candidate_digest = document["candidate_digest"]
@@ -28730,26 +28724,24 @@ def submit_review_findings(
             pinned = conn.execute(
                 "SELECT pinned_effort FROM tasks WHERE id = ?", (task_id,),
             ).fetchone()["pinned_effort"]
-            effort = raised_reasoning_effort(pinned, raised_to, task.responsibility)
-            if effort is None:
+            pinned = raised_reasoning_effort(pinned, raised_to, task.responsibility)
+            # A fixed route keeps its lock, including a Sol review in progress during the switch.
+            # Only the card pin changes, so the builder gets the raised effort on return.
+            if pinned is None or not uses_risk_effort(_model_policy().task_assignment_for(
+                task.assignee, task.provider_override, task.execution_tier,
+            ).reasoning_effort):
                 conn.execute(
-                    "UPDATE tasks SET risk_tier = ? WHERE id = ?", (raised_to, task_id),
+                    "UPDATE tasks SET risk_tier = ?, pinned_effort = ? WHERE id = ?",
+                    (raised_to, pinned, task_id),
                 )
             else:
-                # The role holding the card is re-pinned with the raise and
-                # sealed again on its own route, so no later run, whichever
-                # verdict follows, runs below the raised tier.
+                lock = mint_policy_lock(
+                    task.assignee, task.provider_override, task.model_override, pinned, task.execution_tier,
+                )
                 conn.execute(
                     "UPDATE tasks SET risk_tier = ?, reasoning_effort = ?, "
                     "model_policy_lock = ?, pinned_effort = ? WHERE id = ?",
-                    (
-                        raised_to, effort,
-                        mint_policy_lock(
-                            task.assignee, task.provider_override,
-                            task.model_override, effort, task.execution_tier,
-                        ),
-                        effort, task_id,
-                    ),
+                    (raised_to, pinned, lock, pinned, task_id),
                 )
             _append_event(
                 conn, task_id, "risk_tier_raised", risk_tier_raised,

@@ -2544,6 +2544,24 @@ def test_a_route_pin_that_does_not_validate_is_refused_before_any_machine_exists
     assert _reservation(host)["state"] == "released"
 
 
+def test_verifier_on_astra_provisions_without_coding_credentials(host, sdk, monkeypatch):
+    role, provider, model = "raphael-verifier", "openai-codex", "gpt-6.3-astra"
+    monkeypatch.setenv("HERMES_PROFILE", role)
+    lock = kb.mint_policy_lock(role, provider, model, "xhigh", "deep")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET assignee=?, owned_paths='[]', provider_override=?, model_override=?, "
+            "reasoning_effort='xhigh', execution_tier='deep', model_policy_lock=? WHERE id=?",
+            (role, provider, model, lock, host.task_id),
+        )
+    out = _provision()
+    assert out["ownership_scope"] == []
+    assert out["policy"]["host_patch_import_authorized"] is False
+    box = FakeSandbox.created[-1]
+    assert box.create_kwargs["env"] == {}
+    assert box.vault_calls == []
+
+
 def test_verification_role_gets_same_scoped_sandbox_without_coding_credentials(host, sdk, monkeypatch):
     monkeypatch.setenv("HERMES_PROFILE", "raphael-verifier")
     with kb.connect_closing() as conn:

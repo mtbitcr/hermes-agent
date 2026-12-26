@@ -50,7 +50,7 @@ from hermes_cli.dashboard_auth.token_auth import (
     register_token_route_template,
     transport_peer_ip,
 )
-from hermes_cli.kanban_risk_tier import PINNED_EFFORTS
+from hermes_cli.kanban_risk_tier import PINNED_EFFORTS, uses_risk_effort
 from plugins.dashboard_auth.raphael_workspace import token_store
 
 
@@ -132,11 +132,11 @@ _ASSIGNMENTS = {
         "raphael-builder", "anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", "max"
     ),
     ("raphael-verifier", "openai-codex"): _assignment(
-        "raphael-verifier", "openai-codex", "gpt-6.1-sol", "GPT-6.1 Sol", "max"
+        "raphael-verifier", "openai-codex", "gpt-6.3-astra", "GPT-6.3 Astra", "xhigh"
     ),
     # Independent verification exists to be independent OF the implementation
     # family: Claude writes the code, so a Claude verifier is the same family
-    # reviewing itself, and the OpenAI GPT-6.1 Sol / max lane (deep work
+    # reviewing itself, and the OpenAI GPT-6.3 Astra / xhigh lane (deep work
     # included) stays the only recommended verifier route. The
     # Anthropic entry below is the named, non-recommended "Claude Security"
     # lane: security analysis runs on two explicitly identified lanes (Codex
@@ -473,11 +473,11 @@ def resolve_task_assignment(profile: str, execution_tier: str) -> ModelAssignmen
 # matrix: a lock is valid only for the route the current policy admits for
 # that exact assignee/provider/tier, or for a route this policy lineage
 # admitted there before and has since superseded (``_SUPERSEDED_ROUTES``,
-# ``_SUPERSEDED_PINNED_ROUTES``), so already-minted receipts stay verifiable
-# after a matrix migration while a route that was never admitted there is
-# invalid.  Minting never consults a superseded table.  There is exactly one
-# authority name and one version: anything else is unknown provenance and
-# fails closed.
+# ``_SUPERSEDED_PINNED_ROUTES``, ``_RETIRED_VERIFIER_ROUTE``), so
+# already-minted receipts stay verifiable after a matrix migration while a
+# route that was never admitted there is invalid.  Minting never consults
+# this history.  There is exactly one authority name and one version:
+# anything else is unknown provenance and fails closed.
 
 POLICY_LOCK_AUTHORITY = "raphael"
 POLICY_LOCK_VERSION = 1
@@ -500,6 +500,10 @@ _SONNET_5_HIGH = ("claude-sonnet-5", "high")
 _SOL_56_MAX = ("gpt-5.6-sol", "max")
 _SOL_6_MAX = ("gpt-6-sol", "max")
 _ASTRA_6_XHIGH = ("gpt-6-astra", "xhigh")
+# The approved Sol update moved both verifier tiers before the switch to Astra.
+# Named here so these locks verify even when the update record cannot be read.
+_VERIFIER_SOL_MAX = {("gpt-6.1-sol", "max"), ("gpt-6.2-sol", "max")}
+_VERIFIER_SOL_HIGH = frozenset((model, "high") for model, _ in _VERIFIER_SOL_MAX)
 
 _SUPERSEDED_ROUTES: Mapping[tuple[str, str, str], frozenset[tuple[str, str]]] = {
     ("default", "anthropic", "routine"): frozenset({_OPUS_5_MAX}),
@@ -518,21 +522,31 @@ _SUPERSEDED_ROUTES: Mapping[tuple[str, str, str], frozenset[tuple[str, str]]] = 
     ("raphael-claude-worker", "anthropic", "deep"): frozenset({_OPUS_5_MAX}),
     ("raphael-builder", "anthropic", "routine"): frozenset({_SONNET_5_MAX, _OPUS_55_MAX}),
     ("raphael-builder", "anthropic", "deep"): frozenset({_OPUS_5_MAX}),
-    ("raphael-verifier", "openai-codex", "routine"): frozenset({_SOL_56_MAX, _SOL_6_MAX}),
-    ("raphael-verifier", "openai-codex", "deep"): frozenset({_SOL_56_MAX, _ASTRA_6_XHIGH}),
+    ("raphael-verifier", "openai-codex", "routine"): frozenset({_SOL_56_MAX, _SOL_6_MAX, *_VERIFIER_SOL_MAX}),
+    ("raphael-verifier", "openai-codex", "deep"): frozenset({_SOL_56_MAX, _ASTRA_6_XHIGH, *_VERIFIER_SOL_MAX}),
     ("raphael-verifier", "anthropic", "routine"): frozenset({_OPUS_5_MAX}),
     ("raphael-verifier", "anthropic", "deep"): frozenset({_OPUS_5_MAX}),
 }
 
-# Seals minted at a risk-tier pinned effort (``PINNED_EFFORTS``) on a routine
-# route Sonnet 5.5 replaced, beside its base effort above.  Seal validation
-# only: never a configured route, a run's history or mintable.  Older
-# superseded routes predate the pins and gain no pinned effort.
+# Only lock validation admits these historical pins. They grant no profile authority.
 _SUPERSEDED_PINNED_ROUTES: Mapping[tuple[str, str, str], frozenset[tuple[str, str]]] = {
+    ("raphael-verifier", "openai-codex", "routine"): _VERIFIER_SOL_HIGH,
+    ("raphael-verifier", "openai-codex", "deep"): _VERIFIER_SOL_HIGH,
     ("raphael-business", "anthropic", "routine"): frozenset({_SONNET_5_MAX}),
     ("raphael-claude-worker", "anthropic", "routine"): frozenset({("claude-opus-5-5", "high")}),
     ("raphael-builder", "anthropic", "routine"): frozenset({("claude-opus-5-5", "high")}),
 }
+
+# The verifier's first route left the Sol family, so the update record no longer
+# leads from its present route to the Sol versions the owner approved. Replayed
+# from this retired base it does, as validation-only history for both tiers.
+# The record is not split at the switch: after a rollback the earlier release
+# seals checks on whatever Sol version the record names then, and those have to
+# verify at the next release. A Sol version approved later opens nothing here,
+# because nothing can mint a verifier lock on it or start new work with it.
+_RETIRED_VERIFIER_ROUTE = _assignment(
+    "raphael-verifier", "openai-codex", "gpt-6.1-sol", "GPT-6.1 Sol", "max"
+)
 
 _LOCK_RE = re.compile(r"\A([a-z][a-z0-9-]{0,31}):v(\d{1,4}):([0-9a-f]{64})\Z")
 
@@ -619,22 +633,23 @@ def _route_authority_error(
     """Return why this five-tuple is not an admitted locked route, else None.
 
     ``admit_superseded`` additionally accepts a route recorded in
-    ``_SUPERSEDED_ROUTES`` for this exact assignee/provider/tier, and a model
-    an owner-approved update moved this exact route off (see
-    :func:`_apply_model_updates`).  Only lock validation passes it; minting
-    always requires the current route.
+    ``_SUPERSEDED_ROUTES`` for this exact assignee/provider/tier, a model an
+    owner-approved update moved this exact route off (see
+    :func:`_apply_model_updates`), and each model the updates reach from
+    ``_RETIRED_VERIFIER_ROUTE``.  Only readers of history pass it: lock
+    validation, the saved route and a run's receipt.  Minting always requires
+    the current route.
 
     A task-only route is its qualified entry alone: a role-wide model update
     never moves it, so the update history admits no other model for it.
 
-    ``admit_pinned_effort`` accepts each risk-tier effort for a role-wide route.
+    ``admit_pinned_effort`` applies risk pins only where the route allows them.
     A task-only route accepts the effort in its qualified assignment.
     A role's configured route and an unpinned run's history use the base effort.
 
     Both together, which only seal validation (:func:`policy_lock_error`)
     passes, also accept ``_SUPERSEDED_PINNED_ROUTES`` for this exact
-    assignee/provider/tier, and a model an update moved it off at every pinned
-    effort.
+    assignee/provider/tier and the allowed efforts on previous versions.
     """
     if not assignee or not provider or not model or not reasoning_effort:
         return (
@@ -660,29 +675,31 @@ def _route_authority_error(
         )
     # A task-only route is exactly its qualified entry: a role-wide update never
     # moves it and leaves no earlier model for it. Any other route reads the
-    # update record once, for both its current route and the models it ran
-    # before an owner-approved update moved it.
+    # update record once, for its current route, the models it ran before an
+    # owner-approved update moved it, and the verifier's retired route.
     task_only = (assignee, provider, execution_tier) in _TASK_ONLY_ROUTES
-    if task_only:
-        expected, updated_from = route, frozenset()
-    else:
-        expected, updated_from = _apply_model_updates(route, _model_updates())
-    admitted = {(expected.model, expected.reasoning_effort)}
+    updates = () if task_only else _model_updates()
+    expected, updated_from = _apply_model_updates(route, updates)
+    efforts = {expected.reasoning_effort}
     use_pinned_efforts = admit_pinned_effort and not task_only
-    if use_pinned_efforts:
-        admitted |= {(expected.model, effort) for effort in PINNED_EFFORTS}
+    if use_pinned_efforts and uses_risk_effort(expected.reasoning_effort):
+        efforts.update(PINNED_EFFORTS)
+    admitted = {(expected.model, effort) for effort in efforts}
     if admit_superseded:
         admitted |= _SUPERSEDED_ROUTES.get(
             (expected.profile, expected.provider, execution_tier), frozenset()
         )
-        admitted |= {(model, expected.reasoning_effort) for model in updated_from}
+        admitted |= {(model, effort) for model in updated_from for effort in efforts}
     if admit_superseded and use_pinned_efforts:
         admitted |= _SUPERSEDED_PINNED_ROUTES.get(
             (expected.profile, expected.provider, execution_tier), frozenset()
         )
-        admitted |= {
-            (model, effort) for model in updated_from for effort in PINNED_EFFORTS
-        }
+    retired = _RETIRED_VERIFIER_ROUTE
+    if admit_superseded and (assignee, provider) == (retired.profile, retired.provider):
+        last, earlier = _apply_model_updates(retired, updates)
+        # The efforts this lane had on Sol, never the fixed effort of its present model.
+        sol_efforts = PINNED_EFFORTS if use_pinned_efforts else (retired.reasoning_effort,)
+        admitted |= {(name, effort) for name in {last.model, *earlier} for effort in sol_efforts}
     if (model, reasoning_effort) not in admitted:
         return (
             f"policy-locked route {model!r}/{reasoning_effort!r} is not the "

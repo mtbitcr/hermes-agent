@@ -372,6 +372,8 @@ def test_alternate_retry_requires_a_fresh_choice_after_a_card_change(
     assert ("provider" in old_choice) is returning
     if returning:
         assert old_choice["effort"] == "max"
+    elif role == "raphael-verifier":
+        assert (old_choice["model"], old_choice["effort"]) == ("gpt-6.3-astra", "xhigh")
 
     with _board(board) as conn:
         earlier_revision = kb.task_event_revision(conn, task_id)

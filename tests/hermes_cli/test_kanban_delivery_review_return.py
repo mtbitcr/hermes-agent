@@ -504,7 +504,7 @@ def test_a_reviewed_sources_continuation_runs_on_its_builders_route_from_its_las
     model = _reviewed(kb, tid, tier)
     _ran(db, tid, BUILDER, 100, "anthropic", model, "max")
     _ran(db, tid, BUILDER, 200, "anthropic", model, "high")
-    _ran(db, tid, REVIEWER, 300, "openai-codex", "gpt-6.1-sol", "max")
+    _ran(db, tid, REVIEWER, 300, "openai-codex", "gpt-6.3-astra", "xhigh")
 
     _tick(kb)
 
@@ -534,14 +534,14 @@ def test_a_reviewed_sources_continuation_keeps_todays_route_without_its_builders
     if ran == "no_receipt":
         _ran(db, tid, BUILDER, 100, "anthropic", model, "max")
         _ran(db, tid, BUILDER, 200)
-    _ran(db, tid, REVIEWER, 300, "openai-codex", "gpt-6.1-sol", "max")
+    _ran(db, tid, REVIEWER, 300, "openai-codex", "gpt-6.3-astra", "xhigh")
 
     _tick(kb)
 
     (card,) = _raw(db, CONTINUED, tid)
     (returned,) = _returned(kb, tid)
     _held(kb, tid, card, returned,
-          "'gpt-6.1-sol'/'max' is not the admitted route for 'raphael-claude-worker'/'openai-codex'/'routine'")
+          "'gpt-6.3-astra'/'xhigh' is not the admitted route for 'raphael-claude-worker'/'openai-codex'/'routine'")
 
 
 def test_a_reviewed_sources_continuation_parks_on_its_builders_route_from_a_provider_default_receipt(armed):
@@ -559,7 +559,7 @@ def test_a_reviewed_sources_continuation_parks_on_its_builders_route_from_a_prov
     model = _reviewed(kb, tid, "routine")
     _ran(db, tid, BUILDER, 100, "anthropic", model, "max")
     _ran(db, tid, BUILDER, 200)
-    _ran(db, tid, REVIEWER, 300, "openai-codex", "gpt-6.1-sol", "max")
+    _ran(db, tid, REVIEWER, 300, "openai-codex", "gpt-6.3-astra", "xhigh")
     (root / "profiles" / BUILDER).mkdir(parents=True)
     with SessionDB(db_path=root / "profiles" / BUILDER / "state.db") as sessions:
         sessions.create_session("session-200", source="kanban", model=model, model_config={}, profile_name=BUILDER)
