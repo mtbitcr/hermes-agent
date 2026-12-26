@@ -1,36 +1,63 @@
 """A worker that can ask the owner must use the question tool on its card, and a refused call does not end its work."""
 
+import base64
+import contextlib
 import copy
 import json
 import os
+import sqlite3
 import subprocess
 import sys
-from types import SimpleNamespace
+import tempfile
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
 from agent.agent_runtime_helpers import sanitize_tool_call_arguments
 from agent.context_compressor import _TOOL_RESULT_SUMMARIZERS, ContextCompressor, salvage_grown_transcript
+from agent.conversation_loop import RUN_BUDGET_WRAPUP_NOTICE, _maybe_inject_run_budget_wrapup
 from agent.delegation_context import delegated_child_context, non_dispatcher_owned_context
 from agent.kanban_stop import build_kanban_stop_nudge, session_called_kanban_terminal
 from tests.tools.test_kanban_ask_owner import (
     ASK,
     CALLERS,
     TOOL,
+    _become_the_worker_of,
+    _become_the_worker_of_a_review_task,
     _dispatch,
     _every_row,
     _kanban_worker_schema_names,
+    _read,
     caller,  # noqa: F401
     worker,  # noqa: F401
 )
+from tests.tools.test_kanban_design_options import JPEG, PNG, _attach, _options
+from tests.tools.test_kanban_design_options import QUESTION as DESIGN_QUESTION
+from tests.tools.test_kanban_design_options import TOOL as OFFER
+from tests.tools.test_kanban_render_drawing import _svg
+from tests.tools.test_kanban_tools import _recommend_payload
 from tests.tools.test_kanban_tools_request_review_handover import (
     _patch,
     _upload,
     fenced_root,  # noqa: F401
     worker_build,  # noqa: F401
 )
+from tests.tools.test_kanban_tools_review_findings import (
+    IMPLEMENTER,
+    REVIEWER,
+    _finding,
+    board,  # noqa: F401
+    repo,  # noqa: F401
+)
+from tools.budget_config import BudgetConfig
 from tools.kanban_tools import _ok
 from tools.registry import tool_error
+from tools.tool_result_storage import (
+    PERSISTED_OUTPUT_CLOSING_TAG,
+    PERSISTED_OUTPUT_TAG,
+    enforce_turn_budget,
+)
 
 
 def test_worker_must_ask_one_question_without_changing_the_card(worker, monkeypatch):
@@ -164,6 +191,8 @@ ODD = {
     "a tool in brackets further on": "done, see [terminal] above",
 }
 BROKEN = '{"kind": needs_input}'
+# Longer than the error that a board tool may give, so a preview of it ends inside its JSON.
+CUT_REFUSAL = tool_error("Ask one question with the question tool. " * 60)
 
 
 def _asks(*calls, arguments="{}"):
@@ -216,6 +245,31 @@ def _repaired(rows):
     """The rows after the repair of broken arguments, which changes them in place."""
     rows = copy.deepcopy(rows)
     sanitize_tool_call_arguments(rows)
+    return rows
+
+
+def _wrapped(rows, saved=True):
+    """The rows after the output budget of a turn, which here wraps every result: in a block that names the file
+    with the full text, or, when that file could not be ``saved``, as the start of the text with a notice."""
+    rows = copy.deepcopy(rows)
+    results = [row for row in rows if row["role"] == "tool"]
+    with tempfile.TemporaryDirectory() as home, pytest.MonkeyPatch.context() as patch:
+        patch.setenv("HERMES_HOME", home)
+        if not saved:
+            # The file opens, and then not one byte can be written.
+            file = Path(home, "cache", "spillover", "c1.txt")
+            file.parent.mkdir(parents=True)
+            file.symlink_to("/dev/full")
+        enforce_turn_budget(results, config=BudgetConfig(turn_budget=0))
+    assert all(row["content"].startswith(PERSISTED_OUTPUT_TAG) is saved for row in results)
+    assert saved or all(row["content"].endswith(" could not be saved to sandbox.]") for row in results)
+    return rows
+
+
+def _out_of_time(rows):
+    """The rows with the real notice of the run budget, which stands behind the newest result."""
+    rows = copy.deepcopy(rows)
+    assert _maybe_inject_run_budget_wrapup(SimpleNamespace(run_budget_seconds=1, _run_budget_started_at=1), rows)
     return rows
 
 
@@ -293,6 +347,38 @@ def _conversations():
         yield f"question refused, {how}", rows, False, False
     yield "question unanswered, repaired", _repaired(_one(TOOL, arguments=BROKEN)), False, False
     yield "question accepted, repaired", _repaired(_one(TOOL, ACCEPTED, arguments=BROKEN)), True, True
+
+    # What the output budget of a turn puts in the place of a result.
+    for tool in (COMPLETE, BLOCK, REVIEW, TOOL):
+        ended, evidence = tool in (COMPLETE, BLOCK), tool != TOOL  # What a result that says nothing counts as.
+        for saved, form in ((True, "in a block"), (False, "as a cut text")):
+            refused = _wrapped(_one(tool, LONG_REFUSAL), saved)
+            cut = _wrapped(_one(tool, CUT_REFUSAL), saved)
+            letters = _wrapped(_one(tool, tool_error("Gâteau \x00 蛋糕?" * 200)), saved)
+            accepted = _wrapped(_one(tool, ACCEPTED), saved)
+            yield f"{tool} refused, {form}", refused, False, False
+            yield f"{tool} refused, {form}, with a notice behind it", _out_of_time(refused), False, False
+            # A worker saves its result with the notice, and the output budget comes after that.
+            noticed = _wrapped(_out_of_time(_one(tool, LONG_REFUSAL)), saved)
+            yield f"{tool} refused with a notice behind it, {form}", noticed, False, False
+            yield f"{tool} refused, {form} that ends inside it", cut, False, False
+            yield f"{tool} refused, {form} that ends inside it, with a notice behind it", _out_of_time(cut), False, False
+            yield f"{tool} refused in many letters, {form} that ends inside it", letters, False, False
+            broken = _repaired(_wrapped(_one(tool, CUT_REFUSAL, arguments=BROKEN), saved))
+            yield f"{tool} refused, {form} that ends inside it, then repaired", broken, False, False
+            yield f"{tool} refused, {form}, then shortened", _shortened(refused), False, False
+            preview = _wrapped(_shortened(_one(tool, LONG_REFUSAL)), saved)
+            yield f"{tool} refused and shortened, {form}", preview, False, False
+            for text in NEVER_RAN:
+                yield f"{tool} answered with {text[:24]}, {form}", _wrapped(_one(tool, text), saved), False, evidence
+            yield f"{tool} accepted, {form}", accepted, True, True
+            # Behind a block or a cut JSON, a notice keeps the preview from being read as a success.
+            long = _wrapped(_one(tool, _ok(task_id="t_abc", note="蛋糕" * 800)), saved)
+            yield f"{tool} accepted, {form} that ends inside it", long, True, True
+            yield f"{tool} accepted, {form} that ends inside it, with a notice behind it", _out_of_time(long), ended, evidence
+            yield f"{tool} answered with a plain text, {form}", _wrapped(_one(tool, "done"), saved), ended, evidence
+            batch = [_asks((tool, "c0"), ("read_file", "c1")), *_wrapped([_answers(CUT_REFUSAL, "c1")], saved)]
+            yield f"{tool} unanswered, beside a refusal {form}", batch, ended, evidence
 
     # Which result belongs to which call. The rows have no name, so only the pairing can tell.
     show, stop = _asks(("kanban_show", "c1")), _asks((BLOCK, "c1"))
@@ -393,51 +479,19 @@ def test_a_shortened_refusal_can_have_the_summary_of_any_tool(later):
 
 
 def test_the_rule_loads_neither_the_compressor_nor_the_agent():
-    """The reminder may open no file, and the first import of one of the two opens files. This process has both."""
+    """The reminder may open no file, and the first import of one of the three opens files. This process has all.
+    Without the tools of the process, the reminder has the text that every caller gets."""
     code = (
-        "import json, sys; from agent.kanban_stop import session_called_kanban_terminal as ended; "
-        "print(ended(json.loads(sys.argv[1])), {'agent.context_compressor', 'run_agent'} & set(sys.modules))"
+        "import json, sys; from agent.kanban_stop import build_kanban_stop_nudge as remind; "
+        "print(remind(messages=json.loads(sys.argv[1])) == remind(messages=[]) != None, "
+        "{'agent.context_compressor', 'model_tools', 'run_agent'} & set(sys.modules))"
     )
     rows = json.dumps(_shortened(_one(BLOCK, LONG_REFUSAL)))
-    fresh = subprocess.run([sys.executable, "-c", code, rows], capture_output=True, text=True, timeout=60)
-    assert fresh.stdout.split() == ["False", "set()"], fresh.stderr
-
-
-def _an_old_answer_stays(stores, monkeypatch, tool, answer):
-    assert answer["ok"] is True
-    # The ids of an old board are longer than those of this new one. A number can be as long as SQLite counts.
-    answer = json.dumps({
-        key: value if not key.endswith("_id") else 2**63 - 1 if isinstance(value, int) else value * 2
-        for key, value in answer.items()
-    })
-    rows = [*_one(tool, answer), *_one(tool, answer), *_one("kanban_show", LONGEST_REFUSAL)]
-    for _ in range(50):
-        rows += _one("kanban_show", "{}")
-    for old in (_shortened(rows), _cleared(rows), _demoted(rows)):
-        first, second, other = (row["content"] for row in old[1:6:2])
-        assert other != LONGEST_REFUSAL, "nothing was rewritten"
-        assert first == second == answer
-        assert session_called_kanban_terminal(old)
-        assert _evidence(stores, monkeypatch, old) == "session_terminal_intent"
-
-
-@pytest.mark.parametrize("tool, args", [
-    (COMPLETE, {"summary": "The home page stands."}),
-    (BLOCK, {"kind": "capability", "reason": "No picture viewer."}),
-    (REVIEW, {"summary": "The home page stands."}),
-    (TOOL, ASK),
-])
-def test_an_accepted_answer_is_too_short_to_be_rewritten(worker, stores, monkeypatch, tool, args):
-    """This is why a rewritten result can only be a refusal."""
-    _an_old_answer_stays(stores, monkeypatch, tool, _dispatch(tool, args))
-
-
-def test_the_longest_accepted_answer_is_too_short_to_be_rewritten(worker_build, stores, monkeypatch):
-    """A review request with a saved patch names one more id."""
-    _upload(worker_build, "change.patch", _patch("value = 2"))
-    answer = _dispatch(REVIEW, {"summary": "The home page stands."})
-    assert "handed_over_patch_attachment_id" in answer
-    _an_old_answer_stays(stores, monkeypatch, REVIEW, answer)
+    fresh = subprocess.run(
+        [sys.executable, "-c", code, rows], capture_output=True, text=True, timeout=60,
+        env={**os.environ, "HERMES_KANBAN_TASK": "t_abc"},
+    )
+    assert fresh.stdout.split() == ["True", "set()"], fresh.stderr
 
 
 def test_a_session_read_that_raises_is_no_evidence(stores, monkeypatch):
@@ -450,9 +504,36 @@ def test_a_session_read_that_raises_is_no_evidence(stores, monkeypatch):
     assert _evidence(stores, monkeypatch, _one(BLOCK, ACCEPTED)) == "none"
 
 
-@pytest.mark.parametrize("caller", CALLERS, indirect=True)
+def _resolved_names():
+    """The tools that this caller really gets: its toolset, the limit of its card and the check of each tool."""
+    import model_tools
+    from tools.registry import invalidate_check_fn_cache
+
+    invalidate_check_fn_cache()
+    model_tools._clear_tool_defs_cache()
+    tools = model_tools.get_tool_definitions(enabled_toolsets=["kanban"], quiet_mode=True)
+    invalidate_check_fn_cache()
+    return {tool["function"]["name"] for tool in tools}
+
+
+def _become_the_worker_of_a_restricted_review_task(monkeypatch):
+    """The review task with the limit that the spawn of the dispatcher sets for it."""
+    from hermes_cli import kanban_db as kb
+
+    review = _become_the_worker_of_a_review_task(monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_ALLOWED_TOOLS", ",".join(kb.REVIEW_TASK_TOOLS))
+    return review
+
+
+RESTRICTED = "restricted review task"
+
+
+@pytest.mark.parametrize("caller", [*CALLERS, RESTRICTED], indirect=True)
 def test_the_reminder_names_the_question_tool_to_the_callers_that_have_it(worker, caller, monkeypatch):
-    has_it = TOOL in _kanban_worker_schema_names(monkeypatch)
+    if caller == RESTRICTED:
+        _become_the_worker_of_a_restricted_review_task(monkeypatch)
+    has_it = TOOL in _resolved_names()
+    assert has_it is (caller in ("worker", "review task"))
     text = build_kanban_stop_nudge(messages=[{"role": "user", "content": "work"}, *_one(BLOCK, REFUSED)])
     if caller == "no card":
         assert text is None
@@ -463,6 +544,200 @@ def test_the_reminder_names_the_question_tool_to_the_callers_that_have_it(worker
         assert text == build_kanban_stop_nudge(messages=[])
 
 
+@pytest.mark.parametrize("module", [
+    pytest.param(None, id="the module is not loaded"),
+    pytest.param(ModuleType("model_tools"), id="the module has only begun to load"),
+    pytest.param(SimpleNamespace(_last_resolved_tool_names=[]), id="no tool is resolved"),
+])
+def test_without_the_resolved_tools_the_reminder_has_the_text_of_every_caller(worker, monkeypatch, module):
+    rows = [{"role": "user", "content": "work"}, *_one(BLOCK, REFUSED)]
+    assert TOOL in _resolved_names() and TOOL in build_kanban_stop_nudge(messages=rows)
+    if module is None:
+        monkeypatch.delitem(sys.modules, "model_tools")
+    else:
+        monkeypatch.setitem(sys.modules, "model_tools", module)
+    assert build_kanban_stop_nudge(messages=rows) == build_kanban_stop_nudge(messages=[])
+
+
+# ---------------------------------------------------------------------------
+# The note of an ended run against the board, with the real tools
+# ---------------------------------------------------------------------------
+
+CHANGES, VERDICT = "kanban_request_changes", "kanban_review_findings"
+DONE = {"summary": "The home page stands."}
+NO_VIEWER = {"kind": "capability", "reason": "No picture viewer."}
+
+
+def _is_reminded():
+    """Whether this worker is reminded when its conversation shows no call at all, so only the note counts."""
+    return build_kanban_stop_nudge(messages=[{"role": "user", "content": "work"}]) is not None
+
+
+def _call(tool, args):
+    """The answer of the real tool. After each call the guard and the board must agree on the end of the run."""
+    answer = _dispatch(tool, args)
+    ((ended_at,),) = _read(
+        os.environ["HERMES_KANBAN_DB"], "SELECT ended_at FROM task_runs WHERE id = ?",
+        int(os.environ["HERMES_KANBAN_RUN_ID"]))
+    assert _is_reminded() is (ended_at is None), answer
+    return answer
+
+
+def _next_run(worker, monkeypatch, claim):
+    """The dispatcher claims the card again, and this process becomes the worker of that run."""
+    from hermes_cli import kanban_db as kb
+
+    with kb.connect_closing(board="own-board") as conn:
+        if kb.get_task(conn, worker.mine.id).status == "blocked":
+            assert kb.unblock_task(conn, worker.mine.id)
+        claimed = getattr(kb, claim)(conn, worker.mine.id)
+    assert claimed is not None and claimed.current_run_id != worker.mine.current_run_id
+    _become_the_worker_of(claimed, monkeypatch)
+    assert _is_reminded(), "the note of the last run counts for this one"
+
+
+@contextlib.contextmanager
+def _no_write_to_a_run():
+    """The board opens as always, and each write that would end a run fails."""
+    with contextlib.closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"], isolation_level=None)) as conn:
+        conn.execute(
+            "CREATE TRIGGER full BEFORE UPDATE OF ended_at ON task_runs"
+            " BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END")
+        try:
+            yield
+        finally:
+            conn.execute("DROP TRIGGER full")
+
+
+def _a_dependency_stop():
+    parent = _call("kanban_create", {"title": "The menu page", "assignee": "builder"})["task_id"]
+    assert _call("kanban_link", {"parent_id": parent, "child_id": os.environ["HERMES_KANBAN_TASK"]})["ok"] is True
+    return {"kind": "dependency", "reason": "The menu page comes first."}
+
+
+def _an_offer():
+    pictures = _attach("calm.png", PNG, "image/png"), _attach("bold.jpg", JPEG, "image/jpeg")
+    return {"question": DESIGN_QUESTION, "options": _options(*pictures)}
+
+
+@pytest.mark.parametrize("tool, args, in_review", [
+    pytest.param(COMPLETE, DONE, False, id="a completion"),
+    pytest.param(BLOCK, NO_VIEWER, False, id="a capability stop"),
+    pytest.param(BLOCK, {**NO_VIEWER, "kind": "transient"}, False, id="a transient stop"),
+    pytest.param(BLOCK, _a_dependency_stop, False, id="a dependency stop"),
+    pytest.param(REVIEW, DONE, False, id="a review request"),
+    pytest.param(CHANGES, {"reason": "The menu is missing."}, True, id="a request for changes"),
+    pytest.param(VERDICT, {"findings": []}, True, id="a verdict without findings"),
+    pytest.param(TOOL, ASK, False, id="a question to the owner"),
+    pytest.param(OFFER, _an_offer, False, id="design options"),
+])
+def test_a_run_has_its_note_exactly_when_the_board_accepted_its_end(worker, monkeypatch, tool, args, in_review):
+    if in_review:
+        assert _call(REVIEW, DONE)["ok"] is True
+        _next_run(worker, monkeypatch, "claim_review_task")
+    args = args() if callable(args) else args
+    own = os.environ["HERMES_KANBAN_RUN_ID"]
+
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(worker.sibling.current_run_id))
+    assert "error" in _call(tool, args), "the board took the call of a run that is not the run of this card"
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", own)
+    with _no_write_to_a_run():
+        assert "error" in _call(tool, args)
+    assert _is_reminded()
+
+    assert _call(tool, args)["ok"] is True
+    assert not _is_reminded()
+
+
+def test_a_review_request_with_a_saved_patch_leaves_the_note(worker_build):
+    _upload(worker_build, "change.patch", _patch("value = 2"))
+    assert _call(REVIEW, DONE)["handed_over_patch_attachment_id"]
+    assert not _is_reminded()
+
+
+def test_a_verdict_with_findings_leaves_the_note(board, monkeypatch):
+    kb, conn, card, head, _review = board
+    findings = {"findings": [_finding(candidate_digest=head)]}
+    assert "error" in _call(VERDICT, {"findings": [_finding(candidate_digest="0" * 40)]})
+    assert _call(VERDICT, findings)["outcome"] == "handed_back"
+    assert not _is_reminded()
+
+    build = kb.claim_task(conn, card, claimer=f"{IMPLEMENTER}:2")
+    assert kb.request_review(conn, card, summary="unchanged", reviewer=REVIEWER, expected_run_id=build.current_run_id)
+    review = kb.claim_review_task(conn, card, claimer=f"{REVIEWER}:2")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(review.current_run_id))
+    assert _is_reminded()
+    assert _call(VERDICT, findings)["outcome"] == "owner_decision_blocked"
+    assert not _is_reminded()
+
+
+def test_a_call_that_does_not_end_the_run_leaves_no_note(worker):
+    from hermes_cli import kanban_db as kb
+
+    # Only the worker of a project's card may recommend something.
+    with kb.connect_closing(board="own-board") as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET project_id = 'prj_home' WHERE id = ?", (worker.mine.id,))
+
+    def attach(name, data, content_type):
+        content = base64.b64encode(data).decode("ascii")
+        return _call("kanban_attach", {"filename": name, "content_base64": content, "content_type": content_type})
+
+    note = attach("notes.txt", b"The menu is next.\n", "text/plain")
+    drawing = attach("menu.svg", _svg("").encode(), "image/svg+xml")
+    card = _call("kanban_create", {"title": "The menu page", "assignee": "builder"})
+    answers = [note, drawing, card, *(_call(tool, args) for tool, args in (
+        ("kanban_heartbeat", {"note": "The menu is next."}),
+        ("kanban_comment", {"task_id": worker.mine.id, "body": "The menu is next."}),
+        ("kanban_read", {"attachment_id": note["attachment_id"]}),
+        ("kanban_render_drawing", {"attachment_id": drawing["attachment_id"]}),
+        ("kanban_link", {"parent_id": worker.mine.id, "child_id": card["task_id"]}),
+        ("kanban_recommend", _recommend_payload()),
+    ))]
+    assert all(answer["ok"] is True for answer in answers), answers
+    assert "error" in _call("kanban_unblock", {"task_id": worker.sibling.id}), "a worker may not call it"
+    for tool in ("kanban_show", "kanban_attachments"):
+        assert "error" not in _call(tool, {})
+    assert _is_reminded()
+    assert _call(COMPLETE, DONE)["ok"] is True
+
+
+def test_design_options_that_are_offered_again_in_the_next_run_leave_no_note(worker, monkeypatch):
+    """The board has them already, so it writes nothing and the run goes on."""
+    offer = _an_offer()
+    assert _call(OFFER, offer)["declared"] is True
+    _next_run(worker, monkeypatch, "claim_task")
+    again = _call(OFFER, offer)
+    assert (again["ok"], again["declared"]) == (True, False)
+    assert _is_reminded()
+
+
+def test_a_note_counts_for_no_other_run_and_for_no_other_card(worker, monkeypatch):
+    assert _call(BLOCK, NO_VIEWER)["ok"] is True
+    monkeypatch.setenv("HERMES_KANBAN_TASK", worker.sibling.id)
+    assert _is_reminded(), "another card with the same number of the run"
+    _next_run(worker, monkeypatch, "claim_task")
+    _ok(task_id=worker.sibling.id, run_id=worker.sibling.current_run_id)
+    assert _is_reminded(), "an answer about another card"
+
+
+@pytest.mark.parametrize("run", [None, "", "one", "\u86cb\u7cd5"])
+def test_a_worker_without_a_number_of_its_run_leaves_no_note(worker, monkeypatch, run):
+    """The board takes its call. Nothing tells its run from the next one, so only its conversation counts."""
+    if run is None:
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID")
+    else:
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", run)
+    answer = _dispatch(COMPLETE, DONE)
+    assert answer["ok"] is True and _is_reminded()
+    assert build_kanban_stop_nudge(messages=_one(COMPLETE, json.dumps(answer))) is None
+
+
+@pytest.mark.parametrize("run", ["0", "-1"])
+def test_a_number_that_no_run_can_have_leaves_no_note(worker, monkeypatch, run):
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", run)
+    assert "error" in _dispatch(COMPLETE, DONE) and _is_reminded()
+
+
 # ---------------------------------------------------------------------------
 # The scenario of the finding, with the real turn loop, tools, board and session store
 # ---------------------------------------------------------------------------
@@ -471,8 +746,9 @@ STOP = (BLOCK, {"kind": "needs_input", "reason": "Which page first, the home pag
 
 
 def _work(worker, monkeypatch, *script):
-    """One turn of a real worker agent. Only the model is scripted: a step is a call or a closing text.
-    ``stops`` holds what was sent to the model and what was saved each time it gave a closing text."""
+    """One turn of a real worker agent. Only the model is scripted: a step is a call, a list of calls that it
+    makes at once, or a closing text, and it says the last one again when it is asked for more. ``stops``
+    holds what was sent to the model and what was saved each time it gave a closing text."""
     import run_agent
     from hermes_state import SessionDB
 
@@ -484,14 +760,14 @@ def _work(worker, monkeypatch, *script):
 
     def respond(api_kwargs, **_kwargs):
         seen.append(api_kwargs)
-        step = steps.pop(0)
+        step = steps.pop(0) if steps else script[-1]
         if isinstance(step, str):
             stops.append((copy.deepcopy(api_kwargs["messages"]), db.get_messages("sess-worker")))
         calls = None if isinstance(step, str) else [SimpleNamespace(
-            id=f"call_{len(seen)}", call_id=None, response_item_id=None, type="function",
-            function=SimpleNamespace(
-                name=step[0], arguments=step[1] if isinstance(step[1], str) else json.dumps(step[1])),
-        )]
+            id=f"call_{len(seen)}" + (f"_{place}" if place else ""), call_id=None, response_item_id=None,
+            type="function",
+            function=SimpleNamespace(name=tool, arguments=args if isinstance(args, str) else json.dumps(args)),
+        ) for place, (tool, args) in enumerate(step if isinstance(step, list) else [step])]
         message = SimpleNamespace(
             content=step if calls is None else None, tool_calls=calls, reasoning=None, reasoning_content=None,
         )
@@ -502,8 +778,8 @@ def _work(worker, monkeypatch, *script):
     try:
         agent = run_agent.AIAgent(
             api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", provider="openrouter",
-            api_mode="chat_completions", model="test-model", enabled_toolsets=["kanban"], quiet_mode=True,
-            skip_context_files=True, skip_memory=True, session_id="sess-worker", session_db=db,
+            api_mode="chat_completions", model="test-model", enabled_toolsets=["kanban", "file"],
+            quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="sess-worker", session_db=db,
         )
         agent._interruptible_api_call = agent._interruptible_streaming_api_call = respond
         final = agent.run_conversation(f"work kanban task {worker.mine.id}")["final_response"]
@@ -595,19 +871,28 @@ REWRITES = pytest.mark.parametrize("calls, start", [
 ])
 
 
-def _shorten_old_results(worker):
+def _configure(worker, **sections):
+    (worker.profile_home / "config.yaml").write_text(json.dumps(sections), encoding="utf-8")
+
+
+def _shorten_old_results(worker, **sections):
     """The profile of the worker asks the platform to rewrite each old result as soon as it can."""
-    (worker.profile_home / "config.yaml").write_text(json.dumps({"compression": {
+    _configure(worker, compression={
         "proactive_prune_tokens": 1, "proactive_prune_min_result_chars": 200, "proactive_prune_min_reclaim_tokens": 0,
         "protect_first_n": 0, "protect_last_n": 1,
-    }}), encoding="utf-8")
+    }, **sections)
+
+
+def _result(rows, call_id):
+    (content,) = [row["content"] for row in rows if row.get("tool_call_id") == call_id]
+    return content
 
 
 def _was_rewritten_at_each_stop(turn, start):
     """The proof that the reminder had only the rewritten text, in the conversation and in the saved log."""
     for sent, saved in turn.stops:
         for rows in (sent, saved):
-            (content,) = [row["content"] for row in rows if row.get("tool_call_id") == "call_1"]
+            content = _result(rows, "call_1")
             assert content.startswith(start) and "error" not in content
 
 
@@ -646,3 +931,109 @@ def test_a_worker_whose_stop_had_broken_arguments_in_three_tries_is_reminded(wor
     (reminder,) = turn.reminders
     assert TOOL in reminder
     _the_owner_can_answer(worker, monkeypatch)
+
+
+SMALL_WINDOW = {"model": {"context_length": 64_000}}
+# So short that the notice comes behind the first batch.
+NO_TIME = {"agent": {"run_budget_seconds": 0.001}}
+# The notice comes behind the first result that is saved, and the output budget comes after the whole batch. So the
+# block holds the refusal and the notice, and nothing comes behind the block later.
+WRAPPED_STOPS = pytest.mark.parametrize("place, out_of_time", [
+    pytest.param(0, False, id="the first call of the batch"),
+    pytest.param(0, True, id="the first call of the batch, with the budget notice behind its refusal"),
+    pytest.param(48, False, id="the last call of the batch"),
+])
+
+
+def _stop_and_read(worker, reads, place=0):
+    """One batch with the stop and ``reads`` files. A read is longer than the refusal and than a preview, so the
+    output budget comes to the refusal only when it has wrapped every read and is still over."""
+    calls = []
+    for page in range(reads):
+        file = worker.root / f"page_{page}.html"
+        file.write_text(f"<p>This is one line of the page number {page}.</p>\n" * 40, encoding="utf-8")
+        calls.append(("read_file", {"path": str(file)}))
+    calls.insert(place, STOP)
+    return calls
+
+
+def _wrap_the_refusal(worker, monkeypatch, place, out_of_time, *script):
+    """The turn, with the proof that the model and the reminder had the refusal only inside the block."""
+    _configure(worker, **SMALL_WINDOW, **(NO_TIME if out_of_time else {}))
+    turn = _work(worker, monkeypatch, _stop_and_read(worker, 48, place), *script)
+    for sent, _saved in turn.stops:
+        refusal = _result(sent, f"call_1_{place}" if place else "call_1")
+        assert refusal.startswith(PERSISTED_OUTPUT_TAG) and refusal.endswith(PERSISTED_OUTPUT_CLOSING_TAG)
+        assert '{"error": ' in refusal and (RUN_BUDGET_WRAPUP_NOTICE in refusal) is out_of_time
+    return turn
+
+
+@WRAPPED_STOPS
+def test_a_worker_whose_refusal_was_wrapped_is_reminded_and_the_owner_can_answer(
+        worker, monkeypatch, place, out_of_time):
+    turn = _wrap_the_refusal(
+        worker, monkeypatch, place, out_of_time, "I wait for the owner.", (TOOL, ASK), "The owner has the question.")
+
+    (reminder,) = turn.reminders
+    assert TOOL in reminder
+    assert turn.final == "The owner has the question."
+    _the_owner_can_answer(worker, monkeypatch)
+
+
+@WRAPPED_STOPS
+def test_a_worker_whose_refusal_was_wrapped_and_that_ignores_both_reminders_is_tried_again(
+        worker, monkeypatch, place, out_of_time):
+    turn = _wrap_the_refusal(
+        worker, monkeypatch, place, out_of_time, "I wait.", "I still wait.", "I wait for the owner.")
+
+    assert len(turn.reminders) == 2 and all(TOOL in reminder for reminder in turn.reminders)
+    _the_card_is_tried_again(worker, monkeypatch)
+
+
+def test_a_worker_whose_refusal_was_not_wrapped_is_reminded_in_the_same_window(worker, monkeypatch):
+    _configure(worker, **SMALL_WINDOW)
+    turn = _work(
+        worker, monkeypatch, _stop_and_read(worker, 1), "I wait for the owner.", (TOOL, ASK), "The owner has the question.")
+
+    assert "error" in json.loads(_result(turn.stops[0][0], "call_1"))
+    (reminder,) = turn.reminders
+    assert TOOL in reminder
+    _the_owner_can_answer(worker, monkeypatch)
+
+
+@pytest.mark.parametrize("ending, status, block_kind", [
+    pytest.param((COMPLETE, {"summary": "The home page stands."}), "done", None, id="a completion"),
+    pytest.param(
+        (BLOCK, {"kind": "capability", "reason": "No picture viewer."}), "blocked", "capability", id="a capability stop"),
+    pytest.param((TOOL, ASK), "blocked", "needs_input", id="a question"),
+])
+def test_a_worker_whose_accepted_answer_was_shortened_is_not_reminded(
+        worker, monkeypatch, ending, status, block_kind):
+    from hermes_cli import kanban_db as kb
+
+    _shorten_old_results(worker, **NO_TIME)
+    turn = _work(worker, monkeypatch, ending, ("kanban_show", {}), ("kanban_attachments", {}), "My work has ended.")
+
+    _was_rewritten_at_each_stop(turn, f"[{ending[0]}] ")
+    assert turn.reminders == [] and turn.final == "My work has ended."
+    _leave_the_worker(worker, monkeypatch)
+    with kb.connect_closing(board="own-board") as conn:
+        card = kb.get_task(conn, worker.mine.id)
+    assert (card.status, card.block_kind) == (status, block_kind)
+
+
+def test_a_restricted_reviewer_is_reminded_without_the_question_tool_and_completes(worker, monkeypatch):
+    from hermes_cli import kanban_db as kb
+
+    review = _become_the_worker_of_a_restricted_review_task(monkeypatch)
+    turn = _work(
+        worker, monkeypatch, "I have read the project.", (COMPLETE, {"summary": "The project is in order."}),
+        "The review is done.")
+
+    assert turn.tools == set(kb.REVIEW_TASK_TOOLS)
+    (reminder,) = turn.reminders
+    assert COMPLETE in reminder and TOOL not in reminder
+    assert turn.final == "The review is done."
+    _leave_the_worker(worker, monkeypatch)
+    with kb.connect_closing(board="own-board") as conn:
+        assert kb.get_task(conn, review.id).status == "done"

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from typing import Any, Collection, Iterable, Iterator, Optional
 
 from agent.delegation_context import is_dispatcher_owned_worker_context
@@ -67,10 +68,35 @@ _FORM_ONE_HEAD = re.compile(
 )
 _FORM_ONE_END = "\n" + PERSISTED_OUTPUT_CLOSING_TAG
 _FORM_ONE_ELLIPSIS = "\n..."
-_FORM_TWO_NOTICE = re.compile(
+_FORM_TWO_TEXT = (
     r"\n\n\[Truncated: tool response was (?P<count>[1-9][0-9]{0,2}(?:,[0-9]{3})*) chars\. "
-    r"Full output could not be saved to sandbox\.\]\Z"
+    r"Full output could not be saved to sandbox\.\]"
 )
+_FORM_TWO_NOTICE = re.compile(_FORM_TWO_TEXT + r"\Z")
+_ERROR_START = '{"error": '
+
+# The runs that the board has ended on a call of this process, as (card, run). Only the answer of the
+# tool says that the board accepted the call, and the platform can shorten that answer until nothing in
+# it says so any more. So the outcome is kept here, in memory, when the tool gives it.
+_ENDED_RUNS: set[tuple[str, int]] = set()
+
+
+def _own_run() -> Optional[tuple[str, int]]:
+    """The card and the run that the dispatcher gave this worker. Without the number of its run it has
+    none, because nothing then tells its run from the next run of the same card."""
+    card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    try:
+        return (card, int(os.environ.get("HERMES_KANBAN_RUN_ID") or "")) if card else None
+    except ValueError:
+        return None
+
+
+def note_run_ended(task_id: Optional[str]) -> None:
+    """The board has accepted a call that ended a run of ``task_id``. When that is the card of this
+    worker, its run gets no reminder any more, whatever the conversation looks like."""
+    own = _own_run()
+    if own is not None and own[0] == task_id:
+        _ENDED_RUNS.add(own)
 
 
 def kanban_stop_nudge_enabled() -> bool:
@@ -139,6 +165,29 @@ def _accepted(content: Any) -> bool:
     return isinstance(content, str) and _replaced_result_starts_with_success(content)
 
 
+def _refused(content: Any, executor_texts: tuple[str, ...]) -> bool:
+    """True for the board tools' error form, for a text that starts like one of ``executor_texts`` and
+    for a result that the platform has rewritten. When the tool publisher has replaced the result, the
+    preview is read. Its start is enough: the preview can end inside the JSON of a long refusal, and a
+    budget notice can stand behind the replaced form."""
+    if not isinstance(content, str):
+        return False
+    head = _FORM_ONE_HEAD.match(content)
+    if head is not None:
+        content = content[head.end():]
+    elif re.search(_FORM_TWO_TEXT, content) is None:
+        return _starts_like_a_refusal(content, executor_texts)
+    return content.startswith(_ERROR_START) or _starts_like_a_refusal(content, executor_texts)
+
+
+def _starts_like_a_refusal(content: str, executor_texts: tuple[str, ...]) -> bool:
+    return (
+        "error" in _leading_object(content)
+        or content.startswith(executor_texts)
+        or _REWRITTEN_RESULT.match(content) is not None
+    )
+
+
 def _calls_with_results(messages: Iterable[dict] | None) -> Iterator[tuple[str, Any]]:
     """Each tool call as ``(name, result)``, with ``None`` for a call that has no result.
     Ids repeat, so a result is matched only with the calls of the assistant row before it. A live
@@ -171,17 +220,16 @@ def kanban_work_ended(
     such texts, because a timeout does not say whether the board was written. A call of
     ``if_accepted`` ends the work only with a success.
 
-    A result that the platform has rewritten counts as refused, although its text is gone: only a
-    result of at least 200 characters is rewritten, and an accepted answer of these tools is shorter.
-    Known limit: it can reach that length when the platform has put a budget notice behind it."""
+    A result that the platform has rewritten does not hold the outcome any more, and it counts as not
+    accepted. In the worker, an accepted call has left its note (``note_run_ended``). For the dispatcher,
+    an accepted call has ended the run, so a card that it still finds running had none."""
     for name, result in _calls_with_results(messages):
         if isinstance(result, str):
             result = result.removeprefix(_CORRUPTION_MARKER_LINE)
         if name in if_accepted and _accepted(result):
             return True
-        if name in unless_refused and "error" not in _leading_object(result):
-            if not (isinstance(result, str) and (result.startswith(executor_texts) or _REWRITTEN_RESULT.match(result))):
-                return True
+        if name in unless_refused and not _refused(result, executor_texts):
+            return True
     return False
 
 
@@ -203,6 +251,7 @@ def build_kanban_stop_nudge(
     if (
         not kanban_stop_nudge_enabled()
         or attempts >= max_attempts
+        or _own_run() in _ENDED_RUNS
         or session_called_kanban_terminal(messages)
     ):
         return None
@@ -210,9 +259,12 @@ def build_kanban_stop_nudge(
     tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
     stop = "OR `kanban_block(reason=...)` if you are blocked."
     # A model calls each tool it reads about, so only a caller that has the question tool reads its name.
-    # This is the rule of the tool's own check, whose module opens files when it is imported.
+    # The caller part is the rule of the tool's own check, whose module opens files when it is imported.
+    # A card can have a limit on its tools, so the tool must also be among those that this process has
+    # resolved. Their module opens files too, so it is read only when it is already loaded.
     # A conversation with no rows is no real turn and keeps the text that every caller gets.
-    if messages and is_dispatcher_owned_worker_context():
+    resolved = getattr(sys.modules.get("model_tools"), "_last_resolved_tool_names", ())
+    if messages and is_dispatcher_owned_worker_context() and "kanban_ask_owner" in resolved:
         stop = (
             "OR `kanban_ask_owner(question=..., choices=[...], words=...)` if you need an answer "
             "from the owner, OR `kanban_block(reason=...)` if anything else blocks you."
@@ -233,5 +285,6 @@ def build_kanban_stop_nudge(
 
 
 __all__ = [
-    "build_kanban_stop_nudge", "kanban_stop_nudge_enabled", "kanban_work_ended", "session_called_kanban_terminal",
+    "build_kanban_stop_nudge", "kanban_stop_nudge_enabled", "kanban_work_ended", "note_run_ended",
+    "session_called_kanban_terminal",
 ]

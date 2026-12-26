@@ -39,6 +39,7 @@ from collections import Counter
 from contextlib import closing
 from typing import Any, Optional
 
+from agent.kanban_stop import note_run_ended
 from agent.redact import redact_sensitive_text
 from agent.tool_dispatch_helpers import _maybe_wrap_untrusted, _neutralize_delimiters
 from hermes_cli.goals import judge_goal
@@ -983,6 +984,10 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 
 def _ok(**fields: Any) -> str:
+    # The answer of a call that ends a run names the run, the stop or the verdict, and no other answer does.
+    # The same design options offered a second time write nothing; that answer has ``declared`` false.
+    if fields.keys() & {"run_id", "block_kind", "outcome"} and fields.get("declared", True):
+        note_run_ended(fields.get("task_id"))
     return json.dumps({"ok": True, **fields})
 
 
@@ -2251,9 +2256,7 @@ def _hand_saved_patch_to_review(
     run = kb.latest_run(conn, tid)
     landed = kb.get_task(conn, tid)
     return _ok(
-        task_id=tid,
-        run_id=run.id if run else None,
-        status=landed.status if landed else "review",
+        task_id=tid, run_id=run.id if run else None, status=landed.status if landed else "review",
         handed_over_patch_attachment_id=patch_attachment_id,
     )
 
@@ -2329,11 +2332,7 @@ def _handle_request_review(args: dict, **kw) -> str:
                 )
             run = kb.latest_run(conn, tid)
             landed = kb.get_task(conn, tid)
-            return _ok(
-                task_id=tid,
-                run_id=run.id if run else None,
-                status=landed.status if landed else "review",
-            )
+            return _ok(task_id=tid, run_id=run.id if run else None, status=landed.status if landed else "review")
         finally:
             conn.close()
     except ValueError as e:
