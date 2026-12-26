@@ -1,0 +1,289 @@
+{
+  "body": {
+    "data": {
+      "attachments": [],
+      "board": {
+        "counts": {
+          "archived": 0,
+          "blocked": 0,
+          "done": 3,
+          "ready": 0,
+          "review": 0,
+          "running": 0,
+          "scheduled": 0,
+          "todo": 0,
+          "triage": 0
+        },
+        "name": "Breakfast Pilot",
+        "project_id": "p_1535c7bc10e99a81d79e555e",
+        "slug": "breakfast-pilot",
+        "total": 3
+      },
+      "columns": [
+        {
+          "name": "triage",
+          "tasks": []
+        },
+        {
+          "name": "todo",
+          "tasks": []
+        },
+        {
+          "name": "scheduled",
+          "tasks": []
+        },
+        {
+          "name": "ready",
+          "tasks": []
+        },
+        {
+          "name": "running",
+          "tasks": []
+        },
+        {
+          "name": "blocked",
+          "tasks": []
+        },
+        {
+          "name": "review",
+          "tasks": []
+        },
+        {
+          "name": "done",
+          "tasks": [
+            {
+              "assignee_name": "default",
+              "child_ids": [],
+              "event_revision": 10,
+              "id": "t_112a104b",
+              "parent_ids": [],
+              "responsibility": null,
+              "review_state": "none",
+              "risk_tier": null,
+              "risk_tier_raised": false,
+              "stopped_work": "none",
+              "title": "Write the invitation",
+              "updated_at": "2026-09-21T14:15:20Z"
+            },
+            {
+              "assignee_name": "default",
+              "child_ids": [],
+              "event_revision": 4,
+              "id": "t_172f84a6",
+              "parent_ids": [],
+              "responsibility": null,
+              "review_state": "none",
+              "risk_tier": null,
+              "risk_tier_raised": false,
+              "stopped_work": "none",
+              "title": "Write the breakfast flyer",
+              "updated_at": "2026-09-21T14:13:20Z"
+            },
+            {
+              "assignee_name": "default",
+              "child_ids": [],
+              "event_revision": 7,
+              "id": "t_cc2dc8d8",
+              "parent_ids": [],
+              "responsibility": null,
+              "review_state": "none",
+              "risk_tier": null,
+              "risk_tier_raised": false,
+              "stopped_work": "none",
+              "title": "Write the birthday note",
+              "updated_at": "2026-09-21T14:14:20Z"
+            }
+          ]
+        }
+      ],
+      "owner_results": {
+        "omitted": 0,
+        "results": [
+          {
+            "checks": [],
+            "completed_at": "2026-09-21T14:15:20Z",
+            "limits": [],
+            "notes": [
+              "Die Einladung ist da."
+            ],
+            "title": "Write the invitation",
+            "warnings": [
+              "The note is not shown in full, because part of it could not be shown safely. Ask Raphael to say it again in plain words.",
+              "No questions to check before printing were saved with this work. That does not mean it is ready to print.",
+              "No limits were saved with this work. There may be limits that nobody wrote down.",
+              "No complete test of this work is on record. Look at it yourself before you use it."
+            ],
+            "work_key": "wi_ca06976a725ab2c0"
+          },
+          {
+            "checks": [],
+            "completed_at": "2026-09-21T14:14:20Z",
+            "limits": [],
+            "notes": [
+              "Alles Gute zum Geburtstag!"
+            ],
+            "title": "Write the birthday note",
+            "warnings": [
+              "No questions to check before printing were saved with this work. That does not mean it is ready to print.",
+              "No limits were saved with this work. There may be limits that nobody wrote down.",
+              "No complete test of this work is on record. Look at it yourself before you use it."
+            ],
+            "work_key": "wi_5dc3c2c2a9cbd41f"
+          },
+          {
+            "checks": [
+              "Is 4,90 the right price?"
+            ],
+            "completed_at": "2026-09-21T14:13:20Z",
+            "limits": [
+              "Nobody has printed the flyer yet."
+            ],
+            "notes": [
+              "Der Flyer ist da.\n\nMontag bis Samstag, 8 bis 11 Uhr."
+            ],
+            "title": "Write the breakfast flyer",
+            "warnings": [
+              "No complete test of this work is on record. Look at it yourself before you use it."
+            ],
+            "work_key": "wi_005d4e8f8cdcc47b"
+          }
+        ]
+      },
+      "project": {
+        "archived": false,
+        "board": "breakfast-pilot",
+        "description": null,
+        "id": "p_1535c7bc10e99a81d79e555e",
+        "name": "Breakfast Pilot",
+        "slug": "breakfast-pilot"
+      },
+      "runs": [
+        {
+          "finished_at": "2026-09-21T14:15:20Z",
+          "receipt": {
+            "cost": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative cost."
+            },
+            "evidence": {
+              "kind": "project_activity",
+              "state": "available"
+            },
+            "external_effect": {
+              "state": "unknown",
+              "summary": "This record does not confirm whether an external service changed."
+            },
+            "outcome": "completed",
+            "runtime": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative model route."
+            },
+            "summary": "Work finished."
+          },
+          "started_at": "2026-09-21T14:15:20Z"
+        },
+        {
+          "finished_at": "2026-09-21T14:14:20Z",
+          "receipt": {
+            "cost": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative cost."
+            },
+            "evidence": {
+              "kind": "project_activity",
+              "state": "available"
+            },
+            "external_effect": {
+              "state": "unknown",
+              "summary": "This record does not confirm whether an external service changed."
+            },
+            "outcome": "completed",
+            "runtime": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative model route."
+            },
+            "summary": "Work finished."
+          },
+          "started_at": "2026-09-21T14:14:20Z"
+        },
+        {
+          "finished_at": "2026-09-21T14:13:20Z",
+          "receipt": {
+            "cost": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative cost."
+            },
+            "evidence": {
+              "kind": "project_activity",
+              "state": "available"
+            },
+            "external_effect": {
+              "state": "unknown",
+              "summary": "This record does not confirm whether an external service changed."
+            },
+            "outcome": "completed",
+            "runtime": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative model route."
+            },
+            "summary": "Work finished."
+          },
+          "started_at": "2026-09-21T14:13:20Z"
+        }
+      ],
+      "steward": {
+        "active_work": [],
+        "counts": {
+          "awaiting_review": 0,
+          "completed_in_window": 3,
+          "needs_attention": 0,
+          "open": 0
+        },
+        "decisions_needed": [],
+        "execution": {
+          "paused": false,
+          "state": "complete",
+          "summary": "The approved work is complete."
+        },
+        "generated_at": "2026-09-21T14:13:20Z",
+        "lookback_days": 7,
+        "needs_attention": [],
+        "progress": [
+          {
+            "completed_at": "2026-09-21T14:15:20Z",
+            "title": "Write the invitation"
+          },
+          {
+            "completed_at": "2026-09-21T14:14:20Z",
+            "title": "Write the birthday note"
+          },
+          {
+            "completed_at": "2026-09-21T14:13:20Z",
+            "title": "Write the breakfast flyer"
+          }
+        ],
+        "project": {
+          "name": "Breakfast Pilot"
+        },
+        "schema_version": 2,
+        "stale_candidates": [],
+        "truncated": {
+          "active_work": false,
+          "decisions_needed": false,
+          "needs_attention": false,
+          "progress": false,
+          "stale_candidates": false
+        }
+      },
+      "truncated": {
+        "attachments": false,
+        "runs": false,
+        "tasks": false,
+        "workers": false
+      },
+      "workers": []
+    },
+    "object": "hermes.owner_workspace.project_snapshot"
+  },
+  "status": 200
+}
