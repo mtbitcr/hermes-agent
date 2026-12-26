@@ -109,6 +109,10 @@ _UNRECORDED = -1
 
 # The end of a sentence. A line that goes on in the next one is none.
 _SENTENCE_END = re.compile(r"(?<=[.!?:;])(?<!\s\w\.)\s+|(?<!\s)\s+[–—]\s+|\n(?![a-zäöüß])")
+# The same for the check of secrets, where "!" and "?" can be the last sign of a value: "Sommer2026! ist das Passwort".
+_SECRET_SENTENCE_END = re.compile(
+    r"(?<=[.:;])(?<!\s\w\.)\s+|(?<=[!?])\s+(?![a-zäöüß(\[])|(?<!\s)\s+[–—]\s+|\n(?![a-zäöüß])"
+)
 
 # What a person calls a credential, and the words in the place of its value
 # that are none: "the password is missing", "mit dem Passwort anmelden".
@@ -123,7 +127,7 @@ _CREDENTIAL = (
     r"|\bpwd?\b|\bpassw\b\.?|\bwpa[23]?\b)"
 )
 # Other names of a password, a code or a key, also for more than one of them. The check reads each of them as
-# "password", so that its rules stay as fast as they are. Only its capitals tell a TAN from the colour "tan".
+# "password" or "passcode", so that its rules stay as fast as they are. Only its capitals tell a TAN from the colour "tan".
 _OTHER_NAMES = re.compile(
     r"(?i)(?:(?:pass|kenn)wörtern?|paßw(?:ort|örtern?)|(?:tür|alarm|safe|tresor|zugangs)[- ]?codes)\b"
     r"|\b(?=[^\W\d_]{3})(?:(?:zugriffs|zutritts|eingangs|sicherheits|geheim|freischalt|aktivierungs|entsperr"
@@ -139,27 +143,45 @@ _NO_VALUE = (
     r"(?:not?|none|never|now|still|already|only|the|an?|your|our|my|in|on|at|for|from|to|of|by|and|or|if|that|which|when"
     r"|is|are|was|has|you|we|it|here|there|below|above|once|twice|again|first|page|field|form|box|prompt|hint|please|see|ask"
     r"|missing|unknown|known|secret|correct|wrong|right|empty|hidden|safe|private|optional|new|old|gone|lost|valid|invalid"
-    r"|strong|weak|easy|simple|long|short|open|set|different"
+    r"|strong|weak|easy|simple|long|short|open|set|different|important|ready|necessary|available|mandatory|forgotten"
+    r"|written|given|chosen|sent|shorter|longer|stronger|better|case-sensitive"
     r"|nicht|nie|noch|nur|schon|jetzt|bitte|siehe|frag|der|die|das|dem|den|ein|eine|kein|keine|dein|deine|mir|dir|ihr|uns|euch"
     r"|im|am|an|auf|aus|bei|für|von|vom|zum|zur|und|oder|wenn|wie|hier|dort|weg|seite|feld|abfrage|pflicht"
     r"|falsch|richtig|korrekt|neu|alt|geheim|sicher|leer|offen|lang|kurz|einfach|stark|schwach|gleich|unbekannt|bekannt"
     r"|fehlt|steht|liegt|gilt|geht|kommt|kommst|öffnet|wird|will"
-    r"|(?-i:[a-zäöüß]+(?:ed|ing|iert|bar|lich|ig)|(?:un)?(?:ge|ver|be|ent|er|hinter|an|auf|ein|aus|ab|vor|zu)[a-zäöüß]+(?:t|en)"
+    # A form of a verb, but not "schmetterling", "abendbrot" or "erdbeeren", which only end like one.
+    r"|(?-i:(?![a-zäöüß]*(?:brot|kunft|beeren|blumen|kuchen|garten|nicht|saft|geist|gespenst|seed|weed|bed|honig|könig"
+    r"|nachbar)\b)(?:[a-zäöüß]+(?:ed|iert|bar|lich|ig)|(?:un)?(?:ge|ver|be|ent|er|hinter|an|auf|ein|aus|ab|vor|zu)"
+    r"[a-zäöüß]+(?:t|en))|(?:pend|wait|work|fail|expir|chang|com|follow|load|runn|be|remain|exist|match|rotat|block"
+    r"|confus|ask|us|need|go|show|hash|handl|shar|cach)ing|länger|kürzer|stärker|sicherer|besser|anders|bereit"
     r"|öffnen|starten|schützen|sichern|ändern))(?![\w-])"
 )
 _UNIT = (
     r"(?:uhr|h|am|pm|min\w*|sek\w*|sec\w*|cm|mm|m|ml|l|g|gramm|dag|kg|kb|mb|gb|px|pt|bytes?|zeichen|characters?|eur|euro|€|%"
     r"|x|mal|times|stück|kuchen|cakes|personen|people|pages|seiten|words|wörter|exemplare\w*|copies)\b"
 )
+_THINGS = (
+    r"(?:lines?|rows?|tests?|tokens?|files?|times|errors?|entries|items|orders|users|guests|requests|changes|commits|cases"
+    r"|zeilen|dateien|fehler|einträge|bestellungen|nutzer|gäste|aufrufe|treffer|flyers?|digits|ziffern)\b"
+)
 _CREDENTIAL_WORD = re.compile(rf"(?i){_CREDENTIAL}")
 # The value of a credential in the same sentence: letters and digits in one
 # word, or a number that is no date, price, year or amount. The quotes before it
 # are never given back: each one that is would search the rest of the word again.
+_NUMBER = (
+    rf"(?<!\bin\s)(?<!\bim\s)(?<!\bseit\s)(?<!\bsince\s)(?<!\bab\s)(?<!\bvon\s)(?<!\bfrom\s)(?<!\bbis\s)"
+    rf"(?<!\buntil\s)(?<!\bby\s)(?<!\bof\s)(?<!\bjahr\s)(?<!\byear\s)(?<!\bwurde\s)"
+    rf"\d{{4,}}\b(?![.,:/-]\d)(?!\s*{_UNIT})"
+)
 _CREDENTIAL_VALUE = re.compile(
-    rf"(?ix) (?<!\S)[\"'„“‚(]*+(?: (?!\d[\d.,:/×x-]*{_UNIT}) (?!wpa\d\b) (?=\S*\d)(?=\S*[^\W\d_])\S{{4,}}"
-    rf" | (?<!\bin\s)(?<!\bim\s)(?<!\bseit\s)(?<!\bsince\s)(?<!\bab\s)(?<!\bvon\s)(?<!\bfrom\s)(?<!\bbis\s)"
-    rf"   (?<!\buntil\s)(?<!\bby\s)(?<!\bof\s)(?<!\bjahr\s)(?<!\byear\s)(?<!\bwurde\s)"
-    rf"   \d{{4,}}\b(?![.,:/-]\d)(?!\s*{_UNIT}) )"
+    rf"(?ix) (?<!\S)[\"'„“‚(]*+(?: (?!\d[\d.,:/×x-]*{_UNIT}) (?!wpa\d\b) (?=\S*\d)(?=\S*[^\W\d_])\S{{4,}} | {_NUMBER} )"
+)
+_CODE_VALUE = re.compile(
+    rf"(?ix) (?<!\S)[\"'„“‚(*_`\[]*+ (?:(?<=\bto\s)|(?<=\bauf\s)|(?<=\bis\s)|(?<=\bist\s)|(?<=\bmit\s)|(?<=\bwith\s)"
+    rf"|(?<=\bcode\s)|(?!(?:19|20)\d\d\b)) (?: {_NUMBER} (?!\s*{_THINGS})"
+    # Capitals and digits in groups or well mixed: "A7B9-C3D4". The name of a standard is none.
+    rf" | (?-i:(?!(?:ISO|RFC|CVE|SHA|HTTPS?|UTF|BASE|CRC|AES|RSA|WIN|ARM)[-\d])(?=[A-Z-]{{0,20}}\d)(?=[\d-]{{0,20}}[A-Z])"
+    rf"(?:[A-Z0-9]{{3,8}}(?:-[A-Z0-9]{{3,8}})+|(?=(?:[A-Z]*\d){{2}})(?=(?:\d*[A-Z]){{2}})[A-Z0-9]{{6,12}}))(?![\w-]) )"
 )
 # Behind a label over several lines, and in a sentence as a word alone.
 _SECRETS = [re.compile(rule["pattern"]) for rule in OWNER_TEXT_POLICY["rules"]["groups"]["secrets"].values()]
@@ -193,7 +215,7 @@ _SPOKEN_CODES = [
         # Up to five words can say where it belongs: "the code at the back door is".
         rf"(?:(?:zahlen)?codes?|alarmanlage)\b"
         rf"(?:(?:[^\S\n]{{1,8}}+[\w-]{{1,30}}+){{1,5}}?(?=[^\S\n]{{0,8}}+[:=]|[^\S\n]{{1,8}}+{_GIVES}))?"
-        rf"[\s-]*(?:{_GIVES}\s*)?(?:[:=]\s*)?[\"'„“‚]*+\d(?:[^\S\n]?\d){{3,}}\b(?!\s*{_UNIT})",
+        rf"[\s-]*(?:{_GIVES}\s*)?(?:[:=]\s*)?[\"'„“‚]*+\d(?:[^\S\n]?\d){{3,}}\b(?!\s*(?:{_UNIT}|{_THINGS}))",
         # The code before its name.
         r"\b\d{4,}+[\"'“”’]*+[^\S\n]{1,8}+(?:(?:is|ist)\s(?:der|the|your|our|dein|unser)|als|as(?:\sthe)?)\scode\b",
         # A key or an access that is given like a password, or as the digits of a Wi-Fi password. This rule
@@ -204,6 +226,168 @@ _SPOKEN_CODES = [
         r"(?:\d{8,}|(?=\S{0,200}\d)(?=\S{0,200}[^\W\d_])\S{4,})",
     )
 ]
+
+
+def _any_of(words: str) -> str:
+    """A pattern for each of the words. Grouped by its first letter, one look rules most of them out."""
+    groups: dict[str, list[str]] = {}
+    for word in words.split():
+        groups.setdefault(word[0], []).append(word[1:])
+    return "(?:" + "|".join(f"{letter}(?:{'|'.join(rest)})" for letter, rest in groups.items()) + ")"
+
+
+# Only these can be an ordinary word. The value of a token, a PIN or a door code never is one.
+_PASSWORD = (
+    r"(?:pass(?:wor[dt]|phrase)s?\b|kennwort\b|code[- ]?wor[dt]\b|\bpwd?\b|\bpassw\b\.?"
+    r"|(?:wlan|wi-?fi|netzwerk|network)[- ]?(?:schlüssel|key)\b)"
+)
+# A password can be an ordinary word. Then only its place tells that it is one, and these words, which also
+# stand next to the name of a password, are none: a part of its name ("password manager"), a verb, a time.
+_NO_WORD = rf"(?:{_NO_VALUE}|(?:[a-z]+(?:al|ul|re|fe|te|ar|on|ct|er|nt|ck|en)ly|" + _any_of(
+    r"pass(?:word|wort|wörter)s? passcode[s]? kenn(?:wort|wörter) code[s]? key[s]? user[s]? username benutzer benutzername login name[ns]?"
+    r" reset manager[s]? change[s]? policy policies rule[s]? protection strength length list[es]? sheet file[s]? stor(?:e|age)"
+    r" vault generator[s]? recovery link[s]? mail[s]? email[s]? e-mail[s]? message[s]? dialog[s]? screen[s]? window[s]? input[s]?"
+    r" entry entries button[s]? label[s]? text[s]? line[s]? column[s]? row[s]? table[s]? section[s]? setting[s]? option[s]?"
+    r" update[s]? check[s]? test[s]? access request[s]? question[s]? problem[s]? issue[s]? error[s]? attempt[s]? expiry expiration"
+    r" rotation hash(?:es)? encryption security card[s]? note[s]? reminder[s]? step[s]? process management function[s]? feature[s]?"
+    r" support auth authentication verification confirmation validation requirement[s]? type[s]? value[s]? variable[s]? string[s]?"
+    r" number[s]? digit[s]? letter[s]? character[s]? word[s]? sign[s]? grant[s]? flow[s]? gate[s]? mode[s]? prompts fields pages forms"
+    r" can could may might must shall should would does did had have be been being needs belongs applies goes comes works opens expires"
+    r" stays remains means looks appears contains gets got lies sits serves acts counts matters helps protects says fits"
+    r" with without before after until because since while as but than then also too soon today tomorrow yesterday later every each"
+    r" per via into onto over under between against about during where who whose why how what this these those such same other"
+    r" another next last more less most very quite pretty really just even much well far back away down up out off along around"
+    r" online offline together alone instead anyway either else any all both some something anything nothing everything someone"
+    r" anyone everyone nobody them him her his their its"
+    r" manager wechsel länge regel[n]? liste[n]? zettel karte[n]? hinweis[e]? eingabe[n]? anzeige schutz stärke änderung[en]*"
+    r" soll(?:te|ten|test|st|en)? kann(?:st)? können könnte[n]? muss(?:t)? müssen müsste[n]? darf(?:st)? dürfen dürfte[n]? mag"
+    r" ist wurde[n]? werden wirst habe[n]? hast hat hatte[n]? bin bist sind sein war waren bleibt bleiben lautet lauten heißt heißen"
+    r" schick(?:e|en|st|t)? send(?:e|en|est|et)? geb(?:e|en|t)? gib(?:st|t)? nenn(?:e|en|st|t)? sag(?:e|en|st|t)? setz(?:e|en|t)?"
+    r" lösch(?:e|en|t)? teil(?:e|en|st|t)? speicher[nt]? merk(?:e|en|st|t)? prüf(?:e|en|st|t)? test(?:e|en|et) wechsel[nt]?"
+    r" tausch(?:e|en|t)? brauch(?:e|en|st|t)? kenn(?:e|en|st|t)? weiß wissen find(?:e|en|est|et)? les(?:e|en|t)? schreib(?:e|en|st|t)?"
+    r" notier(?:e|en|st) hol(?:e|en|st|t)? such(?:e|en|st|t)? nutz(?:e|en|t)? nimm(?:st|t)? nehmen mach(?:e|en|st|t)? lass(?:e|en|t)?"
+    r" zurücksetzen weitergeben mitteilen druck(?:e|en|st|t)? kopier(?:e|en|st) seh(?:e|en|t)? sieh(?:st|t)? zeig(?:e|en|st|t)?"
+    r" tipp(?:e|en|st|t)? wähl(?:e|en|st|t)? folg(?:en|t) fehlen gelten passt passen stimmt stimmen reicht reichen gehen kommen stehen"
+    r" liegen funktionier(?:t|en) dient zählt klebt hängt findet macht schützt läuft"
+    r" morgen heute gestern bald später sofort dann danach vorher immer wieder weiter weiterhin auch sehr ganz ziemlich zu mehr"
+    r" weniger als ob da dass damit weil denn doch mal hinten vorne oben unten drin raus selbst allein alle[mnrs]? jede[mnrs]?"
+    r" diese[mnrs]? dies jene[mnrs]? welche[mnrs]? niemand(?:em|en)? jemand(?:em|en)? etwas nichts einige viele was wer wem wen wo"
+    r" warum ihn ihm ihnen sie er es ich du wir man sich mich dich gegen ohne durch über unter zwischen während statt mit per"
+    r" online sowie bzw buchstaben zahlen ziffern wörter sätze namen wunsch anfrage nachfrage anraten deutsch englisch"
+    r" yes no none free ja nein bool boolean integer optional required hashing handling sharing caching typing provider[s]? channel[s]?"
+    r" guide[s]? server[s]? client[s]? backend[s]? plugin[s]? module[s]? tab[s]? one two three four five six seven eight nine ten"
+    r" ging gingen kam kamen lag lagen stand standen fiel blieb blieben capital[s]? großbuchstaben kleinbuchstaben once twice zwei drei vier fünf sechs sieben acht neun zehn einmal zweimal"
+) + r")(?![\w-])|(?-i:[A-Z]+\d?(?:_[A-Z]+\d?)+)\b)"
+# The marks around a value. Those before it are never given back.
+_OPEN = r"[\"'„“‚«»(\[*_`]*+"
+_SHUT = r"[\"'“”’‘«»)\]*_`]*"
+_WORD = rf"{_OPEN}(?=[^\W\d_])(?!{_NO_WORD})[^\W\d_][\w-]{{2,}}+"
+_WORD_END = (
+    rf"{_SHUT}(?:\s*(?:[.,;!?|)\]]|$)|\s+(?:now|until|since|from|for|after|before|again|and|or|on|already|today"
+    r"|jetzt|nun|bis|seit|ab|für|nach|vorher|wieder|und|oder|am|schon|heute)\b)"
+)
+_BE = (
+    r"(?:(?:(?:will|must|should|shall|can|has|have)\s+(?:be|been)|is|are|was|were|became|becomes|remains?|stays?|reads"
+    r"|ist|sind|war|waren|lautet|lauten|hei(?:ß|ss)t|hieß|bleibt|bleiben)\b)"
+)
+_SINCE = (
+    r"(?:now|still|then|again|currently|just|simply|only|really|always|jetzt|nun|weiterhin|weiter|noch|wieder|derzeit|aktuell"
+    r"|momentan|künftig|einfach|nur|immer|spel(?:led|t)|called|named|(?:the|das)\s+wor[dt]"
+    r"|(?:since|from|seit|ab)\s+[\w-]+(?:\s+on)?)"
+)
+_CHANGE = (
+    r"(?:set|reset|chang\w+|updat\w+|switch\w+|replac\w+|swapp\w+|(?:ge)?änder\w*|(?:ge|um)?setz\w*|(?:um)?(?:ge)?stell\w*"
+    r"|ersetz\w*|(?:ge)?tausch\w*|(?:ge)?wechsel\w*)"
+)
+_THE = r"(?:(?:the|a|an|our|your|my|new|das|die|der|ein|eine|unser|unsere|dein|deine|mein|meine|neue[ns]?)\s+)"
+_NAMES_IT = rf"(?:(?:{_PASSWORD}|zugangsdaten\b)(?!\s+(?:page|field|form|box|prompt|list|seite|feld|manager)\b))"
+_PLAIN_SECRETS = [
+    re.compile(rf"(?ixm) {pattern}")
+    for pattern in (
+        # "The password for the page is still butterfly", "das Passwort lautet seit gestern kirschkuchen".
+        # The way to the verb never crosses a second name: that one starts a search of its own.
+        rf"{_NAMES_IT}(?:,?\s+(?!{_NAMES_IT})[\w-]+){{0,6}}?,?\s+{_BE}\s+"
+        rf"(?:{_SINCE}\s+){{0,2}}?(?:(?:correct|right|secret|hidden|open|old|new)\s+(?={_WORD}\s+{_WORD}))?(?:{_WORD}\s+){{0,3}}?{_WORD}{_WORD_END}",
+        rf"{_PASSWORD}\s+(?:muss|soll|sollte|wird)\s+(?:{_SINCE}\s+)?{_WORD}{_SHUT}\s+(?:sein|heißen|lauten|bleiben)\b",
+        # Directly behind the name: "the password butterfly works", "Passwort – kirschkuchen", "password -> butterfly".
+        rf"{_PASSWORD}{_SHUT}(?:\s*(?:[-=]>|→|\?)\s*|[^\S\n]+[–—-][^\S\n]+|[^\S\n]*(?=[(\[])|[^\S\n]+){_WORD}(?:{_WORD_END}"
+        rf"|{_SHUT}\s+(?:works|opens|is|was|has|will|gilt|öffnet|funktioniert|passt|ist|wird|an|ein|eingeben|verwenden|nutzen|benutzen|nehmen)\b)",
+        # Behind the name of what it opens: "password for guests - sunflower", "Passwort [Gast]: sonnenblume".
+        rf"{_PASSWORD}(?:\s+(?:for|of|für|der|von|vom|im|am)\s+(?:[\w-]+\s+){{0,2}}?[\w-]+|\s*[(\[][^()\[\]\n]{{1,30}}[)\]])"
+        rf"(?:\s*(?:[:=]|[-=]>|→)|\s+[–—-])\s+{_WORD}{_WORD_END}",
+        # Before the name: "we agreed on butterfly as the password", "kirschkuchen ist das neue Passwort".
+        rf"(?<![\w-])(?=[^\W\d_][\w-]{{2,60}}+{_SHUT}\s{{1,4}}(?:as|als)\s)(?<!\bthe\s)(?<!\byour\s)(?<!\ba\s)(?<!\bden\s)(?<!\bdie\s)"
+        rf"(?<!\bdas\s)(?<!\bdeinen\s)(?<!\beinen\s)(?<!\bein\s){_WORD}{_SHUT}\s+(?:as|als)\s+{_THE}{{0,2}}[\w-]*?{_PASSWORD}",
+        rf"(?:^|(?<=[.!?:;,–—]\s)|(?<=[.!?\n])|\b(?:that|dass|think|glaube|use|enter|bitte|wor[dt])\s+){_OPEN}"
+        rf"(?=[^\W\d_][\w-]{{2,60}}+{_SHUT}\s{{1,4}}(?:is|was|ist|war|wird|bleibt)\s){_WORD}{_SHUT}\s+"
+        rf"(?:is|was|ist|war|wird|bleibt)\s+(?:(?:now|jetzt|nun|ab\s+\w+)\s+)?{_THE}{{1,2}}(?:[\w-]+\s+){{0,2}}?[\w-]*?{_PASSWORD}",
+        rf"^(?:(?:[-*•+]|\d{{1,3}}[.)])\s+)?{_WORD}{_SHUT}\s*[(\[]{_THE}?{_PASSWORD}[)\]]",
+        rf"\bmade\s+{_WORD}{_SHUT}\s+(?:the|our|my)\s+(?:[\w-]+\s+){{0,2}}?[\w-]*?{_PASSWORD}",
+        # "As the password I chose butterfly", "als Passwort gilt kirschkuchen".
+        rf"\b(?:as|als)\s+{_THE}{{0,2}}[\w-]*?{_PASSWORD}\s+(?:[\w-]+\s+){{0,3}}?{_WORD}(?:{_WORD_END}|{_SHUT}\s+(?:ge|ver|ein|fest)\w+)",
+        # "I updated the password to butterfly", "das Passwort habe ich durch kirschkuchen ersetzt".
+        rf"\b{_CHANGE}\s+(?:[\w-]+\s+){{0,4}}?[\w-]*?{_PASSWORD}\s+(?:from\s+\S+\s+)?(?:to|with|auf|zu|durch|gegen)\s+{_WORD}\b",
+        rf"{_PASSWORD}\s+(?:[\w-]+\s+){{0,3}}?{_CHANGE}\s+(?:from\s+\S+\s+|von\s+\S+\s+)?(?:to|with|auf|zu|durch|gegen)\s+{_WORD}\b",
+        rf"{_PASSWORD}\s+(?:[\w-]+\s+){{0,3}}?(?:auf|zu|durch|gegen)\s+{_WORD}{_SHUT}\s+{_CHANGE}\b",
+        # "It asks for a password, enter butterfly", "I changed the password. The new one is butterfly."
+        rf"{_PASSWORD}[^.!?\n]{{0,30}}?[,;:–—]\s+(?:then\s+|please\s+|bitte\s+|dann\s+)?"
+        rf"(?:enter|type|use|try|take|gib|nimm|tippe?|nutze?|verwende)\s+{_WORD}(?:{_WORD_END}|{_SHUT}\s+ein\b)",
+        rf"\b(?:the\s+new\s+one|das\s+neue)\s+{_BE}\s+(?:{_SINCE}\s+)?{_WORD}{_WORD_END}",
+        # Alone on the next line or below a blank line.
+        rf"^[^\n]{{0,60}}?{_PASSWORD}{_SHUT}:?{_SHUT}[^\S\n]*\n\s*{_WORD}{_SHUT}[.!?]?[^\S\n]*$",
+    )
+]
+# These rules can also match without a credential word.
+_SPOKEN_CODES += [
+    re.compile(rf"(?ixm) {pattern}")
+    for pattern in (
+        # "Type butterfly into the password field", "enter butterfly when the page asks for the password".
+        rf"\b(?:type|enter|put|write|insert|tippe?|gib|schreibe?|trage?)\s+{_WORD}{_SHUT}\s+"
+        rf"(?:into|in|to|at|under|when|where|if|for|ins?|im|bei|unter|für|wenn|falls|sobald)\b[^.!?\n]{{0,60}}?pass(?:word|wort)",
+        # Three digits only as the code itself. "Exit code 137" and "code: 404" are what a program answers.
+        r"(?-i:\bCV[VC]2?)\b[^.!?\n]{0,60}?(?<![\w.,:/-])\d{3,4}\b(?![.,:/-]\d)|\b\d{3,4}\b[^.!?\n]{0,30}?\b(?-i:CV[VC]2?)\b",
+        rf"(?:^|[,;(]\s*|\b(?:the|our|your|new|der|die|das|den|unser|neue[rn]?)\s+)(?:code|(?:zahlen)?kombination|combination|zahlenschloss"
+        rf"|tresor|safe)\s*(?:[:=]\s*|\s(?:is|ist|lautet|ist\s+auf)\s+\#?)(?!(?:20[0-6]|30[1-8]|4[0-2]\d|451|50[0-4])\b)\d{{3}}(?:\b|(?<=\#\d{{3}})\d+)"
+        rf"(?![.,:/-]\d|[\w-])(?!\s*(?:{_UNIT}|{_THINGS}))",
+        # The turns of a safe: "the combination is 66-40-12".
+        r"\b(?:combination|\w{0,20}kombination|zahlenschloss|tresor|safe)\b[^.!?\n]{0,40}?(?:\bis|\bist|\blautet|:|=)\s{0,4}"
+        r"\d{1,2}(?:\s?[-–]\s?\d{1,2}){2,}\b",
+        # A key of a door that has a number.
+        r"\b(?:keys?|schlüssel)\s+(?:for|to|für|zu|zum|zur|of|von|vom)\s+(?:[\w-]+\s+){0,2}?[\w-]*(?:door|gate|safe|lock|tür|tor|schloss|tresor)"
+        r"\s*(?::|\s(?:is|ist|lautet)\s)\s*\d{3,}\b",
+    )
+]
+# Names that can also mean something else. In one sentence with a value of their kind they name a secret.
+_CODE_NAME = re.compile(
+    r"(?i)(?<!\w)(?<!\bqr[-\s])(?<!rabatt[-\s])(?<!gutschein[-\s])(?<!discount[-\s])(?<!voucher[-\s])"
+    r"(?<!error[-\s])(?<!exit[-\s])(?<!status[-\s])(?:(?:zahlen|nummern|ziffern)?codes?|(?:zahlen|ziffern|tresor|safe)?kombination|combination|zahlenschloss|tresor"
+    r"|(?:the|our|my|your|den|dem|der|des|vom|zum|im|am|unser\w*|dein\w*|mein\w*)\s+safe(?!\s+(?:side|choice|way|option|bet|place|version|to|for))"
+    r"|(?<!\w\s)safe(?!\s+(?:to|for|side|choice|way)\b))\b"
+)
+_KEY_NAME = re.compile(r"(?i)(?:keys?(?!\s+visual)|schlüssel|\bsecrets?|\bpass|\bbenutzerdaten)\b")
+_KEY_VALUE = re.compile(
+    # The name of a standard or of a setting is none: "AES-128", "MEM0_API_KEY".
+    rf"(?<!\S){_OPEN}(?!(?:AES|SHA|HMAC|RSA|PKCS|DSA|ECDSA|Ed|OAuth|SigV|UTF|HTTP|ISO)[-#]?\d|[A-Z]+\d?(?:_[A-Z]+\d?)+\b)"
+    rf"(?:(?=[^\s=<>{{}}()/:.,;|]{{0,200}}\d)(?=[^\s=<>{{}}()/:.,;|]{{0,200}}[A-Z])[A-Za-z0-9][\w-]{{5,}}"
+    # In small letters only a long one, or one in groups: "8f3a9c2e7b1d4f60", "abcd-1234-efgh-5678".
+    r"|(?=(?:[a-z-]{0,20}\d){4})(?:[a-z0-9]{4,6}(?:-[a-z0-9]{4,6}){2,}|(?=\d{0,20}[a-z])[a-z0-9]{12,}|(?!20\d{6}\b)\d{8,})\b)"
+)
+_NAMED_VALUES = ((_CREDENTIAL_WORD, _CREDENTIAL_VALUE), (_CODE_NAME, _CODE_VALUE), (_KEY_NAME, _KEY_VALUE))
+# A sentence can speak of a name or a value in the one before it: "I changed the password. It is now butterfly.",
+# "Sommer2026! Das ist das Passwort." The check reads the name in the place of the pronoun, or both as one sentence.
+_ANY_NAME = rf"(?:{_CREDENTIAL}|\b(?:codes?|kombination|combination|keys?|schlüssel)\b)"
+_REFERS_BACK = re.compile(
+    rf"(?i)({_ANY_NAME})([^.!?\n]{{0,80}}[.!?:;,–—]\s{{1,4}}+)(?:it|they|es|er|sie|this|dieser|dieses)(?:\s+(?={_BE})|['’](?=s\b))"
+)
+# Its gaps are bounded, because the rule can start again at each space of a long one.
+_REFERS_ON = re.compile(
+    rf"(?i)(?<![\s.!?,;])[.!?,;]{{0,4}}\s{{1,4}}+(?:[–—-]\s{{1,4}}+)?(?:that|this|das|dies|so|it)(?:['’]s|\s+({_BE}))(?=(?:\s+[\w-]+){{0,4}}?\s+[\w-]*?{_ANY_NAME})"
+)
+_BELOW = re.compile(r"(?i)\b(?:below|unten|darunter|folgt|follows|next\s+line|nächste\w*\s+zeile|(?:at\s+the|am)\s+(?:end|bottom|ende))\b")
+_WORD_ALONE = re.compile(rf"(?ix) \A {_WORD} {_SHUT} [.!?]? \Z")
+_PASSWORD_NAME = re.compile(rf"(?i){_PASSWORD}")
+_CELL_VALUES = (*_NAMED_VALUES, (_PASSWORD_NAME, _WORD_ALONE))
+_WIDE_GAP = re.compile(r"[^\S\n]{2,}+|\n(?:[^\S\n]*+\n){2,}+")
 # Redaction also masks a telephone number, which hides its paragraph and not
 # the whole text.
 _TELEPHONE = re.compile(r"\+[1-9]\d{6,14}(?![A-Za-z0-9])")
@@ -825,21 +1009,82 @@ def _short_gap(gap: re.Match) -> str:
     return gap[0][:8] + "".join(dict.fromkeys(gap[0][8:]))
 
 
-def _holds_secret(text: str) -> bool:
-    """Whether the whole text holds a secret, also one that line breaks or blank lines split."""
-    named = _OTHER_NAMES.sub("password", text)
-    if named != text and _holds_secret(named):
-        return True
+def _in_a_table(text: str) -> bool:
+    """Whether a cell holds the secret that the heading of its column or the cell before it names."""
+    headings: list[list] = []
+    lines = text.splitlines()
+    for line, below in zip(lines, [*lines[1:], ""]):
+        if "|" not in line:
+            headings = []
+            continue
+        cells = [cell.strip(" \t*_`") for cell in line.strip().strip("|").split("|")]
+        if not line.strip(" \t|:-"):
+            continue
+        named = [[value for name, value in _CELL_VALUES if name.search(cell)] for cell in cells]
+        # A line above a rule is the heading and gives no value itself.
+        if not below.strip(" \t|:-") and "-" in below:
+            headings = named
+            continue
+        for cell, column, label in zip(cells, [*headings, *[[]] * len(cells)], [[], *named]):
+            if cell and " " not in cell and any(value.search(cell) for value in (*column, *label)):
+                return True
+        headings = headings or named
+    return False
+
+
+def _next_line(text: str, sentence: str) -> str:
+    """The first line with words behind the sentence."""
+    rest = text[text.find(sentence) + len(sentence):].lstrip()
+    return rest[:200].partition("\n")[0].strip()
+
+
+def _names_secret(text: str) -> bool:
+    """Whether a sentence names a secret and gives its value, in the next word or line at the latest."""
     if any(pattern.search(text) for pattern in _SPOKEN_CODES):
         return True
-    if _CREDENTIAL_WORD.search(text):
-        sentences = _SENTENCE_END.split(text)
-        if any(pattern.search(text) for pattern in _SPOKEN_SECRETS) or any(
-            # A single word behind the sentence can be the value it speaks of.
-            _CREDENTIAL_WORD.search(sentence) and _CREDENTIAL_VALUE.search(f"{sentence} {'' if ' ' in after else after}")
-            for sentence, after in zip(sentences, [*sentences[1:], ""])
-        ):
-            return True
+    if _CREDENTIAL_WORD.search(text) and any(pattern.search(text) for pattern in (*_SPOKEN_SECRETS, *_PLAIN_SECRETS)):
+        return True
+    names = [(name, value) for name, value in _NAMED_VALUES if name.search(text)]
+    if not names:
+        return False
+    if "|" in text and _in_a_table(text):
+        return True
+    sentences = [sentence.strip() for sentence in _SECRET_SENTENCE_END.split(text) if sentence.strip()]
+    below = _BELOW.search(text) and " ".join(sentence for sentence in sentences if " " not in sentence)
+    for name, value in names:
+        # "See below" sends the reader to a word that stands alone further down.
+        alone = bool(below) and value.search(below) is not None
+        for before, sentence, after in zip(["", *sentences], sentences, [*sentences[1:], ""]):
+            if not name.search(sentence):
+                continue
+            # A single word behind the sentence can be the value it speaks of, and one with a sign before it:
+            # "Here it is: Sommer2026! Please keep the password."
+            joined = " " not in after or sentence[-1] == ":" and name is not _CODE_NAME
+            told = before if " " not in before and before.endswith(("!", "?")) else ""
+            if value.search(f"{sentence} {after if joined else ''}") or told and value.search(told):
+                return True
+            if below and _BELOW.search(f"{sentence} {after}"):
+                if alone or _PASSWORD_NAME.search(sentence) and _WORD_ALONE.search(_next_line(text, after or sentence)):
+                    return True
+    return False
+
+
+def _holds_secret(text: str) -> bool:
+    """Whether the whole text holds a secret, by its own words or with one name for all of its kind."""
+    # A wide gap tells the rules nothing and costs them time.
+    short = _WIDE_GAP.sub(lambda gap: "\n\n" if "\n" in gap[0] else " ", text)
+    named = _OTHER_NAMES.sub(lambda name: "password" if re.search("(?i)w[oö]rt", name[0]) else "passcode", short)
+    # Twice for "It is for the till. It is butterfly.", and never as often as a hostile text asks for.
+    for _ in range(2):
+        named = _REFERS_BACK.sub(r"\1\2\1 ", named)
+    named = _REFERS_ON.sub(r" \1", named)
+    if named != short and (_names_secret(named) or _secret_in_lines(named)):
+        return True
+    return _names_secret(short) or _secret_in_lines(text)
+
+
+def _secret_in_lines(text: str) -> bool:
+    """Whether the form of a value gives a secret away, also one that line breaks or blank lines split."""
     if _secret_in_form(text):
         return True
     lines = [line.strip() for line in text.splitlines() if line.strip()]

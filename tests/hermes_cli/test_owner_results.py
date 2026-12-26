@@ -1773,6 +1773,54 @@ _HIDDEN = {
         # An umlaut in two characters, as some computers store it.
         "Der Tu\u0308rcode ist 4711.", "WLAN-Schlu\u0308ssel: sommer2026",
     ],
+    # A value that ends in a sign of its own, before its name or below a blank line.
+    "secrets that end in a sign": [
+        "Sommer2026! ist das Passwort für das WLAN.", "Ich habe Sommer2026! als Passwort gesetzt.",
+        "Bitte Sommer2026! als Passwort eingeben.", "I used Summer2026! as the password for the page.",
+        "Use Summer2026! as the password.", "Summer2026! is the password for the booking page.",
+        "Log in with anna and Summer2026! as password.", "Sommer2026! ist das Passwort.",
+        "Summer2026! is the password.", "I used Summer2026! as the password.",
+        "Ich habe Sommer2026! als Passwort genommen.", "Blume77! ist die neue PIN-Phrase und das Kennwort.",
+        "Kuchen88? ist das Kennwort für die Kasse.", "anna und Sommer2026! sind die Zugangsdaten.",
+        "Mit Sommer2026! als Passwort kommst du hinein.", "Passwort\n\nSommer2026!",
+        "Benutzer: anna\nPasswort: siehe unten\n\nSommer2026!",
+    ],
+    # A password that is an ordinary word.
+    "secrets that are a plain word": [
+        "The password was changed to butterfly.", "The password has been set to butterfly.",
+        "The password was set to butterfly.", "The password is set to butterfly.",
+        "I used butterfly as the password.", "Use butterfly as the password.", "I picked butterfly as the password.",
+        "butterfly is the password for the page.", "Password butterfly", "User anna, password butterfly",
+        "Password for the page: butterfly", "The Wi-Fi password is butterfly now.", "Passwort kirschkuchen",
+        "Passwort Kirschkuchen", "Benutzer anna, Passwort kirschkuchen", "Passwort – kirschkuchen",
+        "Passwort (kirschkuchen)", "Passwort für die Seite: kirschkuchen",
+        "Ich habe kirschkuchen als Passwort gesetzt.", "kirschkuchen ist das Passwort für das WLAN.",
+        "Kirschkuchen ist das Passwort.", "Das Passwort bleibt kirschkuchen.",
+        "Das Passwort lautet jetzt kirschkuchen.", "Das Passwort ist ab heute kirschkuchen.",
+        "Das WLAN hat das Passwort kirschkuchen.",
+    ],
+    # A code of a door or a safe that is called just so.
+    "secrets by the name code": [
+        "I set the code to 4711.", "I changed the code to 4711.", "The code will be 4711.", "The code stays 4711.",
+        "The code for the back door of the shop in the yard is 4711.", "The door opens with 4711, that is the code.",
+        "The combination is 4711.", "Ich habe den Code auf 4711 gesetzt.", "Ich habe den Code auf 4711 geändert.",
+        "Den Code habe ich auf 4711 geändert.", "Der Code bleibt 4711.", "Der Code heißt 4711.",
+        "Der neue Code heißt 4711.", "Der Code für die hintere Tür im Hof beim Lager ist 4711.",
+        "Tippe 4711 ein, das ist der Code.", "Die Kombination ist 4711.", "Code (neu): 4711", "Code (4711)",
+        "Code – 4711", "Zahlenschloss: 4711", "Safe: 4711", "Tresor: 4711", "CVC 123", "Code: 471",
+    ],
+    # A key, a pass or a secret that is called just so.
+    "secrets by the name key": [
+        "Use the key ABCD-1234-EFGH-5678.", "Enter the key ABCD-1234-EFGH-5678.",
+        "Enter the key ABCD-1234-EFGH-5678 to start the program.", "I entered ABCD-1234-EFGH-5678 as the key.",
+        "The key is now ABCD-1234-EFGH-5678.", "The key is: ABCD-1234-EFGH-5678",
+        "The key for the program is ABCD-1234-EFGH-5678.", "Schlüssel ABCD-1234-EFGH-5678",
+        "Schlüssel (neu): ABCD-1234-EFGH-5678", "Der Schlüssel ist jetzt ABCD-1234-EFGH-5678.",
+        "Der Schlüssel für das Programm ist ABCD-1234-EFGH-5678.",
+        "Der Schlüssel für das Programm lautet ABCD-1234-EFGH-5678.",
+        "Mit dem Schlüssel ABCD-1234-EFGH-5678 startet das Programm.", "Pass Blume77", "Secret ABCD-1234",
+        "Benutzerdaten: Blume77",
+    ],
     "places by a plain address": [
         "Hauptstr 5", "Taborstraße Nr. 5", "Taborstraße Nummer 5", "Tabor-Str 5", "Mariahilfer Gürtel 20",
         "Neubauer Kai 4", "Graben 12", "Wien 1020", "Cafe Anna, Wien 1020", "Graz 8010",
@@ -1883,6 +1931,97 @@ _SHOWN = {
 }
 
 
+# The same class in other words. The check itself reads these, so that many of them cost little time.
+_MORE_HIDDEN = {
+    "a plain word in English": [
+        "The password for the booking page is now butterfly.", "As the password I chose butterfly.", "I made butterfly the password.",
+        "The password must be butterfly.", "Your password: butterfly!", "Password -> butterfly", "* Password butterfly",
+        '"butterfly" is the password.', "The password butterfly works on every device.", "The password? butterfly.",
+        "Enter butterfly when the page asks for the password.", "We agreed on butterfly as the password.",
+        "The password changed from rose to butterfly.", "User: anna / Password: butterfly", "The password is **butterfly**.",
+        "I changed the password. It is now butterfly.", "The password is new. It is for the till. It is butterfly.",
+        "butterfly (password)", "Password [guest]: sunflower", "The admin password stays sunflower until Friday.",
+        "The passphrase is correct horse battery staple.", "The new password for the till is marmalade.",
+        "The password has not changed, it is still marmalade.", "Password for the till – marmalade",
+        "The password will change to marmalade on Monday.", "The password was marmalade before.",
+    ],
+    "a plain word in German": [
+        "Als Passwort habe ich kirschkuchen gewählt.", "Das Passwort wird ab Montag kirschkuchen sein.",
+        "Das Passwort soll kirschkuchen heißen.", "Passwort = kirschkuchen", "Das Passwort (kirschkuchen) steht auf der Karte.",
+        "Gib kirschkuchen in das Passwortfeld ein.", "kirschkuchen – das ist das Passwort.",
+        "Das alte Passwort habe ich durch kirschkuchen ersetzt.", "Das Gästepasswort ist seit Montag kirschkuchen.",
+        "Ich habe das Passwort geändert. Es lautet jetzt kirschkuchen.", "WLAN Cafe-Gast (Passwort kirschkuchen)",
+        "Passwort: schmetterling", "Passwort: erdbeeren", "Das Passwort ist zukunft.", "Das Passwort ist blauer himmel.",
+        "Das Kennwort der Kasse wurde auf sonnenblume gesetzt.", "Als neues Passwort habe ich marillenknödel eingetragen.",
+        "Das Passwort, das du brauchst, ist marillenknödel.", "Ich habe als Kennwort marillenknödel genommen.",
+        "Das Losungswort ist marillenknödel.", "Der WLAN-Schlüssel lautet kirschkuchen.",
+    ],
+    "a sign at the end": [
+        "Sommer2026! lautet das neue Passwort.", "Mein Vorschlag war Sommer2026! Das ist jetzt das Passwort.",
+        "Nimm Sommer2026! für das WLAN-Passwort.", "Zugangsdaten: anna und Kuchen88!", "„Kuchen88!“ ist das Kennwort.",
+        "Willkommen2026! haben wir als Passwort vergeben.", "The password is Winter!2027?",
+        "Winter2027? is what you type as the password.", "- Password: Winter2027!", "Das Kennwort (Winter2027!) gilt ab morgen.",
+    ],
+    "a code": [
+        "As the code I chose 4711.", "The safe opens with 4711.", "The code changed from 4711 to 4712.", "Combination 4711",
+        "The code (4711) is on the card.", "Press 4711 when the door asks for the code.", "The code is #4711.",
+        "I changed the code. It is now 4711.", "Ab Montag ist der Code 4711.", "Stell das Zahlenschloss auf 4711.",
+        "Die Zahlenkombination ist 4711.", "Der Code? 4711!", "4711 eintippen, das ist der Code für die Tür",
+        "Tresor im Büro – 4711", "Der Code lautet A7B9-C3D4.", "The CVC on the back is 123.", "Der Code ist 471.",
+        "Kombination: 471", "Type 9031 to open the door, that code works all day.", "Der Tresor hat jetzt 9031.",
+        "Der Alarm geht mit 9031 aus, das ist unser Code.", "New code from Monday: 9031", "code=9031", "Der Code ist 1987.",
+    ],
+    "a key": [
+        "The key is ABCD-1234-EFGH-5678 for the program.", "ABCD-1234-EFGH-5678 ist der Schlüssel.",
+        "The program wants a key: ABCD-1234-EFGH-5678.", "Use key 8f3a9c2e7b1d4f60.", "Use the key 47114711.",
+        "The key is SK_LIVE_9A8B7C6D.", "Produktkey ABCD-1234-EFGH-5678", "anna / Blume77 sind die Benutzerdaten.",
+        "The secret for the page is Marmalade9031.", "Pass: Marmalade9031", "I typed in the key WXYZ-9031-QRST-7788 and it works.",
+        "Der Schlüssel WXYZ-9031-QRST-7788 ist eingetragen.", "The key for the back door is 4711.",
+    ],
+    "several lines": [
+        "Password:\nbutterfly", "Kennwort\n\nkirschkuchen", "Code\n9031", "Schlüssel\nABCD-1234-EFGH-5678",
+        "The password is below.\n\nSummer2026!", "Schlüssel: siehe unten\n\nABCD-1234-EFGH-5678",
+        "Passwort steht hier:\n\n\n\nSommer2026!", "The password is         butterfly.",
+        "| Name | Passwort |\n|---|---|\n| Cafe | kirschkuchen |", "| Safe | 4711 |", "| Password | butterfly |",
+        "| Program | Key |\n|---|---|\n| Word | ABCD-1234-EFGH-5678 |", "Benutzer | Passwort\nanna | kirschkuchen",
+    ],
+}
+_MORE_SHOWN = {
+    "a password that is not told": [
+        "A password is required.", "Password reset", "The password is stored safely.", "The password must be longer.",
+        "Please choose a new password.", "The password is the same as before.", "The password was set by Anna.",
+        "The password is important.", "The password is up to you.", "The passwords are different.",
+        "The password email arrives within a minute.", "I tested the password reset with three guests.",
+        "I wrote the password guide for the team.", "The password dialog is easier to read.",
+        "Password and user name are with Anna.", "The login works with the old password.",
+        "I changed the password. It is stored in the vault.", "The user name as well as the password are missing.",
+        "| User | Password |\n|---|---|\n| anna | missing |", "| Setting | Required |\n|---|---|\n| EMAIL_PASSWORD | yes |",
+        "Das Passwort muss geändert werden.", "Das Passwort kommt per Post.", "Passwort vergessen?", "Passwort-Manager",
+        "Das Passwort ist jetzt länger.", "Das Passwort bleibt gleich.", "Das Passwort wurde nicht geändert.",
+        "Ein Passwort wie das alte ist zu kurz.", "Passwort: bitte selbst wählen", "Das Passwort gilt für alle Geräte.",
+        "Der Gast fragt an der Theke nach dem Passwort.", "Das Kennwort verschickt Anna morgen.",
+        "Der Hinweis zum Passwort steht auf Seite 2.", "Das Passwort bekommst du von Anna.",
+    ],
+    "a code that is none of a door": [
+        "The code is ready.", "The code needs no change.", "code 404", "The error code was 404.", "The status code is 200.",
+        "HTTP code 500", "Exit code 137", "The client gets the error code `4130`.", "The code was written in May 2026.",
+        "The code passed 4711 tests.", "The zip code is missing.", "The discount code is SUMMER2026.",
+        "We printed the QR code on 1200 cards.", "Der Code ist kurz und sauber.", "Der Code 404 heißt, dass die Seite fehlt.",
+        "Der Code stammt aus 2024.", "Den QR-Code haben wir auf 1200 Karten gedruckt.", "Der Rabattcode SOMMER2026 gilt bis Ende August.",
+    ],
+    "a safe, a key or a combination": [
+        "It is safe to publish.", "Is it safe to print 1500 flyers?", "Keep the file in a safe place.", "The safe is in the office.",
+        "Safe travels to all guests!", "The menu is a combination of 12 dishes.", "The key point is the price.",
+        "The key figures for 2026 are in the table.", "The key dates are 24.12.2026 and 31.12.2026.", "Press the Enter key.",
+        "The key is under the mat.", "The secret of the cake is cinnamon.", "The tests pass.", "A boarding pass is not needed.",
+        "The page needs an AES-128 key.", "The secret MEM0_API_KEY is missing.", "Der Tresor wiegt 120 kg.",
+        "Die Kombination von 3 Schriften ist zu viel.", "Das Zahlenschloss ist neu.", "Der Schlüssel zum Erfolg ist Geduld.",
+        "Schlüssel: bei Anna", "Der Pass ist abgelaufen.", "Die Schlüsselzahlen stehen im Bericht.",
+    ],
+    "nothing to read": ["", " ", "\n\n\n", "|", "|---|\n|---|", "\x00", "Password", "Passwort:", "Code:\n\n", "🔑"],
+}
+
+
 def _wrong(sentences, right) -> list[str]:
     """The sentences for which ``right`` does not hold: a failure names every one of them at once."""
     return [sentence for sentence in sentences if not right(sentence)]
@@ -1902,6 +2041,16 @@ def test_no_sentence_of_this_kind_reaches_the_owner(project, kind):
     notes, checks, limits = ([], [], []) if kind.startswith("secrets") else (["Vorher.\n\nNachher."], [QUESTION], [LIMIT])
     warnings = [results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST]
     assert _wrong(works, lambda sentence: _shown(found[works[sentence]]) == (notes, checks, limits, warnings)) == []
+
+
+@pytest.mark.parametrize("kind", _MORE_HIDDEN)
+def test_a_secret_in_other_words_is_found(kind):
+    assert _wrong(_MORE_HIDDEN[kind], results._holds_secret) == []
+
+
+@pytest.mark.parametrize("kind", _MORE_SHOWN)
+def test_a_sentence_that_only_names_a_secret_holds_none(kind):
+    assert _wrong(_MORE_SHOWN[kind], lambda sentence: not results._holds_secret(sentence)) == []
 
 
 @pytest.mark.parametrize("kind", _HIDDEN)
@@ -2052,6 +2201,10 @@ def test_a_long_gap_in_a_line_stays_and_does_not_hold_up_the_read(project):
     # The names of a code, a key or a token, again and again without a value.
     *(("", sign, results._MAX_SOURCE_CHARACTERS, 1)
       for sign in ("code\t \t ", "Code am Eingang ", "Sicherheitscode ", "Token ", "4711 als ")),
+    # The start of a sentence that gives a plain word, a chain of "it is", a table, and a "see below" with nothing below.
+    *(("", sign, results._MAX_SOURCE_CHARACTERS, 1)
+      for sign in ("password is ", "password to ", "als Passwort ", "password. it is. ", "der safe ", "the key for the ",
+                   "password|a\n", "Passwort: siehe unten\n\n", "ABCD-", "password\n\n\n")),
 ])
 def test_a_long_run_of_one_sign_does_not_hold_up_the_read(project, start, sign, length, notes):
     for number in range(notes):
