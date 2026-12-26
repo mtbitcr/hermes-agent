@@ -24,6 +24,12 @@ from hermes_cli import kanban_db, owner_workspace as ow
 from hermes_cli.config import get_config_path
 from hermes_constants import get_hermes_home
 
+# The fixed question and its two choices, on the one line that these places show.
+_NEXT_LINE = (
+    "Raphael cannot go on with this work in the way it was planned. What should it do? "
+    "1. Find another way that needs nothing more from me. "
+    "2. Leave out the part that does not work, and finish the rest."
+)
 _REASON = "Please connect the placeholder calendar account."
 _QUESTION = "Which placeholder venue should we book?"
 _DECISION_FALLBACK = "Raphael needs your answer before this work can continue."
@@ -173,7 +179,7 @@ async def test_the_token_works_only_in_one_capabilities_parameter(owner):
         assert set(needed) == {
             "Book the placeholder room", "Choose the placeholder venue",
         }
-        assert needed["Book the placeholder room"]["reason"] == _REASON
+        assert needed["Book the placeholder room"]["reason"] == _NEXT_LINE
         assert needed["Choose the placeholder venue"]["reason"] == _QUESTION
         assert all(item["waiting_since"] for item in needed.values())
         assert granted["steward"]["execution"]["state"] == "waiting_for_you"
@@ -183,23 +189,23 @@ async def test_the_token_works_only_in_one_capabilities_parameter(owner):
             if "owner_wait" in task
         }
         assert {title: wait["reason"] for title, wait in owner_waits.items()} == {
-            "Book the placeholder room": _REASON,
+            "Book the placeholder room": _NEXT_LINE,
             "Choose the placeholder venue": _QUESTION,
         }
         assert sorted(
             run["receipt"]["stop_reason"] for run in granted["runs"]
             if "stop_reason" in run["receipt"]
-        ) == sorted([_REASON, _QUESTION])
+        ) == sorted([_NEXT_LINE, _QUESTION])
     # The existing capability still grants its own keys alongside.
     assert all("task_title" not in run for run in waiting["runs"])
     assert all("task_title" in run for run in combined["runs"])
 
-    # Granted on Decisions: the capability stop joins, with its own reason.
+    # Granted on Decisions: the capability stop joins, with its fixed question and choices.
     assert {
         (item["title"], item["kind"], item["reason"])
         for item in waiting_decisions["data"]
     } == {
-        ("Book the placeholder room", "owner_input", _REASON),
+        ("Book the placeholder room", "owner_input", _NEXT_LINE),
         ("Choose the placeholder venue", "owner_input", _QUESTION),
     }
 

@@ -2139,6 +2139,22 @@ def _handle_block(args: dict, **kw) -> str:
     ownership_err = _enforce_worker_task_ownership(tid)
     if ownership_err:
         return ownership_err
+    if args.get("kind") == "needs_input" and tid == os.environ.get("HERMES_KANBAN_TASK"):
+        from tools.kanban_ask_owner import _check_ask_owner_mode
+
+        # A declaration requires a dispatcher run. Keep the old path if the caller cannot make one.
+        if _check_ask_owner_mode() and (_worker_run_id(tid) or 0) > 0:
+            # The goal-mode gate below refuses capability, so name the way that this gate leaves open.
+            technical = (
+                "call kanban_complete and say what is missing; the completion judge decides."
+                if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1"
+                else "use the kind capability; the owner is then asked how to go on."
+            )
+            return tool_error(
+                "The owner reads this and is not a programmer. Ask one question with kanban_ask_owner: "
+                "plain words, and two to four choices when you can. If you lack a tool, a folder, an "
+                f"account or a machine, {technical}"
+            )
     reason = args.get("reason")
     if not reason or not str(reason).strip():
         return tool_error("reason is required — explain what input you need")
@@ -3853,7 +3869,8 @@ KANBAN_COMPLETE_SCHEMA = {
 KANBAN_BLOCK_SCHEMA = {
     "name": "kanban_block",
     "description": (
-        "Stop work on this task and route it according to WHY you're stuck. "
+        "On your assigned card, ask the owner one plain question with kanban_ask_owner and two to four "
+        "choices when possible, or use capability for a missing tool, folder, account or machine. "
         "Set ``kind`` to say which: 'dependency' (waiting on another task — "
         "goes to todo and auto-resumes when that task finishes, no human "
         "needed), 'needs_input' (you need a human decision/answer), "

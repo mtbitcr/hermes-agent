@@ -39,6 +39,12 @@ PROJECT = "Garden journal"
 TITLE = "Write the welcome text"
 REASON = "Which colour should the buttons be?"
 QUESTION = "Which home page should Raphael build?"
+# The question of a stop that keeps no words of its own, with its two choices.
+NEXT_STEP = (
+    "Raphael cannot go on with this work in the way it was planned. What should it do?\n"
+    "1. Find another way that needs nothing more from me.\n"
+    "2. Leave out the part that does not work, and finish the rest."
+)
 SENTENCES = (
     "A calm layout with a large photo at the top.",
     "A bold layout with a big title and two buttons.",
@@ -250,7 +256,7 @@ def test_every_stop_that_only_the_owner_ends_sends_one_and_a_loose_card_sends_no
     assert _tick(heads_up, runner) == 3
 
     assert sorted(_questions(telegram)) == sorted([
-        "Raphael needs access to the shop account.",
+        "Raphael cannot go on with this work in the way it was planned. What should it do?",
         "This work stopped for a short-lived reason. Should Raphael continue it?",
         kb.GAVE_UP_OWNER_REASON,
     ])
@@ -626,22 +632,24 @@ def test_the_heads_up_is_short_and_carries_no_internal_detail(root, heads_up, ow
     assert _tick(heads_up, runner) == 1
 
     [(_chat, text)] = telegram.sent
-    first, _question, last = text.split("\n")
+    first, *question, last = text.split("\n")
     assert len(text) < 4000
     assert first == f"Raphael needs your answer in {name}."
+    assert "\n".join(question) == NEXT_STEP
     assert last == "Please answer on Decisions in the app."
     with _board(project) as conn:
         runs = [str(row[0]) for row in conn.execute("SELECT id FROM task_runs WHERE task_id = ?", (task,))]
     assert runs
     for detail in (task, project["project_id"], project["board"], str(root), "hermes", *[f"run {r}" for r in runs]):
         assert detail not in text
-    assert not re.search(r"\d|/|\\|https?:|www\.", text)
+    # The numbers of the two choices are the only digits.
+    assert not re.search(r"\d|/|\\|https?:|www\.", text.replace(NEXT_STEP, ""))
 
 
-def test_an_overlong_question_is_cut_to_fit_and_keeps_the_name_and_decisions(
+def test_an_overlong_question_is_replaced_and_keeps_the_name_and_decisions(
     root, heads_up, project, telegram, runner, monkeypatch,
 ):
-    monkeypatch.setattr(ow, "owner_stop_reason", lambda value, **_kwargs: "word " * 1000)
+    monkeypatch.setattr(ow, "owner_wait_texts", lambda conn, waits: dict.fromkeys(waits, "word " * 1000))
     _waiting(project)
 
     assert _tick(heads_up, runner) == 1
@@ -650,7 +658,7 @@ def test_an_overlong_question_is_cut_to_fit_and_keeps_the_name_and_decisions(
     first, question, last = text.split("\n")
     assert len(text) <= heads_up.MAX_MESSAGE == 4000
     assert first == f"Raphael needs your answer in {PROJECT}."
-    assert question.endswith("…") and ("word " * 1000).startswith(question[:-1])
+    assert question == "Please open the question in Decisions."
     assert last == "Please answer on Decisions in the app."
 
 
@@ -1262,3 +1270,98 @@ def test_a_record_of_the_previous_version_sends_nothing_for_an_answered_stop_or_
     assert _tick(heads_up, runner) == 0
     assert telegram.sent == []
     assert _told(root) == {}
+
+
+def test_telegram_replaces_the_whole_worker_message(heads_up, project, telegram, runner):
+    _waiting(project, "Check the cake", kind="capability", reason="The browser has no working folder.")
+    _waiting(project, "Check the picture", kind="needs_input", reason="Which picture? " * 36)
+    assert _tick(heads_up, runner) == 2
+    assert telegram.sent == [
+        (HOME_CHAT, f"Raphael needs your answer in {PROJECT}.\n{NEXT_STEP}\nPlease answer on Decisions in the app."),
+    ] * 2
+
+
+def test_telegram_adds_no_choices_to_any_other_question(heads_up, project, telegram, runner):
+    _finding(project)
+    _asks_for_a_file(project, "test_file")
+    _waiting(project, "Ask the mailbox", reason=SHORT_REASON, kind="transient")
+    with _board(project) as conn:
+        asking = kb.create_task(conn, title="Pick a colour", assignee="writer", project_id=project["project_id"])
+        claimed = kb.claim_task(conn, asking)
+        assert claimed is not None
+        oq.declare_owner_question(
+            conn, asking, "question", REASON,
+            [{"n": 1, "sentence": "Use the green buttons."}, {"n": 2, "sentence": "Use the blue buttons."}], "optional",
+            board=project["board"], expected_run_id=claimed.current_run_id,
+        )
+        gone = kb.create_task(conn, title="Send the invite", assignee="writer", project_id=project["project_id"])
+        assert kb.claim_task(conn, gone) is not None
+        kb._record_spawn_failure(conn, gone, "spawn failed: /srv/x", failure_limit=1)
+    assert _tick(heads_up, runner) == 5
+    assert sorted(telegram.sent) == sorted(
+        (HOME_CHAT, f"Raphael needs your answer in {PROJECT}.\n{text}\nPlease answer on Decisions in the app.")
+        for text in (
+            FINDING, "May this work also add one check of the sign up form?", oq.BRIEF_TEXT, REASON,
+            kb.GAVE_UP_OWNER_REASON,
+        )
+    )
+
+
+def test_telegram_keeps_question_lines_and_replaces_masked_text(heads_up, project, telegram, runner):
+    reason = "How big?\nWhich  color?"
+    _waiting(project, "Choose a cake", reason=reason)
+    _waiting(project, "Check the picture", reason="Can I use " + "glpat-" + "z" * 20 + " for this?")
+    assert _tick(heads_up, runner) == 2
+    assert set(telegram.sent) == {
+        (HOME_CHAT, f"Raphael needs your answer in {PROJECT}.\n{text}\nPlease answer on Decisions in the app.")
+        for text in (reason, NEXT_STEP)
+    }
+
+
+@pytest.mark.parametrize("fails_at", [1, 2, 3])
+def test_a_failed_read_of_the_wait_texts_skips_the_board(
+    root, heads_up, project, telegram, runner, monkeypatch, fails_at,
+):
+    # The kernel answers a failed third read as no waits. The finding would then pass for a plain stop.
+    task = _finding(project)
+    real_open, real_texts = ow._open_read_only_sqlite, ow.owner_wait_texts
+    inside, reads = [], []
+
+    class _Board:
+        """The real board connection, except that one read of the wait texts fails."""
+
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self.conn, name)
+
+        def execute(self, sql, *args):
+            if inside:
+                reads.append(sql)
+                if len(reads) == fails_at:
+                    raise sqlite3.OperationalError("disk I/O error")
+            return self.conn.execute(sql, *args)
+
+    def opened(path, *, label):
+        conn = real_open(path, label=label)
+        return _Board(conn) if Path(path).name == "kanban.db" else conn
+
+    def texts(conn, waits):
+        inside.append(True)
+        try:
+            return real_texts(conn, waits)
+        finally:
+            inside.clear()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ow, "_open_read_only_sqlite", opened)
+        patch.setattr(ow, "owner_wait_texts", texts)
+        assert _tick(heads_up, runner) == 0
+    assert len(reads) >= fails_at
+    assert telegram.sent == []
+    assert not _record(root).exists()
+
+    assert _tick(heads_up, runner) == 1
+    assert _questions(telegram) == [FINDING]
+    assert _states(root) == {_key(project, task): "sent"}

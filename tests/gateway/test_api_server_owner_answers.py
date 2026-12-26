@@ -57,6 +57,8 @@ from tests.hermes_cli.test_owner_questions_feed import (
     _CHOICES,
     _CONTINUE,
     _FIXED,
+    _NEXT_CHOICES,
+    _NEXT_STEP,
     _PATH,
     _PLAIN,
     _QUESTION,
@@ -718,7 +720,7 @@ async def test_35_n_a_capability_stop_takes_an_answer_and_cards_with_inputs_or_o
         items = {card.task_id: await _listed(client, card) for card in (capability, needs_file, designer)}
         question = items[capability.task_id]["question"]
         taken = await _answer(client, items[capability.task_id]["decision_ref"], {
-            "stop_ref": question["stop_ref"], "choice": None, "words": _WORDS,
+            "stop_ref": question["stop_ref"], "choice": 1, "words": _WORDS,
         })
         refused = [
             await _answer(client, items[card.task_id]["decision_ref"], {
@@ -727,10 +729,12 @@ async def test_35_n_a_capability_stop_takes_an_answer_and_cards_with_inputs_or_o
             for card in (needs_file, designer) for choice in (None, 1)
         ]
 
-    assert (question["stop"], question["choices"], question["words"]) == ("plain", [], "required")
-    assert taken == _answered(items[capability.task_id]["decision_ref"], question["stop_ref"], None, True)
+    assert (question["stop"], question["choices"], question["words"]) == ("plain", _NEXT_CHOICES, "optional")
+    assert taken == _answered(items[capability.task_id]["decision_ref"], question["stop_ref"], 1, True)
     seen = _observed(capability)
-    assert seen["comments"] == [("owner", f"The owner answered: {question['text']}\n{_WORDS}")]
+    assert seen["comments"] == [
+        ("owner", f"The owner answered: {_NEXT_STEP}\nChoice 1: {_NEXT_CHOICES[0]['sentence']}\n{_WORDS}"),
+    ]
     assert (len(seen["answers"]), seen["status"], seen["unblocked"]) == (1, "ready", 1)
     # The list serves no question for the two, and an answer to either is refused and changes nothing.
     assert not [item for item in (items[needs_file.task_id], items[designer.task_id]) if "question" in item]
@@ -746,24 +750,28 @@ async def test_35_n_a_capability_stop_takes_an_answer_and_cards_with_inputs_or_o
 async def test_35_p_a_plain_stop_takes_words_and_the_comment_begins_with_the_text_the_list_serves(owner, reason):
     project = _project(owner, "Sign up Website")
     card = _card(project, "Build the sign up page", stop=None, reason=reason)
+    choice = None if reason == _PLAIN else 2
     words = "Use the prices from last year."
 
     async with TestClient(TestServer(_app())) as client:
         item = await _listed(client, card)
         question = item["question"]
         taken = await _answer(client, item["decision_ref"], {
-            "stop_ref": question["stop_ref"], "choice": None, "words": words,
+            "stop_ref": question["stop_ref"], "choice": choice, "words": words,
         })
 
     seen = _observed(card)
-    assert (question["stop"], question["choices"], question["words"]) == ("plain", [], "required")
-    assert taken == _answered(item["decision_ref"], question["stop_ref"], None, True)
+    assert question["stop"] == "plain"
+    assert question["choices"] == ([] if choice is None else _NEXT_CHOICES)
+    assert question["words"] == ("required" if choice is None else "optional")
+    assert taken == _answered(item["decision_ref"], question["stop_ref"], choice, True)
     (answered,) = seen["answers"]
     assert {key: value for key, value in answered.items() if key != "answered_at"} == {
-        "stop_ref": question["stop_ref"], "choice": None, "words_length": len(words), "actor": owner.actor,
+        "stop_ref": question["stop_ref"], "choice": choice, "words_length": len(words), "actor": owner.actor,
     }
     ((author, body),) = seen["comments"]
-    assert author == "owner" and body.splitlines() == [f"The owner answered: {question['text']}", words]
+    chosen = [] if choice is None else [f"Choice 2: {_NEXT_CHOICES[1]['sentence']}"]
+    assert author == "owner" and body.splitlines() == [f"The owner answered: {question['text']}", *chosen, words]
     assert _PATH not in body
     assert (seen["status"], seen["unblocked"]) == ("ready", 1)
 
@@ -1224,7 +1232,7 @@ async def test_p5_a_brief_stop_beside_a_question_and_a_capability_stop_takes_its
             "stop_ref": items[asked.task_id]["question"]["stop_ref"], "choice": 2, "words": None,
         })
         capability_taken = await _answer(client, items[capability.task_id]["decision_ref"], {
-            "stop_ref": items[capability.task_id]["question"]["stop_ref"], "choice": None, "words": _WORDS,
+            "stop_ref": items[capability.task_id]["question"]["stop_ref"], "choice": 1, "words": _WORDS,
         })
 
     assert [items[card.task_id]["question"]["stop"] for card in (asked, capability, brief)] == [
@@ -1239,9 +1247,35 @@ async def test_p5_a_brief_stop_beside_a_question_and_a_capability_stop_takes_its
         items[asked.task_id]["decision_ref"], items[asked.task_id]["question"]["stop_ref"], 2, True,
     )
     assert capability_taken == _answered(
-        items[capability.task_id]["decision_ref"], items[capability.task_id]["question"]["stop_ref"], None, True,
+        items[capability.task_id]["decision_ref"], items[capability.task_id]["question"]["stop_ref"], 1, True,
     )
     for card in (asked, capability, brief):
         assert (_observed(card)["status"], _observed(card)["unblocked"], len(_observed(card)["answers"])) == (
             "ready", 1, 1,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("words", [None, "ü" * oq.WORDS_LIMIT], ids=["choice", "choice-and-longest-words"])
+@pytest.mark.parametrize(("choice", "sentence"), [
+    (1, "Find another way that needs nothing more from me."),
+    (2, "Leave out the part that does not work, and finish the rest."),
+])
+async def test_plain_choice_resumes_work_with_the_owners_order(owner, choice, sentence, words):
+    project = _project(owner, "Cake menu")
+    card = _card(project, "Check the menu", stop=None, kind="capability", reason="No picture viewer.")
+    async with TestClient(TestServer(_app())) as client:
+        item = await _listed(client, card)
+        stop = item["question"]["stop_ref"]
+        taken = await _answer(client, item["decision_ref"], {"stop_ref": stop, "choice": choice, "words": words})
+    assert taken == _answered(item["decision_ref"], stop, choice, True)
+    seen = _observed(card)
+    assert (seen["status"], seen["unblocked"]) == ("ready", 1)
+    order = "\n".join([
+        f"The owner answered: {item['question']['text']}", f"Choice {choice}: {sentence}", *([words] if words else []),
+    ])
+    assert seen["comments"] == [("owner", order)]
+    # The worker that takes the card up again reads the whole order: its context shortens long comments.
+    with contextlib.closing(kb.connect(board=card.board)) as conn:
+        assert kb.claim_task(conn, card.task_id) is not None
+        assert order in kb.build_worker_context(conn, card.task_id)

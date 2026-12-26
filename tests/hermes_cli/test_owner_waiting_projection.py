@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -21,6 +22,13 @@ import pytest
 
 from hermes_cli import kanban_db, owner_workspace as ow
 
+_NEXT_STEP = "Raphael cannot go on with this work in the way it was planned. What should it do?"
+# The same question where a place shows no question object: its two choices follow it on the one line.
+_NEXT_LINE = (
+    "Raphael cannot go on with this work in the way it was planned. What should it do? "
+    "1. Find another way that needs nothing more from me. "
+    "2. Leave out the part that does not work, and finish the rest."
+)
 _WORKER = "raphael-worker"
 _REVIEWER = "raphael-reviewer"
 _SECRET = "sk-" + "a" * 24
@@ -345,8 +353,8 @@ def test_returned_reviews_are_rework_not_progress_or_attention(owner, tmp_path):
     assert steward["needs_attention"] == []
 
 
-def test_a_capability_stop_is_an_owner_decision_with_its_cleaned_reason(owner):
-    """P3: a capability stop asks the owner; a breaker stop does not."""
+def test_a_capability_stop_is_an_owner_decision_with_a_fixed_question(owner):
+    """A capability stop and a breaker stop each ask their own question."""
     project = _project(owner, "Venue Pilot")
     reason = "Please connect the placeholder calendar account so I can book the room."
     with _board(project) as conn:
@@ -382,12 +390,12 @@ def test_a_capability_stop_is_an_owner_decision_with_its_cleaned_reason(owner):
     assert {(item["authority"], item["kind"]) for item in decisions.values()} == {
         ("task", "owner_input"),
     }
-    assert decisions["Book the placeholder room"]["reason"] == reason
+    assert decisions["Book the placeholder room"]["reason"] == _NEXT_LINE
     for title in (
         "Deploy the placeholder page", "Read the placeholder settings",
         "Resume the placeholder import",
     ):
-        assert decisions[title]["reason"] == _DECISION_FALLBACK
+        assert decisions[title]["reason"] == _NEXT_LINE
     assert all(
         item["decision_ref"].startswith("decision_") for item in decisions.values()
     )
@@ -407,7 +415,7 @@ def test_a_capability_stop_is_an_owner_decision_with_its_cleaned_reason(owner):
     # The helper itself: bounded, cleaned, and never showing private detail.
     assert ow.owner_stop_reason(reason) == reason
     long_reason = "Please confirm the placeholder plan. " * 30
-    assert ow.owner_stop_reason(long_reason) == long_reason[:500].strip()
+    assert ow.owner_stop_reason(long_reason) == _DECISION_FALLBACK
     for private in (
         f"Need the deploy key {_SECRET} to continue",
         f"Cannot open {_PATH} for reading",
@@ -499,7 +507,7 @@ def test_a_capability_stop_is_an_owner_decision_with_its_cleaned_reason(owner):
                 conn, worker_text, question_title, kind="needs_input",
                 reason=project_question,
             )
-        shown = dict.fromkeys(leaked, _DECISION_FALLBACK) | {
+        shown = dict.fromkeys(leaked, _NEXT_LINE) | {
             question_title: project_question,
         }
 
@@ -523,7 +531,7 @@ def test_a_capability_stop_is_an_owner_decision_with_its_cleaned_reason(owner):
             stop_reasons.setdefault(run["task_title"], []).append(
                 run["receipt"].get("stop_reason")
             )
-        assert stop_reasons == {title: [_RECEIPT_FALLBACK] for title in leaked} | {
+        assert stop_reasons == {title: [_NEXT_LINE] for title in leaked} | {
             question_title: [project_question],
         }
 
@@ -624,10 +632,10 @@ def test_a_stopped_run_receipt_carries_its_stop_reason(owner):
     for run in snapshot["runs"]:
         receipts.setdefault(run["task_title"], []).append(run["receipt"])
     [stopped] = receipts["Book the placeholder room"]
-    assert stopped["stop_reason"] == reason
+    assert stopped["stop_reason"] == _NEXT_LINE
     assert stopped["summary"] == _RECEIPT_FALLBACK
     [private] = receipts["Ask about the placeholder budget"]
-    assert private["stop_reason"] == _RECEIPT_FALLBACK
+    assert private["stop_reason"] == _NEXT_LINE
     for title in ("Send the placeholder invite", "Retry the placeholder upload"):
         assert receipts[title]
         assert all("stop_reason" not in receipt for receipt in receipts[title])
@@ -954,3 +962,245 @@ def test_a_worker_pinned_to_its_board_reads_every_projects_waits(
     entry = kanban_db.get_register_entry(second["board"])
     assert entry is not None
     assert entry.lifecycle is kanban_db.BoardLifecycle.LIVE
+
+
+def test_activity_uses_each_attempts_own_stop_after_a_resume(owner):
+    project = _project(owner, "Cake menu")
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake photo", kind="capability", reason="The picture viewer is missing.")
+        assert kanban_db.unblock_task(conn, task)
+        assert kanban_db.claim_task(conn, task) is not None
+        assert kanban_db.block_task(conn, task, kind="needs_input", reason="Which cake should we show?")
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert [run["receipt"]["stop_reason"] for run in snapshot["runs"]] == [
+        "Which cake should we show?",
+        _NEXT_LINE,
+    ]
+
+
+_TECHNICAL = {
+    "capability": "The page check has no build folder.",
+    "needs_input": f"Please open {_PATH} for the cake photo.",
+}
+
+
+@pytest.mark.parametrize("kinds", [("capability", "needs_input"), ("needs_input", "capability")])
+def test_the_fixed_question_brings_both_choices_to_every_place_once(owner, kinds):
+    """A1: the waiting line, the lead's list and Activity show the choices too. Decisions shows them one time."""
+    project = _project(owner, "Cake menu")
+    earlier, current = kinds
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake photo", kind=earlier, reason=_TECHNICAL[earlier])
+        assert kanban_db.unblock_task(conn, task)
+        assert kanban_db.claim_task(conn, task) is not None
+        assert kanban_db.block_task(conn, task, kind=current, reason=_TECHNICAL[current])
+
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert _tasks_by_title(snapshot)["Cake photo"]["owner_wait"]["reason"] == _NEXT_LINE
+    assert [wait["reason"] for wait in snapshot["steward"]["decisions_needed"]] == [_NEXT_LINE]
+    lead = ow.project_steward_snapshot(project_id=project["project_id"], owner_waiting=True)
+    assert [wait["reason"] for wait in lead["decisions_needed"]] == [_NEXT_LINE]
+    # The current stop, then the one before it.
+    assert [run["receipt"]["stop_reason"] for run in snapshot["runs"]] == [_NEXT_LINE, _NEXT_LINE]
+
+    # Without the question object the reason is the only place for the choices. With it, the reason leaves them out.
+    alone, = ow.list_owner_decisions(owner, owner_waiting=True)["data"]
+    assert "question" not in alone and alone["reason"] == _NEXT_LINE
+    asked, = ow.list_owner_decisions(owner, owner_waiting=True, owner_answer=True)["data"]
+    question = asked["question"]
+    assert asked["reason"] == question["text"] == _NEXT_STEP
+    assert _NEXT_LINE == " ".join([
+        question["text"], *(f"{choice['n']}. {choice['sentence']}" for choice in question["choices"]),
+    ])
+
+    assert "\n" not in _NEXT_LINE and len(_NEXT_LINE.encode("utf-16-le")) <= 2 * 500
+    shown = json.dumps([snapshot, lead, alone, asked])
+    assert "build folder" not in shown and _PATH not in shown
+
+
+def test_a_later_breaker_stop_does_not_replace_an_earlier_activity_question(owner):
+    project = _project(owner, "Cake delivery")
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake order", kind="needs_input", reason="Which cake should we show?")
+        assert kanban_db.unblock_task(conn, task)
+        assert kanban_db.claim_task(conn, task) is not None
+        kanban_db._record_spawn_failure(conn, task, "Cannot start", failure_limit=1)
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert _tasks_by_title(snapshot)["Cake order"]["owner_wait"]["reason"] == kanban_db.GAVE_UP_OWNER_REASON
+    assert [run["receipt"]["stop_reason"] for run in snapshot["runs"] if "stop_reason" in run["receipt"]] == [
+        "Which cake should we show?",
+    ]
+
+
+@pytest.mark.parametrize(("reason", "display", "beside_choices"), [
+    pytest.param("Can I use " + "glpat-" + "z" * 20 + " for this?", _NEXT_LINE, _NEXT_STEP, id="masked"),
+    pytest.param("How big?\nWhich  color?", "How big? Which color?", "How big? Which color?", id="lines"),
+])
+def test_plain_stop_display_on_every_read(owner, reason, display, beside_choices):
+    project = _project(owner, "Cake menu")
+    with _board(project) as conn:
+        _stopped(conn, project, "Cake order", kind="needs_input", reason=reason)
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert _tasks_by_title(snapshot)["Cake order"]["owner_wait"]["reason"] == display
+    assert snapshot["steward"]["decisions_needed"][0]["reason"] == display
+    assert snapshot["runs"][0]["receipt"]["stop_reason"] == display
+    for answer in (False, True):
+        item, = ow.list_owner_decisions(owner, owner_waiting=True, owner_answer=answer)["data"]
+        assert item["reason"] == (beside_choices if answer else display)
+        if answer:
+            assert item["question"]["text"] == (_NEXT_STEP if display == _NEXT_LINE else reason)
+            assert len(item["question"]["choices"]) == (2 if display == _NEXT_LINE else 0)
+
+
+@pytest.mark.parametrize("payload", [{}, {"kind": "unknown"}])
+@pytest.mark.parametrize("resume", [False, True])
+def test_activity_requires_a_known_kind_before_showing_a_stop(owner, payload, resume):
+    project = _project(owner, "Cake menu")
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake photo", kind="capability", reason="Install a viewer before running this check.")
+        if resume:
+            assert kanban_db.unblock_task(conn, task)
+        with kanban_db.write_txn(conn):
+            conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'blocked'",
+                         (json.dumps(payload), task))
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert snapshot["runs"][0]["receipt"]["stop_reason"] == "Work stopped and needs attention."
+
+
+def test_activity_hides_the_dependency_reason_and_keeps_the_brief_stop_summary(owner):
+    project = _project(owner, "Cake menu")
+    with _board(project) as conn:
+        parent = _card(conn, project, "Bake the cake")
+        task = _card(conn, project, "Take a picture")
+        assert kanban_db.claim_task(conn, task) is not None
+        kanban_db.link_tasks(conn, parent_id=parent, child_id=task)
+        assert kanban_db.block_task(conn, task, kind="dependency", reason="Install the picture viewer in the git worktree.")
+        _stopped(conn, project, "Send the menu", kind="transient", reason="The mailbox is busy.")
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert {run["task_title"]: run["receipt"]["stop_reason"] for run in snapshot["runs"]} == {
+        "Take a picture": "This work is waiting for other work to finish.",
+        "Send the menu": "The mailbox is busy.",
+    }
+
+
+@pytest.mark.parametrize(("stored", "display"), [
+    (None, _RECEIPT_FALLBACK),
+    ("", _RECEIPT_FALLBACK),
+    ("Install a viewer.", _RECEIPT_FALLBACK),
+    ('["Install a viewer."]', _RECEIPT_FALLBACK),
+    ("null", _RECEIPT_FALLBACK),
+    ('{"kind": "capability"}', _NEXT_LINE),
+    ('{"kind": "needs_input"}', _NEXT_LINE),
+    ('{"kind": "needs_input", "reason": -1}', _NEXT_LINE),
+])
+@pytest.mark.parametrize("resume", [False, True])
+def test_activity_shows_a_whole_text_for_every_stored_stop(owner, stored, display, resume):
+    project = _project(owner, "Cake menu")
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake photo", kind="capability", reason="Install a viewer before running this check.")
+        if resume:
+            assert kanban_db.unblock_task(conn, task)
+        with kanban_db.write_txn(conn):
+            conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'blocked'", (stored, task))
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert snapshot["runs"][0]["receipt"]["stop_reason"] == display
+    assert "viewer" not in json.dumps(snapshot)
+
+
+def test_activity_never_shows_the_stop_of_another_card(owner):
+    project = _project(owner, "Cake menu")
+    with _board(project) as conn:
+        first = _stopped(conn, project, "Cake photo", kind="needs_input", reason="Which cake should we show?")
+        second = _stopped(conn, project, "Cake order", kind="needs_input", reason="How many cakes do we need?")
+        with kanban_db.write_txn(conn):
+            conn.execute(
+                "UPDATE task_events SET run_id = (SELECT MAX(id) FROM task_runs WHERE task_id = ?) "
+                "WHERE task_id = ? AND kind = 'blocked'", (first, second),
+            )
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert sorted(run["receipt"]["stop_reason"] for run in snapshot["runs"]) == [
+        "Which cake should we show?", _RECEIPT_FALLBACK,
+    ]
+
+
+@pytest.mark.parametrize(("reader", "page"), [
+    ("owner_wait_texts", "project"), ("_run_stop_reasons", "project"), ("owner_wait_texts", "lead"),
+])
+def test_a_failed_read_of_a_stop_shows_no_text_in_its_place(owner, monkeypatch, reader, page):
+    project = _project(owner, "Cake menu")
+    with _board(project) as conn:
+        _stopped(conn, project, "Cake photo", kind="capability", reason="Install a viewer before running this check.")
+    real = getattr(ow, reader)
+
+    class _Unreadable:
+        def execute(self, *_args):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    def shown():
+        if page == "lead":
+            steward = ow.project_steward_snapshot(project_id=project["project_id"], owner_waiting=True)
+            return steward["decisions_needed"][0]["reason"]
+        snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+        return snapshot["runs"][0]["receipt"]["stop_reason"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ow, reader, lambda _conn, *args: real(_Unreadable(), *args))
+        with pytest.raises(ow.OwnerWorkspaceError) as raised:
+            shown()
+    assert raised.value.code == "snapshot_unavailable"
+    assert shown() == _NEXT_LINE
+
+
+def test_a_worker_pinned_to_its_board_reads_the_owners_question_on_every_board(tmp_path, monkeypatch):
+    """The dispatcher gives a worker its own board and a profile home. Every other board must still answer."""
+    root = tmp_path / "hermes_root"
+    profile_home = root / "profiles" / "worker"
+    profile_home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    kanban_db._INITIALIZED_PATHS.clear()
+    kanban_db.init_db()
+    owner = ow.resolve_owner_context()
+    first, second = _project(owner, "Cake menu"), _project(owner, "Concert dates")
+    with contextlib.closing(sqlite3.connect(root / "projects.db")) as source:
+        with contextlib.closing(sqlite3.connect(profile_home / "projects.db")) as target:
+            source.backup(target)
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    question = "May we publish the concert dates?"
+    with _board(first) as conn:
+        pinned = _stopped(conn, first, "Cake photo", kind="capability", reason="Install a viewer before running this check.")
+    with _board(second) as conn:
+        _stopped(conn, second, "Concert poster", kind="capability", reason="The poster check needs a git worktree.")
+        _stopped(conn, second, "Concert page", kind="capability", reason="The page check has no build folder.")
+        _stopped(conn, second, "Concert news", kind="needs_input", reason=question)
+    files = {project["slug"]: kanban_db.board_dir(project["board"]) / "kanban.db" for project in (first, second)}
+
+    # Exactly what ``_default_spawn`` injects into the worker subprocess.
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(files[first["slug"]]))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", first["board"])
+    monkeypatch.setenv("HERMES_KANBAN_TASK", pinned)
+
+    # The independent count, straight from each board file.
+    counted = {}
+    for slug, path in files.items():
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            counted[slug] = dict(conn.execute(
+                "SELECT block_kind, COUNT(*) FROM tasks WHERE status = 'blocked' GROUP BY block_kind",
+            ).fetchall())
+    assert counted == {first["slug"]: {"capability": 1}, second["slug"]: {"capability": 2, "needs_input": 1}}
+
+    decisions = ow.list_owner_decisions(owner, owner_waiting=True, owner_answer=True)["data"]
+    for project in (first, second):
+        count = counted[project["slug"]]
+        asked = [question] * count.get("needs_input", 0)
+        items = [item for item in decisions if item["project_slug"] == project["slug"]]
+        assert sorted(item["reason"] for item in items) == sorted([_NEXT_STEP] * count["capability"] + asked)
+        assert sorted(item["question"]["text"] for item in items) == sorted([_NEXT_STEP] * count["capability"] + asked)
+        expected = sorted([_NEXT_LINE] * count["capability"] + asked)
+        steward = ow.project_steward_snapshot(project_id=project["project_id"], owner_waiting=True)
+        assert sorted(item["reason"] for item in steward["decisions_needed"]) == expected
+        snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+        assert sorted(run["receipt"]["stop_reason"] for run in snapshot["runs"]) == expected
+
+    assert kanban_db.register_db_path() == root / "kanban" / "board_register.db"
+    assert kanban_db.get_register_entry(second["board"]).lifecycle is kanban_db.BoardLifecycle.LIVE

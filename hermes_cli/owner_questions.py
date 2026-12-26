@@ -137,8 +137,8 @@ def _plain_text(value: Any, what: str, *, limit: int, sentence: bool) -> str:
     """
     if (
         not isinstance(value, str)
-        or not any(char.isalpha() or (sentence and char.isdigit()) for char in value)
         or len(value) > limit
+        or not any(char.isalpha() or (sentence and char.isdigit()) for char in value)
         or (sentence and value.splitlines() != [value])
         or check_owner_text(value, "planner_prose") != value
     ):
@@ -148,6 +148,36 @@ def _plain_text(value: Any, what: str, *, limit: int, sentence: bool) -> str:
             "with no path, web address, id, secret or model name"
         )
     return value
+
+
+NEXT_STEP = "Raphael cannot go on with this work in the way it was planned. What should it do?"
+NEXT_CHOICES = (
+    {"n": 1, "sentence": "Find another way that needs nothing more from me."},
+    {"n": 2, "sentence": "Leave out the part that does not work, and finish the rest."},
+)
+
+
+def plain_question(kind: str, reason: Any) -> tuple[str, tuple, str]:
+    """Keep an entire owner question or offer a choice the owner can make."""
+    if kind == "needs_input":
+        try:
+            text = _plain_text(reason, "the question", limit=MAX_QUESTION_LENGTH, sentence=False)
+        except ValueError:
+            pass
+        else:
+            from agent.redact import redact_sensitive_text
+
+            # The released app counts UTF-16 units in the reason and code points in the question.
+            if (len(text.encode("utf-16-le")) <= 2 * MAX_QUESTION_LENGTH
+                    and redact_sensitive_text(text, force=True, redact_url_credentials=True) == text):
+                return text, (), "required"
+    return NEXT_STEP, NEXT_CHOICES, "optional"
+
+
+def plain_wait_text(kind: str, reason: Any) -> str:
+    """A place that shows only a text has no other way to offer the choices."""
+    text, choices, _words = plain_question(kind, reason)
+    return "\n".join([text, *(f"{choice['n']}. {choice['sentence']}" for choice in choices)])
 
 
 def _object_id(value: Any) -> bool:
@@ -861,9 +891,8 @@ def decision_questions(
     question, its choices, optional words, and nothing of its paths, blobs,
     base, parts or kinds. A card whose current declaration fails them is left
     out, and its item stays today's.
-    A card with no current declaration is a plain stop (S4): the question is
-    the text ``owner_stop_reason`` gives, there are no choices and the
-    owner's words are required. A card that stopped
+    A plain stop takes its text and answer form from :func:`plain_question`.
+    A card that stopped
     briefly (:func:`brief_stops`, card P5) is served as the stop
     :data:`BRIEF_STOP`: the fixed :data:`BRIEF_TEXT`, the one choice
     :data:`BRIEF_CHOICES` and optional words, whatever the card declared
@@ -923,8 +952,8 @@ def decision_questions(
                 stop = "question"
             choices, words = payload["choices"], payload["words"]
         else:
-            stop, text = "plain", owner_stop_reason(wait["reason"])
-            choices, words = [], "required"
+            stop = "plain"
+            text, choices, words = plain_question(wait["kind"], wait["reason"])
         served[task_id] = {
             "object": OBJECT,
             "stop": stop,

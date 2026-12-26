@@ -91,7 +91,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from hermes_cli import kanban_db, owner_retry_route, projects_db
+from hermes_cli import kanban_db, owner_questions, owner_retry_route, projects_db
 from hermes_cli.kanban_risk_tier import (
     highest_risk_tier,
     parse_risk_tier,
@@ -3324,6 +3324,7 @@ def _owner_project_run_receipt(
     task_pin: OwnerTaskRoutePin | OwnerRouteSwitch | None,
     *,
     owner_retry_reason: Any = None,
+    stop_reason: str | None = None,
     owner_waiting: bool = False,
     provider_wait: bool = False,
     provider_resume_at: Optional[int] = None,
@@ -3348,7 +3349,7 @@ def _owner_project_run_receipt(
     ``owner_waiting`` is set only for a reader that named
     ``OWNER_WAITING_CAPABILITY``: a review that asked for changes then reads
     as rework rather than stopped work, and a blocked run carries the
-    owner-safe ``stop_reason`` its own summary recorded.
+    owner-safe ``stop_reason`` from its own stop event.
 
     A ``task_pin`` that is an :class:`OwnerRouteSwitch` gives this run its pin
     by the owner's table of 2026-11-27, for every reader: a run before the held
@@ -3411,9 +3412,7 @@ def _owner_project_run_receipt(
                 "The review asked for changes; the work went back for rework."
             )
         elif outcome == "blocked":
-            receipt["stop_reason"] = owner_stop_reason(
-                run.summary, fallback="Work stopped and needs attention.",
-            )
+            receipt["stop_reason"] = _wait_line(stop_reason) if stop_reason else "Work stopped and needs attention."
     return receipt
 
 
@@ -3426,6 +3425,7 @@ def _owner_project_run_projection(
     retry_origin: str = kanban_db.RETRY_ORIGIN_UNATTRIBUTED,
     run_context: bool,
     owner_retry_reason: Any = None,
+    stop_reason: str | None = None,
     owner_waiting: bool = False,
     provider_wait: bool = False,
     provider_resume_at: Optional[int] = None,
@@ -3460,7 +3460,7 @@ def _owner_project_run_projection(
         "started_at": _owner_timestamp(run.started_at),
         "finished_at": _owner_timestamp(run.ended_at),
         "receipt": _owner_project_run_receipt(
-            run, task_pin, owner_retry_reason=owner_retry_reason,
+            run, task_pin, owner_retry_reason=owner_retry_reason, stop_reason=stop_reason,
             owner_waiting=owner_waiting, provider_wait=provider_wait,
             provider_resume_at=provider_resume_at,
         ),
@@ -3473,6 +3473,44 @@ def _owner_project_run_projection(
         "retry_origin": retry_origin,
         **projection,
     }
+
+
+def _run_stop_reasons(conn: sqlite3.Connection, rows: list, wait_texts: dict) -> dict[int, str]:
+    """A later stop on the same card can have a different kind and question."""
+    blocked = {row["id"]: row["task_id"] for row in rows if (row["outcome"] or row["status"]) == "blocked"}
+    if not blocked:
+        return {}
+    reasons = {}
+    # A later breaker stop also ends the question of an earlier blocked run.
+    slots = ", ".join("?" for _ in blocked)
+    latest = dict(conn.execute(
+        "SELECT task_id, MAX(id) FROM task_events WHERE kind IN ('blocked', 'gave_up') "
+        f"AND task_id IN ({slots}) GROUP BY task_id", list(blocked.values()),
+    ))
+    for task, event_id, run_id, raw, summary in conn.execute(
+        "SELECT e.task_id, e.id, e.run_id, e.payload, r.summary FROM task_events e "
+        "JOIN task_runs r ON r.id = e.run_id AND r.task_id = e.task_id "
+        "WHERE e.kind IN ('blocked', 'block_loop_detected', 'dependency_wait') "
+        f"AND e.run_id IN ({slots}) ORDER BY e.id",
+        list(blocked),
+    ):
+        try:
+            payload = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        kind = payload.get("kind")
+        if kind in ("needs_input", "capability"):
+            if latest.get(task) == event_id and task in wait_texts:
+                reasons[run_id] = wait_texts[task]
+            else:
+                reasons[run_id] = owner_questions.plain_wait_text(kind, payload.get("reason"))
+        elif kind == "dependency":
+            reasons[run_id] = "This work is waiting for other work to finish."
+        elif kind == "transient":
+            reasons[run_id] = owner_stop_reason(summary, fallback="Work stopped and needs attention.")
+    return reasons
 
 
 def _owner_run_retry_reasons(
@@ -3950,6 +3988,7 @@ def read_project_snapshot(
         owner_waits = (
             kanban_db.task_owner_waits(conn, task_ids) if owner_waiting else {}
         )
+        wait_texts = owner_wait_texts(conn, owner_waits)
         # Only ready and review cards are held, and the kernel's states name
         # only blocked ones, so this never hides one of those states. Only a
         # hold the dispatcher still keeps reads as waiting: a card whose hold
@@ -4003,7 +4042,7 @@ def read_project_snapshot(
                 wait = owner_waits[task.id]
                 columns[task.status][-1]["owner_wait"] = {
                     "since": _owner_timestamp(wait["since"]),
-                    "reason": owner_stop_reason(wait["reason"]),
+                    "reason": _wait_line(wait_texts[task.id]),
                 }
             if delivery_state:
                 columns[task.status][-1]["delivery"] = (
@@ -4044,6 +4083,9 @@ def read_project_snapshot(
             "ORDER BY r.started_at DESC, r.id DESC LIMIT ?",
             (project_id, _OWNER_PROJECT_MAX_RUNS + 1),
         ).fetchall()
+        stop_reasons = (
+            _run_stop_reasons(conn, run_rows[:_OWNER_PROJECT_MAX_RUNS], wait_texts) if owner_waiting else {}
+        )
         conn.execute("COMMIT")
         # An owner retry names the run its stop was recorded against, so the
         # reason is looked up by that exact run id — never by task-and-time
@@ -4113,6 +4155,7 @@ def read_project_snapshot(
                     ),
                     run_context=run_context,
                     owner_retry_reason=retry_reasons.get(int(row["id"])),
+                    stop_reason=stop_reasons.get(run.id),
                     owner_waiting=owner_waiting,
                     provider_wait=provider_wait,
                     provider_resume_at=provider_resume_times.get(int(row["id"])),
@@ -4384,8 +4427,8 @@ def list_owner_decisions(
     ``OWNER_WAITING_CAPABILITY``. A work card whose current stop is a
     capability stop (see :func:`kanban_db.task_owner_waits`) then joins the
     inbox as owner input, merged in each Project's own order before that
-    Project's window, and every owner-input item carries its own cleaned stop
-    reason and the time its wait began.
+    Project's window. Each current wait carries its question or its own
+    route's reason and the time its wait began.
 
     ``owner_input_upload`` is set only for a reader that named
     ``OWNER_INPUT_UPLOAD_CAPABILITY``. Each owner-input item of a card that
@@ -4451,7 +4494,7 @@ def list_owner_decisions(
         questions: dict[str, dict] = {}
         conn = _open_read_only_sqlite(board_path, label="kanban.db")
         try:
-            if owner_answer:
+            if owner_answer or owner_waiting:
                 # One snapshot for every read below, so an item never mixes two stops.
                 conn.execute("BEGIN")
             columns = {
@@ -4553,6 +4596,21 @@ def list_owner_decisions(
                 questions = decision_questions(
                     conn, [task_id for task_id in window if task_id not in own_route], ctx,
                 )
+            if owner_waiting:
+                window_waits = {
+                    row["id"]: waits[row["id"]] for row in rows[:_OWNER_DECISIONS_LIMIT] if row["id"] in waits
+                }
+                # Reuse known answers and routes. A missing question does not prove a separate route.
+                wait_texts = {}
+                if owner_answer:
+                    for task in window_waits.keys() & (own_route | questions.keys()):
+                        wait = window_waits.pop(task)
+                        question = questions.get(task)
+                        wait_texts[task] = (
+                            question["text"] if question and question["stop"] == "plain"
+                            else owner_stop_reason(wait["reason"])
+                        )
+                wait_texts.update(owner_wait_texts(conn, window_waits))
         except sqlite3.Error as exc:
             raise OwnerWorkspaceError(
                 "snapshot_unavailable", "the Project decisions could not be read"
@@ -4644,7 +4702,7 @@ def list_owner_decisions(
                 # The wait's own reason and start; a card with no current
                 # wait keeps the fixed sentence and its creation time.
                 wait = waits[str(row["id"])]
-                decisions[-1]["reason"] = owner_stop_reason(wait["reason"])
+                decisions[-1]["reason"] = _wait_line(wait_texts[str(row["id"])])
                 decisions[-1]["created_at"] = _owner_timestamp(wait["since"])
             if str(row["id"]) in brief:
                 decisions[-1]["created_at"] = _owner_timestamp(brief[str(row["id"])]["since"])
@@ -5315,6 +5373,36 @@ def owner_title(value: Any) -> str:
     return check_owner_text(None, "title") if _name_is_refused(title, "title") else title
 
 
+def _wait_line(text: str) -> str:
+    """The app needs one line here. Keep the original question for Telegram and the answer."""
+    return " ".join(text.split())
+
+
+def owner_wait_texts(conn: sqlite3.Connection, waits: dict) -> dict[str, str]:
+    """Keep the original display of cards that have their own route."""
+    if not waits:
+        return {}
+    special = {task for task, wait in waits.items() if wait["kind"] == owner_questions.GAVE_UP_STOP}
+    tasks = list(waits.keys() - special)
+    special.update(task for task, left in decision_missing_inputs(conn, tasks).items() if left)
+    # A previous declaration does not own a later stop on the same card.
+    declared = [
+        task for (task,) in conn.execute(
+            "SELECT DISTINCT task_id FROM task_events WHERE kind IN (?, 'design_options_declared') "
+            "AND task_id IN (" + ",".join("?" for _ in tasks) + ")",
+            (owner_questions.DECLARED_EVENT, *tasks),
+        ).fetchall()
+    ] if tasks else []
+    if declared:
+        special.update(owner_questions.current_questions(conn, declared))
+        special.update(decision_design_options(conn, declared))
+    return {
+        task: owner_stop_reason(wait["reason"]) if task in special
+        else owner_questions.plain_wait_text(wait["kind"], wait["reason"])
+        for task, wait in waits.items()
+    }
+
+
 def owner_stop_reason(
     value: Any,
     *,
@@ -5327,11 +5415,13 @@ def owner_stop_reason(
     empty after cleaning, or whose cleaned or raw text fails the owner-text
     policy's stop-reason check (:func:`hermes_cli.owner_text.check_owner_text`),
     is replaced whole by the fixed ``fallback`` sentence rather than shown in
-    part; checking the raw text too means nothing past the display cut escapes
-    the check. Both stop-reason kinds hold the same rules, so ``fallback``
+    part. An overlong reason also gets the whole fallback. Both stop-reason
+    kinds hold the same rules, so ``fallback``
     alone decides which sentence the owner reads.
     """
-    reason = _owner_display_text(value, limit=500)
+    if isinstance(value, str) and len(value) > owner_questions.MAX_QUESTION_LENGTH:
+        return fallback
+    reason = _owner_display_text(value, limit=owner_questions.MAX_QUESTION_LENGTH)
     if any(
         check_owner_text(text, "stop_reason_decision") != text
         for text in (reason, str(value or ""))
@@ -6404,6 +6494,12 @@ def _project_steward_snapshot(
                 "snapshot_unavailable", "kanban.db schema is unavailable"
             )
         if owner_waiting:
+            # Read the cards, their waits and the texts from one SQLite snapshot and
+            # end it there: an open read blocks each commit on a rollback-journal
+            # board. A dated report reads inside a transaction of its own.
+            own_read = not kconn.in_transaction
+            if own_read:
+                kconn.execute("BEGIN")
             rows = kconn.execute(
                 "SELECT id, title, status, created_at, started_at, completed_at, "
                 "block_kind FROM tasks WHERE project_id = ? AND task_kind = 'work' "
@@ -6414,6 +6510,13 @@ def _project_steward_snapshot(
             waits = kanban_db.task_owner_waits(
                 kconn, [str(row["id"]) for row in rows],
             )
+            # The lead lists at most this many waits, in the order of the cards.
+            waiting_ids = [row["id"] for row in rows if row["id"] in waits]
+            wait_texts = owner_wait_texts(kconn, {
+                task: waits[task] for task in waiting_ids[:_PROJECT_STEWARD_LIMIT]
+            })
+            if own_read:
+                kconn.execute("COMMIT")
         else:
             rows = kconn.execute(
                 "SELECT id, title, status, created_at, started_at, completed_at, "
@@ -6589,7 +6692,7 @@ def _project_steward_snapshot(
         # creation time.
         for entry, item in zip(decisions_needed, _bounded(decision_rows)):
             wait = waits.get(item["id"])
-            entry["reason"] = owner_stop_reason(wait["reason"] if wait else None)
+            entry["reason"] = _wait_line(wait_texts[item["id"]]) if wait else owner_stop_reason(None)
             entry["waiting_since"] = _owner_timestamp(
                 wait["since"] if wait else item["created_at"]
             )
