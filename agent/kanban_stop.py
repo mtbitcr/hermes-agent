@@ -2,6 +2,7 @@
 ``kanban_block``. Some models narrate the next step and stop with no tool calls;
 Hermes treats that as a clean exit → ``rc=0`` → dispatcher ``protocol_violation``.
 Policy-only: return a bounded synthetic nudge so the loop continues instead of exiting.
+``kanban_work_ended`` also tells the dispatcher what an exited worker left behind.
 """
 
 from __future__ import annotations
@@ -9,15 +10,26 @@ from __future__ import annotations
 import json
 import os
 import re
-from typing import Any, Iterable, Optional
+from typing import Any, Collection, Iterable, Iterator, Optional
 
+from agent.delegation_context import is_dispatcher_owned_worker_context
+from agent.message_sanitization import tool_call_id_variants, tool_result_id_variants
 # The guard takes the two tags from tools/tool_result_storage.py, which names only those two,
 # and holds its own copy of the texts of the forms.
 from tools.tool_result_storage import PERSISTED_OUTPUT_CLOSING_TAG, PERSISTED_OUTPUT_TAG
 
 
 _TERMINAL_KANBAN_TOOLS = frozenset({"kanban_complete", "kanban_block"})
-_VERDICT_KANBAN_TOOLS = frozenset({"kanban_review_findings", "kanban_request_changes"})
+# These hand the card over only when the board accepted the call.
+_HANDOVER_KANBAN_TOOLS = frozenset({
+    "kanban_review_findings", "kanban_request_changes", "kanban_request_review",
+    "kanban_offer_design_options", "kanban_ask_owner",
+})
+# What the executor writes in the place of a result when a call failed or never ran.
+_EXECUTOR_TEXTS = (
+    "Error executing tool", "Error: Invalid JSON arguments",
+    "[Tool execution cancelled", "[Tool execution skipped", "Skipped: ",
+)
 
 _DEFAULT_MAX_ATTEMPTS = 2
 
@@ -90,33 +102,70 @@ def _replaced_result_starts_with_success(content: str) -> bool:
     return int(notice["count"].replace(",", "")) >= len(preview) and preview.startswith(_SUCCESS_START)
 
 
-def _verdict_result_succeeded(content: Any) -> bool:
+def _leading_object(content: Any) -> dict:
+    """The JSON object at the start of a result, else ``{}``. The executor can add a notice behind
+    the tool's own JSON (a repeated refusal gets one), so the whole text need not be JSON."""
+    try:
+        data = json.JSONDecoder().raw_decode(content.lstrip())[0] if isinstance(content, str) else None
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _accepted(content: Any) -> bool:
     """True for the board tools' success form (``{"ok": true, ...}``), not their error form.
     A result over 100,000 chars is replaced by the tool publisher with a preview, which is not
     complete JSON; it counts as a success when the replaced form starts with the success form."""
-    try:
-        data = json.loads(content) if isinstance(content, str) else None
-    except ValueError:
-        return isinstance(content, str) and _replaced_result_starts_with_success(content)
-    return isinstance(data, dict) and data.get("ok") is True and "error" not in data
+    data = _leading_object(content)
+    if data:
+        return data.get("ok") is True and "error" not in data
+    return isinstance(content, str) and _replaced_result_starts_with_success(content)
+
+
+def _calls_with_results(messages: Iterable[dict] | None) -> Iterator[tuple[str, Any]]:
+    """Each tool call as ``(name, result)``, with ``None`` for a call that has no result.
+    Ids repeat, so a result is matched only with the calls of the assistant row before it. A live
+    row holds the tool in ``name``, a stored one in ``tool_name``; a row can lack that or its id."""
+    waiting: list[tuple[str, frozenset[str]]] = []
+    for msg in filter(lambda m: isinstance(m, dict), messages or ()):
+        if msg.get("role") == "assistant":
+            yield from ((name, None) for name, _ids in waiting)
+            waiting = [(_tool_call_name(tc), tool_call_id_variants(tc)) for tc in msg.get("tool_calls") or []]
+        elif msg.get("role") == "tool":
+            name = str(msg.get("name") or msg.get("tool_name") or "")
+            ids = tool_result_id_variants(msg.get("tool_call_id"))
+            call = max(waiting, key=lambda c: (bool(c[1] & ids), c[0] == name), default=None)
+            if call is not None and (call[1] & ids or call[0] == name or not name):
+                waiting.remove(call)
+                name = name or call[0]
+            yield name, msg.get("content")
+    yield from ((name, None) for name, _ids in waiting)
+
+
+def kanban_work_ended(
+    messages: Iterable[dict] | None,
+    unless_refused: Collection[str],
+    if_accepted: Collection[str],
+    executor_texts: tuple[str, ...] = (),
+) -> bool:
+    """The one rule by which the reminder and the dispatcher's exit evidence read a worker's calls.
+    A call of ``unless_refused`` ends the work also with an unclear result or none, but not with the
+    tools' error form or a text that starts like one of ``executor_texts``. The dispatcher gives no
+    such texts, because a timeout does not say whether the board was written. A call of
+    ``if_accepted`` ends the work only with a success."""
+    for name, result in _calls_with_results(messages):
+        if name in if_accepted and _accepted(result):
+            return True
+        if name in unless_refused and "error" not in _leading_object(result):
+            if not (isinstance(result, str) and result.startswith(executor_texts)):
+                return True
+    return False
 
 
 def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
-    """True if this conversation already invoked a terminal kanban tool, or a review
-    verdict tool whose tool result is a success (a refused or unanswered verdict is not)."""
-    for msg in filter(lambda m: isinstance(m, dict), messages or ()):
-        role = msg.get("role")
-        if role == "assistant" and any(
-            _tool_call_name(tc) in _TERMINAL_KANBAN_TOOLS for tc in msg.get("tool_calls") or []
-        ):
-            return True
-        if role == "tool":
-            name = str(msg.get("name") or "")
-            if name in _TERMINAL_KANBAN_TOOLS:
-                return True
-            if name in _VERDICT_KANBAN_TOOLS and _verdict_result_succeeded(msg.get("content")):
-                return True
-    return False
+    """True if a call in this conversation ended the work: a terminal kanban tool that was not
+    refused, or a tool that hands the card over and whose result is a success."""
+    return kanban_work_ended(messages, _TERMINAL_KANBAN_TOOLS, _HANDOVER_KANBAN_TOOLS, _EXECUTOR_TEXTS)
 
 
 def build_kanban_stop_nudge(
@@ -136,6 +185,15 @@ def build_kanban_stop_nudge(
         return None
 
     tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
+    stop = "OR `kanban_block(reason=...)` if you are blocked."
+    # A model calls each tool it reads about, so only a caller that has the question tool reads its name.
+    # This is the rule of the tool's own check, whose module opens files when it is imported.
+    # A conversation with no rows is no real turn and keeps the text that every caller gets.
+    if messages and is_dispatcher_owned_worker_context():
+        stop = (
+            "OR `kanban_ask_owner(question=..., choices=[...], words=...)` if you need an answer "
+            "from the owner, OR `kanban_block(reason=...)` if anything else blocks you."
+        )
     return (
         "[System: You are a Hermes kanban worker. A plain-text reply is NOT a "
         "terminal state for the board.\n\n"
@@ -145,10 +203,12 @@ def build_kanban_stop_nudge(
         "Do this immediately in your next response — do not narrate intent:\n"
         "1. Finish any remaining deliverable (write the required file(s) now).\n"
         "2. Call `kanban_complete(summary=..., artifacts=[...])` if the work "
-        "is done, OR `kanban_block(reason=...)` if you are blocked.\n\n"
+        f"is done, {stop}\n\n"
         "Never end a turn with only a promise of future action. Repeated "
         "protocol violations will block this task and require manual intervention.]"
     )
 
 
-__all__ = ["build_kanban_stop_nudge", "kanban_stop_nudge_enabled", "session_called_kanban_terminal"]
+__all__ = [
+    "build_kanban_stop_nudge", "kanban_stop_nudge_enabled", "kanban_work_ended", "session_called_kanban_terminal",
+]
