@@ -39,6 +39,7 @@ from collections import Counter
 from contextlib import closing
 from typing import Any, Optional
 
+from agent.kanban_stop import note_run_ended
 from agent.redact import redact_sensitive_text
 from agent.tool_dispatch_helpers import _maybe_wrap_untrusted, _neutralize_delimiters
 from hermes_cli.goals import judge_goal
@@ -983,6 +984,10 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 
 def _ok(**fields: Any) -> str:
+    # The answer of a call that ends a run names the run, the stop or the verdict, and no other answer does.
+    # The same design options offered a second time write nothing; that answer has ``declared`` false.
+    if fields.keys() & {"run_id", "block_kind", "outcome"} and fields.get("declared", True):
+        note_run_ended(fields.get("task_id"))
     return json.dumps({"ok": True, **fields})
 
 
@@ -2136,9 +2141,9 @@ def _handle_block(args: dict, **kw) -> str:
         return tool_error(
             "task_id is required (or set HERMES_KANBAN_TASK in the env)"
         )
-    ownership_err = _enforce_worker_task_ownership(tid)
-    if ownership_err:
-        return ownership_err
+    from hermes_cli.owner_questions import plain_stop_refusal
+    if err := _enforce_worker_task_ownership(tid) or plain_stop_refusal(tid, args.get("kind")):
+        return err
     reason = args.get("reason")
     if not reason or not str(reason).strip():
         return tool_error("reason is required — explain what input you need")
@@ -2251,9 +2256,7 @@ def _hand_saved_patch_to_review(
     run = kb.latest_run(conn, tid)
     landed = kb.get_task(conn, tid)
     return _ok(
-        task_id=tid,
-        run_id=run.id if run else None,
-        status=landed.status if landed else "review",
+        task_id=tid, run_id=run.id if run else None, status=landed.status if landed else "review",
         handed_over_patch_attachment_id=patch_attachment_id,
     )
 
@@ -2329,11 +2332,7 @@ def _handle_request_review(args: dict, **kw) -> str:
                 )
             run = kb.latest_run(conn, tid)
             landed = kb.get_task(conn, tid)
-            return _ok(
-                task_id=tid,
-                run_id=run.id if run else None,
-                status=landed.status if landed else "review",
-            )
+            return _ok(task_id=tid, run_id=run.id if run else None, status=landed.status if landed else "review")
         finally:
             conn.close()
     except ValueError as e:
@@ -3853,7 +3852,7 @@ KANBAN_COMPLETE_SCHEMA = {
 KANBAN_BLOCK_SCHEMA = {
     "name": "kanban_block",
     "description": (
-        "Stop work on this task and route it according to WHY you're stuck. "
+        "On your assigned card, ask the owner one plain question with kanban_ask_owner and two to four choices when possible, or use capability for a missing tool, folder, account or machine. "
         "Set ``kind`` to say which: 'dependency' (waiting on another task — "
         "goes to todo and auto-resumes when that task finishes, no human "
         "needed), 'needs_input' (you need a human decision/answer), "
@@ -4707,10 +4706,10 @@ KANBAN_RECOMMEND_SCHEMA = {
             },
             "rationale": {
                 "type": "string",
-                "maxLength": 4000,
+                "maxLength": 500,
                 "description": (
-                    "Optional short explanation of why this would help, in "
-                    "terms a human reviewer can judge."
+                    "Optional short explanation of why this would help, in terms a human reviewer can "
+                    "judge. At most 500 characters: a longer one is not shown to the owner."
                 ),
             },
 

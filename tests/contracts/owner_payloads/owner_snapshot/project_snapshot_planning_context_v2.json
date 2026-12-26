@@ -155,7 +155,7 @@
               "event_revision": 13,
               "id": "t_09dfb269",
               "owner_wait": {
-                "reason": "the provider account has no API credentials",
+                "reason": "Raphael cannot go on with this work in the way it was planned. What should it do? 1. Find another way that needs nothing more from me. 2. Leave out the part that does not work, and finish the rest.",
                 "since": "2026-09-21T14:13:20Z"
               },
               "parent_ids": [],
@@ -618,7 +618,7 @@
               "state": "unknown",
               "summary": "This record does not contain an authoritative model route."
             },
-            "stop_reason": "the provider account has no API credentials",
+            "stop_reason": "Raphael cannot go on with this work in the way it was planned. What should it do? 1. Find another way that needs nothing more from me. 2. Leave out the part that does not work, and finish the rest.",
             "summary": "Work stopped and needs attention."
           },
           "retry_origin": "none",
@@ -740,7 +740,7 @@
             "waiting_since": "2026-09-21T14:13:20Z"
           },
           {
-            "reason": "the provider account has no API credentials",
+            "reason": "Raphael cannot go on with this work in the way it was planned. What should it do? 1. Find another way that needs nothing more from me. 2. Leave out the part that does not work, and finish the rest.",
             "state": "Waiting for your answer",
             "title": "Connect the payment provider",
             "waiting_since": "2026-09-21T14:13:20Z"

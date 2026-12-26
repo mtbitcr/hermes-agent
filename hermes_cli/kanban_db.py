@@ -23861,9 +23861,9 @@ def _unreported_completion_evidence(conn: sqlite3.Connection, task_id: str) -> d
     by the agent -- an owner brief attached before the run is not a
     deliverable), ``session_terminal_intent`` when its own session log
     (joined via the first-heartbeat ``worker_session_id``, see
-    :func:`_link_run_session`) shows an attempted terminal kanban call, else
-    ``none``. Best-effort throughout: any read failure degrades toward
-    ``none`` rather than raising inside the reclaim transaction, so a
+    :func:`_link_run_session`) shows a terminal kanban call that was not
+    refused, else ``none``. Best-effort throughout: any read failure degrades
+    toward ``none`` rather than raising inside the reclaim transaction, so a
     session-store outage can only ever fall back to today's retry path.
     """
     attachments_at_exit = _run_agent_attachment_count(conn, task_id)
@@ -23926,14 +23926,14 @@ def _run_agent_attachment_receipts(
 
 
 def _session_shows_terminal_intent(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Best-effort read of the run's own session log for an attempted terminal call.
+    """Best-effort read of the run's own session log for a call that may have ended the work.
 
     Reads the task's CURRENT run's ``worker_session_id`` (written at first
     heartbeat) and profile, then checks that session's own tool-call history
     for kanban_complete / kanban_request_review / kanban_block. A worker that
     attempted one of these but whose exit raced the durable write is exactly
-    the case this recognizes. A missing link, missing session store, or any
-    read error degrades to False -- never raises.
+    the case this recognizes; a refused call wrote nothing. A missing link,
+    missing session store, or any read error degrades to False -- never raises.
     """
     try:
         row = conn.execute(
@@ -23948,6 +23948,7 @@ def _session_shows_terminal_intent(conn: sqlite3.Connection, task_id: str) -> bo
         if not isinstance(session_id, str) or not session_id.strip():
             return False
 
+        from agent.kanban_stop import kanban_work_ended
         from hermes_cli.profiles import get_profile_dir
         from hermes_state import SessionDB
 
@@ -23956,14 +23957,9 @@ def _session_shows_terminal_intent(conn: sqlite3.Connection, task_id: str) -> bo
             return False
         with SessionDB(db_path=db_path, read_only=True) as db:
             messages = db.get_messages(session_id.strip(), limit=200, latest=True)
-        for msg in messages:
-            for call in (msg.get("tool_calls") or []):
-                if not isinstance(call, dict):
-                    continue
-                fn = (call.get("function") or {}).get("name")
-                if fn in _UNREPORTED_TERMINAL_TOOLS:
-                    return True
-        return False
+        # Only an accepted question is evidence. One with no stored result is asked again by the
+        # next try, while a card set aside would show the owner a general text in its place.
+        return kanban_work_ended(messages, _UNREPORTED_TERMINAL_TOOLS, ("kanban_ask_owner",))
     except Exception:
         _log.debug(
             "could not read session for unreported-completion evidence",
