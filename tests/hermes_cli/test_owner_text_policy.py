@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from agent.redact import redact_sensitive_text
-from hermes_cli import owner_workspace as ow
+from hermes_cli import owner_text, owner_workspace as ow
 from hermes_cli.owner_text import (
     OWNER_TEXT_POLICY,
     _with_word_stand_ins,
@@ -1575,3 +1575,186 @@ def test_policy_patterns_use_only_portable_constructs():
         ))
     }
     assert found == {}
+
+
+# --- check_owner_text remembers its answer for a short text -------------------------
+# The count is of full checks (the rules run on a text), never of clock time.
+
+_REMEMBERED_BORDER = 300
+_REMEMBERED_LIMIT = 4096
+
+
+@pytest.fixture
+def full_checks(monkeypatch):
+    """The texts the rules ran on, one entry per full check, from an empty cache."""
+    owner_text._remembered.cache_clear()
+    ran = []
+    real = owner_text._claude_designs
+    monkeypatch.setattr(owner_text, "_claude_designs", lambda text: ran.append(text) or real(text))
+    yield ran
+    owner_text._remembered.cache_clear()
+
+
+def _kept() -> int:
+    return owner_text._remembered.cache_info().currsize
+
+
+def test_a_short_text_checked_several_times_is_fully_checked_once(full_checks):
+    name = "Plan the summer party for 37 guests"
+    for _ in range(5):
+        assert check_owner_text(name, "title") == name
+    assert full_checks == [name]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Plan the summer party for 37 guests",  # the rules leave it as it is
+        "Plan the A/B test",  # planner_prose changes it to its sentence
+        "Order 12345678 for the shop",
+        "Ship the thing \U0001f680",
+        "Plan the caf\u00e9 party \u2014 \u65e5\u672c\u8a9e",  # multibyte
+        "Plan\x00the party",  # NUL
+        "",  # empty
+        "   \n\t ",  # blank
+    ],
+)
+@pytest.mark.parametrize("kind", sorted(_SENTENCES))
+def test_each_repeated_answer_equals_the_first_and_the_answer_of_the_rules(text, kind, full_checks):
+    fresh = owner_text._check(text, kind, None)
+    answers = [check_owner_text(text, kind) for _ in range(3)]
+    assert answers == [fresh] * 3
+    assert answers[0] in (text, _SENTENCES[kind])
+    assert full_checks.count(text) <= 2  # one by _check above, at most one behind the cache
+
+
+def test_a_remembered_answer_is_the_answer_of_the_rules_for_each_saved_case(full_checks):
+    for case in OWNER_TEXT_POLICY["cases"]:
+        for kind in _SENTENCES:
+            fresh = owner_text._check(case["text"], kind, None)
+            assert [check_owner_text(case["text"], kind) for _ in range(2)] == [fresh, fresh]
+
+
+def test_a_refused_text_comes_back_as_the_sentence_every_time(full_checks):
+    text = "Plan the A/B test"
+    sentence = _SENTENCES["planner_prose"]
+    assert [check_owner_text(text, "planner_prose") for _ in range(3)] == [sentence] * 3
+    assert full_checks == [text]
+
+
+def test_other_options_never_get_the_answer_of_the_first_options(full_checks):
+    text = "Plan the A/B test"  # title lets it pass, planner_prose refuses it
+    options_asked = [
+        ("title", None),
+        ("planner_prose", None),
+        ("title", "planner_prose"),
+        ("planner_prose", "title"),
+    ]
+    # The expected answers come from the uncached rules.
+    own = {options: owner_text._check(text, *options) for options in options_asked}
+    assert own[("title", None)] != own[("planner_prose", None)]
+    assert own[("title", None)] != own[("title", "planner_prose")]
+    for options in (list(own), list(reversed(own))):
+        owner_text._remembered.cache_clear()
+        for _ in range(2):
+            for kind, rules_of in options:
+                assert check_owner_text(text, kind, rules_of=rules_of) == own[(kind, rules_of)]
+
+
+def test_a_text_of_the_border_is_kept_and_a_longer_text_is_not(full_checks):
+    at_border = ("ab " * 200)[:_REMEMBERED_BORDER]
+    past_border = ("ab " * 200)[: _REMEMBERED_BORDER + 1]
+    assert len(at_border) == _REMEMBERED_BORDER and len(past_border) == _REMEMBERED_BORDER + 1
+    before = _kept()
+    for _ in range(3):
+        assert check_owner_text(at_border, "planner_prose") == at_border
+    assert (_kept(), full_checks) == (before + 1, [at_border])
+    full_checks.clear()
+    for _ in range(3):
+        assert check_owner_text(past_border, "planner_prose") == past_border
+    assert (_kept(), full_checks) == (before + 1, [past_border] * 3)
+
+
+def test_a_long_text_is_not_remembered_and_is_fully_checked_each_time(full_checks):
+    ok, refused = "word " * 100, "word " * 99 + "sk-" + "a1B2" * 12
+    assert len(ok) > _REMEMBERED_BORDER
+    for text, expected in ((ok, ok), (refused, _SENTENCES["planner_prose"])):
+        assert [check_owner_text(text, "planner_prose") for _ in range(3)] == [expected] * 3
+    assert _kept() == 0
+    assert full_checks == [ok] * 3 + [refused] * 3
+    assert owner_text._remembered.cache_info().hits == 0
+
+
+def test_the_number_of_remembered_answers_has_an_upper_limit():
+    owner_text._remembered.cache_clear()
+    try:
+        # A fixed kind keeps this quick; the cache sits in front of every kind.
+        for number in range(_REMEMBERED_LIMIT + 50):
+            check_owner_text(f"name {number}", "browser_network_error")
+        info = owner_text._remembered.cache_info()
+        assert info.maxsize == _REMEMBERED_LIMIT
+        assert info.currsize <= _REMEMBERED_LIMIT
+        assert info.misses == _REMEMBERED_LIMIT + 50
+    finally:
+        owner_text._remembered.cache_clear()
+
+
+@pytest.mark.parametrize("text", [None, 0, -1, 7, 3.5, True, b"Plan the party", bytearray(b"x"), [], ["a"], {"a": 1}, ("a",)])
+@pytest.mark.parametrize("kind", ["title", "browser_network_error"])
+def test_a_text_that_is_not_a_string_is_answered_as_before_and_never_reaches_the_cache(text, kind, full_checks):
+    before = owner_text._remembered.cache_info()
+    assert check_owner_text(text, kind) == _SENTENCES[kind]
+    assert check_owner_text(text, kind, rules_of="planner_prose") == _SENTENCES[kind]
+    assert owner_text._remembered.cache_info() == before
+
+
+def test_a_str_subclass_does_not_use_the_cache(full_checks):
+    class Loud(str):
+        def __hash__(self):
+            raise AssertionError("a str subclass must not be hashed by the cache")
+
+    before = owner_text._remembered.cache_info()
+    assert check_owner_text(Loud("Plan the party"), "title") == "Plan the party"
+    assert owner_text._remembered.cache_info() == before
+
+
+def test_an_unknown_kind_still_raises_and_is_not_remembered(full_checks):
+    for _ in range(2):
+        with pytest.raises(KeyError):
+            check_owner_text("Plan the party", "no such kind")
+        with pytest.raises(KeyError):
+            check_owner_text("Plan the party", "title", rules_of="no such kind")
+        with pytest.raises(KeyError):
+            check_owner_text("Plan the party", "no such kind", rules_of="title")
+        with pytest.raises(KeyError):
+            check_owner_text(None, "no such kind")
+        with pytest.raises(KeyError):
+            check_owner_text("Plan the party", None)
+    assert _kept() == 0
+    assert check_owner_text("Plan the party", "title") == "Plan the party"
+
+
+def test_a_kind_or_rules_of_that_cannot_be_hashed_behaves_as_before(full_checks):
+    with pytest.raises(TypeError):
+        check_owner_text("Plan the party", [])
+    # An empty rules_of is "no other rules" today, whatever its type.
+    for empty in ("", [], {}, 0):
+        assert check_owner_text("Plan the A/B test", "title", rules_of=empty) == "Plan the A/B test"
+    with pytest.raises(TypeError):
+        check_owner_text("Plan the party", "title", rules_of=["title"])
+    assert _kept() == 1  # only the call with rules_of=\"\" is kept; the unhashable ones are not
+
+
+def test_a_project_page_read_checks_each_name_once(full_checks):
+    names = [f"Plan the summer party for {number} guests" for number in range(176)]
+    asked = [names[index % len(names)] for index in range(606)]
+    assert len(asked) == 606 and len(set(asked)) == 176
+
+    # Before: every ask ran the rules.
+    uncached = [owner_text._check(name, "title", None) for name in asked]
+    assert len(full_checks) == 606
+
+    full_checks.clear()
+    remembered = [check_owner_text(name, "title") for name in asked]
+    assert len(full_checks) == 176
+    assert remembered == uncached == names * 3 + names[:78]

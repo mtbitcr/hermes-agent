@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from functools import lru_cache
 from typing import Any
 
 _SENTENCES = {
@@ -1652,6 +1653,17 @@ def check_owner_text(text: Any, kind: str, *, rules_of: str | None = None) -> st
     points of ``text`` as given. ``rules_of`` names another kind whose rules are
     used instead. An unknown ``kind`` raises :class:`KeyError`.
     """
+    if (
+        type(text) is str
+        and len(text) <= _REMEMBERED_LENGTH
+        and type(kind) is str
+        and (rules_of is None or type(rules_of) is str)
+    ):
+        return _remembered(text, kind, rules_of)
+    return _check(text, kind, rules_of)
+
+
+def _check(text: Any, kind: str, rules_of: str | None) -> str:
     spec, patterns = _KINDS[kind]
     if rules_of:
         patterns = _KINDS[rules_of][1]
@@ -1679,3 +1691,12 @@ def check_owner_text(text: Any, kind: str, *, rules_of: str | None = None) -> st
         ):
             return sentence
     return text
+
+
+# A Project page asks for the same few hundred names at each read, several times each, and all rules on one
+# name take 2 ms (measured 2026-12-25: 606 checks of 176 names). The answer depends only on the arguments and
+# on tables built at import, never on the secret mask or config. A name has at most 240 characters; longer
+# texts are not kept, so little is stored. Only exact str arguments reach the cache (no unhashable or
+# look-alike value), and an exception is not remembered.
+_REMEMBERED_LENGTH = 300
+_remembered = lru_cache(maxsize=4096)(_check)
