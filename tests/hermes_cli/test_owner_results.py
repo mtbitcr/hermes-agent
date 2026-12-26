@@ -868,6 +868,23 @@ def test_the_questions_of_an_edit_never_bring_those_of_an_earlier_work_back(proj
     assert _shown(found["Later"]) == (["The second edit."], [], [], [results.UNREADABLE_DETAILS, results.NO_TEST])
 
 
+@pytest.mark.parametrize("finished_again", [True, False])
+def test_the_questions_of_an_edit_count_also_when_those_of_an_earlier_work_keep_them_back(project, finished_again):
+    card = _new_card(project, "Later")
+    _FINISHES["reviewer"](project, card, "old")
+    _owner_reopens(project, card, None)
+    if finished_again:
+        _FINISHES["owner"](project, card, "new")
+    else:
+        _owner_accepts(project, card)
+    with _board(project) as conn:
+        assert kanban_db.edit_completed_task_result(
+            conn, card, result="Type butterfly.\n\nThe menu is new.", metadata={"limits": ["New password"]})
+
+    assert _shown(_one(project)) == (
+        ["The menu is new."], [], [], [results.HIDDEN_NOTE, results.UNREADABLE_DETAILS, results.NO_TEST])
+
+
 def test_a_review_card_stays_out_when_a_worker_once_began_it(project):
     card = _new_card(project, "Review the flyer")
     with _board(project) as conn:
@@ -2449,6 +2466,65 @@ def test_a_hidden_paragraph_can_bring_two_key_fragments_together(project):
     assert _shown(_one(project)) == ([], [], [LIMIT], [results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.NO_TEST])
 
 
+_NEW = "The menu is new."
+# No record supports this claim, so it is never shown.
+_CLAIM = "The flyer is ready to print."
+_LONG_VALUE = "Everyone should please type rosemary from Saturday on."
+_LONG_ENTRY = " ".join(["Der Kuchen ist da."] * 60)
+
+
+@pytest.mark.parametrize("texts, in_a_note, in_a_list", [
+    # A list shows a repeated entry once. A note repeats its paragraph.
+    ([_NEW, "AKIAIOSFOD", _NEW, "NN7EXAMPLE"], [_NEW, "AKIAIOSFOD", _NEW, "NN7EXAMPLE"], []),
+    (["AKIAIOSFOD", _CLAIM, "NN7EXAMPLE", _NEW], [], []),
+    ([_FIRST, _CLAIM, _MIDDLE, _CLAIM, _LAST], [], []),
+    # Only an entry can be too long to show.
+    (["AKIAIOSFOD", _LONG_ENTRY, "NN7EXAMPLE"], ["AKIAIOSFOD", _LONG_ENTRY, "NN7EXAMPLE"], []),
+    # A line that stays keeps the pieces apart, also where another one goes.
+    (["AKIAIOSFOD", _NEW, "NN7EXAMPLE"], ["AKIAIOSFOD", _NEW, "NN7EXAMPLE"], ["AKIAIOSFOD", _NEW, "NN7EXAMPLE"]),
+    (["AKIAIOSFOD", _CLAIM, _NEW, "NN7EXAMPLE"], ["AKIAIOSFOD", _NEW, "NN7EXAMPLE"], ["AKIAIOSFOD", _NEW, "NN7EXAMPLE"]),
+], ids=["repeated", "withheld", "three pieces", "too long", "nothing goes", "one line stays"])
+def test_a_line_that_goes_does_not_join_the_pieces_of_a_key_in_a_note_or_list(project, texts, in_a_note, in_a_list):
+    _finish(project, "Note", summary="\n\n".join(texts), metadata=DETAILS)
+    _finish(project, "Questions", summary=_NEW, metadata={**DETAILS, "owner_to_check_before_printing": texts})
+    _finish(project, "Limits", summary=_NEW, metadata={**DETAILS, "limits": texts})
+
+    found = _by_title(project, 3)
+
+    assert _shown(found["Note"]) == (["\n\n".join(in_a_note)] if in_a_note else [], [QUESTION], [LIMIT], [
+        *[results.HIDDEN_NOTE] * (in_a_note != texts), results.NO_TEST])
+    assert _shown(found["Questions"]) == ([_NEW], in_a_list, [LIMIT], [
+        *[results.PARTIAL_CHECKS] * (in_a_list != texts), results.NO_TEST])
+    assert _shown(found["Limits"]) == ([_NEW], [QUESTION], in_a_list, [
+        *[results.PARTIAL_LIMITS] * (in_a_list != texts), results.NO_TEST])
+
+
+def test_a_part_that_goes_does_not_join_the_pieces_of_another_key(project):
+    """One copy of the key stands inside another. The outer pieces meet only when the inner ones are gone."""
+    questions = "owner_to_check_before_printing"
+    _finish(project, "Two copies", result="AKIAIOSFOD", summary=f"{_NEW}\n\nAKIAIO",
+            metadata={questions: ["SFODNN7EXAMPLE", QUESTION], "limits": ["NN7EXAMPLE"]})
+    _finish(project, "AKIAIOSFOD", result=f"{_NEW}\n\nAKIAIO", summary=f"SFODNN7EXAMPLE\n\n{_NEW}",
+            metadata={questions: ["NN7EXAMPLE"], "limits": [LIMIT]})
+    three = _finish(project, "AKIAIOSF", summary=f"{_NEW}\n\nAKIAIO",
+                    metadata={questions: ["SFODNN7EXAMPLE"], "limits": ["ODNN7EXAMPLE"]})
+    _closes_with(project, three, f"{_NEW}\n\nAKIA", "first")
+    _closes_with(project, three, f"IOSFODNN7EXAMPLE\n\n{_NEW}", "last")
+    _finish(project, "A part stays between", result="AKIAIOSFOD", summary=_NEW,
+            metadata={questions: ["AKIAIO"], "limits": ["SFODNN7EXAMPLE"]})
+
+    found = _by_title(project, 4)
+
+    assert _shown(found["Two copies"]) == ([], [], [], [
+        results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST])
+    # The title starts the outer key. It is judged alone and stays.
+    assert _shown(found["AKIAIOSFOD"]) == ([], [], [LIMIT], [results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.NO_TEST])
+    assert _shown(found["AKIAIOSF"]) == ([], [], [], [
+        results.CLOSING_NOTE, results.HIDDEN_NOTE, results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST])
+    assert _shown(found["A part stays between"]) == (["AKIAIOSFOD", _NEW], [], [], [
+        results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST])
+
+
 def test_an_ordinary_heading_does_not_replace_a_label_or_name_a_value(project):
     _finish(project, "Earlier label", result="WLAN:", summary="Details:",
             metadata={"owner_to_check_before_printing": ["sommer2026"], "limits": [LIMIT]})
@@ -2666,6 +2742,66 @@ def test_a_string_in_place_of_a_list_can_name_a_secret_but_never_appears(project
         [LIMIT], [], [], [results.PARTIAL_CHECKS, results.PARTIAL_LIMITS, results.NO_TEST])
 
 
+def test_each_misplaced_text_is_a_part_that_can_name_a_secret(project):
+    questions = "owner_to_check_before_printing"
+    works = {
+        "Two strings": ({questions: "The menu is new.", "limits": "Is the new password right?"}, _LONG_VALUE, []),
+        "Dict": ({"limits": {"text": "New password"}}, "Type butterfly.", []),
+        "Field": ({"limits": [{"New password": 4711}, LIMIT]}, "Type butterfly.", []),
+        "List": ({"limits": [[["New password"]], LIMIT]}, "Type butterfly.", []),
+        "Harmless": ({"limits": [{"text": ["The menu is new.", None, 0, -1, ""]}, LIMIT]}, "Type butterfly.",
+                     ["Type butterfly."]),
+        "Pieces": ({questions: "AKIAIO", "limits": ["SFODNN7EXAMPLE"]}, "SFODNN7EXAMPLE", []),
+    }
+    for title, (details, words, _) in works.items():
+        _finish(project, title, summary=words, metadata=details)
+
+    found = _by_title(project, len(works))
+
+    assert {title: item["notes"] for title, item in found.items()} == {title: work[2] for title, work in works.items()}
+    for title, item in found.items():
+        assert (results.HIDDEN_NOTE in item["warnings"]) == (not item["notes"]), title
+        assert item["limits"] == ([LIMIT] if title in {"Field", "List", "Harmless"} else []), title
+        assert results.PARTIAL_LIMITS in item["warnings"], title
+
+
+def test_a_label_counts_with_its_value_when_the_text_between_them_goes(project):
+    questions = "owner_to_check_before_printing"
+    _finish(project, "Notes", result=f"{_NEW}\n\nWLAN:\n\n{_CLAIM}", summary=f"{_CLAIM}\n\nsommer2026\n\nwinter2027")
+    _finish(project, "Lists", summary=f"WLAN:\n\n{_CLAIM}",
+            metadata={questions: ["sommer2026", QUESTION], "limits": [LIMIT, "winter2027"]})
+    _finish(project, "WLAN:", summary=f"{_CLAIM}\n\nsommer2026\n\n{_NEW}")
+    _finish(project, "Misplaced", summary=_NEW, metadata={questions: "WLAN:", "limits": [LIMIT, "sommer2026"]})
+
+    found = {title: _shown(item)[:3] for title, item in _by_title(project, 4).items()}
+
+    assert found == {
+        "Notes": ([f"{_NEW}\n\nWLAN:"], [], []),
+        "Lists": (["WLAN:"], [QUESTION], [LIMIT]),
+        "WLAN:": ([_NEW], [], []),
+        "Misplaced": ([_NEW], [], [LIMIT]),
+    }
+
+
+def test_a_text_that_was_saved_again_behind_another_is_checked_there(project):
+    texts = {
+        "Name": (f"{_LONG_VALUE}\n\n{_NEW}", f"{_NEW}\n\nIs the new password right?"),
+        "Key": (f"SFODNN7EXAMPLE\n\n{_NEW}", f"{_NEW}\n\nAKIAIO"),
+        "Plain": (f"Type butterfly.\n\n{_NEW}", f"{_NEW}\n\nPrint it."),
+    }
+    for title, (again, between) in texts.items():
+        card = _finish(project, title, summary=again)
+        _owner_moves(project, card, "blocked")
+        with _board(project) as conn:
+            assert kanban_db.complete_task(conn, card, result=between, summary=again)
+
+    found = _by_title(project, 3)
+
+    assert {title: item["notes"] for title, item in found.items()} == {
+        "Name": [_NEW, texts["Name"][1]], "Key": [], "Plain": [*texts["Plain"]]}
+    assert [results.HIDDEN_NOTE in found[title]["warnings"] for title in texts] == [True, True, False]
+
+
 def test_damage_to_one_record_does_not_remove_a_name_in_another(project):
     card = _finish(project, summary="Type butterfly.", metadata={"owner_to_check_before_printing": ["New password"]})
     _closes_with(project, card, "The menu is new.", "last")
@@ -2676,6 +2812,76 @@ def test_damage_to_one_record_does_not_remove_a_name_in_another(project):
 
     assert (item["notes"], item["checks"], item["limits"]) == (["The menu is new."], [], [])
     assert {results.UNREADABLE_DETAILS, results.HIDDEN_NOTE} <= set(item["warnings"])
+
+
+def _with_a_log(details, length) -> str:
+    """The saved record of these questions and limits. Only an unrelated log makes it ``length`` characters long."""
+    empty = json.dumps({**details, "log": ""}, ensure_ascii=False)
+    return json.dumps({**details, "log": "€" * (length - len(empty))}, ensure_ascii=False)
+
+
+def _keeps(project, card, record) -> None:
+    _execute(project, "UPDATE task_runs SET metadata = ? WHERE task_id = ?", record, card)
+
+
+@pytest.mark.parametrize("name, value", [
+    ("New password", "Type butterfly."),
+    ("Is the new password right?", "Everyone should please type rosemary from Saturday on."),
+])
+def test_a_name_counts_on_both_sides_of_the_limit_for_a_record(project, name, value):
+    details = {"owner_to_check_before_printing": [name], "limits": [LIMIT]}
+    lengths = [results._MAX_METADATA_CHARACTERS + more for more in (0, 1, results._MAX_BYTES)]
+    for number, length in enumerate(lengths):
+        # The title could be the value as well, but it is judged alone.
+        card = _finish(project, f"Type butterfly {number}", result=value, summary=_NEW)
+        _keeps(project, card, _with_a_log(details, length))
+
+    found = _by_title(project, len(lengths))
+
+    assert _shown(found["Type butterfly 0"]) == (
+        [_NEW], [name], [LIMIT], [results.HIDDEN_NOTE, results.NO_TEST])
+    for number in range(1, len(lengths)):
+        assert _shown(found[f"Type butterfly {number}"]) == (
+            [_NEW], [], [], [results.HIDDEN_NOTE, results.UNREADABLE_DETAILS, results.NO_TEST]), number
+
+
+@pytest.mark.parametrize("field", ["owner_to_check_before_printing", "limits"])
+@pytest.mark.parametrize("name, value", [
+    ("New password. ", "Type butterfly."), ("", "Everyone should please type rosemary from Saturday on.")])
+def test_a_text_that_makes_its_record_too_long_can_name_a_secret(project, field, name, value):
+    text = name + "Der Kuchen ist da. " * (results._MAX_METADATA_CHARACTERS // 19)
+    for title, saved in {"An entry": [text], "In place of the list": text}.items():
+        _finish(project, title, result=value, summary=_NEW, metadata={field: saved})
+
+    for item in _served(project, 2):
+        assert _shown(item) == ([_NEW], [], [], [
+            results.HIDDEN_NOTE, results.UNREADABLE_DETAILS, results.NO_TEST]), item["title"]
+
+
+@pytest.mark.parametrize("start, end", [
+    ('{"limits": ["Not printed yet."], "log": "', ""),
+    ('["', '"]'),
+    ('{"limits": ["Not printed yet."]}\x00', ""),
+    ('{"limits": ' + "[" * 100_000, "]" * 100_000 + "}"),
+], ids=["cut", "list", "nul", "deep"])
+def test_a_long_record_that_nobody_can_read_counts_as_one_that_can_name_a_secret(project, start, end):
+    value = "Everyone should please type rosemary from Saturday on."
+    card = _finish(project, "Type butterfly", result=value, summary=_NEW)
+    _keeps(project, card, start + "x" * results._MAX_METADATA_CHARACTERS + end)
+
+    item = _one(project)
+
+    assert item["title"] == "Type butterfly"
+    # Nothing in the second note can be a value.
+    assert _shown(item) == ([_NEW], [], [], [results.HIDDEN_NOTE, results.UNREADABLE_DETAILS, results.NO_TEST])
+
+
+def test_a_key_goes_on_in_a_record_too_long_to_show(project):
+    card = _finish(project, summary="AKIAIOSFOD")
+    _keeps(project, card, _with_a_log(
+        {"limits": ["NN7EXAMPLE"]}, results._MAX_METADATA_CHARACTERS + 1))
+
+    assert _shown(_one(project)) == ([], [], [], [results.HIDDEN_NOTE, results.UNREADABLE_DETAILS, results.NO_TEST])
 
 
 @pytest.mark.parametrize("part", ["result", "question", "limit"])

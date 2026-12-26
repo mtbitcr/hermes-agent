@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 import unicodedata
+from bisect import bisect_left
 from typing import Any, Optional
 
 from agent import redact
@@ -406,8 +407,14 @@ _WIDE_GAP = re.compile(r"[^\S\n]{2,}+|\n(?:[^\S\n]*+\n){2,}+")
 # The title, each note and each list entry can name a secret for the notes and lists of one finished work.
 # Judge the title alone. A name below it never hides the title, even when the title gives the value.
 # Check sentences of up to six words throughout the work. For longer sentences, check the same and adjacent
-# items (paragraphs, entries or bullets). The last item of each part also borders the first of each later part.
-# Check split keys in the saved and displayed texts. Withhold affected notes or lists with their warnings.
+# saved items (paragraphs, entries or bullets). The last item of each part also borders the first of each later part.
+# A label at the end of one part counts with its value at the start of each later part.
+# Check labels and split keys in the saved and in the displayed texts, inside each note and list and from part to
+# part. Withhold the value of a label. Withhold notes or lists that hold a piece of a key with their warnings, and
+# check the new neighbours until no further part has to go.
+# A part that is withheld, misplaced or too long to show still counts, also in a record that is too long to show.
+# What is too long to read counts as a name beside every part, also a record above the limit that nobody can read.
+# A shorter record that nobody can read does not count.
 _NAMES_A_SECRET = re.compile(
     "(?i)" + _CREDENTIAL.replace(r"|\blog-?in\b", "")
     + rf"|{_PASSWORD}|(?:pass|kenn)w[öo]rt(?:er|ern|es|s)?\b|\bpass(?=\s*[:=])"
@@ -847,7 +854,7 @@ def read_owner_results(project_id: str, board: str) -> dict:
         # longer text is refused by its length alone. The questions and the limits
         # are checked like one text each, so long lists count as well.
         details = _details(work[4])
-        lists = ["\n".join(_entries(details, name)) for name in _LISTS]
+        lists = ["\n".join(_entries(details, name, misplaced=True)) for name in _LISTS]
         checked = sum(len(text) for text in (*work[3], *lists) if len(text) <= _MAX_SOURCE_CHARACTERS)
         if checked > _MAX_BYTES:
             # It fits into no answer, so it does not take the older works with it.
@@ -1058,57 +1065,63 @@ def _saved_details(conn, task, work) -> list[str]:
     own = [step["run_id"] for step in reversed(work["written"]) if step["kind"] != "edited"]
     edited = {step["run_id"] for step in work["written"] if "metadata" in str(step["fields"])} - {*own}
     first = own[0] if own else None
-    metadata = {}
+    metadata, unread = {}, []
     for run_id in sorted({*own, *edited} - {None}):
-        # In the run of an earlier completion its old questions are among the new ones.
-        earlier = run_id in edited and (run_id < first if first is not None else any(
-            step["kind"] == "completed" and step["run_id"] == run_id for step in work["steps"]))
+        # In the run of an earlier completion its old questions are among the new ones. They count for the check only.
+        if run_id in edited and (run_id < first if first is not None else any(
+                step["kind"] == "completed" and step["run_id"] == run_id for step in work["steps"])):
+            unread = [""]
         run = conn.execute(_RUN_TEXTS, (run_id, task["id"])).fetchone()
-        saved = "" if earlier else run["metadata"] if run is not None else None
-        if saved is not None:
-            metadata[run_id] = saved
+        if run is not None and run["metadata"] is not None:
+            metadata[run_id] = run["metadata"]
     if work["written"][-1] is _UNKNOWN and not metadata.keys() & {*own}:
-        # Questions may be among what was saved, so the owner is not told that
-        # there are none: an empty text counts as metadata nobody can read.
-        return [""]
-    return [*metadata.values()]
+        # Questions may be among what was saved, so the owner is not told that there are none.
+        unread = [""]
+    # An empty text counts as metadata nobody can read, so no list is shown.
+    return [*metadata.values(), *unread]
 
 
 def _result(task, key, work, texts, metadata, sentences) -> dict:
-    notes, warnings, texts = [], [*sentences], [*dict.fromkeys(texts)]
+    notes, warnings = [], [*sentences]
+    # The result and the summary of one step are often the same text, which is one note.
+    texts = [text for i, text in enumerate(texts) if not i or text != texts[i - 1]]
     details = _details(metadata)
+    too_long = any(len(text) > _MAX_METADATA_CHARACTERS for text in metadata)
     questions, limits = (_entries(details, name) for name in _LISTS)
-    # A string in place of a list can name a secret. It must never become a displayed entry.
-    misplaced = [d[field] for d in details for field in _LISTS if isinstance(d.get(field), str)]
+    # What is misplaced can name a secret. It must never become a displayed entry.
+    said = [_entries(details, name, misplaced=True) for name in _LISTS]
     title = owner_title(task["title"])
     # A refused title can still name a secret. Read it as one line for the check only.
     if title == check_owner_text(None, "title") and isinstance(task["title"], str):
         title = " ".join(_clean(task["title"]).split()) if len(task["title"]) <= _MAX_SOURCE_CHARACTERS else _UNREAD
     paragraphs = list(map(_paragraphs, texts))
-    sections = [*paragraphs, *_list_context(questions), *_list_context(limits)]
-    if misplaced:
-        size = sum(map(len, misplaced)) + len(misplaced) - 1
-        sections.append([_clean(s) for s in misplaced] if size <= _MAX_SOURCE_CHARACTERS else [_UNREAD])
-    told = _told_in_a_work(title, sections)
-    # Take the saved lists before the filter below replaces the limits with the displayed ones.
-    saved = [title, *map("\n".join, paragraphs), "\n".join(questions), "\n".join(limits)]
+    told = _told_in_a_work(title, [*paragraphs, *_list_context(said[0]), *_list_context(said[1])])
+    saved = [title, *map("\n".join, paragraphs), *map("\n".join, said)]
+    # Filtering can also bring a label to the end of a note, or its value to the start of a later part.
+    labelled = _ends_with_a_label(unicodedata.normalize("NFC", title).replace("_", " "))
+    seen = set()
     for text in texts:
-        shown, flags = _shown_note(text, told)
+        if text in seen:
+            # A copy counts in the check, but it is displayed at its first place only.
+            notes.append("")
+            continue
+        seen.add(text)
+        shown, flags = _shown_note(text, told, labelled)
+        labelled = labelled or _ends_with_a_label(shown)
         warnings += flags
         # Keep the same positions in the saved and displayed sequences.
         notes.append(shown if shown not in notes else "")
-    if len(details) != len(metadata):
+    if too_long or len(details) != len(metadata):
         checks, limits, flags, more = [], [], [UNREADABLE_DETAILS], []
     else:
-        checks, flags = _shown_entries(questions, told, NO_CHECKS, PARTIAL_CHECKS)
-        limits, more = _shown_entries(limits, told, NO_LIMITS, PARTIAL_LIMITS)
+        if labelled:
+            told.update(entry for entry in (*questions, *limits) if _ACCESS_START.match(entry))
+        checks, flags = _shown_entries(questions, said[0], told, NO_CHECKS, PARTIAL_CHECKS)
+        limits, more = _shown_entries(limits, said[1], told, NO_LIMITS, PARTIAL_LIMITS)
     # Filtering can remove a piece of a key or bring two pieces together. Check both sequences.
     # A match can start in the title. Only _shown_title decides whether the title stays.
     title = _shown_title(task["title"])
-    display = [title, *notes, "\n".join(checks), "\n".join(limits)]
-    hidden = _split_key(display)
-    if saved != display:
-        hidden.update(_split_key(saved))
+    hidden = _with_a_split_key(saved, [title, *notes, "\n".join(checks), "\n".join(limits)])
     if checks and len(notes) + 1 in hidden:
         checks, flags = [], [PARTIAL_CHECKS]
     if limits and len(notes) + 2 in hidden:
@@ -1127,11 +1140,41 @@ def _result(task, key, work, texts, metadata, sentences) -> dict:
     }
 
 
-def _split_key(parts: list[str]) -> set[int]:
+def _with_a_split_key(saved: list[str], display: list[str]) -> set[int]:
+    """The parts that hold a piece of a key that goes on in another part, in the saved or in the displayed texts.
+
+    Without them their neighbours stand together, so look again across each new gap until no further part goes.
+    Each round withholds at least one more part. The title, which is the first part, always stays.
+    """
+    hidden = _split_key(display)
+    if saved != display:
+        pieces = _split_key(saved)
+        # A copy of a text is displayed at its first place only, so that place goes with it.
+        hidden |= pieces | {saved.index(saved[number], 1) for number in pieces if number}
+    left = [number for number, text in enumerate(display) if text]
+    found = hidden
+    while found:
+        gaps = set()
+        for number in sorted(found - {0}):
+            at = bisect_left(left, number)
+            if left[at:at + 1] == [number]:
+                del left[at]
+                gaps.add(at)
+        found = set()
+        for at in gaps:
+            first = max(at - _JOINED_LINES, 0)
+            beside = left[first:at + _JOINED_LINES]
+            found.update(beside[i] for i in _split_key([display[number] for number in beside], at - first))
+        hidden |= found
+    return hidden
+
+
+def _split_key(parts: list[str], gap: Optional[int] = None) -> set[int]:
     """Find keys across parts in runs of up to eight consecutive nonempty lines.
 
     Only the ends of each part can cross a boundary. Use at most the overlap from each end line.
     An intervening line longer than the overlap stops the search. Do not join nonconsecutive pieces.
+    With ``gap``, find only the keys that start before the part of this number and end in it or behind it.
     """
     hidden, previous = set(), []
     for number, text in enumerate(parts):
@@ -1143,7 +1186,7 @@ def _split_key(parts: list[str]) -> set[int]:
             end = joined = line[:_OVERLAP]
             for other, before in reversed(previous):
                 start = before[-_OVERLAP:]
-                if other != number and _secret_in_form(start + joined):
+                if (other != number if gap is None else other < gap <= number) and _secret_in_form(start + joined):
                     # A complete key in one part must not hide an ordinary neighbour. But most keys have no fixed
                     # length, so a first piece can look complete while the lines behind it go on with the key.
                     rest = (_KEY_REST.fullmatch(end) and not re.search(r"\s", joined)
@@ -1184,7 +1227,7 @@ def _told_in_a_work(title: str, sections: list[list[str]]) -> set[str]:
         if not section:
             continue
         # "WLAN:" can label the start of any later part. An ordinary heading does not cancel it.
-        labelled = labelled or bool(_ACCESS_END.search(paragraphs[-1][-_OVERLAP:]))
+        labelled = labelled or _ends_with_a_label(paragraphs[-1])
         if labelled and _ACCESS_START.match(section[0]):
             told.add(section[0])
         starts.add(len(paragraphs))
@@ -1193,7 +1236,11 @@ def _told_in_a_work(title: str, sections: list[list[str]]) -> set[str]:
     return told
 
 
-def _shown_note(text: str, told: Optional[set[str]] = None) -> tuple[str, list[str]]:
+def _ends_with_a_label(text: str) -> bool:
+    return bool(_ACCESS_END.search(text[-_OVERLAP:]))
+
+
+def _shown_note(text: str, told: Optional[set[str]] = None, labelled: bool = False) -> tuple[str, list[str]]:
     if len(text) > _MAX_SOURCE_CHARACTERS:
         return "", [LONG_NOTE]
     if told is None:
@@ -1207,43 +1254,74 @@ def _shown_note(text: str, told: Optional[set[str]] = None) -> tuple[str, list[s
     for gap, paragraph in zip(["", *parts[1::2]], parts[::2]):
         joined = f"{shown}{gap}{paragraph}" if shown else paragraph
         if len(joined) > _MAX_NOTE_CHARACTERS:
-            return shown, [*flags, LONG_NOTE]
+            flags.append(LONG_NOTE)
+            break
         if paragraph not in allowed:
             allowed[paragraph] = _shown_paragraph(paragraph) is not None
-        if paragraph in told or not allowed[paragraph]:
+        if paragraph in told or not allowed[paragraph] or labelled and not shown and _ACCESS_START.match(paragraph):
             flags.append(HIDDEN_NOTE)
         else:
             shown = joined
+    # Without a paragraph the lines around it stand together, also the pieces of a key.
+    if HIDDEN_NOTE in flags and _holds_secret(shown):
+        return "", flags
     return shown, flags
 
 
 def _details(metadata: list[str]) -> list[dict]:
-    """Keep readable records for the check even if a damaged record prevents display of both lists."""
+    """Keep readable records for the check even if a damaged record prevents display of both lists.
+
+    A record too long to show is read for the check only. One that cannot be read counts as a name beside every part."""
     found = []
     for text in metadata:
         try:
-            details = json.loads(text) if len(text) <= _MAX_METADATA_CHARACTERS else None
+            details = json.loads(text) if len(text) <= _MAX_BYTES else None
         except (ValueError, RecursionError):
             details = None
         if isinstance(details, dict):
             found.append(details)
+        elif len(text) > _MAX_METADATA_CHARACTERS:
+            found.append({"limits": _UNREAD})
     return found
 
 
-def _entries(details: list[dict], name: str) -> list[str]:
-    """The entries of one list. What is no text stands there as an empty one, which is never shown."""
+def _entries(details: list[dict], name: str, misplaced: bool = False) -> list[str]:
+    """The entries of one list. What is no text or no list stands there as an empty one, which is never shown.
+
+    With ``misplaced``, for the check only, its texts stand there."""
     texts: list[str] = []
+    size = -1
     for value in (found.get(name) for found in details):
-        if value is not None:
-            entries = value if isinstance(value, list) else [None]
-            texts += [_clean(entry) if isinstance(entry, str) else "" for entry in entries]
+        listed = isinstance(value, list)
+        for entry in value if listed else [value] * (value is not None):
+            texts.append(_clean(_texts_in(entry)) if misplaced or listed and isinstance(entry, str) else "")
+            size += len(texts[-1]) + 1
+            if size > _MAX_SOURCE_CHARACTERS:
+                # Such a list is refused by its length alone, so its other entries change nothing.
+                return texts
     return texts
 
 
-def _shown_entries(texts: list[str], told: set[str], missing: str, partial: str) -> tuple[list[str], list[str]]:
+def _texts_in(value: Any) -> str:
+    """The texts in a value of any kind, one on each line, also the names of its fields."""
+    texts, left = [], [value]
+    while left:
+        value = left.pop()
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, dict):
+            left += [part for field in value.items() for part in field][::-1]
+        elif isinstance(value, list):
+            left += value[::-1]
+    return "\n".join(texts)
+
+
+def _shown_entries(
+    texts: list[str], saved: list[str], told: set[str], missing: str, partial: str
+) -> tuple[list[str], list[str]]:
     if not texts:
         return [], [missing]
-    whole = "\n".join(texts)
+    whole = "\n".join(saved)
     if len(whole) > _MAX_SOURCE_CHARACTERS or _holds_secret(whole):
         return [], [partial]
     texts = list(dict.fromkeys(texts))
@@ -1251,6 +1329,10 @@ def _shown_entries(texts: list[str], told: set[str], missing: str, partial: str)
         text for text in texts[:_MAX_ENTRIES]
         if text and len(text) <= _MAX_ENTRY_CHARACTERS and text not in told and _shown_paragraph(text)
     ]
+    # Without an entry, also a repeated one, the entries around it stand together.
+    rest = "\n".join(shown)
+    if rest != whole and _holds_secret(rest):
+        return [], [partial]
     return shown, [] if len(shown) == len(texts) else [partial]
 
 
