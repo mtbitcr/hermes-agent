@@ -516,7 +516,7 @@ TEAM = {
     BUSINESS: ("anthropic", SONNET, "high"),
     WORKER: ("anthropic", SONNET, "max"),
     BUILDER: ("anthropic", SONNET, "max"),
-    VERIFIER: ("openai-codex", "gpt-6.1-sol", "max"),
+    VERIFIER: ("openai-codex", "gpt-6.3-astra", "xhigh"),
 }
 
 

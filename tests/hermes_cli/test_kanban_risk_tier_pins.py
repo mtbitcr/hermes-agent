@@ -1,17 +1,17 @@
-"""Every new card runs at the effort and time box its risk tier and kind call for.
+"""A card keeps its risk pin when a reviewer uses a fixed effort.
 
 P2 of the risk tier plan (tests P2-1 to P2-6), through the real kernel:
 
-* effort is pinned at creation and sealed in the card's existing route lock:
-  high by default, max for tier 2 and for a security review card (R12); a
+* Each new card records a risk pin. The route lock binds the actual effort.
+  The pin is high by default and max for tier 2 or security review (R12). A
   new governed card without a tier counts as tier 2 and records it, so a
   review round trip keeps its pin, while a card from before keeps its own
   effort and time box (decision 3);
 * the time box is pinned at creation from the kind of work (decision 2): an
   integration card gets the integration box, and a review run gets the review
   box while its card keeps its own;
-* the pins use only what the model policy admits: high next to max on the
-  lane's own model, nothing wider, and never a fallback;
+* The OpenAI reviewer uses xhigh. Other role routes use high or max.
+  No route allows a fallback.
 * every new governed build card is reviewed (decision 4), so a build run past
   its box with one saved patch parks in review instead of being retried;
 * ``kanban_create`` carries ``risk_tier`` on an owner-governed board, under
@@ -41,8 +41,11 @@ from tests.hermes_cli.test_owner_workspace import (  # noqa: F401
     _commit_project_plan,
     _commit_task_graph,
     _configured_provider,
+    _configured_raphael_role,
+    _install_profiles,
     _project_plan_args,
     _task_graph_args,
+    _temporarily_patch,
     _with_approver,
     ctx,
 )
@@ -322,9 +325,50 @@ def test_the_review_handover_re_pins_the_tier_effort(
     assert kb.task_policy_lock_error(route) is None
 
 
+@pytest.mark.parametrize("tier", [0, 1, 2])
+@pytest.mark.parametrize("responsibility", [None, "R12"])
+@pytest.mark.parametrize("provider", ["openai-codex", "anthropic"])
+def test_a_new_check_takes_the_effort_its_route_allows(
+    kanban_home, provider, responsibility, tier,
+):
+    """The first route has its own effort. The risk still sets it on the second
+    route and for the builder."""
+    pin = "max" if tier == 2 or responsibility == "R12" else "high"
+    expected = {
+        "openai-codex": ("gpt-6.3-astra", "xhigh"), "anthropic": ("claude-opus-5-5", pin),
+    }[provider]
+    providers = {"raphael-verifier": provider}
+    with _temporarily_patch(
+        mp, "configured_assignment_for",
+        lambda role: mp.assignment_for(role, providers.get(role, "anthropic")),
+    ), kb.connect() as conn:
+        task_id = _locked_card(
+            conn, "raphael-claude-worker", "deep", risk_tier=tier, owned_paths=["src"],
+            responsibility=responsibility, requires_review=True,
+        )
+        build = _row(conn, task_id)
+        route, _ = kb.role_transition_route(
+            conn, task_id, "raphael-verifier", review_round_trip=True,
+        )
+
+    check = dict(route, assignee="raphael-verifier")
+    assert (build["model_override"], build["reasoning_effort"]) == ("claude-opus-5-5", pin)
+    assert check["provider_override"] == provider
+    assert (check["model_override"], check["reasoning_effort"]) == expected
+    assert kb.task_policy_lock_error(check) is None
+
+
 # ---------------------------------------------------------------------------
 # P2-5: no other effort, model, route or fallback
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("approved", [None, "", "none", "low", "xhigh", "ultra", "höchst", "max\x00"])
+def test_only_an_effort_on_the_risk_scale_follows_the_risk(approved):
+    from hermes_cli.kanban_risk_tier import PINNED_EFFORTS, uses_risk_effort
+
+    assert not uses_risk_effort(approved)
+    assert all(uses_risk_effort(effort) for effort in PINNED_EFFORTS)
 
 
 def test_no_other_effort_model_route_or_fallback(kanban_home):
@@ -347,7 +391,9 @@ def test_no_other_effort_model_route_or_fallback(kanban_home):
                     )
             for execution_tier in ("routine", "deep"):
                 route = mp.task_assignment_for(profile, provider, execution_tier)
-                for effort in set(VALID_REASONING_EFFORTS) - pinned_efforts:
+                fixed = (profile, provider) == ("raphael-verifier", "openai-codex")
+                allowed = {"xhigh"} if fixed else pinned_efforts
+                for effort in set(VALID_REASONING_EFFORTS) - allowed:
                     with pytest.raises(ValueError):
                         kb.mint_policy_lock(
                             profile, provider, route.model, effort, execution_tier,
@@ -363,8 +409,9 @@ def test_no_other_effort_model_route_or_fallback(kanban_home):
                         expected = (
                             "max" if tier == 2 or responsibility == "R12" else "high"
                         )
-                        assert row["reasoning_effort"] in pinned_efforts
-                        assert row["reasoning_effort"] == expected, (
+                        assert row["pinned_effort"] == expected
+                        assert row["reasoning_effort"] in allowed
+                        assert row["reasoning_effort"] == ("xhigh" if fixed else expected), (
                             profile, provider, execution_tier, tier, responsibility,
                         )
                         assert (row["provider_override"], row["model_override"]) == (
@@ -467,6 +514,35 @@ def test_a_decomposed_build_child_is_reviewed(kanban_home):
         (1, BUILD_BOX), (0, DEEP_BOX),
     ]
     for row in rows:
+        assert kb.task_policy_lock_error(row) is None
+
+
+@pytest.mark.parametrize("tier", [0, 1, 2])
+def test_a_decomposed_check_keeps_the_effort_of_its_route(kanban_home, tier):
+    """Decomposed work pins as create_task does, a security check included."""
+    route = mp.task_assignment_for("raphael-verifier", "openai-codex", "deep")
+    child = {
+        "assignee": "raphael-verifier", "execution_tier": "deep", "risk_tier": tier,
+        "provider_override": route.provider, "model_override": route.model,
+        "reasoning_effort": route.reasoning_effort,
+        "model_policy_lock": kb.mint_policy_lock(
+            "raphael-verifier", route.provider, route.model, route.reasoning_effort, "deep",
+        ),
+        "owned_paths": [],
+    }
+    with kb.connect() as conn:
+        root = kb.create_task(conn, title="Ship the owned module", triage=True)
+        child_ids = kb.decompose_triage_task(
+            conn, root, root_assignee="default", children=[
+                {**child, "title": "Check"},
+                {**child, "title": "Security check", "responsibility": "R12"},
+            ],
+        )
+        rows = [_row(conn, task_id) for task_id in child_ids]
+
+    assert [row["pinned_effort"] for row in rows] == ["max" if tier == 2 else "high", "max"]
+    for row in rows:
+        assert (row["model_override"], row["reasoning_effort"]) == ("gpt-6.3-astra", "xhigh")
         assert kb.task_policy_lock_error(row) is None
 
 
@@ -802,7 +878,7 @@ def test_kanban_create_refuses_a_tier_on_a_board_no_owner_governs(kanban_home):
 LEGACY_BOX = 3600
 
 
-def _review_round_trip(conn, task_id: str) -> list:
+def _review_round_trip(conn, task_id: str, *, raise_to=None) -> list:
     """Creation, review and a typed non-empty findings handback: the row after each."""
     rows = [_row(conn, task_id)]
     _build_past_its_box(conn, task_id, (PATCH,))
@@ -811,7 +887,7 @@ def _review_round_trip(conn, task_id: str) -> list:
     review = kb.claim_review_task(conn, task_id, claimer=f"{host}:r0")
     handback = kb.submit_review_findings(
         conn, task_id, findings=[_finding()], candidate_digest="digest-1",
-        expected_run_id=review.current_run_id,
+        expected_run_id=review.current_run_id, risk_tier=raise_to,
     )
     assert handback["outcome"] == "handed_back", handback
     rows.append(_row(conn, task_id))
@@ -849,6 +925,42 @@ def test_kanban_create_keeps_the_tier_effort_through_review(
     ] * 3
     assert created["risk_tier"] == recorded
     assert rows[-1]["model_override"] == "claude-sonnet-5-5"
+
+
+@pytest.fixture
+def openai_verifier(_configured_provider):
+    with _temporarily_patch(mp, "configured_assignment_for", _configured_raphael_role):
+        yield
+
+
+def test_verifier_root_keeps_its_own_effort(ctx, openai_verifier):
+    _install_profiles("raphael-verifier")
+    approver = _with_approver(ctx.session)
+    try:
+        result = _commit_task_graph(ctx, **_task_graph_args(root_assignee="raphael-verifier"))
+    finally:
+        approver.join()
+    with closing(kb.connect(board=result["board"])) as conn:
+        root = _row(conn, result["root_task_id"])
+        assert (root["model_override"], root["reasoning_effort"]) == ("gpt-6.3-astra", "xhigh")
+        assert root["pinned_effort"] == "high"
+        assert kb.task_policy_lock_error(root) is None
+
+
+@pytest.mark.parametrize("tier", ["routine", "deep"])
+@pytest.mark.parametrize("risk, raise_to", [(0, None), (1, 2), (2, None), (None, None)])
+def test_astra_review_preserves_the_builder_pin(build_repo, openai_verifier, tier, risk, raise_to):
+    with closing(kb.connect(board=SLUG)) as conn:
+        task_id = _locked_card(
+            conn, "raphael-claude-worker", tier, risk_tier=risk, requires_review=True,
+            owned_paths=[OWNED], workspace_path=str(build_repo),
+        )
+        build, review, returned = _review_round_trip(conn, task_id, raise_to=raise_to)
+    pin = "high" if risk in (0, 1) else "max"
+    assert build["reasoning_effort"] == review["pinned_effort"] == pin
+    assert (review["model_override"], review["reasoning_effort"]) == ("gpt-6.3-astra", "xhigh")
+    assert returned["model_override"] == build["model_override"]
+    assert returned["reasoning_effort"] == returned["pinned_effort"] == ("max" if raise_to else pin)
 
 
 def test_a_native_security_review_card_keeps_max_through_review(build_repo):
@@ -973,6 +1085,56 @@ def _sealed(assignee, provider, model, effort, execution_tier) -> str:
     )
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return f"raphael:v1:{digest}"
+
+
+def test_a_reviewer_with_a_superseded_lock_can_raise_risk_and_return_the_card(build_repo, openai_verifier):
+    with closing(kb.connect(board=SLUG)) as conn:
+        task_id = _locked_card(
+            conn, "raphael-claude-worker", "deep", risk_tier=1, requires_review=True,
+            owned_paths=[OWNED], workspace_path=str(build_repo),
+        )
+        _build_past_its_box(conn, task_id, (PATCH,))
+        lock = _sealed("raphael-verifier", "openai-codex", "gpt-6.2-sol", "high", "deep")
+        conn.execute(
+            "UPDATE tasks SET model_override='gpt-6.2-sol', reasoning_effort='high', model_policy_lock=? WHERE id=?",
+            (lock, task_id),
+        )
+        review = kb.claim_review_task(conn, task_id, claimer=kb._claimer_id())
+        assert review.model_policy_lock == lock
+        result = kb.submit_review_findings(
+            conn, task_id, findings=[_finding()], candidate_digest="digest-1",
+            expected_run_id=review.current_run_id, risk_tier=2,
+        )
+        assert result["outcome"] == "handed_back"
+        row = _row(conn, task_id)
+        assert row["assignee"] == "raphael-claude-worker"
+        assert row["reasoning_effort"] == row["pinned_effort"] == "max"
+        assert kb.task_policy_lock_error(row) is None
+
+
+@pytest.mark.parametrize("tier", ["routine", "deep"])
+@pytest.mark.parametrize(("effort", "risk"), [("high", 1), ("max", 2)])
+@pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6.2-sol"])
+def test_a_check_that_waited_before_astra_starts_on_its_own_route(
+    kanban_home, openai_verifier, model, effort, risk, tier,
+):
+    """The row as the previous version stored it: the claim changes no part of its route."""
+    old = (model, effort, _sealed("raphael-verifier", "openai-codex", model, effort, tier))
+    with kb.connect() as conn:
+        task_id = _locked_card(conn, "raphael-verifier", tier, risk_tier=risk, owned_paths=[])
+        conn.execute(
+            "UPDATE tasks SET model_override = ?, reasoning_effort = ?, model_policy_lock = ? WHERE id = ?",
+            (*old, task_id),
+        )
+        assert kb.claim_task(conn, task_id, claimer=kb._claimer_id()) is not None
+        row = _row(conn, task_id)
+
+    assert (row["status"], row["pinned_effort"]) == ("running", effort)
+    assert (row["model_override"], row["reasoning_effort"], row["model_policy_lock"]) == old
+    assert kb.task_policy_lock_error(row) is None
+    # Still history only: no new check can be sealed on it.
+    with pytest.raises(ValueError):
+        kb.mint_policy_lock("raphael-verifier", "openai-codex", model, effort, tier)
 
 
 def _card_sealed_before(conn, assignee, model, effort, risk_tier) -> str:

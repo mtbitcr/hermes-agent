@@ -145,7 +145,9 @@ def _snapshot(path: Path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("update", [_OPUS, _SONNET, _SOL], ids=lambda u: u[2])
+@pytest.mark.parametrize("update", [
+    _OPUS, _SONNET, _SOL, ("openai-codex", "gpt-6.3-astra", "gpt-6.4-astra"),
+], ids=lambda u: u[2])
 def test_active_entry_moves_every_role_and_tier_that_used_from_model(update):
     provider, from_model, to_model = update
     before = _routes()
@@ -811,13 +813,13 @@ def _write_native_config(profile: str, text: str) -> Path:
     return path
 
 
-def _native_route(profile: str, provider: str, model: str, *, fallbacks=False) -> Path:
-    """Configure ``profile`` natively on ``provider``/``model`` at max effort."""
+def _native_route(profile: str, provider: str, model: str, *, effort="max", fallbacks=False) -> Path:
+    """Configure ``profile`` natively on ``provider``/``model`` at the specified effort."""
     return _write_native_config(
         profile,
         yaml.safe_dump({
             "model": {"provider": provider, "default": model},
-            "agent": {"reasoning_effort": "max"},
+            "agent": {"reasoning_effort": effort},
             "fallback_providers": (
                 [{"provider": "openrouter", "model": "anthropic/claude-sonnet-4"}]
                 if fallbacks
@@ -867,7 +869,7 @@ def test_models_audit_entry_carries_model():
     # The batch put the planner on the new version and left the others alone.
     _native_route("raphael-planner", "anthropic", "claude-opus-6")
     _native_route("raphael-builder", "anthropic", "claude-sonnet-5-5")
-    _native_route("raphael-verifier", "openai-codex", "gpt-6.1-sol")
+    _native_route("raphael-verifier", "openai-codex", "gpt-6.3-astra", effort="xhigh")
     model_policy.journal_models_machine_batch_success(
         _models_request("/api/profiles/model-batch"),
         action="assign",
@@ -879,7 +881,7 @@ def test_models_audit_entry_carries_model():
         models={
             "raphael-planner": "claude-opus-6",
             "raphael-builder": "claude-sonnet-5-5",
-            "raphael-verifier": "gpt-6.1-sol",
+            "raphael-verifier": "gpt-6.3-astra",
         },
     ).commit()
     model_policy.audit_models_machine_success(
@@ -898,7 +900,7 @@ def test_models_audit_entry_carries_model():
         ("raphael-planner", "anthropic", "claude-opus-5-5"),
         ("raphael-planner", "anthropic", "claude-opus-6"),
         ("raphael-builder", "anthropic", "claude-sonnet-5-5"),
-        ("raphael-verifier", "openai-codex", "gpt-6.1-sol"),
+        ("raphael-verifier", "openai-codex", "gpt-6.3-astra"),
         ("raphael-planner", None, None),
     ]
 

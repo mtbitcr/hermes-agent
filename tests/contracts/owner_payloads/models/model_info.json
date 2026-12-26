@@ -1,6 +1,6 @@
 {
   "fallback_disabled": true,
-  "model": "gpt-6.1-sol",
+  "model": "gpt-6.3-astra",
   "provider": "openai-codex",
-  "reasoning_effort": "max"
+  "reasoning_effort": "xhigh"
 }

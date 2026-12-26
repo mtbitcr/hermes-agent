@@ -32,7 +32,7 @@ from tests.plugins.dashboard_auth.test_raphael_model_policy import (  # noqa: F4
 
 FAMILY = "models"
 # The builder has an assignment on Anthropic and none on OpenAI. codex_accounts
-# writes each home on GPT-6.1 Sol, the verifier's own OpenAI route.
+# sets the verifier to GPT-6.3 Astra at xhigh.
 OPTIONS_ROLE = "raphael-builder"
 INFO_ROLE = "raphael-verifier"
 NATIVE_OPTIONS = {"providers": [
