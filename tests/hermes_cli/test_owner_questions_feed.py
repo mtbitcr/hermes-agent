@@ -34,8 +34,22 @@ from hermes_cli import kanban_added_test_file as atf
 from hermes_cli import kanban_db as kb
 from hermes_cli import owner_questions as oq
 from hermes_cli import owner_workspace as ow
+from hermes_cli.profiles import get_active_profile_name
+from tools import kanban_tools  # noqa: F401  (registers kanban_recommend)
+from tools.registry import registry
 
 _WORKER = "raphael-worker"
+_NEXT_STEP = "Raphael cannot go on with this work in the way it was planned. What should it do?"
+_NEXT_CHOICES = [
+    {"n": 1, "sentence": "Find another way that needs nothing more from me."},
+    {"n": 2, "sentence": "Leave out the part that does not work, and finish the rest."},
+]
+# The same question where a place shows no question object: its two choices follow it on the one line.
+_NEXT_LINE = (
+    "Raphael cannot go on with this work in the way it was planned. What should it do? "
+    "1. Find another way that needs nothing more from me. "
+    "2. Leave out the part that does not work, and finish the rest."
+)
 _FIXED = "Raphael needs your answer before this work can continue."
 _QUESTION = "Which sign up page should Raphael build first?"
 _CHOICES = [
@@ -214,15 +228,15 @@ def test_a_plain_needs_input_stop_is_served_as_plain_with_words_required(owner):
     assert served["question"]["text"] == _PLAIN
     # The item's own words stay today's: only the question carries the reason.
     assert served["reason"] == _FIXED
-    # A reason that fails the policy reads as the fixed sentence, as it does today.
-    assert _item(owner, project, pathy, owner_answer=True)["question"]["text"] == _FIXED
+    assert _item(owner, project, pathy, owner_answer=True)["question"]["text"] == _NEXT_STEP
     both = {"owner_answer": True, "owner_waiting": True}
     assert _item(owner, project, plain, **both)["question"]["text"] == _PLAIN
     assert _item(owner, project, plain, **both)["reason"] == _PLAIN
     current = _item(owner, project, capability, **both)
     assert current["question"]["stop"] == "plain"
-    assert current["question"]["words"] == "required"
-    assert current["question"]["text"] == _PLAIN
+    assert current["question"]["words"] == "optional"
+    assert current["question"]["choices"] == _NEXT_CHOICES
+    assert current["question"]["text"] == current["reason"] == _NEXT_STEP
 
 
 def test_a_stop_with_missing_inputs_or_design_options_gets_no_question(owner):
@@ -397,16 +411,16 @@ async def test_a_current_capability_stop_is_served_with_only_owner_answer_v1(ser
         "object": "hermes.owner_workspace.owner_question",
         "stop": "plain",
         "stop_ref": _stop_ref(owner, capability, event_id),
-        "text": _PLAIN,
-        "choices": [],
-        "words": "required",
+        "text": _NEXT_STEP,
+        "choices": _NEXT_CHOICES,
+        "words": "optional",
         "words_limit": 1000,
     }
     # Without the answer token a capability stop still joins only for owner_waiting_v1.
     for tokens in ((), ("owner_input_upload_v1",), ("design_options_v1",)):
         assert _served_item(await _served(*tokens), owner, capability) is None
     waiting = _served_item(await _served("owner_waiting_v1"), owner, capability)
-    assert waiting is not None and "question" not in waiting and waiting["reason"] == _PLAIN
+    assert waiting is not None and "question" not in waiting and waiting["reason"] == _NEXT_LINE
 
 
 @pytest.mark.asyncio
@@ -1680,3 +1694,373 @@ def test_an_answer_to_a_test_file_stop_adds_its_one_file_or_is_recorded_with_its
     for flags in _ANSWERING:
         waiting_on = _found(owner, again, **flags)
         assert waiting_on is not None and "question" not in waiting_on
+
+
+@pytest.mark.parametrize(("kind", "reason"), [
+    ("capability", "Please give the cake check a git worktree workspace."),
+    ("capability", "The browser check has no folder for the cake page."),
+    ("capability", "Please install a picture viewer for the cake photos."),
+    ("needs_input", "The cake needs a longer description. " * 16),
+    ("needs_input", "Cake " * 100 + "?"),
+    ("needs_input", f"Please open {_PATH} for the cake order."),
+    ("needs_input", ""),
+    ("needs_input", "1234"),
+])
+def test_plain_stop_offers_a_complete_next_step(owner, kind, reason):
+    project = _project(owner)
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake order", kind=kind, reason=reason)
+    item = _item(owner, project, task, owner_answer=True, owner_waiting=True)
+    question = item["question"]
+    assert item["reason"] == question["text"] == _NEXT_STEP
+    assert (question["stop"], question["choices"], question["words"]) == ("plain", _NEXT_CHOICES, "optional")
+
+
+@pytest.mark.parametrize("reason", [
+    "Which cake should we put on the menu?",
+    "Welche Farbe soll der Salon bekommen?",
+    "May we publish the concert dates?",
+    'Soll die Bäckerei "Süße Grüße" heißen?',
+    "どのケーキをメニューに載せますか？",
+    "Cake " * 99 + "size?",
+])
+def test_plain_owner_question_keeps_every_character(owner, reason):
+    project = _project(owner)
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Opening day", reason=reason)
+    item = _item(owner, project, task, owner_answer=True, owner_waiting=True)
+    question = item["question"]
+    assert item["reason"] == question["text"] == reason
+    assert (question["choices"], question["words"]) == ([], "required")
+
+
+def test_a_missing_file_keeps_its_own_wait_on_every_read(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        _needing_a_file(conn, project, "Price sheet", kind="capability")
+    items = _items(owner, project, owner_answer=True, owner_waiting=True, owner_input_upload=True)
+    assert len(items) == 1
+    assert all(item["reason"] == _BRIEF and "question" not in item and item["missing_inputs"] for item in items)
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert {item["reason"] for item in snapshot["steward"]["decisions_needed"]} == {_BRIEF}
+    assert {run["receipt"]["stop_reason"] for run in snapshot["runs"]} == {_BRIEF}
+
+
+def test_a_fixed_choice_cannot_answer_a_later_stop_of_the_same_card(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Cake order", kind="capability")
+        first = oq.decision_questions(conn, [card], owner)[card]["stop_ref"]
+        assert kb.unblock_task(conn, card)
+        assert kb.claim_task(conn, card) is not None
+        assert kb.block_task(conn, card, kind="needs_input", reason="Cake " * 101)
+        second = oq.decision_questions(conn, [card], owner)[card]["stop_ref"]
+        assert first != second
+        before = _record(conn, card)
+        assert oq.accept_answer(conn, card, first, 1, None, owner=owner) == "not_waiting"
+        assert oq.accept_answer(conn, card, second, None, "Go on.", owner=owner) == "not_allowed"
+        assert oq.accept_answer(conn, card, second, 3, None, owner=owner) == "not_waiting"
+        assert _record(conn, card) == before
+        assert oq.accept_answer(conn, card, second, 2, None, owner=owner) == "resumed"
+
+
+def test_a_missing_question_object_cannot_reveal_a_capability_reason(owner, monkeypatch):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the menu", kind="capability", reason="Please install a viewer.")
+    # A failed second lookup can return no question even after the first read found a current wait.
+    monkeypatch.setattr(oq, "decision_questions", lambda *_args: {})
+    item = _item(owner, project, card, owner_answer=True, owner_waiting=True)
+    assert "question" not in item
+    assert item["reason"] == _NEXT_LINE
+
+
+@pytest.mark.parametrize(("points", "astral", "keep"), [
+    (499, False, True), (500, False, True), (501, False, False),
+    (498, True, True), (499, True, True), (500, True, False), (501, True, False),
+])
+def test_plain_question_must_fit_both_reader_limits(owner, points, astral, keep):
+    end = "𠮷oday?" if astral else "today?"
+    reason = "Cake " * 98 + " " * (points - 496) + end
+    assert len(reason) == points
+    assert len(reason.encode("utf-16-le")) // 2 == points + int(astral)
+    project = _project(owner)
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake order", reason=reason)
+    item = _item(owner, project, task, owner_answer=True, owner_waiting=True)
+    question = item["question"]
+    assert question["text"] == (reason if keep else _NEXT_STEP)
+    assert question["choices"] == ([] if keep else _NEXT_CHOICES)
+    assert item["reason"] == (" ".join(reason.split()) if keep else _NEXT_STEP)
+
+
+def test_plain_question_keeps_lines_in_the_answer(owner):
+    project = _project(owner)
+    reason = "How big?\nWhich  color?"
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake order", reason=reason)
+    item = _item(owner, project, task, owner_answer=True, owner_waiting=True)
+    question = item["question"]
+    assert question["text"] == reason
+    assert item["reason"] == "How big? Which color?"
+    with _board(project) as conn:
+        assert oq.accept_answer(conn, task, question["stop_ref"], None, "Small and blue.", owner=owner) == "resumed"
+        assert _record(conn, task)["comments"] == [("owner", f"The owner answered: {reason}\nSmall and blue.")]
+
+
+@pytest.mark.parametrize("stored", [
+    {}, {"reason": None}, {"reason": 0}, {"reason": -1}, {"reason": ["Which cake?"]}, {"reason": " \n\t"},
+    {"reason": "Which cake\x00?"}, {"reason": "Which cake \ud800?"},
+])
+def test_a_stored_reason_that_is_no_plain_question_still_gives_an_answerable_one(owner, stored):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Cake order")
+        _shift(
+            conn, "UPDATE task_events SET payload = ? WHERE id = ?",
+            json.dumps({"kind": "needs_input", **stored}), _newest_blocked(conn, card),
+        )
+    item = _item(owner, project, card, owner_answer=True, owner_waiting=True)
+    question = item["question"]
+    assert item["reason"] == question["text"] == _NEXT_STEP
+    assert (question["choices"], question["words"]) == (_NEXT_CHOICES, "optional")
+    with _board(project) as conn:
+        assert oq.accept_answer(conn, card, question["stop_ref"], 1, None, owner=owner) == "resumed"
+        assert _record(conn, card)["comments"] == [
+            ("owner", f"The owner answered: {_NEXT_STEP}\nChoice 1: {_NEXT_CHOICES[0]['sentence']}"),
+        ]
+
+
+@pytest.mark.parametrize("choice", [-1, 0, 3])
+def test_a_number_beside_the_two_fixed_choices_writes_nothing(owner, choice):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Cake order", kind="capability")
+        stop_ref = _current_ref(owner, conn, card)
+        before = (_record(conn, card), _written(conn))
+        assert oq.accept_answer(conn, card, stop_ref, choice, "Go on.", owner=owner) == "not_waiting"
+        assert (_record(conn, card), _written(conn)) == before
+
+
+@pytest.mark.parametrize("failing, written", [("add_comment", (1, 0)), ("_unblock_task_within_txn", (1, 1))])
+def test_a_write_that_fails_leaves_the_fixed_question_open(owner, failing, written):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Cake order", kind="capability")
+        stop_ref = _current_ref(owner, conn, card)
+        before = (_record(conn, card), _written(conn))
+    seen = []
+
+    def broken(conn, *_args, **_kwargs):
+        seen.append((
+            conn.execute("SELECT COUNT(*) FROM task_events WHERE kind = ?", (oq.ANSWERED_EVENT,)).fetchone()[0],
+            conn.execute("SELECT COUNT(*) FROM task_comments").fetchone()[0],
+        ))
+        raise sqlite3.OperationalError("database or disk is full")
+
+    with pytest.MonkeyPatch.context() as patch, _board(project) as conn:
+        patch.setattr(kb, failing, broken)
+        with pytest.raises(sqlite3.OperationalError, match="disk is full"):
+            oq.accept_answer(conn, card, stop_ref, 2, None, owner=owner)
+        assert not conn.in_transaction
+    assert seen == [written]
+    with _board(project) as conn:
+        assert (_record(conn, card), _written(conn)) == before
+        assert oq.accept_answer(conn, card, stop_ref, 2, None, owner=owner) == "resumed"
+        assert _record(conn, card)["comments"] == [
+            ("owner", f"The owner answered: {_NEXT_STEP}\nChoice 2: {_NEXT_CHOICES[1]['sentence']}"),
+        ]
+
+
+def test_a_failed_read_of_the_wait_texts_fails_the_list(owner, monkeypatch):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Cake order", kind="capability")
+    real = ow.owner_wait_texts
+
+    class _Unreadable:
+        def execute(self, *_args):
+            raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ow, "owner_wait_texts", lambda _conn, waits: real(_Unreadable(), waits))
+        with pytest.raises(ow.OwnerWorkspaceError) as raised:
+            ow.list_owner_decisions(owner, owner_waiting=True)
+    assert raised.value.code == "snapshot_unavailable"
+    assert _item(owner, project, card, owner_waiting=True)["reason"] == _NEXT_LINE
+
+
+def test_an_old_question_does_not_return_at_a_later_stop_of_the_same_card(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _asked(conn, project, "Cake order")
+        assert kb.unblock_task(conn, card)
+        assert kb.claim_task(conn, card) is not None
+        assert kb.block_task(conn, card, kind="capability", reason="Please install a viewer.")
+    item = _item(owner, project, card, owner_answer=True, owner_waiting=True)
+    assert item["reason"] == item["question"]["text"] == _NEXT_STEP
+    assert item["question"]["choices"] == _NEXT_CHOICES
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert [wait["reason"] for wait in snapshot["steward"]["decisions_needed"]] == [_NEXT_LINE]
+    assert [run["receipt"]["stop_reason"] for run in snapshot["runs"]] == [_NEXT_LINE, _QUESTION]
+
+
+def test_no_other_stop_shows_the_fixed_choices(owner):
+    """Own words, a question with its own choices, a file, a design choice, a short stop and work that gave up."""
+    project = _project(owner)
+    with _board(project) as conn:
+        _stopped(conn, project, "Own words")
+        _asked(conn, project, "Own choices")
+        _needing_a_file(conn, project, "File", kind="needs_input")
+        designing, _run = _running(conn, project, "Design")
+        kb._append_event(conn, designing, "design_options_declared", {"question": _FILE_QUESTION, "options": []})
+        assert kb.block_task(conn, designing, reason=_FILE_QUESTION, kind="needs_input") is True
+        _briefly(conn, project, "Short stop")
+        _gave_up(conn, project, "Gave up")
+    waits = {
+        "Own words": _PLAIN, "Own choices": _QUESTION, "File": _BRIEF, "Design": _FILE_QUESTION,
+        "Gave up": kb.GAVE_UP_OWNER_REASON,
+    }
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    assert {
+        task["title"]: task["owner_wait"]["reason"]
+        for column in snapshot["columns"] for task in column["tasks"] if "owner_wait" in task
+    } == waits
+    assert {item["title"]: item["reason"] for item in snapshot["steward"]["decisions_needed"]} == waits
+    # Work that gave up had one short stop before.
+    assert sorted(
+        (run["task_title"], run["receipt"]["stop_reason"]) for run in snapshot["runs"] if "stop_reason" in run["receipt"]
+    ) == sorted([*(waits | {"Gave up": _BRIEF}).items(), ("Short stop", _BRIEF)])
+    waiting = _items(owner, project, owner_waiting=True)
+    assert {item["title"]: item["reason"] for item in waiting} == waits
+    answering = _items(owner, project, owner_waiting=True, owner_answer=True)
+    assert {item["title"]: item["reason"] for item in answering} == waits | {"Short stop": _FIXED}
+    assert {item["title"]: item["question"]["choices"] for item in answering if "question" in item} == {
+        "Own words": [], "Own choices": _CHOICES, "Short stop": _CONTINUE,
+        "Gave up": [{"n": 1, "sentence": "Try the work again."}],
+    }
+    shown = json.dumps([snapshot, waiting, answering])
+    assert all(choice["sentence"] not in shown for choice in _NEXT_CHOICES)
+
+
+# Decisions shows the reason of a suggestion whole, or this sentence if it is missing or has more than 500 UTF-16 units.
+# The tool names that limit, but its handler does not check it, and the store takes up to 4000 characters.
+_SUGGESTED = "Raphael has suggested a capability change for your review."
+_KEY = "sk-" + "a1b2c3d4" * 6
+
+
+def _sentence(length: int, end: str = ".") -> str:
+    """One sentence of exactly ``length`` characters."""
+    return "The cake page needs new photos ".ljust(length - len(end), "x") + end
+
+
+def _suggest(project: dict, reasons: dict[str, str | None]) -> dict[str, str]:
+    """A worker makes one suggestion for each reason, ``None`` for no reason. Returns the native ids."""
+    with _board(project) as conn:
+        card = kb.create_task(
+            conn, title="Cake order", assignee=get_active_profile_name(), project_id=project["project_id"],
+        )
+        assert kb.claim_task(conn, card) is not None
+    made = {}
+    with pytest.MonkeyPatch.context() as worker:
+        worker.setenv("HERMES_KANBAN_TASK", card)
+        worker.setenv("HERMES_KANBAN_BOARD", project["board"])
+        for case, reason in reasons.items():
+            answer = json.loads(registry.dispatch("kanban_recommend", {
+                "kind": "skill", "subject_id": case, "label": "Use the cake skill",
+                "evidence": {
+                    "schema_version": 1, "need": "New photos", "expected_benefit": "A better page",
+                    "requested_scope": dict.fromkeys(kb.RECOMMENDATION_SCOPE_FLAGS, False),
+                    "risks": "Low", "cost": "None", "rollback": "Remove the skill",
+                },
+                **({} if reason is None else {"rationale": reason}),
+            }))
+            made[case] = answer["recommendation_id"]
+    return made
+
+
+async def _served_reasons(owner, made: dict[str, str]) -> dict[str, str]:
+    """The reason of each suggestion as the Decisions route serves it."""
+    cases = {
+        ow._owner_decision_ref(owner, authority="recommendation", native_id=native): case
+        for case, native in made.items()
+    }
+    return {cases[item["decision_ref"]]: item["reason"] for item in await _served() if item["decision_ref"] in cases}
+
+
+@pytest.mark.asyncio
+async def test_the_reason_of_a_suggestion_stays_whole_up_to_500_characters(served):
+    cases = {
+        "missing": (None, _SUGGESTED),
+        "empty": ("", _SUGGESTED),
+        "blank": (" \n\t", _SUGGESTED),
+        "exactly 500": (_sentence(500), _sentence(500)),
+        "500 without an end": (_sentence(500, ""), _sentence(500, "")),
+        "500 umlauts": ("\u00fc" * 500, "\u00fc" * 500),
+        "500 units in 250 characters": ("\U0001f382" * 250, "\U0001f382" * 250),
+        "500 on one line": (f"{_sentence(300)}\n\n  {_sentence(199)}", f"{_sentence(300)} {_sentence(199)}"),
+        "NUL": ("New\x00 photos", "New\x00 photos"),
+    }
+    made = _suggest(_project(served), {case: reason for case, (reason, _shown) in cases.items()})
+    assert await _served_reasons(served, made) == {case: shown for case, (_reason, shown) in cases.items()}
+
+
+@pytest.mark.asyncio
+async def test_a_longer_reason_of_a_suggestion_is_replaced_whole(served):
+    """No part of it is shown: a full stop inside a sentence looks like its end. The app counts UTF-16 units."""
+    first, more = _sentence(300), _sentence(400)
+    fits_without_its_mask = f'{_sentence(489)} TOKEN="ab"'
+    assert len(fits_without_its_mask) == 500 < len(kb.redact_review_value(fits_without_its_mask))
+    cases = {
+        # Each holds a full stop that does not end its sentence.
+        "vs.": f"{first} We compared Claude vs. Gemini {more}",
+        "Dr.": f"{first} The photos are by Dr. Smith {more}",
+        "Mr.": f"{first} The photos are by Mr. Smith {more}",
+        "a list on one line": f"{first} 1. New photos 2. New prices 3. New texts {more}",
+        "Step 8.": f"{first} Step 8. Order new photos {more}",
+        "Option 7.": f"{first} Option 7. Wait for new photos {more}",
+        "a German date": f"{first} Seit dem 3. Oktober fehlen Fotos {more}",
+        "incl.": f"{first} It costs 40 euros incl. VAT {more}",
+        # A whole sentence that fits is not shown alone either.
+        "an end that fits": f"{first} {_sentence(200)}",
+        "an end exactly at 500": f"{first} {_sentence(199)} {more}",
+        "501 characters": _sentence(501),
+        "4000 characters without an end": _sentence(4000, ""),
+        "600 units in 300 characters": "\U0001f382" * 300,
+        "line breaks": f"{first}\n\nNew photos.\n{more}",
+        "NUL": f"{first} New\x00 photos. {more}",
+        "too long with its key masked": f"{first} {_sentence(190, '')} {_KEY} is the key.",
+        "too long only with its mask": fits_without_its_mask,
+    }
+    made = _suggest(_project(served), cases)
+    assert await _served_reasons(served, made) == dict.fromkeys(cases, _SUGGESTED)
+
+
+@pytest.mark.asyncio
+async def test_the_tool_names_the_longest_reason_of_a_suggestion_that_decisions_shows(served):
+    """A worker knows the limit only from the tool. Any other number there costs the owner the reason."""
+    rationale = registry.get_schema("kanban_recommend")["parameters"]["properties"]["rationale"]
+    limit = rationale["maxLength"]
+    longest = _sentence(limit)
+    made = _suggest(_project(served), {"longest": longest, "one more": _sentence(limit + 1)})
+    assert await _served_reasons(served, made) == {"longest": longest, "one more": _SUGGESTED}
+    assert str(limit) in rationale["description"].split()
+
+
+@pytest.mark.asyncio
+async def test_a_key_in_an_older_suggestion_is_masked_before_its_reason_is_measured(served):
+    """The store masks a reason today. An older record can still hold the key and the line breaks as written."""
+    first = _sentence(300)
+    fits = f"{first}\n{_sentence(170, '')} {_KEY}."
+    masked = kb.redact_review_value(fits).replace("\n", " ")
+    assert len(masked) <= 500 < len(fits) and _KEY not in masked
+    cases = {
+        "fits": (fits, masked),
+        "too long": (f"{first}\n{_sentence(190, '')} {_KEY} is the key. {_sentence(400)}", _SUGGESTED),
+    }
+    project = _project(served)
+    made = _suggest(project, dict.fromkeys(cases))
+    with _board(project) as conn:
+        for case, (stored, _shown) in cases.items():
+            _shift(conn, "UPDATE tasks SET recommendation_rationale = ? WHERE id = ?", stored, made[case])
+    assert await _served_reasons(served, made) == {case: shown for case, (_stored, shown) in cases.items()}

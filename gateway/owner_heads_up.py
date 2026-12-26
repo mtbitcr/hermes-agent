@@ -222,6 +222,10 @@ def _board_waits(project: dict, task: Optional[str] = None) -> list[_Wait]:
             return []
         options = owner_design_choices.decision_design_options(reads, list(waits))
         reads.check()
+        wait_texts = owner_workspace.owner_wait_texts(reads, {
+            task: wait for task, wait in waits.items() if task not in options
+        })
+        reads.check()
         placeholders = ",".join("?" for _ in waits)
         starts = {
             str(task_id): int(event_id)
@@ -255,7 +259,7 @@ def _board_waits(project: dict, task: Optional[str] = None) -> list[_Wait]:
             since=int(wait["since"]),
             question=(
                 str(options[task_id]["question"]) if task_id in options
-                else owner_workspace.owner_stop_reason(wait["reason"])
+                else wait_texts[task_id]
             ),
             design=task_id in options,
         )
@@ -309,14 +313,13 @@ def _current_wait(wait: _Wait) -> Optional[_Wait]:
 
 
 def _text(wait: _Wait) -> str:
-    """The plain-text heads-up. A text over MAX_MESSAGE has its question cut to fit, ending with "…";
-    the Project name and the Decisions line always stay."""
+    """Keep the Project and the link to Decisions even if the question cannot fit."""
     first, last = _DESIGN_LINES if wait.design else _QUESTION_LINES
     first = first.format(project_name=wait.project_name)
     question = wait.question
     room = MAX_MESSAGE - len(first) - len(last) - 2
     if len(question) > room:
-        question = question[:max(0, room - 1)] + "…"
+        question = "Please open the question in Decisions."
     return f"{first}\n{question}\n{last}"
 
 

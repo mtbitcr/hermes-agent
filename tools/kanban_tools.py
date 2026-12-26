@@ -2136,9 +2136,9 @@ def _handle_block(args: dict, **kw) -> str:
         return tool_error(
             "task_id is required (or set HERMES_KANBAN_TASK in the env)"
         )
-    ownership_err = _enforce_worker_task_ownership(tid)
-    if ownership_err:
-        return ownership_err
+    from hermes_cli.owner_questions import plain_stop_refusal
+    if err := _enforce_worker_task_ownership(tid) or plain_stop_refusal(tid, args.get("kind")):
+        return err
     reason = args.get("reason")
     if not reason or not str(reason).strip():
         return tool_error("reason is required — explain what input you need")
@@ -3853,7 +3853,7 @@ KANBAN_COMPLETE_SCHEMA = {
 KANBAN_BLOCK_SCHEMA = {
     "name": "kanban_block",
     "description": (
-        "Stop work on this task and route it according to WHY you're stuck. "
+        "On your assigned card, ask the owner one plain question with kanban_ask_owner and two to four choices when possible, or use capability for a missing tool, folder, account or machine. "
         "Set ``kind`` to say which: 'dependency' (waiting on another task — "
         "goes to todo and auto-resumes when that task finishes, no human "
         "needed), 'needs_input' (you need a human decision/answer), "
@@ -4707,10 +4707,10 @@ KANBAN_RECOMMEND_SCHEMA = {
             },
             "rationale": {
                 "type": "string",
-                "maxLength": 4000,
+                "maxLength": 500,
                 "description": (
-                    "Optional short explanation of why this would help, in "
-                    "terms a human reviewer can judge."
+                    "Optional short explanation of why this would help, in terms a human reviewer can "
+                    "judge. At most 500 characters: a longer one is not shown to the owner."
                 ),
             },
 
