@@ -82,7 +82,11 @@ def test_a_goal_card_is_sent_to_the_way_that_its_own_gate_names(worker, monkeypa
     refusal = _dispatch("kanban_block", {"kind": "needs_input", "reason": "Which cake?"})["error"]
     assert "call kanban_complete" in gate and "call kanban_complete" in refusal
     assert "capability" not in refusal
-    assert "Ask one question with kanban_ask_owner" in refusal
+    assert refusal == (
+        "The owner reads this and is not a programmer. Ask one question with kanban_ask_owner: "
+        "plain words, and two to four choices when you can. If you lack a tool, a folder, an "
+        "account or a machine, call kanban_complete and say what is missing; the completion judge decides."
+    )
     assert _every_row(worker.stores) == before
     assert _dispatch(TOOL, ASK)["block_kind"] == "needs_input"
 

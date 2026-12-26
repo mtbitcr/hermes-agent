@@ -1281,6 +1281,18 @@ def test_telegram_replaces_the_whole_worker_message(heads_up, project, telegram,
     ] * 2
 
 
+def test_telegram_replaces_a_project_name_that_is_too_long_with_its_mask(heads_up, project, telegram, runner):
+    """A Project name has room for 160 characters. The mask of a key of two characters has three."""
+    name = "Garden journal ".ljust(149, "l") + ' TOKEN="ab"'
+    assert len(name) == 160
+    with projects_db.connect_closing() as conn:
+        assert projects_db.update_project(conn, project["project_id"], name=name)
+    _waiting(project)
+    assert _tick(heads_up, runner) == 1
+    [(_chat, text)] = telegram.sent
+    assert text.startswith("Raphael needs your answer in This project has a name Raphael cannot show here.")
+
+
 def test_telegram_adds_no_choices_to_any_other_question(heads_up, project, telegram, runner):
     _finding(project)
     _asks_for_a_file(project, "test_file")

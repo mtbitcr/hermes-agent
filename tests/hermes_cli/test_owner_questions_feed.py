@@ -34,6 +34,9 @@ from hermes_cli import kanban_added_test_file as atf
 from hermes_cli import kanban_db as kb
 from hermes_cli import owner_questions as oq
 from hermes_cli import owner_workspace as ow
+from hermes_cli.profiles import get_active_profile_name
+from tools import kanban_tools  # noqa: F401  (registers kanban_recommend)
+from tools.registry import registry
 
 _WORKER = "raphael-worker"
 _NEXT_STEP = "Raphael cannot go on with this work in the way it was planned. What should it do?"
@@ -1938,3 +1941,140 @@ def test_no_other_stop_shows_the_fixed_choices(owner):
     }
     shown = json.dumps([snapshot, waiting, answering])
     assert all(choice["sentence"] not in shown for choice in _NEXT_CHOICES)
+
+
+# Decisions shows at most 500 characters of the reason of a suggestion. The tool takes up to 4000.
+_SUGGESTED = "Raphael has suggested a capability change for your review."
+_KEY = "sk-" + "a1b2c3d4" * 6
+
+
+def _sentence(length: int, end: str = ".") -> str:
+    """One sentence of exactly ``length`` characters."""
+    return "The cake page needs new photos ".ljust(length - len(end), "x") + end
+
+
+def _suggest(project: dict, reasons: dict[str, str | None]) -> dict[str, str]:
+    """A worker makes one suggestion for each reason, ``None`` for no reason. Returns the native ids."""
+    with _board(project) as conn:
+        card = kb.create_task(
+            conn, title="Cake order", assignee=get_active_profile_name(), project_id=project["project_id"],
+        )
+        assert kb.claim_task(conn, card) is not None
+    made = {}
+    with pytest.MonkeyPatch.context() as worker:
+        worker.setenv("HERMES_KANBAN_TASK", card)
+        worker.setenv("HERMES_KANBAN_BOARD", project["board"])
+        for case, reason in reasons.items():
+            answer = json.loads(registry.dispatch("kanban_recommend", {
+                "kind": "skill", "subject_id": case, "label": "Use the cake skill",
+                "evidence": {
+                    "schema_version": 1, "need": "New photos", "expected_benefit": "A better page",
+                    "requested_scope": dict.fromkeys(kb.RECOMMENDATION_SCOPE_FLAGS, False),
+                    "risks": "Low", "cost": "None", "rollback": "Remove the skill",
+                },
+                **({} if reason is None else {"rationale": reason}),
+            }))
+            made[case] = answer["recommendation_id"]
+    return made
+
+
+async def _served_reasons(owner, made: dict[str, str]) -> dict[str, str]:
+    """The reason of each suggestion as the Decisions route serves it."""
+    cases = {
+        ow._owner_decision_ref(owner, authority="recommendation", native_id=native): case
+        for case, native in made.items()
+    }
+    return {cases[item["decision_ref"]]: item["reason"] for item in await _served() if item["decision_ref"] in cases}
+
+
+@pytest.mark.asyncio
+async def test_the_reason_of_a_suggestion_stays_whole_up_to_500_characters(served):
+    cases = {
+        "missing": (None, _SUGGESTED),
+        "empty": ("", _SUGGESTED),
+        "blank": (" \n\t", _SUGGESTED),
+        "exactly 500": (_sentence(500), _sentence(500)),
+        "500 without an end": (_sentence(500, ""), _sentence(500, "")),
+        "500 umlauts": ("\u00fc" * 500, "\u00fc" * 500),
+        "500 units in 250 characters": ("\U0001f382" * 250, "\U0001f382" * 250),
+        "500 on one line": (f"{_sentence(300)}\n\n  {_sentence(199)}", f"{_sentence(300)} {_sentence(199)}"),
+        "NUL": ("New\x00 photos", "New\x00 photos"),
+    }
+    made = _suggest(_project(served), {case: reason for case, (reason, _shown) in cases.items()})
+    assert await _served_reasons(served, made) == {case: shown for case, (_reason, shown) in cases.items()}
+
+
+@pytest.mark.asyncio
+async def test_a_longer_reason_of_a_suggestion_ends_after_the_last_whole_sentence_that_fits(served):
+    """The count is in UTF-16 units, as in the released app. A fixed sentence stands where no sentence fits."""
+    first, more = _sentence(300), _sentence(400)
+    cake = "\U0001f382"  # One character of two units.
+    cakes = f"{cake * 200}."
+    cases = {
+        "501 with an end that fits": (f"{first} {_sentence(200)}", first),
+        "an end exactly at 500": (f"{first} {_sentence(199)} {more}", f"{first} {_sentence(199)}"),
+        "an end at 501": (f"{first} {_sentence(200)} {more}", first),
+        "no end that fits": (f"{_sentence(501)} {more}", _SUGGESTED),
+        "no end": (_sentence(4000, ""), _SUGGESTED),
+        "two units each, an end at 500": (f"{cakes} Photos {cake * 45}. {more}", f"{cakes} Photos {cake * 45}."),
+        "two units each, an end at 501": (f"{cakes} Cookies {cake * 45}. {more}", cakes),
+        "600 units in 300 characters": (cake * 300, _SUGGESTED),
+        "a key at the limit": (f"{first} {_sentence(190, '')} {_KEY} is the key. {more}", first),
+        "NUL": (f"{first} New\x00 photos. {more}", f"{first} New\x00 photos."),
+        "line breaks": (f"{first}\n\nNew photos.\n{more}", f"{first} New photos."),
+    }
+    made = _suggest(_project(served), {case: reason for case, (reason, _shown) in cases.items()})
+    assert await _served_reasons(served, made) == {case: shown for case, (_reason, shown) in cases.items()}
+
+
+@pytest.mark.asyncio
+async def test_a_longer_reason_of_a_suggestion_does_not_end_inside_a_sentence(served):
+    """A wrong end is a cut in the middle again. A missed end only shows less."""
+    first, more = _sentence(300), _sentence(400)
+    shown = {
+        "Is it free?": "Is it free?",
+        "Order it now!": "Order it now!",
+        "Wait\u2026": "Wait\u2026",
+        'The baker said "yes."': 'The baker said "yes."',
+        "(It is free.)": "(It is free.)",
+        "Der B\u00e4cker sagte \u201eJa.\u201c": "Der B\u00e4cker sagte \u201eJa.\u201c",
+        "It is free. (The photos": "It is free.",
+        "It began in 2024.": "It began in 2024.",
+        # The next word starts with a lower-case letter or a digit.
+        "It costs approx. five euros": "",
+        "It costs approx. 5 euros": "",
+        "It costs approx. (about five) euros": "",
+        "The page asks \u201eWer?\u201c und": "",
+        # The word before holds another full stop. These two end exactly at the limit.
+        _sentence(199, " e.g."): "",
+        _sentence(199, " i.e."): "",
+        # One letter is an abbreviation or an initial.
+        "Fotos helfen, z. B.": "",
+        "The photos are by J.": "",
+        # The number of a list item belongs to the text behind it.
+        "It helps twice: 1. New photos. 2.": "",
+        "It helps twice\n1. New photos\n2.": "",
+    }
+    made = _suggest(_project(served), {tail: f"{first} {tail} {more}" for tail in shown})
+    assert await _served_reasons(served, made) == {
+        tail: f"{first} {whole}".rstrip() for tail, whole in shown.items()
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_key_in_an_older_suggestion_is_masked_before_its_reason_is_measured(served):
+    """The store masks a reason today. An older record can still hold the key and the line breaks as written."""
+    first = _sentence(300)
+    fits = f"{first}\n{_sentence(170, '')} {_KEY}."
+    masked = kb.redact_review_value(fits).replace("\n", " ")
+    assert len(masked) <= 500 < len(fits) and _KEY not in masked
+    cases = {
+        "fits": (fits, masked),
+        "too long": (f"{first}\n{_sentence(190, '')} {_KEY} is the key. {_sentence(400)}", first),
+    }
+    project = _project(served)
+    made = _suggest(project, dict.fromkeys(cases))
+    with _board(project) as conn:
+        for case, (stored, _shown) in cases.items():
+            _shift(conn, "UPDATE tasks SET recommendation_rationale = ? WHERE id = ?", stored, made[case])
+    assert await _served_reasons(served, made) == {case: shown for case, (_stored, shown) in cases.items()}

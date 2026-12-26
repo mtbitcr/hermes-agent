@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
 import unicodedata
@@ -178,6 +179,30 @@ def plain_wait_text(kind: str, reason: Any) -> str:
     """A place that shows only a text has no other way to offer the choices."""
     text, choices, _words = plain_question(kind, reason)
     return "\n".join([text, *(f"{choice['n']}. {choice['sentence']}" for choice in choices)])
+
+
+def plain_stop_refusal(task_id: str, kind: Any) -> str | None:
+    """The tool error for a worker that stops its own card for the owner's input without a question, else ``None``."""
+    if kind != "needs_input" or task_id != os.environ.get("HERMES_KANBAN_TASK"):
+        return None
+    from tools.kanban_ask_owner import _check_ask_owner_mode
+    from tools.kanban_tools import _worker_run_id
+    from tools.registry import tool_error
+
+    # A declaration requires a dispatcher run. Keep the old path if the caller cannot make one.
+    if not _check_ask_owner_mode() or (_worker_run_id(task_id) or 0) <= 0:
+        return None
+    # The goal-mode gate of kanban_block refuses capability, so name the way that this gate leaves open.
+    technical = (
+        "call kanban_complete and say what is missing; the completion judge decides."
+        if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1"
+        else "use the kind capability; the owner is then asked how to go on."
+    )
+    return tool_error(
+        "The owner reads this and is not a programmer. Ask one question with kanban_ask_owner: "
+        "plain words, and two to four choices when you can. If you lack a tool, a folder, an "
+        f"account or a machine, {technical}"
+    )
 
 
 def _object_id(value: Any) -> bool:

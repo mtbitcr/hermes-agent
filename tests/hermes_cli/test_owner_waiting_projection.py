@@ -20,7 +20,8 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db, owner_workspace as ow
+from hermes_cli import kanban_db, owner_workspace as ow, projects_db
+from tests.hermes_cli.test_owner_workspace import _retry_authorized_context
 
 _NEXT_STEP = "Raphael cannot go on with this work in the way it was planned. What should it do?"
 # The same question where a place shows no question object: its two choices follow it on the one line.
@@ -1050,6 +1051,64 @@ def test_plain_stop_display_on_every_read(owner, reason, display, beside_choices
         if answer:
             assert item["question"]["text"] == (_NEXT_STEP if display == _NEXT_LINE else reason)
             assert len(item["question"]["choices"]) == (2 if display == _NEXT_LINE else 0)
+
+
+def _with_short_key(length: int) -> str:
+    """A name of ``length`` characters with a key of two characters. The mask of the key has three."""
+    return "Bake the cake ".ljust(length - 22, "s") + ' with TOKEN="ab" today'
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_masked_title_or_project_name_is_whole_or_replaced_in_every_place(owner, over):
+    """A title has room for 240 characters and a Project name for 160, the mask included. No place cuts them."""
+    title, name = _with_short_key(239 + over), _with_short_key(159 + over)
+    project = _project(owner, "Cake menu")
+    with projects_db.connect_closing() as conn:
+        assert projects_db.update_project(conn, project["project_id"], name=name)
+    with _board(project) as conn:
+        _stopped(conn, project, title, kind="needs_input", reason="Which cake should we show?")
+    if over:
+        title = "This piece of work has a title Raphael cannot show here."
+        name = "This project has a name Raphael cannot show here."
+    title, name = (text.replace('"ab"', '"***"') for text in (title, name))
+
+    snapshot = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)
+    lead = ow.project_steward_snapshot(project_id=project["project_id"], owner_waiting=True)
+    item, = ow.list_owner_decisions(owner, owner_waiting=True)["data"]
+    assert [
+        *_tasks_by_title(snapshot), snapshot["runs"][0]["task_title"],
+        snapshot["steward"]["decisions_needed"][0]["title"], lead["decisions_needed"][0]["title"], item["title"],
+    ] == [title] * 5
+    assert [
+        snapshot["project"]["name"], snapshot["steward"]["project"]["name"], lead["project"]["name"],
+        item["project_name"],
+    ] == [name] * 4
+
+
+def test_activity_shows_the_whole_reason_of_a_retry_and_a_masked_one_that_is_too_long_changes_nothing(owner):
+    """A retry reason has room for 2000 characters. The mask of a short phone number is three characters longer."""
+    project = _project(owner, "Cake delivery")
+    with _board(project) as conn:
+        task = _stopped(conn, project, "Cake order", kind="capability", reason="The picture viewer is missing.")
+
+    def retry(length: int) -> str:
+        reason = "The baker has flour. ".ljust(length - 22, "s") + " Call +12345678 again."
+        args = {"idempotency_key": f"retry-{length}", "project_id": project["project_id"], "task_id": task}
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(ow, "_confirm", lambda *_args, **_kwargs: {"approved": True})
+            ow.retry_task(_retry_authorized_context(owner, **args, reason=reason), **args, reason=reason)
+        return reason.replace("+12345678", "+123****5678")
+
+    def receipt() -> dict:
+        run, = ow.read_project_snapshot(owner, project["slug"], run_context=True, owner_waiting=True)["runs"]
+        return run["receipt"]
+
+    before = receipt()
+    with pytest.raises(ow.OwnerWorkspaceError, match="at most 2000 characters"):
+        retry(1998)
+    assert receipt() == before and "owner_retry" not in before
+    shown = retry(1997)
+    assert receipt()["owner_retry"]["reason"] == shown and len(shown) == 2000
 
 
 @pytest.mark.parametrize("payload", [{}, {"kind": "unknown"}])

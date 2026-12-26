@@ -4380,13 +4380,27 @@ def _owner_decision_ref(
     return "decision_" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
 
 
+# A sentence ends at a mark and its closing quotes or brackets, before a space. The group is the next letter or digit.
+# A wrong end cuts a text in the middle, a missed one only shows less. So a full stop does not count after a word with
+# another one (``e.g.``), after one letter (``z. B.``) or after the number of a list item, which has no word before it.
+_SENTENCE_END = re.compile(
+    r"""(?:[!?…]|(?<=\w )[^\w\s]*\d+\.|(?<!\S)(?![^\w\s]*(?:\d+|[^\W\d_])\.)[^\s.]+\.)"""
+    r"""[)\]}"'”’“‘»«›‹]*(?=\s+[\W_]*(\w?))"""
+)
+
+
 def _owner_decision_reason(value: Any, *, fallback: str) -> str:
-    """Bound and redact text already intended for owner review."""
+    """Redact text already intended for owner review. A text over the limit ends after its last sentence that fits."""
     from agent.redact import redact_sensitive_text
 
     text = redact_sensitive_text(str(value or ""), force=True)
-    text = " ".join(text.split()).strip()
-    return text[:500] or fallback
+    ends = [end.end() for end in _SENTENCE_END.finditer(text) if not (end[1].islower() or end[1].isdigit())]
+    for end in (len(text), *reversed(ends)):
+        line = " ".join(text[:end].split())
+        # The released app counts UTF-16 units in the reason.
+        if len(line.encode("utf-16-le")) <= 2 * owner_questions.MAX_QUESTION_LENGTH:
+            return line or fallback
+    return fallback
 
 
 # The title a capability suggestion gets when its own label cannot be shown,
@@ -5308,6 +5322,9 @@ def _owner_display_text(
     text = " ".join(text.split())
     if strip_internal_prefix:
         text = _INTERNAL_TITLE_PREFIX.sub("", text).strip()
+    # The mask of a short secret is longer than the secret. A name that it makes too long is replaced whole, not cut.
+    if name_kind and len(text) > limit:
+        return check_owner_text(None, name_kind)
     return strip_unicode_tags(text[:limit]).strip()
 
 
@@ -8982,12 +8999,14 @@ def retry_task(
     # on the work IS the reason the run receipt projects back.
     reason = _owner_display_text(
         _bounded_text(reason, "reason", limit=_OWNER_RETRY_REASON_LIMIT),
-        limit=_OWNER_RETRY_REASON_LIMIT,
+        limit=2 * _OWNER_RETRY_REASON_LIMIT,
     )
     if not reason:
         raise OwnerWorkspaceError(
             "invalid_argument", "reason has no owner-visible text",
         )
+    # The mask of a phone number can be longer than the number. A reason that it makes too long is refused, not cut.
+    _bounded_text(reason, "reason", limit=_OWNER_RETRY_REASON_LIMIT)
 
     payload = {"project_id": project_id, "task_id": task_id, "reason": reason}
     if route_token is not None:
