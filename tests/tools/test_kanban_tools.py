@@ -876,6 +876,10 @@ def test_kanban_guidance_keeps_owner_attachments_plain_language():
     assert "Attachments are owner-visible by default" in KANBAN_GUIDANCE
     assert "omit internal task/run IDs" in KANBAN_GUIDANCE
     assert "attachment tools reject these references" in KANBAN_GUIDANCE
+    attachments = KANBAN_GUIDANCE.split("**Attachments.**", 1)[1].split("\n", 1)[0]
+    assert all(term in attachments for term in (
+        "kanban_complete", "metadata.use_attachments", "metadata.ignore_attachments", "<stored file name> (id N)",
+    ))
     assert KANBAN_ATTACH_SCHEMA["parameters"]["properties"]["technical_artifact"] == {
         "type": "boolean",
         "description": (
@@ -3781,3 +3785,33 @@ def test_status_report_age_is_measured_from_the_block_event(
     assert row["age_days"] == 3
     assert abs(row["age_seconds"] - 3 * 86_400) < 120
 
+
+
+def test_kanban_guidance_names_the_producing_workers_handoffs():
+    from agent.prompt_builder import KANBAN_GUIDANCE
+
+    rule = KANBAN_GUIDANCE.split("**Attachments.**", 1)[1].split("\n", 1)[0]
+    assert "kanban_request_review" in rule and "kanban_complete" in rule
+    assert "even one" in rule and "kanban_attachments" in rule
+
+
+def test_a_worker_starts_with_the_rule_for_its_files_and_with_every_tool_it_names(worker_env):
+    """The rule helps only when it stands in the prompt of a started worker that also has these tools."""
+    import re
+    from unittest.mock import patch
+
+    from agent.prompt_builder import KANBAN_GUIDANCE
+    from run_agent import AIAgent
+
+    with patch("agent.process_bootstrap.OpenAI"):
+        worker = AIAgent(api_key="test-key-1234567890", base_url="https://openrouter.ai/api/v1", quiet_mode=True,
+                         skip_context_files=True, skip_memory=True, enabled_toolsets=["hermes-cli"])
+    rule = next(line for line in worker._build_system_prompt().split("\n") if "**Attachments.**" in line)
+    assert rule in KANBAN_GUIDANCE
+    named = re.findall(r"kanban_\w+", rule)
+    assert set(named) <= set(worker.valid_tool_names)
+    # The IDs exist only after the files are attached, so the order is a part of the rule.
+    steps = ["`kanban_attach`", "`kanban_attachments`", "`kanban_complete`", "`kanban_request_review`",
+             "final files (even one)", "`metadata.use_attachments`", "earlier copies", "`metadata.ignore_attachments`"]
+    places = [rule.index(step) for step in steps]
+    assert places == sorted(places)

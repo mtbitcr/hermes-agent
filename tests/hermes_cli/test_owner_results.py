@@ -7,14 +7,20 @@ where no step can make it. Each test that something stays out also holds somethi
 
 from __future__ import annotations
 
+import base64
 import json
+import re
+import shutil
 import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from agent.prompt_builder import KANBAN_GUIDANCE
 from hermes_cli import kanban_db, owner_results as results, owner_workspace as ow
 from hermes_cli.kanban_work_items import work_item_keys
 from hermes_cli.owner_planning_results import PLANNING_RESULTS_CAPABILITY
@@ -32,6 +38,7 @@ from tests.hermes_cli.test_owner_planning_results import (  # noqa: F401  (proje
     project,
 )
 from tests.hermes_cli.test_owner_workspace import _commit_project_plan
+from tools import kanban_tools
 
 BIRTHDAY = (
     "Liebe Frau Huber, zum 70. Geburtstag gratulieren wir Ihnen von Herzen! Herzlichen Dank für Ihre Treue als "
@@ -3218,3 +3225,1228 @@ async def test_only_a_client_that_names_the_capability_gets_the_finished_work(pr
     assert [item["title"] for item in data.pop("owner_results")["results"]] == ["Birthday"]
     assert data == json.loads(plan)["data"]
     assert [task["title"] for task in data["planning_results"]["tasks"]] == ["Plan"]
+
+
+def _flyers(project):
+    """Use the owner's attachment numbers, times and lengths. No file contains a real document."""
+    base = "Fruehstuecksflyer-Cafe-Anna"
+    cards = []
+    with _board(project) as conn:
+        with kanban_db.write_txn(conn):
+            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('task_attachments', 12)")
+        for title, summary, hints, end, rows in (
+            ("First flyer", FIRST_FLYER, FIRST_FLYER_PRIVATE, "22:03:56", [
+                (13, ".pdf", 1553, "22:02:09"), (14, ".txt", 244, "22:02:09"),
+                (15, "-korrigiert.pdf", 1553, "22:03:19"), (16, "-final.pdf", 1553, "22:03:43")]),
+            ("Revised flyer", REVISED_FLYER, REVISED_FLYER_PRIVATE, "22:18:50", [
+                (17, "-v2.pdf", 1248, "22:17:28"), (18, "-v2.txt", 172, "22:17:28"),
+                (19, "-v2-final.pdf", 1249, "22:18:38"), (20, "-v2-final.txt", 173, "22:18:38")]),
+        ):
+            with patch("time.time", return_value=_at(f"2026-12-23T{rows[0][-1]}Z")):
+                card = kanban_db.create_task(conn, title=title, project_id=project["id"], assignee="worker")
+                cards.append(card)
+                assert kanban_db.claim_task(conn, card)
+                run = kanban_db.get_task(conn, card).current_run_id
+            for number, suffix, size, moment in rows:
+                with patch("time.time", return_value=_at(f"2026-12-23T{moment}Z")):
+                    assert kanban_db.store_attachment_bytes(
+                        conn, card, base + suffix, bytes([number]) * size, board=project["board"],
+                        expected_run_id=run, uploaded_by="worker") == number
+            with patch("time.time", return_value=_at(f"2026-12-23T{end}Z")):
+                assert kanban_db.complete_task(conn, card, summary=summary, metadata=hints)
+    return cards
+
+
+def _files(project):
+    snapshot = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    return results.read_result_files(snapshot)
+
+
+def test_result_files_match_both_flyers_and_only_their_own_finished_work(project):
+    _flyers(project)
+    files = _files(project)
+    assert files == _files(project)
+    assert files["project_id"] == project["id"] and not files["truncated"]
+    assert [group["work_key"] for group in files["groups"]] == [work["work_key"] for work in _served(project, 2)]
+    revised, first = files["groups"]
+    assert revised["state"] == first["state"] == "recommended"
+    assert [[(f["attachment_id"], f["role"]) for f in g["files"]] for g in (revised, first)] == [
+        [("19", "recommended"), ("20", "recommended"), ("17", "earlier"), ("18", "earlier")],
+        [("16", "recommended"), ("14", "recommended"), ("13", "may_not_open"), ("15", "may_not_open")]]
+
+
+@pytest.mark.parametrize("fault", [
+    "foreign", "reused", "duplicate", "conflict", "wrong_run", "missing_run", "missing_row", "removed", "symlink",
+    "row_copy", "event_copy", "owner_label", "duplicate_event", "truncated", "metadata", "wrong_name", "partial",
+])
+def test_result_files_refuse_the_whole_uncertain_pair(project, fault):
+    first, revised = _flyers(project)
+    with _board(project) as conn, kanban_db.write_txn(conn):
+        row = conn.execute("SELECT * FROM task_attachments WHERE id=16").fetchone()
+        event = conn.execute("SELECT * FROM task_events WHERE kind='attached' AND json_extract(payload, '$.attachment_id')=16").fetchone()
+        if fault == "foreign":
+            conn.execute("UPDATE tasks SET project_id='p_elsewhere' WHERE id=?", (revised,))
+        if fault in ("foreign", "reused"):
+            conn.execute("UPDATE task_attachments SET filename=? WHERE id=19", (row["filename"],))
+            conn.execute("UPDATE task_attachments SET task_id=? WHERE id=16", (revised,))
+        elif fault in ("duplicate", "conflict", "wrong_name", "partial", "metadata"):
+            hints = dict(FIRST_FLYER_PRIVATE)
+            uses = hints["use_attachments"]
+            if fault == "duplicate":
+                hints["use_attachments"] = [*uses, uses[1]]
+            if fault == "conflict":
+                hints["ignore_attachments"] = ["id 16"]
+            if fault == "wrong_name":
+                hints["use_attachments"] = ["other.pdf (id 16)", uses[1]]
+            if fault == "partial":
+                hints["use_attachments"] = [uses[0], "id 999"]
+            conn.execute("UPDATE task_runs SET metadata=? WHERE task_id=?", (
+                "{" if fault == "metadata" else json.dumps(hints), first))
+        elif fault in ("wrong_run", "missing_run"):
+            conn.execute("UPDATE task_events SET run_id=? WHERE id=?", (
+                None if fault == "missing_run" else event["run_id"] + 1, event["id"]))
+        elif fault == "missing_row":
+            conn.execute("DELETE FROM task_attachments WHERE id=16")
+        elif fault in ("removed", "symlink"):
+            from pathlib import Path
+            stored = Path(row["stored_path"])
+            stored.unlink()
+            if fault == "symlink":
+                stored.symlink_to(conn.execute("SELECT stored_path FROM task_attachments WHERE id=13").fetchone()[0])
+        elif fault == "row_copy":
+            conn.execute("UPDATE task_attachments SET source_attachment_id=13 WHERE id=16")
+        elif fault == "event_copy":
+            conn.execute("UPDATE task_events SET payload=json_set(payload,'$.source_attachment_id',13) WHERE id=?", (event["id"],))
+        elif fault == "owner_label":
+            conn.execute("UPDATE task_attachments SET uploaded_by='owner' WHERE id=16")
+        elif fault == "duplicate_event":
+            kanban_db._append_event(conn, first, "attached", json.loads(event["payload"]), run_id=event["run_id"])
+    snapshot = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    if fault == "truncated":
+        snapshot["truncated"]["attachments"] = True
+    files = results.read_result_files(snapshot)
+    group = files["groups"][-1]
+    assert group["state"] == "unknown"
+    assert all(f["role"] == "unknown" for f in group["files"])
+    assert "owner_source" not in json.dumps(files)
+
+
+def test_result_files_require_the_declared_owner_upload_even_after_a_name_collision(project):
+    from hermes_cli import owner_named_inputs as inputs
+
+    board = project["board"]
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Supply the prices", assignee="worker")
+        with kanban_db.write_txn(conn):
+            kanban_db._append_event(conn, card, inputs.DECLARED_EVENT,
+                                    inputs._declaration([{"name": "price-list", "type": "txt"}]))
+        kanban_db.store_attachment_bytes(conn, card, "price-list.txt", b"unrelated", board=board, uploaded_by="worker")
+        assert kanban_db.claim_task(conn, card) is None
+        assert inputs.accept_upload(conn, card, 1, PRICES.encode(), "text/plain", board=board) == "released"
+        kanban_db.store_attachment_bytes(conn, card, "other.txt", b"unrelated", board=board, uploaded_by="owner")
+    separate = _files(project)["separate"]
+    assert [(row["attachment_id"], row["role"]) for row in separate] == [
+        ("1", "unknown"), ("2", "owner_source"), ("3", "unknown")]
+    assert "price-list" not in json.dumps(separate)
+    _execute(project, "UPDATE task_events SET payload='{}' WHERE kind=?", inputs.DECLARED_EVENT)
+    assert {row["role"] for row in _files(project)["separate"]} == {"unknown"}
+
+
+def test_result_files_keep_a_review_file_out_of_the_workers_selection_after_a_hold(project):
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Print the flyer", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        for name in ("print.pdf", "edit.txt"):
+            kanban_db.store_attachment_bytes(conn, card, name, b"example", board=project["board"], expected_run_id=run)
+        assert kanban_db.request_review(conn, card, summary="Flyer", reviewer="raphael-verifier",
+                                        metadata={"use_attachments": ["id 1 and id 2"]}, expected_run_id=run)
+    _owner_moves(project, card, "blocked")
+    _owner_moves(project, card, "review")
+    with _board(project) as conn:
+        review = kanban_db.claim_review_task(conn, card).current_run_id
+        kanban_db.store_attachment_bytes(conn, card, "check.txt", b"review", board=project["board"], expected_run_id=review)
+        assert kanban_db.complete_task(conn, card, summary="Reviewed", expected_run_id=review,
+                                       metadata={"use_attachments": ["id 1 and id 3"]})
+    group, = _files(project)["groups"]
+    assert [row["role"] for row in group["files"]] == ["recommended", "recommended", "check"]
+    _owner_moves(project, card, "ready")
+    _new_run_finishes(project, card, "second")
+    current, = _files(project)["groups"]
+    assert current["state"] == "none"
+    assert all(not row["role"].startswith("recommended") for row in current["files"])
+
+
+def test_result_files_no_choice_for_the_nine_prices_or_another_tasks_cake_page(project):
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Prices", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        for name in ("Preisliste-Cafe-Anna.pdf", "Preisliste-Cafe-Anna.txt"):
+            kanban_db.store_attachment_bytes(conn, card, name, PRICES.encode(), board=project["board"], expected_run_id=run)
+        assert kanban_db.complete_task(conn, card, summary=PRICE_LIST, metadata={"limits": PRICE_LIST_LIMITS})
+    prices, = _files(project)["groups"]
+    assert prices["state"] == "none"
+    assert [f["role"] for f in prices["files"]] == ["other", "other"]
+    cake = _bootstrap("Cake")
+    with _board(cake) as conn:
+        other = kanban_db.create_task(conn, project_id=cake["id"], title="Make the page", assignee="worker")
+        kanban_db.store_attachment_bytes(conn, other, "kuchenrechner.html", b"example", board=cake["board"])
+    _finish(cake, summary=CAKE_FILE + "\n\n" + CAKE_NOTE, metadata=CAKE_PRIVATE)
+    handover, = _files(cake)["groups"]
+    assert handover["state"] == "none" and handover["files"] == []
+    assert _files(cake)["separate"][0]["role"] == "unknown"
+
+
+def test_result_files_reject_stale_snapshots_and_replaced_cards(project):
+    first, revised = _flyers(project)
+    old = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    with _board(project) as conn:
+        _continued_by(conn, first, revised)
+    stale = results.read_result_files(old)
+    assert stale["truncated"] and all(g["state"] == "unknown" for g in stale["groups"])
+    group, = _files(project)["groups"]
+    assert group["work_key"] == _one(project)["work_key"]
+    assert {r["attachment_id"] for r in group["files"]} == {"17", "18", "19", "20"}
+    assert {r["attachment_id"] for r in _files(project)["separate"]} == {"13", "14", "15", "16"}
+
+
+@pytest.mark.parametrize("line", ["password=example-only", _KEY, "sample@example.invalid", "/private/tmp/example"])
+def test_result_files_never_export_a_filename_or_free_reason(project, line):
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Flyer", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        for name in (line + ".pdf", "edit.txt"):
+            kanban_db.store_attachment_bytes(conn, card, name, b"sample", board=project["board"], expected_run_id=run)
+        assert kanban_db.complete_task(conn, card, summary="Flyer", metadata={
+            "use_attachments": [line + ".pdf (id 1)", "id 2"], "ignore_attachments": ["id 3: " + line]})
+    found = _files(project)
+    assert found["groups"][0]["state"] == "unknown"
+    assert all(text not in json.dumps(found) for text in (line, "edit.txt", "use_attachments", "id 3"))
+
+
+def test_result_files_bound_hostile_notes_and_lists(project):
+    _finish(project, summary="N" * 60_000, metadata={"use_attachments": ["id 1"] * 1000})
+    _finish(project, summary="1234567890123 " * 4000, metadata={"ignore_attachments": ["id 2 " * 1000]})
+    started = time.monotonic()
+    files = _files(project)
+    elapsed = time.monotonic() - started
+    assert [g["state"] for g in files["groups"]] == ["unknown", "unknown"]
+    print(f"Snapshot with long notes and references: {elapsed:.6f}s")
+    assert elapsed < 0.2
+
+
+def test_result_files_batch_the_read_on_a_large_board(project):
+    """The snapshot caps each of these lists at 200. No partial pair may survive that cap."""
+    with _board(project) as conn, kanban_db.write_txn(conn):
+        for i in range(300):
+            card = f"t_{i:08x}"
+            conn.execute("INSERT INTO tasks(id,project_id,title,assignee,status,created_at,completed_at) "
+                         "VALUES(?,?,'Flyer','worker','done',?,?)", (card, project["id"], i, i + 1))
+            run = conn.execute("INSERT INTO task_runs(task_id,profile,status,outcome,started_at,ended_at,metadata) "
+                               "VALUES(?,'worker','done','completed',?,?,?)",
+                               (card, i, i + 1, json.dumps({"use_attachments": [f"id {2*i+1} and id {2*i+2}"]}))).lastrowid
+            kanban_db._append_event(conn, card, "created")
+            kanban_db._append_event(conn, card, "claimed", {}, run_id=run)
+            folder = kanban_db.task_attachments_dir(card, board=project["board"])
+            folder.mkdir(parents=True)
+            for name in ("print.pdf", "edit.txt"):
+                path = folder / name
+                path.write_bytes(b"file")
+                kanban_db._add_attachment_row(conn, card, filename=name, stored_path=str(path.resolve()), size=4, run_id=run)
+            kanban_db._append_event(conn, card, "completed", {"result_len": 0}, run_id=run)
+    ctx = ow.resolve_owner_context()
+    queries = []
+    original = results._open_read_only_sqlite
+
+    def traced(*args, **kwargs):
+        db = original(*args, **kwargs)
+        db.set_trace_callback(queries.append)
+        return db
+
+    snapshot = ow.read_project_snapshot(ctx, project["slug"])
+    with patch.object(results, "_open_read_only_sqlite", traced):
+        files = results.read_result_files(snapshot)
+    assert files["truncated"] and len(files["groups"]) == 50
+    assert {g["state"] for g in files["groups"]} == {"unknown"}
+    assert len(queries) < 20
+    print(f"Result file statements: {len(queries)}")
+    for named in (False, True, True, False, False, True, True, False, False, True):
+        start = time.perf_counter()
+        snapshot = ow.read_project_snapshot(ctx, project["slug"])
+        if named:
+            snapshot["result_files"] = results.read_result_files(snapshot)
+        print(f"300 cards 600 files {named}: {time.perf_counter() - start:.6f}s")
+
+
+def test_result_files_do_not_trust_a_run_after_its_claim_is_lost(project):
+    first, revised = _flyers(project)
+    _execute(project, "DELETE FROM task_events WHERE kind='claimed' AND task_id=?", first)
+    _execute(project, "UPDATE task_events SET payload=json_set(payload,'$.source_status','review') "
+                      "WHERE kind='claimed' AND task_id=?", revised)
+    assert [g["state"] for g in _files(project)["groups"]] == ["unknown", "unknown"]
+
+
+def test_result_files_only_show_a_pair_when_every_original_matches_the_snapshot(project):
+    _flyers(project)
+    snapshot = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    snapshot["attachments"].pop()
+    answer = results.read_result_files(snapshot)
+    assert answer["truncated"] and all(g["state"] == "unknown" for g in answer["groups"])
+
+
+def test_result_files_reject_contradictory_types_and_duplicate_metadata_keys(project):
+    first, revised = _flyers(project)
+    _execute(project, "UPDATE task_attachments SET content_type='application/pdf' WHERE id=14")
+    _execute(project, "UPDATE task_attachments SET content_type='text/plain' WHERE id=16")
+    _execute(project, "UPDATE task_runs SET metadata=? WHERE task_id=?",
+             '{"use_attachments": [], "use_attachments": ["id 19", "id 20"]}', revised)
+    assert [g["state"] for g in _files(project)["groups"]] == ["unknown", "unknown"]
+
+
+def test_result_files_bound_the_history_and_signal_an_incomplete_read(project):
+    first, _ = _flyers(project)
+    with _board(project) as conn, kanban_db.write_txn(conn):
+        conn.executemany("INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,'attached','{}',1)",
+                         [(first,)] * 5000)
+    answer = _files(project)
+    assert answer["truncated"] and all(g["state"] == "unknown" for g in answer["groups"])
+
+
+def test_result_files_reject_a_finish_that_names_an_older_success_in_the_same_second(project):
+    first, _ = _flyers(project)
+    _owner_moves(project, first, "ready")
+    with patch("time.time", return_value=_at("2026-12-23T22:03:56Z")):
+        _new_run_finishes(project, first, "new")
+    _execute(project, "UPDATE task_events SET run_id=(SELECT MIN(id) FROM task_runs WHERE task_id=?) "
+                      "WHERE id=(SELECT MAX(id) FROM task_events WHERE task_id=? AND kind='completed')", first, first)
+    assert _files(project)["groups"][-1]["state"] == "unknown"
+
+
+def test_result_files_reject_a_foreign_board_identity(project):
+    _flyers(project)
+    snapshot = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    snapshot["board"]["project_id"] = "p_elsewhere"
+    files = results.read_result_files(snapshot)
+    assert files["truncated"] and not files["groups"]
+
+
+def test_result_files_reject_a_forged_owner_name_on_a_real_upload(project):
+    from hermes_cli import owner_named_inputs as inputs
+
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Supply the prices", assignee="worker")
+        with kanban_db.write_txn(conn):
+            kanban_db._append_event(conn, card, inputs.DECLARED_EVENT,
+                                    inputs._declaration([{"name": "price-list", "type": "txt"}]))
+        kanban_db.store_attachment_bytes(conn, card, "unrelated.txt", b"unrelated", board=project["board"], uploaded_by="owner")
+    _execute(project, "UPDATE task_events SET payload=json_set(payload,'$.requested_filename','price-list.txt') "
+                      "WHERE kind='attached'")
+    assert _files(project)["separate"][0]["role"] == "unknown"
+
+
+def test_result_files_do_not_open_unusable_candidates_from_a_truncated_list(project):
+    _flyers(project)
+    snapshot = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    snapshot["truncated"]["attachments"] = True
+    with patch("os.open", wraps=results.os.open) as opened:
+        files = results.read_result_files(snapshot)
+    assert files["truncated"] and [g["state"] for g in files["groups"]] == ["unknown", "unknown"]
+    opened.assert_not_called()
+
+
+def test_result_files_accept_three_finals_and_ignore_numbers_in_the_explanation(project):
+    _flyers(project)
+    base = "Fruehstuecksflyer-Cafe-Anna-v3-klein-ohne-Ei"
+    names = ["draft.pdf", "draft.txt", "note.pdf", "update.pdf", base + "-final.txt",
+             "Breakfast-price-check-Cafe-Anna-final.pdf", base + "-fertig.pdf"]
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Third flyer", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        for number, name in enumerate(names, 21):
+            assert kanban_db.store_attachment_bytes(
+                conn, card, name, b"example", board=project["board"], expected_run_id=run) == number
+        assert kanban_db.complete_task(conn, card, summary="Revised offer", metadata={
+            "use_attachments": {
+                "flyer_pdf": names[-1] + " (id 27)", "flyer_editable_text": names[-3] + " (id 25)",
+                "price_note_pdf": names[-2] + " (id 26)",
+            },
+            "ignore_attachments": "ids 21, 22, 23, 24: earlier copies of mine that could not be deleted "
+                                  "(21 and 24 have a small internal error in the PDF index; 23 is an earlier note draft)",
+        })
+    group = next(g for g in _files(project)["groups"] if len(g["files"]) == 7)
+    assert group["state"] == "recommended"
+    assert [row["attachment_id"] for row in group["files"]] == ["26", "27", "25", "21", "22", "23", "24"]
+    assert [row["role"] for row in group["files"]] == ["recommended"] * 3 + ["earlier"] * 4
+    assert "price_note_pdf" not in json.dumps(group)
+
+
+@pytest.mark.parametrize("hints,state,expected", [
+    ({"use_attachments": "page.html (id 1)"}, "recommended", [1]),
+    ({"use_attachments": "ids 1, 2, 3 and 4"}, "recommended", [4, 1, 2, 3]),
+    ({"use_attachments": "(id 1)", "ignore_attachments": "ids 5, 6: old copies"}, "recommended", [1]),
+    ({"use_attachments": "id 1 and id 999"}, "unknown", []),
+    ({"use_attachments": ["id 1"], "ignore_attachments": "wrong.html (id 1): draft"}, "unknown", []),
+    ({"use_attachments": "id 1", "ignore_attachments": "id 4: obsolete"}, "recommended", [1]),
+    ({"use_attachments": "id 1", "ignore_attachments": "wrong.pdf (id 4): obsolete"}, "recommended", [1]),
+    ({"use_attachments": {"page": 1}}, "unknown", []),
+    ({"use_attachments": "ids 1, 2 and 999"}, "unknown", []),
+    ({"use_attachments": "page.html (id 1): version 4"}, "recommended", [1]),
+    ({"use_attachments": "id 1\nid 4"}, "recommended", [4, 1]),
+    ({"use_attachments": ["id 1: for display", "id 4: for print"]}, "recommended", [4, 1]),
+    ({"ignore_attachments": "id 4: draft"}, "none", []),
+])
+def test_result_files_verify_every_use_and_skip_unmatched_ignores(project, hints, state, expected):
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Web page", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        for name in ("page.html", "page.txt", "photo.png", "print.pdf"):
+            kanban_db.store_attachment_bytes(conn, card, name, b"example", board=project["board"], expected_run_id=run)
+        assert kanban_db.complete_task(conn, card, summary="Page", metadata=hints)
+        foreign = kanban_db.create_task(conn, project_id=project["id"], title="Another page", assignee="worker")
+        kanban_db.store_attachment_bytes(conn, foreign, "page.html", b"unrelated", board=project["board"])
+    group, = _files(project)["groups"]
+    assert group["state"] == state
+    assert [int(r["attachment_id"]) for r in group["files"] if r["role"] == "recommended"] == expected
+    if state != "unknown":
+        ignored = hints.get("ignore_attachments", "")
+        assert [r["attachment_id"] for r in group["files"] if r["role"] == "earlier"] == (
+            ["4"] if ignored.startswith("id 4:") else [])
+
+
+@pytest.mark.parametrize("ignore,roles", [
+    ("ids 13 and 15: broken", ["may_not_open", "may_not_open"]),
+    ({"first": "id 13: does not open", "second": "id 15: shorter wording"}, ["may_not_open", "earlier"]),
+    ("id 13: broken. See id 15 for another version", ["earlier", "other"]),
+    ("id 13: not broken", ["earlier", "other"]),
+    ("id 13: before version 15", ["earlier", "other"]),
+    ("id 13: wrong internal index\nid 15: draft", ["may_not_open", "earlier"]),
+    ("Fruehstuecksflyer-Cafe-Anna.pdf (id 13): may not open", ["may_not_open", "other"]),
+])
+def test_result_files_scope_opening_cautions_to_one_list_per_line(project, ignore, roles):
+    first, _ = _flyers(project)
+    _execute(project, "UPDATE task_runs SET metadata=? WHERE task_id=?", json.dumps({
+        "use_attachments": "id 16 and id 14", "ignore_attachments": ignore}), first)
+    group = _files(project)["groups"][-1]
+    assert group["state"] == "recommended"
+    assert [row["role"] for row in group["files"]] == ["recommended", "recommended", *roles]
+
+
+_DRAFT, _FINAL = "Fruehstuecksflyer-Cafe-Anna.pdf (id 13)", "Fruehstuecksflyer-Cafe-Anna-final.pdf (id 16)"
+
+
+@pytest.mark.parametrize("use, ignore, state, roles", [
+    # The taught form with the most natural reason: the worker says what replaced the draft.
+    (_FINAL, f"{_DRAFT}: replaced by {_FINAL}", "recommended", {13: "earlier", 16: "recommended"}),
+    (_FINAL, "id 13: replaced by id 16", "recommended", {13: "earlier", 16: "recommended"}),
+    ("id 14", f"{_DRAFT}: replaced by {_FINAL}", "recommended", {13: "earlier", 14: "recommended"}),
+    (None, "id 13: replaced by id 16", "none", {13: "earlier"}),
+    # The reason goes on in the next line. That line can also be an entry of its own.
+    (None, f"{_DRAFT}: replaced by\n{_FINAL}", "none", {13: "earlier"}),
+    (None, "id 13: replaced by\r\nthe corrected id 16", "none", {13: "earlier"}),
+    (_FINAL, f"{_DRAFT}: replaced by\n{_FINAL}", "unknown", None),
+    # Without a colon nothing tells the copy from the file that replaced it.
+    (None, "id 13 is replaced by id 16", "none", {}),
+    (None, "id 16 replaces id 13", "none", {}),
+    (None, "all files except id 16", "none", {}),
+    ("id 14", "all files except id 14 and id 16", "unknown", None),
+    ("id 16", "id 16 is broken, print id 13", "unknown", None),
+])
+def test_result_files_never_take_a_role_from_a_reason_behind_an_earlier_copy(project, use, ignore, state, roles):
+    first, _ = _flyers(project)
+    fields = {"ignore_attachments": ignore, **({"use_attachments": use} if use else {})}
+    _execute(project, "UPDATE task_runs SET metadata=? WHERE task_id=?", json.dumps(fields), first)
+    group = _files(project)["groups"][-1]
+    assert group["state"] == state
+    expected = dict.fromkeys(range(13, 17), "unknown") if roles is None else {
+        **dict.fromkeys(range(13, 17), "other"), **roles}
+    assert {int(row["attachment_id"]): row["role"] for row in group["files"]} == expected
+
+
+def test_result_files_do_not_select_an_id_embedded_in_a_stored_name(project):
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Report", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        for name in ("notes id 2.txt", "draft.txt"):
+            kanban_db.store_attachment_bytes(conn, card, name, b"example", board=project["board"], expected_run_id=run)
+        assert kanban_db.complete_task(conn, card, metadata={"use_attachments": "notes id 2.txt (id 1)"})
+    group, = _files(project)["groups"]
+    assert [r["role"] for r in group["files"]] == ["recommended", "other"]
+
+
+@pytest.mark.parametrize("use", ["id 16x", "id 16.50", "ids 16, 14x", ["id 16", "  "], "id 16 and id -1"])
+def test_result_files_refuse_an_incomplete_reference(project, use):
+    first, _ = _flyers(project)
+    _execute(project, "UPDATE task_runs SET metadata=? WHERE task_id=?", json.dumps({"use_attachments": use}), first)
+    assert _files(project)["groups"][-1]["state"] == "unknown"
+
+
+def test_result_files_scan_one_thousand_foreign_ignores_within_the_entry_limits(project):
+    first, _ = _flyers(project)
+    ignores = ["ids " + ", ".join(str(n) for n in range(start, start + 50)) for start in range(100, 1100, 50)]
+    _execute(project, "UPDATE task_runs SET metadata=? WHERE task_id=?", json.dumps({
+        "use_attachments": "id 16", "ignore_attachments": ignores}), first)
+    started = time.monotonic()
+    group = _files(project)["groups"][-1]
+    elapsed = time.monotonic() - started
+    assert group["state"] == "recommended"
+    assert [row["role"] for row in group["files"]] == ["recommended", "other", "other", "other"]
+    print(f"Snapshot with 1,000 parsed references: {elapsed:.6f}s")
+    assert elapsed < 0.2
+
+
+@pytest.mark.parametrize("use", [
+    "id 16: replaces id 13", "id 16, not id 13", "ids 16, -1", "id 16 and 14",
+    "id 16, id", "wrong.pdf (id 16).", "draft id 16.pdf", "id 16–18",
+    "id 16: replaces\nid 13", ["id 16: replaces\r\n(id 13)"],
+    {"print": "Fruehstuecksflyer-Cafe-Anna-final.pdf (id 16): replaces\nFruehstuecksflyer-Cafe-Anna.pdf (id 13)"},
+])
+def test_result_files_never_pick_from_ambiguous_prose_or_a_partial_list(project, use):
+    first, _ = _flyers(project)
+    _execute(project, "UPDATE task_runs SET metadata=? WHERE task_id=?", json.dumps({"use_attachments": use}), first)
+    group = _files(project)["groups"][-1]
+    assert group["state"] == "unknown"
+    assert all(row["role"] == "unknown" for row in group["files"])
+
+
+@pytest.mark.parametrize("name, media", [("offer.pdf", "text/plain; charset=utf-8"), ("offer.txt", "Application/PDF")])
+def test_result_files_check_the_base_media_type_of_a_worker_upload(project, name, media):
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Offer", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        number = kanban_db.store_attachment_bytes(
+            conn, card, name, b"example", content_type=media, board=project["board"], expected_run_id=run)
+        assert kanban_db.complete_task(conn, card, summary="Offer", metadata={"use_attachments": f"id {number}"})
+    group, = _files(project)["groups"]
+    assert group["state"] == "unknown" and group["files"][0]["role"] == "unknown"
+
+
+def test_result_files_keep_visible_work_when_an_archive_still_has_downloads(project):
+    old, _ = _flyers(project)
+    with _board(project) as conn:
+        assert kanban_db.archive_task(conn, old)
+    snapshot = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    assert len(snapshot["attachments"]) == 8
+    files = results.read_result_files(snapshot)
+    group, = files["groups"]
+    assert not files["truncated"] and not files["separate"]
+    assert group["state"] == "recommended"
+    assert [row["attachment_id"] for row in group["files"]] == ["19", "20", "17", "18"]
+
+
+@pytest.mark.parametrize("filename, state", [
+    ("API_KEY_4711.txt", "unknown"),
+    ("Token_4711.txt", "unknown"),
+    ("Menu_4711.txt", "recommended"),
+])
+def test_result_files_check_the_stored_name_even_for_an_id_alone(project, filename, state):
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title="Document", assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        number = kanban_db.store_attachment_bytes(
+            conn, card, filename, b"example", board=project["board"], expected_run_id=run)
+        assert kanban_db.complete_task(conn, card, summary="Document", metadata={"use_attachments": f"id {number}"})
+    group, = _files(project)["groups"]
+    assert group["state"] == state
+    assert group["files"][0]["role"] == state
+
+
+def _hands_in(project, title, *names, use=None, ignore=None, finish=kanban_db.complete_task) -> list[int]:
+    """One card whose worker attaches the files and names them by their stored name and id."""
+    with _board(project) as conn:
+        card = kanban_db.create_task(conn, project_id=project["id"], title=title, assignee="worker")
+        run = kanban_db.claim_task(conn, card).current_run_id
+        numbers = [kanban_db.store_attachment_bytes(
+            conn, card, name, f"{title} {number}".encode(), board=project["board"], expected_run_id=run)
+            for number, name in enumerate(names)]
+        stored = [f"{row.filename} (id {row.id})" for row in kanban_db.list_attachments(conn, card)]
+        metadata = {key: [stored[place] for place in places] for key, places in (
+            ("use_attachments", use), ("ignore_attachments", ignore)) if places is not None}
+        assert finish(conn, card, summary=title, metadata=metadata)
+    return numbers
+
+
+def _states(project) -> dict[str, str]:
+    """The state of each finished card, by the title that the owner's list shows."""
+    titles = {work["work_key"]: work["title"] for work in _served(project, len(_files(project)["groups"]))}
+    return {titles[group["work_key"]]: group["state"] for group in _files(project)["groups"]}
+
+
+def test_result_files_never_suggest_a_name_that_glues_its_secret_together(project):
+    """A file name has no spaces and often no umlaut. The secret rules read single words."""
+    names = {
+        "Token4711.txt": "unknown",
+        "PasswortSommer2026.txt": "unknown",
+        "api.key.4711.txt": "unknown",
+        "clientSecret-4711abc.txt": "unknown",
+        "WLAN-Schluessel-Blume7Haus.txt": "unknown",
+        "WLAN-Schlu\u0308ssel-Blume7Haus.txt": "unknown",
+        "Speisekarte_Januar_2027.pdf": "recommended",
+        "FlyerCafeAnna2026.pdf": "recommended",
+        "Neue-Preise-Buero-v2.1.pdf": "recommended",
+        "Schluesseldienst-Flyer-2026.pdf": "recommended",
+    }
+    for number, name in enumerate(names):
+        _hands_in(project, f"Document {number}", name, use=[0])
+    assert _states(project) == {f"Document {number}": state for number, state in enumerate(names.values())}
+
+
+@pytest.mark.parametrize("entry", ["id {0.id}", "{0.filename} (id {0.id})"], ids=["id", "name"])
+@pytest.mark.parametrize("state, spellings, names", [
+    ("unknown", [str], """
+        WLAN-SCHLUESSEL-Blume7Haus.txt wlan-schluessel-blume7haus.txt SCHLUESSEL=4711.txt schluessel=4711.txt
+        PASSWORTSOMMER2026.txt passwortsommer2026.txt PasswortSommer2026.txt PASSWORTSOMMER.txt
+        CLIENTSECRET4711ABC.txt clientsecret4711abc.txt clientsecretblume.txt
+        APITOKEN4711.txt apitoken4711.txt apitokenblume.txt APITokenBlume7.txt"""),
+    # The label ends the word, stands behind an abbreviation or between other letters, or holds an umlaut.
+    ("unknown", [str, str.lower, str.upper], """
+        Blume7HausToken.txt Blume7HausClientSecret.txt WLANSchluessel-Blume7Haus.txt DBPasswortBlume.txt
+        Zugangscodeblume.txt ApiKeyBlume.txt Kennwort47.txt Passwoerter-Blume.txt Tuercode-4711.txt
+        WLAN-Schlu\u0308ssel-Blume7Haus.txt SecurityQuestion4711.txt SeedphraseBlume.txt Geheimwortblume.txt
+        Schlie\xdffachcodeBlume.txt SecretBlume.txt"""),
+    # The "ae" where a first name meets the label is no umlaut. Some secret rules read "Pass" only with a capital.
+    ("unknown", [str, str.lower, str.upper], """
+        AnnaEntsperrwort.txt BlumeSecrets.txt BenutzerdatenBlume.txt HausPass=4711.txt"""),
+    # A short label counts as a word of its own, and some of the secret rules read it only in capitals.
+    ("unknown", [str, str.lower, str.upper], "TAN-4711.txt Puk_4711.txt OTP.4711.txt CVV=123.txt PIN-4711.txt"),
+    ("recommended", [str, str.lower, str.upper], """
+        Speisekarte_Januar_2027.pdf FlyerCafeAnna2026.pdf Neue-Preise-Buero-v2.1.pdf Schluesseldienst-Flyer-2026.pdf
+        Kompass-Wanderkarte-2026.pdf Passfoto-Anna.pdf Pinnwand-Cafe-2026.pdf Tanzkurs-Fruehling-2026.pdf
+        Keyboard-Noten.pdf Barcode-Etiketten-2026.pdf WLANKeyboard-Anleitung.pdf Tokenizer-Report-2026.pdf
+        Autokennzeichen-Liste-2026.pdf Verlosung-2026.pdf Design-Tokens-2026.pdf Secretary-Tasks-2026.pdf"""),
+], ids=["reported", "glued", "joint", "short", "harmless"])
+def test_result_files_read_a_secret_in_a_file_name_alike_in_every_case(project, entry, state, spellings, names):
+    """Capitals or small letters say nothing about a secret. A short label inside a harmless word is none."""
+    names = [spelled(name) for name in names.split() for spelled in spellings]
+    for number, name in enumerate(names):
+        with _board(project) as conn:
+            card = kanban_db.create_task(conn, project_id=project["id"], title=f"Document {number}", assignee="worker")
+            run = kanban_db.claim_task(conn, card).current_run_id
+            kanban_db.store_attachment_bytes(
+                conn, card, name, b"example", board=project["board"], expected_run_id=run)
+            stored, = kanban_db.list_attachments(conn, card)
+            assert kanban_db.complete_task(
+                conn, card, summary="Document", metadata={"use_attachments": entry.format(stored)})
+    states = _states(project)
+    assert {name: states[f"Document {number}"] for number, name in enumerate(names)} == dict.fromkeys(names, state)
+
+
+def _labels_with_two_parts():
+    """Every kind of label that has two parts, with each sign between them and a value joined to its end."""
+    spellings = (str, str.upper, str.title, lambda name: "".join(
+        letter.upper() if place % 2 else letter for place, letter in enumerate(name)))
+    labels = ("wlan schluessel", "api key", "client secret", "access token", "backup code", "tuer code", "seed phrase",
+              "security question", "login daten", "geheim nummer")
+    names = [f"{label.replace(' ', sign)}blume.txt" for label in labels for sign in ("", " ", "-", "_", ".")]
+    return [spellings[number % 4](name) for number, name in enumerate(names)]
+
+
+@pytest.mark.parametrize("entry", ["id {{1}}", "{} (id {{1}})"], ids=["id", "name"])
+@pytest.mark.parametrize("roles, names", [
+    pytest.param("unknown", """
+        SchluEssel=4711.txt WLAN-SchluEssel-Blume7Haus.txt ApiKeyblume.txt apiKEYblume.txt API_KEYBlume.txt
+        API-KEYblume.txt wlanSchluesselblume7.txt APIKEYblume.txt PassWortBlume.txt pAsSwOrT4711.txt
+        KennWort=4711.txt ToKen-4711.txt ClientSeCret4711abc.txt SEcret=4711.txt ZuGangsCode4711.txt PiN-4711.txt
+        WPa2=blume7haus.txt schlUEssel=4711.txt SchlU\u0308ssel=4711.txt SchluEsselBlume7Haus.txt
+        SCHLUESSELBlume7Haus.txt annaSchluEsselBlume7Haus.txt KeYBlume7Haus.txt PINBlume7Haus.txt
+        LoGinBlume7Haus.txt""".split(), id="capitals inside"),
+    pytest.param("unknown", _labels_with_two_parts(), id="two parts"),
+    # A word that only starts like a label is none, also behind the first part of one.
+    pytest.param({1: "recommended"}, [spelled(name) for name in """
+        Product-Keywords-2026.pdf WLAN-Keyboard-Anleitung.pdf Access_Keynote.pdf Client-Secretary-Tasks.pdf
+        API-Tokenizer-Report.pdf API_Keywords.pdf Network.Keyboard.2026.pdf WiFi-Keynote.pdf App_Secretary.pdf
+        Motor-Codierung-2026.pdf AccessKeyboard.pdf""".split()
+        for spelled in (str, str.lower, str.upper, str.swapcase)], id="harmless"),
+    pytest.param({1: "recommended"}, [spelled(name) for name in """
+        Security-Questionnaire-2026.pdf Anmelde-Datenbank.pdf Product-Keyvisual.pdf Blog_Inhalt.pdf
+        Katalog_Innenseite.pdf Log_Index.pdf Schluesseldienst.pdf""".split()
+        for spelled in (str, str.lower, str.upper, str.swapcase)], id="harmless parts"),
+])
+def test_result_files_find_a_label_with_capitals_inside_or_with_a_sign_between_its_parts(project, entry, roles, names):
+    rows = [(entry.format(name), None, roles, name) for name in names]
+    assert _read_from_workers(project, "kanban_complete", rows) == rows
+
+
+@pytest.mark.parametrize("record, states", [
+    ("attached", {}),
+    # The files need the finish only for its run and its place in the order. Its own words choose nothing.
+    ("completed", {"zero": "recommended", "negative": "recommended", "nul": "recommended"}),
+    # A run without metadata names no file. The owner's snapshot itself refuses a run whose bytes are no text.
+    ("metadata", {"missing": "none", "bytes": None}),
+])
+def test_result_files_keep_the_other_works_when_one_record_cannot_be_read(project, record, states):
+    """A broken record proves nothing about its own files. It must not take the suggestion from another work."""
+    broken = {"missing": None, "empty": "", "cut": '{"attachment_id"', "zero": "0", "negative": "-1",
+              "nul": "{}\x00", "multibyte": "Grüße", "bytes": b"\xff"}
+    expected = {title: states.get(title, "unknown") for title in broken}
+    _hands_in(project, "Flyer", "Flyer.pdf", use=[0])
+    for title in filter(expected.get, broken):
+        _hands_in(project, title, "Menu.pdf", use=[0])
+        table, column, kind = (("task_runs", "metadata", "") if record == "metadata"
+                               else ("task_events", "payload", f"kind = '{record}' AND "))
+        _execute(project, f"UPDATE {table} SET {column} = CAST(? AS TEXT) "
+                          f"WHERE {kind}task_id = (SELECT id FROM tasks WHERE title = ?)", broken[title], title)
+    assert not _files(project)["truncated"]
+    assert _states(project) == {"Flyer": "recommended", **{t: state for t, state in expected.items() if state}}
+
+
+def _pinned_to(monkeypatch, board, card, home, **more) -> None:
+    """The environment that the dispatcher gives the worker of this card."""
+    pins = {"HERMES_KANBAN_DB": kanban_db.board_dir(board) / "kanban.db", "HERMES_KANBAN_BOARD": board,
+            "HERMES_KANBAN_TASK": card, "HERMES_HOME": home, **more}
+    for name, value in pins.items():
+        monkeypatch.setenv(name, str(value))
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+def test_result_files_read_exactly_the_form_that_the_workers_are_taught(project, handover):
+    """The rule and this reader meet only in what a worker types. So the entries are built from the rule itself."""
+    form, = re.findall(r"`(<stored file name> \(id N\))`", KANBAN_GUIDANCE)
+    hands_over = {"kanban_complete": kanban_tools._handle_complete,
+                  "kanban_request_review": kanban_tools._handle_request_review}[handover]
+
+    def works_on(title, *names, drafts=0):
+        card = _new_card(project, title)
+        with _board(project) as conn:
+            run = kanban_db.claim_task(conn, card).current_run_id
+        with pytest.MonkeyPatch.context() as worker:
+            _pinned_to(worker, project["board"], card, get_hermes_home(), HERMES_KANBAN_RUN_ID=run)
+            for place, name in enumerate(names):
+                example = f"{title} {place}"
+                content = ({"content_text": example} if name.endswith(".txt")
+                           else {"content_base64": base64.b64encode(example.encode()).decode()})
+                assert "error" not in json.loads(kanban_tools._handle_attach({"filename": name, **content}))
+            listed = sorted(json.loads(kanban_tools._handle_attachments({}))["attachments"], key=lambda row: row["id"])
+            entries = [form.replace("N", str(row["id"])).replace("<stored file name>", row["filename"]) for row in listed]
+            metadata = {"use_attachments": entries[drafts:],
+                        "ignore_attachments": [f"{entry}: replaced by {entries[drafts]}" for entry in entries[:drafts]]}
+            assert "error" not in json.loads(hands_over({"summary": title, "metadata": metadata}))
+        if handover == "kanban_request_review":
+            _reviewer_approves(project, card)
+        return [row["filename"] for row in listed]
+
+    works_on("One single final file", "Geburtstagskarte.pdf")
+    twice, again, *_ = works_on(
+        "Several copies", "Flyer Café Anna.pdf", "Flyer Café Anna.pdf", "Frühstück (A5) [Druck].pdf",
+        "Öffnungszeiten & Preise.txt", "Flyer (id 3).pdf", drafts=1)
+    assert twice != again
+    # Two works that finish in the same second have no fixed order.
+    single, several = sorted(_files(project)["groups"], key=lambda group: len(group["files"]))
+    assert (single["state"], [row["role"] for row in single["files"]]) == ("recommended", ["recommended"])
+    assert several["state"] == "recommended"
+    assert {row["attachment_id"]: row["role"] for row in several["files"]} == {
+        "2": "earlier", **dict.fromkeys("3456", "recommended")}
+
+
+def _read_from_workers(project, handover, rows) -> list[tuple]:
+    """The rows as the owner's list shows them. Each row is one card that goes through the real tools.
+
+    A row holds the two entries, "unknown" or the role of each file that has one, and other names for the first
+    files. ``{1}`` stands for the id of the card's first file, also inside a name.
+    """
+    cards = {}
+    for row in rows:
+        use, ignore, _, *names = row
+        card = _new_card(project, "Flyer")
+        with _board(project) as conn:
+            run = kanban_db.claim_task(conn, card).current_run_id
+            last, = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_attachments").fetchone()
+        typed = json.dumps({"metadata": {key: entry for key, entry in (
+            ("use_attachments", use), ("ignore_attachments", ignore)) if entry}, "summary": "Flyer", "names": [
+                *names, *("draft.txt", "final.txt", "third.txt", "fourth.txt")[len(names):]]})
+        typed = json.loads(re.sub(r"\{([1-4])\}", lambda place: str(last + int(place[1])), typed))
+        with pytest.MonkeyPatch.context() as worker:
+            _pinned_to(worker, project["board"], card, get_hermes_home(), HERMES_KANBAN_RUN_ID=run)
+            for name in typed.pop("names"):
+                assert "error" not in json.loads(kanban_tools._handle_attach({
+                    "filename": name, "content_base64": base64.b64encode(name.encode()).decode()}))
+            assert "error" not in json.loads(getattr(kanban_tools, handover.replace("kanban", "_handle"))(typed))
+        if handover == "kanban_request_review":
+            _reviewer_approves(project, card)
+        cards[last] = row
+    seen = {}
+    for group in _files(project)["groups"]:
+        roles = {int(file["attachment_id"]): file["role"] for file in group["files"]}
+        last = min(roles) - 1
+        seen[last] = "unknown" if group["state"] == "unknown" else {
+            number - last: role for number, role in roles.items() if role != "other"}
+    return [(row[0], row[1], seen[last], *row[3:]) for last, row in cards.items()]
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("rows", [
+    pytest.param([
+        ("id {1}", "id {1}: replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "(id {1}): replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "ids {1}, {3}: replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "id {1} and id {3}: replaced by final.txt (id {2})", "unknown"),
+        ("id {3}", "(IDs {1}, {3}) : Replaced by final.txt (ID {2})", "unknown"),
+        ("draft.txt (id {1})", "id {1} : see id {3}, replaced by final.txt (id {2}): print that one", "unknown"),
+    ], id="the worker ignores the file it names as final"),
+    pytest.param([
+        ("id {1}", "id {1} - replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "id {1}, replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "id {1} replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "old copy id {1}, now final.txt (id {2})", "unknown"),
+        ("id {1}", "draft.txt (id {1}) replaced by final.txt (id {2})", "unknown"),
+        ("id {3}", "ids {1}, {3} replaced by final.txt (id {2}): print that one", "unknown"),
+        # That number belongs to no file of this work.
+        ("id {1}", "id {1} replaced by final.txt (id 999)", "unknown"),
+        ("id {1}", "id {1} replaced by final.txt (id 0)", "unknown"),
+        (None, "id {1} replaced by final.txt (id {2})", {}),
+    ], id="without a colon"),
+    pytest.param([
+        ("final.txt (id {2})", "id {1}: replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+        ("final.txt (id {2})", "(id {1}): replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+        ("final.txt (id {2})", "ids {1}, {3}: replaced by final.txt (id {2})",
+         {1: "earlier", 2: "recommended", 3: "earlier"}),
+        ("final.txt (id {2})", "id {1} : broken", {1: "may_not_open", 2: "recommended"}),
+    ], id="the final file keeps its suggestion"),
+    pytest.param([
+        (f"{opening}: {reason} (id {{2}})", None, "unknown", *names)
+        for opening, reason in (("id {1}", "replaces old.txt"), ("(id {1})", "replaces old.txt"),
+                                ("ids {1}, {3}", "replace old.txt"))
+        for names in ((), ("draft.txt", f"{opening}: {reason}"))
+    ], id="a reason behind a final file"),
+    pytest.param([
+        ("notes id {2}.txt (id {1})", None, {1: "recommended"}, "notes id {2}.txt"),
+        ("Flyer: Anna.pdf (id {1})", None, {1: "recommended"}, "Flyer: Anna.pdf"),
+        ("ÖFFNUNG: id {2}, Café 🍰.txt (id {1})", None, {1: "recommended"}, "ÖFFNUNG: id {2}, Café 🍰.txt"),
+        ("id {2}", "notes id {2}.txt (id {1}): old", {1: "earlier", 2: "recommended"}, "notes id {2}.txt"),
+        ("id {1}", "wrong.pdf (id {4}): obsolete", {1: "recommended"}),
+        ("id {1}", "wrong.pdf (id {4}): replaced by id {1}", {1: "recommended"}),
+        ("id {2}", "draft.txt (id {1}): replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+    ], id="a stored name can hold an id or a colon"),
+])
+def test_result_files_never_let_a_file_name_run_over_the_reference_that_opens_the_line(project, handover, rows):
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+def _two_readings():
+    """A stored name that itself holds a whole reference with its colon, as the worker writes it with its own id."""
+    for opening in ("id {1}", "(id {1})", "ids {1}, {3}", "id {1} and id {3}", "flyer.txt (id {1})"):
+        for colon in (":", " :"):
+            name = f"{opening}{colon} draft.txt"
+            for behind in (": superseded", " : superseded", "", " superseded"):
+                yield "id {2}", f"{name} (id {{2}}){behind}", "unknown", "flyer.txt", name
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("rows", [
+    pytest.param([*_two_readings()], id="ignored"),
+    pytest.param([
+        *((f"{name} (id {{2}})", None, "unknown", other, name) for other, name in (
+            ("draft.txt", "draft.txt (id {1}) : replaces old.txt"), ("draft.txt", "draft.txt (id {1}): replaces old.txt"),
+            # The number or the name in it belongs to no file of this work.
+            ("flyer.txt", "wrong.txt (id {1}): draft.txt"), ("flyer.txt", "id 999: draft.txt"),
+            ("flyer.txt", "(id 0) : draft.txt"),
+            # It also counts in the middle and at the end of the name.
+            ("flyer.txt", "Flyer, id {1}: draft.txt"), ("flyer.txt", "ÖFFNUNG 🍰 (IDS {1}, {3}) : Café.txt"),
+            ("flyer.txt", "Flyer id {1}:"))),
+        # Nothing is suggested here, but the first file is no earlier copy for sure.
+        (None, "id {1}: draft.txt (id {2}): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {3}", "id {1}: draft.txt (id {2})", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {3}", ["id {4}: old", "id {1}\nid {1}: draft.txt (id {2}): old"], "unknown", "flyer.txt", "id {1}: draft.txt"),
+        # The line names two files by their stored names.
+        ("a.txt (id {1}) b.txt (id {2})", None, "unknown", "a.txt", "a.txt (id {1}) b.txt"),
+        # A blank too many or too few in front of the id makes the line no clearer.
+        ("id {2}", "id {1}: draft.txt(id {2}): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {2}", "id {1}: draft.txt  (id {2}): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {2}", "id {1}: draft.txt ( ID  {2} ): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+    ], id="final, foreign or only mentioned"),
+    pytest.param([
+        ("id {2}", "id {1}", {1: "earlier", 2: "recommended"}, "flyer.txt", "id {1}: draft.txt"),
+        ("id {2}", "id {1}: replaced by id {2}", {1: "earlier", 2: "recommended"}, "flyer.txt", "id {1}: draft.txt"),
+        ("final.txt (id {2})", "draft.txt (id {1}) : replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+        ("final.txt (id {2}) : for print", "draft.txt (id {1})  : broken", {1: "may_not_open", 2: "recommended"}),
+        ("id {1}", "wrong.pdf (id {4}) : replaced by id {1}", {1: "recommended"}),
+        # An id without a colon behind it is a part of the name.
+        ("Flyer (id {3}).pdf (id {1})", "third.txt (id {3}): old", {1: "recommended", 3: "earlier"}, "Flyer (id {3}).pdf"),
+        ("Android {1}: Café.txt (id {2})", "id {1}", {1: "earlier", 2: "recommended"}, "a.txt", "Android {1}: Café.txt"),
+        ("Flyer (A5, id {1}).txt (id {2})", "id {1}", {1: "earlier", 2: "recommended"}, "a.txt", "Flyer (A5, id {1}).txt"),
+        ("id {2}", "notes id {2}.txt (id {1}) is an older one", {2: "recommended"}, "notes id {2}.txt"),
+    ], id="one reading"),
+])
+def test_result_files_give_no_role_when_a_line_has_two_readings(project, handover, rows):
+    """A stored name can itself look like an entry. Then nothing tells the entry from the name."""
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("entries", [
+    pytest.param({
+        "id {1}: replaced by\nid {2} instead: print this one": {1: "earlier"},
+        "id {1}: replaced by\nid {2} because this draft is broken: use the new copy": {1: "earlier"},
+        "id {1} replaced by\nid {2} instead: print this one": {1: "earlier"},
+        "id {1} replaced by\nid {2} because this draft is broken": {1: "earlier"},
+        "id {1}: old\nid {2} instead: see there\nid {4} too: really": {1: "earlier"},
+        "draft.txt (id {1}) replaced by\nfinal.txt (id {2})": {},
+        "id {1} replaced by final.txt (id {2})\nid {4} is an older one": {},
+        # A file that a reason only mentions is still no safe suggestion.
+        "id {1}: replaced by\nid {3} instead: print this one": "unknown",
+        "id {1} replaced by\nid {3} because this draft is broken": "unknown",
+    }, id="a reason goes on"),
+    pytest.param({
+        "id {1}: wrong internal index\nid {2}: draft": {1: "may_not_open", 2: "earlier"},
+        "id {1}: old\n(id {2}): old": {1: "earlier", 2: "earlier"},
+        "id {1}: old\nids {2}, {4}: old": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "id {1}: old\nfinal.txt (id {2}): broken": {1: "earlier", 2: "may_not_open"},
+        "id {1} is old\nid {2} : broken": {1: "earlier", 2: "may_not_open"},
+        # Nothing tells this reason from an entry of its own.
+        "id {1}: replaced by\nid {2}: final version": {1: "earlier", 2: "earlier"},
+        # A plain list over several lines gives no reason.
+        "id {1}\nid {2}": {1: "earlier", 2: "earlier"},
+        "id {1},\nid {2} and\nid {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "draft.txt (id {1})\nfinal.txt (id {2})": {1: "earlier", 2: "earlier"},
+    }, id="each line is an entry"),
+])
+def test_result_files_end_a_reason_only_at_a_complete_reference_with_a_colon(project, handover, entries):
+    rows = [("id {3}", entry.replace("\n", end), roles if roles == "unknown" else {**roles, 3: "recommended"})
+            for entry, roles in entries.items() for end in ("\n", "\r\n")]
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+def test_result_files_start_no_reason_inside_a_stored_name_or_in_another_entry(project, handover):
+    rows = [
+        ("id {3}", "notes id {2}.txt (id {1})\nid {4}", {1: "earlier", 3: "recommended", 4: "earlier"},
+         "notes id {2}.txt"),
+        ("notes id {2}.txt (id {1})\nid {3}", None, {1: "recommended", 3: "recommended"}, "notes id {2}.txt"),
+        ("id {3}", ["id {1}: old", "id {2} old"], {1: "earlier", 2: "earlier", 3: "recommended"}),
+        ("id {3}", {"a": "id {1} old", "b": "id {2}"}, {1: "earlier", 2: "earlier", 3: "recommended"}),
+    ]
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("entries", [
+    pytest.param({
+        "id {1}\nreplaced by\nid {2}": {1: "earlier"},
+        "draft.txt (id {1})\nnow superseded by\nfinal.txt (id {2})": {1: "earlier"},
+        "id {1}\nreplaced by\nid {2} instead: print this one": {1: "earlier"},
+        "all files except\nid {2}": {},
+        "all files\nexcept\nfinal.txt (id {2})": {},
+        "id {1}\nid {2}\nreplaced by\nid {4}": {1: "earlier", 2: "earlier"},
+        "id {1}\nreplaced by\nid {2}\nid {4}: broken": {1: "earlier", 4: "may_not_open"},
+        "id {1}\nreplaced by\n\nid {2}\nfourth.txt (id {4}) : old": {1: "earlier", 4: "earlier"},
+        "id {1}\nid {2} is the new one": {1: "earlier"},
+        "id {1}\nid {2} instead: print this one": {1: "earlier"},
+        "id {1}\nand not\nid {2}": {1: "earlier"},
+        "id {1}\nnow id {2}\nid {4}": {1: "earlier"},
+        "id {1}: old\nid {2}": {1: "earlier"},
+        "id {1}\nwrong.txt (id {2})\nid {4}": {1: "earlier"},
+        "id {1}\nid {2}, id\nid {4}": {1: "earlier"},
+        "id {1} and,\nid {2}": {1: "earlier"},
+        "old copies:\nid {1}": {},
+        "id {1}\u2028replaced by\u2028id {2}": {1: "earlier"},
+    }, id="words"),
+    pytest.param({
+        **{f"id {{1}} {sign}\nid {{2}}": {1: "earlier"} for sign in ("->", "→", "=>", "…", "/")},
+        **{f"id {{1}}\n{sign}\nid {{2}}": {1: "earlier"} for sign in ("->", "→", "=>", "…", "/", "🍰")},
+        **{f"id {{1}}\n{sign} id {{2}}\nid {{4}}": {1: "earlier"} for sign in ("->", "→", "=>", "…", "/", "and")},
+        "draft.txt (id {1}) ->\nfinal.txt (id {2})": {},
+        "->\nid {2}": {},
+    }, id="signs"),
+    pytest.param({
+        "id {1}\nreplaced by\nid {3}": "unknown",
+        "draft.txt (id {1})\nreplaced by\nthird.txt (id {3})": "unknown",
+        "id {1}\n->\nid {3}": "unknown",
+        "all files except\nid {3}": "unknown",
+    }, id="the final file"),
+    pytest.param({
+        "id {1}\nid {2}": {1: "earlier", 2: "earlier"},
+        "id {1},\nid {2} and\nid {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "id {1}\nand\nid {2}": {1: "earlier", 2: "earlier"},
+        "id {1}\n,\nid {2}, and\n\n AND \nid {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "(id {1})\nids {2}, {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "draft.txt (id {1})\nfinal.txt (id {2})": {1: "earlier", 2: "earlier"},
+        "id {1}\n(id {2}) and\nfourth.txt (id {4}),": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "id {1}: wrong internal index\nid {2}: draft": {1: "may_not_open", 2: "earlier"},
+        "id {1}\nid {2}: broken\nid {4}": {1: "earlier", 2: "may_not_open"},
+    }, id="a plain list"),
+])
+def test_result_files_end_a_list_at_the_first_line_that_is_more_than_a_reference(project, handover, entries):
+    """What stands between two references can say that the second one replaces the first, also on a line of its own."""
+    rows = [("id {3}", entry.replace("\n", end), roles if roles == "unknown" else {**roles, 3: "recommended"})
+            for entry, roles in entries.items() for end in ("\n", "\r\n")]
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+def test_result_files_start_each_string_with_a_new_list_and_let_only_a_plain_one_go_on(project, handover):
+    rows = [
+        ("id {3}", ["id {1}\nreplaced by\nid {2}", "id {4}"], {1: "earlier", 3: "recommended", 4: "earlier"}),
+        ("id {3}", {"a": "all files except", "b": "id {2}\nid {4}"}, {2: "earlier", 3: "recommended", 4: "earlier"}),
+        ("id {1}\nfinal.txt (id {2})\nid {3}: for print", None, dict.fromkeys((1, 2, 3), "recommended")),
+        *((use, None, "unknown") for use in (
+            "id {1}\nreplaces\nid {2}", "id {1} ->\nid {2}", "id {1}\n->\nid {2}", "id {1}\nid {2}: final\nid {3}",
+            "id {1},\nid {2}", "id {1}\nand\nid {2}", "draft.txt (id {1}) :\nfinal.txt (id {2})",
+            "all files except\nid {2}")),
+    ]
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+def _makes_a_file(project, card, name, finish=kanban_db.complete_task, run=None, entry=None) -> int:
+    """A run makes one file and names it as final, or writes ``entry`` instead."""
+    with _board(project) as conn:
+        run = run or kanban_db.claim_task(conn, card).current_run_id
+        number = kanban_db.store_attachment_bytes(
+            conn, card, f"{name}.pdf", name.encode(), board=project["board"], expected_run_id=run)
+        assert finish(conn, card, summary=f"The {name} text.", expected_run_id=run,
+                      metadata={"use_attachments": entry or f"{name}.pdf (id {number})"})
+    return number
+
+
+def test_result_files_never_let_a_work_name_the_file_of_another_finished_work(project):
+    flyer, menu = _new_card(project, "Flyer"), _new_card(project, "Menu")
+    number = _makes_a_file(project, flyer, "flyer")
+    _makes_a_file(project, menu, "menu", entry=f"flyer.pdf (id {number})")
+    assert _states(project) == {"Flyer": "recommended", "Menu": "unknown"}
+
+
+def _waits_for_a_review(conn, card, **fields) -> bool:
+    return kanban_db.request_review(conn, card, reviewer="raphael-verifier", **fields)
+
+
+def _reviewer_returns(project, card, _parent) -> None:
+    with _board(project) as conn:
+        run = kanban_db.claim_review_task(conn, card).current_run_id
+        assert kanban_db.request_changes(conn, card, reason="Bitte die Uhrzeit prüfen.", expected_run_id=run)[0]
+
+
+@pytest.mark.parametrize("name, roles", [
+    ("old", ("unknown", "earlier", "recommended")),
+    # Nothing tells whether this line is about file 1 or about the file with that name.
+    ("id 1: old", ("unknown", "unknown", "unknown")),
+])
+def test_result_files_know_the_name_of_a_file_from_an_earlier_round(project, name, roles):
+    """The list of the last round can go on behind a file that the round before it made."""
+    card = _new_card(project, "Flyer")
+    old = _makes_a_file(project, card, name, _waits_for_a_review)
+    _reviewer_returns(project, card, None)
+    with _board(project) as conn:
+        run = kanban_db.claim_task(conn, card).current_run_id
+        draft, final = (kanban_db.store_attachment_bytes(
+            conn, card, file, b"example", board=project["board"], expected_run_id=run)
+            for file in ("draft.pdf", "final.pdf"))
+        assert kanban_db.complete_task(conn, card, summary="Flyer", expected_run_id=run, metadata={
+            "use_attachments": f"id {final}", "ignore_attachments": f"{name}.pdf (id {old})\nid {draft}"})
+    group, = _files(project)["groups"]
+    assert {int(row["attachment_id"]): row["role"] for row in group["files"]} == dict(zip((old, draft, final), roles))
+
+
+def test_result_files_belong_to_the_finish_whose_text_the_note_shows(project):
+    """Returned, reopened, held and edited work. The text and the suggested file never come from two finishes."""
+    expected = {}
+    for back in (_reviewer_returns, _owner_reopens, _dashboard_reopens, _parent_reopens):
+        for approve in (None, _reviewer_approves, _owner_accepts):
+            title = f"{back.__name__}, {approve and approve.__name__}"
+            with _board(project) as conn:
+                parent = kanban_db.create_task(
+                    conn, title="Plan", project_id=project["id"], assignee="raphael-planner")
+                assert kanban_db.complete_task(conn, parent, summary="Der Plan steht.")
+                card = kanban_db.create_task(
+                    conn, title=title, project_id=project["id"], assignee="worker", parents=[parent])
+            _makes_a_file(
+                project, card, "old", _waits_for_a_review if back is _reviewer_returns else kanban_db.complete_task)
+            back(project, card, parent)
+            _makes_a_file(project, card, "new", _waits_for_a_review if approve else kanban_db.complete_task)
+            if approve:
+                approve(project, card)
+            expected[title] = (["The new text."], {"old.pdf": "unknown", "new.pdf": "recommended"})
+    held = _new_card(project, "held")
+    _makes_a_file(project, held, "old")
+    _makes_a_file(project, held, "new", run=_dispatch_held(project, held))
+    # Nothing tells which of the two texts counts. So nothing tells which file counts.
+    expected["held"] = (["The old text.", "The new text."], {"old.pdf": "unknown", "new.pdf": "unknown"})
+    edited = _new_card(project, "edited")
+    _makes_a_file(project, edited, "old")
+    with _board(project) as conn:
+        assert kanban_db.edit_completed_task_result(conn, edited, result="The new text.")
+    # The worker named the file with another text than the one that counts now.
+    expected["edited"] = (["The new text."], {"old.pdf": "unknown"})
+
+    with _board(project) as conn:
+        names = {str(row["id"]): row["filename"] for row in conn.execute("SELECT id, filename FROM task_attachments")}
+    works = _served(project, len(expected))
+    groups = {group["work_key"]: group for group in _files(project)["groups"]}
+    assert {work["title"]: (work["notes"], {
+        names[row["attachment_id"]]: row["role"] for row in groups[work["work_key"]]["files"]}) for work in works} == expected
+
+
+@pytest.mark.parametrize("field", ["use_attachments", "ignore_attachments"])
+def test_result_files_take_no_role_from_an_unusual_value(project, field):
+    """Each value stands in a finish of its own, and the other field of that finish is right."""
+    values = {
+        "negative": "Flyer.pdf (id -{})", "zero": "Flyer.pdf (id 0)", "leading zero": "Flyer.pdf (id 0{})",
+        "too large": "Flyer.pdf (id 9{}0000000000000000000)", "empty": "", "blank": " \n ", "no entry": [],
+        "no key": {}, "null": None, "number": 1, "nested": [["Flyer.pdf (id {})"]], "nul": "Flyer.pdf\x00 (id {})",
+        "multibyte name": "Flüer.pdf (id {})", "multibyte digit": "Flyer.pdf (id \u0661)",
+    }
+    for title, value in values.items():
+        flyer, menu = _hands_in(project, title, "Flyer.pdf", "Menu.pdf")
+        other = "ignore_attachments" if field == "use_attachments" else "use_attachments"
+        _execute(project, "UPDATE task_runs SET metadata = ? WHERE task_id = (SELECT id FROM tasks WHERE title = ?)",
+                 json.dumps({field: value, other: f"Menu.pdf (id {menu})"}).replace("{}", str(flyer)), title)
+        state, role = next((group["state"], row["role"]) for group in _files(project)["groups"]
+                           for row in group["files"] if row["attachment_id"] == str(flyer))
+        assert role in ("other", "unknown"), title
+        assert field == "ignore_attachments" or state == "unknown", title
+
+
+@pytest.mark.parametrize("fault", ["missing", "empty", "no database", "a table is gone"])
+def test_result_files_suggest_nothing_when_the_board_cannot_be_read(project, fault):
+    _flyers(project)
+    snapshot = ow.read_project_snapshot(ow.resolve_owner_context(), project["slug"])
+    path = kanban_db.board_dir(project["board"]) / "kanban.db"
+    if fault == "a table is gone":
+        _execute(project, "DROP TABLE task_runs")
+    else:
+        for part in path.parent.glob("kanban.db*"):
+            part.unlink()
+        if fault != "missing":
+            path.write_bytes(b"" if fault == "empty" else b"no database")
+    assert results.read_result_files(snapshot) == {
+        "project_id": project["id"], "groups": [], "separate": [], "truncated": True}
+
+
+@pytest.mark.parametrize("fault", ["empty", "longer", "folder", "unreadable"])
+def test_result_files_suggest_no_file_that_does_not_open_as_it_was_stored(project, fault):
+    """Root can read every file. For root the case "unreadable" fails, for a normal user it holds."""
+    number, = _hands_in(project, "Flyer", "Flyer.pdf", use=[0])
+    _hands_in(project, "Menu", "Menu.pdf", use=[0])
+    with _board(project) as conn:
+        stored = Path(kanban_db.get_attachment(conn, number).stored_path)
+    if fault == "unreadable":
+        stored.chmod(0)
+    elif fault == "folder":
+        stored.unlink()
+        stored.mkdir()
+    else:
+        stored.write_bytes(b"" if fault == "empty" else stored.read_bytes() + b"more")
+    assert _states(project) == {"Flyer": "unknown", "Menu": "recommended"}
+
+
+@pytest.mark.asyncio
+async def test_result_files_that_cannot_be_read_leave_the_files_and_the_notes(project, monkeypatch):
+    """The real route, with a read that fails after the board was opened."""
+    _flyers(project)
+    both = f"capabilities={results.OWNER_RESULTS_CAPABILITY},{results.RESULT_FILES_CAPABILITY}"
+    with patch("time.time", return_value=time.time()):
+        before, = await _bodies(project, f"capabilities={results.OWNER_RESULTS_CAPABILITY}")
+        monkeypatch.setattr(results, "_FILE_STEPS", "SELECT ? FROM a_table_that_is_gone")
+        after, = await _bodies(project, both)
+    data = json.loads(after)["data"]
+    assert data.pop("result_files") == {"project_id": project["id"], "groups": [], "separate": [], "truncated": True}
+    assert data == json.loads(before)["data"]
+    assert len(data["attachments"]) == 8 and len(data["owner_results"]["results"]) == 2
+
+
+def test_result_files_take_no_proof_from_an_unusual_record(project):
+    """The receipt and the row of a file prove who made it. An odd value costs its own work the suggestion, no other."""
+    _flyers(project)
+    with _board(project) as conn:
+        row = dict(conn.execute("SELECT * FROM task_attachments WHERE id=16").fetchone())
+        event, saved = conn.execute("SELECT id, payload FROM task_events WHERE kind='attached' "
+                                    "AND json_extract(payload,'$.attachment_id')=16").fetchone()
+
+    def states():
+        files = _files(project)
+        return files["truncated"], [group["state"] for group in files["groups"]]
+
+    intact, name = (False, ["recommended", "recommended"]), row["filename"]
+    assert states() == intact
+    for value in ({"attachment_id": 0}, {"attachment_id": -16}, {"attachment_id": "16"}, {"attachment_id": None},
+                  {"size": 0}, {"size": -1553}, {"size": None}, {"size": "1553"}, {"by": ""}, {"by": None},
+                  {"filename": ""}, {"filename": None}, {"filename": name + "\0"}, {"filename": "Frühstück.pdf"},
+                  None, "", "null", "[]", "0", "\0", "Ü", b"\xff\xfe"):
+        payload = json.dumps({**json.loads(saved), **value}) if isinstance(value, dict) else value
+        _execute(project, "UPDATE task_events SET payload=? WHERE id=?", payload, event)
+        assert states() == (False, ["recommended", "unknown"]), value
+    _execute(project, "UPDATE task_events SET payload=? WHERE id=?", saved, event)
+    for column, value in (("size", 0), ("size", -1553), ("filename", ""), ("filename", name + "\0"),
+                          ("filename", "Frühstück.pdf"), ("stored_path", ""), ("stored_path", row["stored_path"] + "\0"),
+                          ("uploaded_by", ""), ("uploaded_by", None), ("created_at", 0), ("created_at", -1)):
+        _execute(project, f"UPDATE task_attachments SET {column}=? WHERE id=16", value)
+        assert states() == (False, ["recommended", "unknown"]), (column, value)
+        _execute(project, f"UPDATE task_attachments SET {column}=? WHERE id=16", row[column])
+    assert states() == intact
+    # A number that no download can have is a sign of a broken board. Then nothing is suggested at all.
+    for number in (0, -16):
+        _execute(project, "UPDATE task_attachments SET id=? WHERE filename=?", number, name)
+        assert states() == (True, ["unknown", "unknown"]), number
+
+
+def test_result_files_reach_every_board_from_a_worker_pinned_to_its_own(project, monkeypatch):
+    """The board and its files are found by name, never through the worker's pins. A plain count checks the answer.
+
+    The snapshot comes from the owner's process: the list of the owner's Projects lies in the owner's own profile.
+    """
+    own = _bootstrap("Own Board")
+    _flyers(project)
+    card = _new_card(own, "Own work")
+    _makes_a_file(own, card, "own")
+    owner, root = ow.resolve_owner_context(), kanban_db.kanban_home()
+    snapshots = [ow.read_project_snapshot(owner, slug) for slug in (project["slug"], own["slug"], project["slug"])]
+    # No Project lies on the default board here. Its place at the root is different, so a copy stands there.
+    default = kanban_db.DEFAULT_BOARD
+    shutil.copytree(kanban_db.board_dir(project["board"]) / "attachments", root / "kanban" / "attachments")
+    with _board(project) as conn, closing(sqlite3.connect(root / "kanban.db")) as copy:
+        conn.backup(copy)
+        copy.execute("UPDATE task_attachments SET stored_path = ? || '/' || task_id || '/' || filename",
+                     (str((root / "kanban" / "attachments").resolve()),))
+        copy.commit()
+    home = get_hermes_home() / "profiles" / "worker"
+    home.mkdir(parents=True)
+    _pinned_to(monkeypatch, own["board"], card, home)
+
+    assert get_hermes_home() == home
+    boards = root / "kanban" / "boards"
+    for snapshot, board, path in zip(snapshots, (project["board"], own["board"], default), (
+            boards / project["board"] / "kanban.db", boards / own["board"] / "kanban.db", root / "kanban.db")):
+        snapshot["project"]["board"] = snapshot["board"]["slug"] = board
+        files = results.read_result_files(snapshot)
+        with closing(sqlite3.connect(path)) as db:
+            works, = db.execute("SELECT count(*) FROM tasks WHERE status = 'done'").fetchone()
+            stored, = db.execute("SELECT count(*) FROM task_attachments").fetchone()
+        assert works and stored and not files["truncated"]
+        assert [group["state"] for group in files["groups"]] == ["recommended"] * works
+        assert sum(len(group["files"]) for group in files["groups"]) == stored
+
+
+@pytest.mark.parametrize("change, value, truncated, states", [
+    ("INSERT INTO task_runs(task_id, profile, status, outcome, started_at, ended_at) "
+     "WITH RECURSIVE runs(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM runs WHERE n < ?) "
+     "SELECT task_id, 'worker', 'done', 'completed', 1, 1 FROM runs, task_attachments WHERE id = 16", 4_001, True, []),
+    ("INSERT INTO task_events(task_id, kind, payload, created_at) "
+     "SELECT task_id, 'note', ?, 1 FROM task_attachments WHERE id = 16", "N" * 2_000_000, True, []),
+    ("UPDATE task_runs SET metadata = json_set(metadata, '$.more', ?) "
+     "WHERE task_id = (SELECT task_id FROM task_attachments WHERE id = 16)",
+     "N" * 200_000, False, ["recommended", "recommended", "unknown"]),
+    ("UPDATE task_runs SET metadata = json_set(metadata, '$.more', ?)", "N" * 190_000, True, ["unknown"] * 3),
+], ids=["runs", "event text", "metadata of one run", "metadata of all runs"])
+def test_result_files_suggest_nothing_beyond_a_limit(project, change, value, truncated, states):
+    """Beyond a limit a part stays unread, and the final file can lie in that part."""
+    _flyers(project)
+    _hands_in(project, "Menu", "Menu.pdf", use=[0])
+    assert [group["state"] for group in _files(project)["groups"]] == ["recommended"] * 3
+    _execute(project, change, value)
+    files = _files(project)
+    assert (files["truncated"], [group["state"] for group in files["groups"]]) == (truncated, states)
+
+
+def test_result_files_stop_where_the_owners_list_of_files_stops(project):
+    """The owner sees at most 200 files. The file that the worker named can be one of the others."""
+    _hands_in(project, "Flyer", *(f"Flyer {number}.txt" for number in range(201)), use=[200])
+    files = _files(project)
+    group, = files["groups"]
+    assert files["truncated"] and group["state"] == "unknown"
+    assert len(group["files"]) == 200 and not files["separate"]
+
+
+def test_result_files_stay_named_when_their_note_is_hidden(project):
+    """A note that may hold a password is not shown. Its files have checks of their own."""
+    def finish(conn, card, **given):
+        return kanban_db.complete_task(conn, card, **{**given, "summary": "password=example-only-4711"})
+
+    _hands_in(project, "Flyer", "Flyer.pdf", use=[0], finish=finish)
+    assert _one(project)["notes"] == []
+    assert _states(project) == {"Flyer": "recommended"}

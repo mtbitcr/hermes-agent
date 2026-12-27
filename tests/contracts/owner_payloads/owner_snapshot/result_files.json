@@ -1,0 +1,372 @@
+{
+  "body": {
+    "data": {
+      "attachments": [
+        {
+          "created_at": "2026-12-23T22:18:38Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna-v2-final.txt",
+          "id": "20",
+          "media_type": "text/plain",
+          "size": 173,
+          "source_attachment_id": null
+        },
+        {
+          "created_at": "2026-12-23T22:18:38Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna-v2-final.pdf",
+          "id": "19",
+          "media_type": "application/pdf",
+          "size": 1249,
+          "source_attachment_id": null
+        },
+        {
+          "created_at": "2026-12-23T22:17:28Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna-v2.txt",
+          "id": "18",
+          "media_type": "text/plain",
+          "size": 172,
+          "source_attachment_id": null
+        },
+        {
+          "created_at": "2026-12-23T22:17:28Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna-v2.pdf",
+          "id": "17",
+          "media_type": "application/pdf",
+          "size": 1248,
+          "source_attachment_id": null
+        },
+        {
+          "created_at": "2026-12-23T22:03:43Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna-final.pdf",
+          "id": "16",
+          "media_type": "application/pdf",
+          "size": 1553,
+          "source_attachment_id": null
+        },
+        {
+          "created_at": "2026-12-23T22:03:19Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna-korrigiert.pdf",
+          "id": "15",
+          "media_type": "application/pdf",
+          "size": 1553,
+          "source_attachment_id": null
+        },
+        {
+          "created_at": "2026-12-23T22:02:09Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna.txt",
+          "id": "14",
+          "media_type": "text/plain",
+          "size": 244,
+          "source_attachment_id": null
+        },
+        {
+          "created_at": "2026-12-23T22:02:09Z",
+          "filename": "Fruehstuecksflyer-Cafe-Anna.pdf",
+          "id": "13",
+          "media_type": "application/pdf",
+          "size": 1553,
+          "source_attachment_id": null
+        }
+      ],
+      "board": {
+        "counts": {
+          "archived": 0,
+          "blocked": 0,
+          "done": 2,
+          "ready": 0,
+          "review": 0,
+          "running": 0,
+          "scheduled": 0,
+          "todo": 0,
+          "triage": 0
+        },
+        "name": "Breakfast Pilot",
+        "project_id": "p_1535c7bc10e99a81d79e555e",
+        "slug": "breakfast-pilot",
+        "total": 2
+      },
+      "columns": [
+        {
+          "name": "triage",
+          "tasks": []
+        },
+        {
+          "name": "todo",
+          "tasks": []
+        },
+        {
+          "name": "scheduled",
+          "tasks": []
+        },
+        {
+          "name": "ready",
+          "tasks": []
+        },
+        {
+          "name": "running",
+          "tasks": []
+        },
+        {
+          "name": "blocked",
+          "tasks": []
+        },
+        {
+          "name": "review",
+          "tasks": []
+        },
+        {
+          "name": "done",
+          "tasks": [
+            {
+              "assignee_name": "worker",
+              "child_ids": [],
+              "event_revision": 8,
+              "id": "t_172f84a6",
+              "parent_ids": [],
+              "responsibility": null,
+              "review_state": "none",
+              "risk_tier": null,
+              "risk_tier_raised": false,
+              "stopped_work": "none",
+              "title": "First flyer",
+              "updated_at": "2026-12-23T22:03:56Z",
+              "work_item": {
+                "current": true,
+                "key": "wi_005d4e8f8cdcc47b"
+              }
+            },
+            {
+              "assignee_name": "worker",
+              "child_ids": [],
+              "event_revision": 15,
+              "id": "t_cc2dc8d8",
+              "parent_ids": [],
+              "responsibility": null,
+              "review_state": "none",
+              "risk_tier": null,
+              "risk_tier_raised": false,
+              "stopped_work": "none",
+              "title": "Revised flyer",
+              "updated_at": "2026-12-23T22:18:50Z",
+              "work_item": {
+                "current": true,
+                "key": "wi_5dc3c2c2a9cbd41f"
+              }
+            }
+          ]
+        }
+      ],
+      "owner_results": {
+        "omitted": 0,
+        "results": [
+          {
+            "checks": [],
+            "completed_at": "2026-12-23T22:18:50Z",
+            "limits": [],
+            "notes": [],
+            "title": "Revised flyer",
+            "warnings": [
+              "The note is not shown in full, because part of it could not be shown safely. Ask Raphael to say it again in plain words.",
+              "No questions to check before printing were saved with this work. That does not mean it is ready to print.",
+              "No limits were saved with this work. There may be limits that nobody wrote down.",
+              "No complete test of this work is on record. Look at it yourself before you use it."
+            ],
+            "work_key": "wi_5dc3c2c2a9cbd41f"
+          },
+          {
+            "checks": [],
+            "completed_at": "2026-12-23T22:03:56Z",
+            "limits": [],
+            "notes": [
+              "The A5 flyer (one side, German) and its editable text are done. I could not open the PDF in a viewer, so please look at it once before printing."
+            ],
+            "title": "First flyer",
+            "warnings": [
+              "No questions to check before printing were saved with this work. That does not mean it is ready to print.",
+              "No limits were saved with this work. There may be limits that nobody wrote down.",
+              "No complete test of this work is on record. Look at it yourself before you use it."
+            ],
+            "work_key": "wi_005d4e8f8cdcc47b"
+          }
+        ]
+      },
+      "project": {
+        "archived": false,
+        "board": "breakfast-pilot",
+        "description": null,
+        "id": "p_1535c7bc10e99a81d79e555e",
+        "name": "Breakfast Pilot",
+        "slug": "breakfast-pilot"
+      },
+      "result_files": {
+        "groups": [
+          {
+            "completed_at": "2026-12-23T22:18:50Z",
+            "files": [
+              {
+                "attachment_id": "19",
+                "created_at": "2026-12-23T22:18:38Z",
+                "role": "recommended"
+              },
+              {
+                "attachment_id": "20",
+                "created_at": "2026-12-23T22:18:38Z",
+                "role": "recommended"
+              },
+              {
+                "attachment_id": "17",
+                "created_at": "2026-12-23T22:17:28Z",
+                "role": "earlier"
+              },
+              {
+                "attachment_id": "18",
+                "created_at": "2026-12-23T22:17:28Z",
+                "role": "earlier"
+              }
+            ],
+            "source_revision": 15,
+            "state": "recommended",
+            "work_key": "wi_5dc3c2c2a9cbd41f"
+          },
+          {
+            "completed_at": "2026-12-23T22:03:56Z",
+            "files": [
+              {
+                "attachment_id": "16",
+                "created_at": "2026-12-23T22:03:43Z",
+                "role": "recommended"
+              },
+              {
+                "attachment_id": "14",
+                "created_at": "2026-12-23T22:02:09Z",
+                "role": "recommended"
+              },
+              {
+                "attachment_id": "13",
+                "created_at": "2026-12-23T22:02:09Z",
+                "role": "may_not_open"
+              },
+              {
+                "attachment_id": "15",
+                "created_at": "2026-12-23T22:03:19Z",
+                "role": "may_not_open"
+              }
+            ],
+            "source_revision": 8,
+            "state": "recommended",
+            "work_key": "wi_005d4e8f8cdcc47b"
+          }
+        ],
+        "project_id": "p_1535c7bc10e99a81d79e555e",
+        "separate": [],
+        "truncated": false
+      },
+      "runs": [
+        {
+          "finished_at": "2026-12-23T22:18:50Z",
+          "receipt": {
+            "cost": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative cost."
+            },
+            "evidence": {
+              "kind": "project_activity",
+              "state": "available"
+            },
+            "external_effect": {
+              "state": "unknown",
+              "summary": "This record does not confirm whether an external service changed."
+            },
+            "outcome": "completed",
+            "runtime": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative model route."
+            },
+            "summary": "Work finished."
+          },
+          "started_at": "2026-12-23T22:17:28Z",
+          "work_item": {
+            "current": true,
+            "key": "wi_5dc3c2c2a9cbd41f"
+          }
+        },
+        {
+          "finished_at": "2026-12-23T22:03:56Z",
+          "receipt": {
+            "cost": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative cost."
+            },
+            "evidence": {
+              "kind": "project_activity",
+              "state": "available"
+            },
+            "external_effect": {
+              "state": "unknown",
+              "summary": "This record does not confirm whether an external service changed."
+            },
+            "outcome": "completed",
+            "runtime": {
+              "state": "unknown",
+              "summary": "This record does not contain an authoritative model route."
+            },
+            "summary": "Work finished."
+          },
+          "started_at": "2026-12-23T22:02:09Z",
+          "work_item": {
+            "current": true,
+            "key": "wi_005d4e8f8cdcc47b"
+          }
+        }
+      ],
+      "steward": {
+        "active_work": [],
+        "counts": {
+          "awaiting_review": 0,
+          "completed_in_window": 2,
+          "needs_attention": 0,
+          "open": 0
+        },
+        "decisions_needed": [],
+        "execution": {
+          "paused": false,
+          "state": "complete",
+          "summary": "The approved work is complete."
+        },
+        "generated_at": "2026-09-21T14:13:20Z",
+        "lookback_days": 7,
+        "needs_attention": [],
+        "progress": [
+          {
+            "completed_at": "2026-12-23T22:18:50Z",
+            "title": "Revised flyer"
+          },
+          {
+            "completed_at": "2026-12-23T22:03:56Z",
+            "title": "First flyer"
+          }
+        ],
+        "project": {
+          "name": "Breakfast Pilot"
+        },
+        "schema_version": 2,
+        "stale_candidates": [],
+        "truncated": {
+          "active_work": false,
+          "decisions_needed": false,
+          "needs_attention": false,
+          "progress": false,
+          "stale_candidates": false
+        }
+      },
+      "truncated": {
+        "attachments": false,
+        "runs": false,
+        "tasks": false,
+        "workers": false
+      },
+      "workers": []
+    },
+    "object": "hermes.owner_workspace.project_snapshot"
+  },
+  "status": 200
+}

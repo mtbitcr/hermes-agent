@@ -9,13 +9,18 @@ fixed sentence says so. No sentence here says that a work is safe to use.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import stat
 import unicodedata
 from bisect import bisect_left
+from collections import defaultdict
+from pathlib import Path
 from typing import Any, Optional
 
 from agent import redact
+from hermes_cli import kanban_db, owner_named_inputs as inputs
 from hermes_cli.kanban_work_items import work_item_keys
 from hermes_cli.owner_project_summary import PLANNING_ROLE
 from hermes_cli.owner_text import OWNER_TEXT_POLICY, check_owner_text
@@ -24,12 +29,15 @@ from hermes_cli.owner_workspace import (
     OwnerWorkspaceError,
     _listed_board_path,
     _open_read_only_sqlite,
+    _owner_project_attachment_projection,
     _owner_timestamp,
+    _OWNER_PROJECT_MAX_ATTACHMENTS,
     owner_title,
 )
 from tools.ansi_strip import sanitize_display_text, strip_default_ignorables
 from tools.threat_patterns import INVISIBLE_CHARS
 
+RESULT_FILES_CAPABILITY = "result_files_v1"
 OWNER_RESULTS_CAPABILITY = "owner_results_v1"
 
 NO_NOTE = "No note was saved with this finished work."
@@ -89,8 +97,8 @@ _RUN_TEXTS = "SELECT CAST(summary AS TEXT) AS summary, metadata FROM task_runs W
 # ``words`` is a shortened event: it only proves that a text was saved. A card
 # that the kernel itself pauses until its model route is approved stays, for
 # whoever finishes or approves it, in the column where it was.
-_STEPS = (
-    "SELECT kind, run_id, created_at, json_extract(data, '$.result_len') AS length, "
+_STEP_QUERY = (
+    "SELECT {extra}kind, run_id, created_at, json_extract(data, '$.result_len') AS length, "
     "json_extract(data, '$.summary') AS words, json_extract(data, '$.fields') AS fields, "
     "json_extract(data, '$.expected_status') AS origin, "
     "CASE WHEN kind IN ('completed', 'edited') THEN 'done' WHEN kind = 'review_requested' THEN 'review' "
@@ -99,12 +107,15 @@ _STEPS = (
     "WHEN json_extract(data, '$.action') = 'postpone' THEN 'scheduled' "
     "ELSE coalesce(json_extract(data, '$.to_status'), json_extract(data, '$.resume_status'), "
     "json_extract(data, '$.source_status'), json_extract(data, '$.status'), 'ready') END AS phase "
-    "FROM (SELECT *, CASE WHEN json_valid(payload) THEN payload END AS data FROM task_events WHERE task_id = ?) "
+    "FROM (SELECT *, CASE WHEN json_valid(payload) THEN payload END AS data FROM task_events WHERE task_id {predicate}) "
     "WHERE json_extract(data, '$.reapproval_required') IS NULL AND (kind IN ('created', 'claimed', 'review_requested', 'changes_requested', 'review_reopened', 'promoted', "
     "'promoted_manual', 'blocked', 'gave_up', 'unblocked', 'specified', 'decomposed', 'status', "
     "'descendant_invalidated', 'owner_move', 'owner_project_plan_change', 'completed') "
     "OR kind = 'edited' AND json_extract(data, '$.result_len') IS NOT NULL) ORDER BY id DESC"
 )
+_STEPS = _STEP_QUERY.format(extra="", predicate="= ?")
+_FILE_STEPS = _STEP_QUERY.format(
+    extra="task_id, id, data IS NOT NULL AS valid, ", predicate="IN (SELECT value FROM json_each(?))")
 # Columns in which finished work can wait. In every other one a worker has the card.
 _WAITING = ("done", "review", "blocked", "scheduled", "triage")
 # A text is on record, but nothing tells whether it is the current one.
@@ -886,6 +897,10 @@ def _finished_work(conn, task) -> dict:
     """The steps that wrote the card's current text, and when it was finished."""
     steps = conn.execute(_STEPS, (task["id"],)).fetchall()
     runs = conn.execute(_RUNS, (task["id"],)).fetchall()
+    return _work_from_history(task, steps, runs)
+
+
+def _work_from_history(task, steps, runs):
     written = _written(task, steps, runs)
     finished_at = task["completed_at"]
     last = next((step for step in steps if step["kind"] != "edited"), None)
@@ -1618,11 +1633,507 @@ def _shown_paragraph(text: str) -> Optional[str]:
     return text if check_owner_text(checked, "planner_prose") == checked else None
 
 
+def _name_holds_secret(text: str) -> bool:
+    # An underscore can hide a credential label in a title or a stored filename.
+    return (_holds_secret(text) or bool(_tell_a_secret([text]))
+            or "_" in text and bool(_tell_a_secret([text.replace("_", " ")])))
+
+
 def _shown_title(value: Any) -> str:
     title = owner_title(value)
     checked = unicodedata.normalize("NFC", title)
     claims = _INSTRUCTION.match(checked) is None and _clears_the_work(checked)
-    hidden = claims or _is_private(checked) or _holds_secret(checked) or _tell_a_secret([checked])
-    # An underscore hides the name in a title: "DOOR_PIN: 4711".
-    hidden = hidden or _tell_a_secret([checked.replace("_", " ")])
+    hidden = claims or _is_private(checked) or _name_holds_secret(checked)
     return check_owner_text(None, "title") if hidden else title
+
+
+# One entry for each file is read right, as KANBAN_GUIDANCE (agent/prompt_builder.py) teaches the workers: the stored
+# file name with "(id 3)" behind it, for an earlier copy also a colon and a short reason. The owner decided that this
+# is enough and accepts the limits below. A suggestion or the mark of an earlier copy can be missing or wrong there:
+# - several files in one text, or a reason without a colon; a file called both final and old there can stay suggested
+# - an id in an explanation without a colon, or a reason that goes on in another line
+# - one giant entry that uses up the limit of characters that all works share; other works can lose their suggestions
+# - a stored name that itself looks like an entry, or holds a key label that the shared title rule lets through
+# - an invisible sign inside a file name; it can hide a password or a key from the check
+# - unusual capital letters and made-up spellings, in entries and in file names
+# Add no new forms or word lists for these limits.
+# Only an explicit marker starts a list. A singular marker must repeat for each number.
+# Prices, version numbers and references in the explanation without markers stay out.
+_JOIN_IDS = r"(?:,\s*(?:and\s+)?|\s+and\s+)"
+_ID_LIST = re.compile(
+    rf"\b(?:ids\s+[0-9]+(?:{_JOIN_IDS}(?:id\s+)?[0-9]+)*|id\s+[0-9]+(?:{_JOIN_IDS}id\s+[0-9]+)*)", re.I)
+_WHOLE_LIST = rf"(?:{_ID_LIST.pattern}|\({_ID_LIST.pattern}\))\s*"
+# A whole list at the start of a line, up to its colon.
+_LISTED_FILES = re.compile(rf"{_WHOLE_LIST}(?=:|$)", re.I)
+_NAMED_FILE = re.compile(r"(.+?) \(id ([0-9]+)\)\s*(?=:|$)", re.I)
+_ENTRY_IN_NAME = re.compile(rf"{_WHOLE_LIST}:", re.I)
+# Everything before such an id can be a stored name, also with a blank too many or too few.
+_ID_BEHIND_NAME = re.compile(r"(?<=.)\(\s*id\s+([0-9]+)\s*\)", re.I)
+_JOINS_NEXT_LINE = re.compile(r"(?<![^\s,])and$", re.I)
+_OPENING_WARNING = re.compile(r"\b(?:may not open|does not open|broken|wrong internal index)\b", re.I)
+_DENIAL = re.compile(r"\b(?:not broken|no wrong internal index|no longer|isn't broken)\b", re.I)
+
+
+def _unique_fields(pairs):
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate field")
+    return record
+
+
+def _record(raw):
+    if not isinstance(raw, str) or len(raw) > _MAX_METADATA_CHARACTERS:
+        return None
+    try:
+        record = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _attachment_number(digits):
+    return int(digits) if len(digits) <= 19 and not digits.startswith("0") else None
+
+
+def _opening(line, names):
+    """The reference that opens a line, and its stored name: "" for a list, None for words that are no stored name.
+
+    There is no answer for a line with two readings.
+    """
+    stored = [name for place in _ID_BEHIND_NAME.finditer(line)
+              if (name := line[:place.start()].rstrip()) == names.get(_attachment_number(place[1]))]
+    # A stored name can look like an entry itself. Then nothing tells whether the line means that entry or the name.
+    if len(stored) > 1 or stored and _ENTRY_IN_NAME.search(stored[0]):
+        return None
+    # The list goes first, because a file name can run across the colon behind it and take the id of the reason.
+    entry = _LISTED_FILES.match(line) or _NAMED_FILE.match(line)
+    if stored:
+        return entry if entry and entry[1] == stored[0] else None, stored[0]
+    return entry, None if entry and entry.re is _NAMED_FILE else ""
+
+
+def _references(line, names, *, use, continued):
+    """The numbers in a line. One without a role is only mentioned, but it still contradicts a suggestion."""
+    entry, name = _opening(line, names)
+    reason = line[entry.end():] if entry else line
+    # A reason can name the copy that the worker replaced. Never select part of a line.
+    if use and (not entry or re.search(r"\bids?\b", reason, re.I)):
+        return
+    # A stored name can contain a warning or even another id. Only parse the reference and reason.
+    # Other words in front of an id are prose. They can hold the reference that the line is about.
+    matches = list(_ID_LIST.finditer(line, len(name or "")))
+    caution = len(matches) == 1 and _OPENING_WARNING.search(reason) and not _DENIAL.search(reason)
+    if re.search(r"\bids?\s+[^\s0-9]", reason, re.I):
+        yield None, "unknown"
+    # Behind an earlier copy the reason names the file that replaced it. That file is no earlier copy.
+    # In prose only a single list that opens the line says what the line is about.
+    clear = not continued and name is not None and (
+        entry or not name and len(matches) == 1 and _ID_LIST.match(line))
+    if entry:
+        matches = [match for match in matches if match.end() <= entry.end()]
+    for match in matches:
+        # Never turn the prefix of a decimal or an alphanumeric token into a selection.
+        if name is not None and re.match(r"[\w/-]|\.[0-9]", line[match.end():match.end() + 2]):
+            yield None, "unknown"
+            continue
+        for digits in re.findall(r"[0-9]+", match[0]):
+            yield _attachment_number(digits), None if not clear else "may_not_open" if caution else "earlier"
+
+
+def _hint_lines(value, names, *, use):
+    if isinstance(value, str):
+        value = [value]
+    elif isinstance(value, dict) and len(value) <= _MAX_ENTRIES:
+        value = list(value.values())
+    if (not isinstance(value, list) or len(value) > _MAX_ENTRIES
+            or any(not isinstance(v, str) or len(v) > _MAX_ENTRY_CHARACTERS or not v.strip() for v in value)):
+        return None
+    lines = []
+    for entry in value:
+        listed = True
+        for place, line in enumerate(filter(None, map(str.strip, entry.splitlines()))):
+            # A worker can wrap a reason onto the next line. Its ID can name the draft that the final file replaces.
+            # So only whole references without any other word or sign make a list that goes on in the next line.
+            if use and not listed:
+                return None
+            bare = _JOINS_NEXT_LINE.sub("", line).rstrip().removesuffix(",").rstrip()
+            opening = _opening(bare, names)
+            if opening is None:
+                return None
+            reference, name = opening
+            whole = reference and name is not None
+            alone = whole and reference.end() == len(bare)
+            # Behind the list a line counts only as an entry of its own, up to its colon.
+            continued = place and not (whole and (listed or not alone))
+            lines.append((bare if place and not use else line, continued))
+            listed = listed and (alone or place and not bare)
+    return lines
+
+
+def _base_media_type(row):
+    return (row["content_type"] or "").partition(";")[0].strip().lower()
+
+
+# A filename also joins a label to more letters, and leaves out the sign inside it. The names of a password come from
+# the rules for whole words. Short ones such as "pin" or "key" also stand inside harmless words, so they count only
+# alone. "Pass" also counts in "Hauspass=4711", because the rules read it there only with a capital.
+_GLUED_LABEL = re.compile(
+    r"(?<![^\W\d_])(?:(?:pins|puk|tan|otp|cv[vc])(?![^\W\d_])|token(?!i[sz]|s\b)|secret(?!ar|i|ly))"
+    r"|(?:token|secrets?)(?![^\W\d_])|pass(?=\s*[:=])|(?P<name>"
+    r"(?:pass|kenn|zugangs|geheim|schlüssel|merk|lösungs|kode|anmelde|entsperr|zutritts)w[öo]rt"
+    r"|(?:zugangs|anmelde)kennung|benutzerdaten(?!ban)|kennziffer|parole|passkey|entsperrmuster"
+    r"|(?:security|sicherheits)(?:answer|question|antwort|frage(?!b[oö]gen))"
+    r"|(?:secret|access|entry|unlock|recovery|seed|sign-?in|log-?in|watch)(?:word|phrase|number)|"
+    + re.sub(r"\\b|\[- \]\??|(?<=\w)-(?=\w)", "", rf"{_OTHER_NAMES.pattern.removeprefix('(?i)')}|{_CREDENTIAL}")
+    .replace("ß", "ss") + ")(?!(?<=key)(?:board|note))", re.I)
+
+
+def _with_whole_labels(words: str) -> str:
+    return _GLUED_LABEL.sub(lambda label: label[0] if label["name"] and len(label[0]) < 6 else " password ", words)
+
+
+# "Product keywords" and the like only start with a label of two parts.
+_NO_LABEL = re.compile(
+    r"(?<=key)(?:word|visual)|(?<=secret)ar[yi]|(?<=token)i[sz][aei]|(?<=daten)b[aä]nk|(?<=question)naire")
+# A short label counts only alone, so with capitals inside only the capital of the next word shows where it ends.
+_SHORT_LABEL = re.compile(
+    r"(?:(?<![^\W\d_])|(?<=[a-z])(?=[A-Z]))(?i:schl(?:ue|ü)ssel|pins?|puk|tan|otp|cv[vc]|key|pass|code|login|pwd?|wpa[23]?)"
+    r"(?=[A-Z][a-z]|(?<=[a-z])[A-Z])")
+
+
+def _with_joined_labels(words: str) -> str:
+    """Read the labels without the signs between their parts, so that no sign decides whether a name holds a secret."""
+    places = [place for place, letter in enumerate(words) if letter not in "- "]
+    glued = "".join(words[place] for place in places)
+    for label in reversed([*_GLUED_LABEL.finditer(glued)]):
+        if len(label[0]) > 5 and not _NO_LABEL.match(glued, label.end()):
+            words = f"{words[:places[label.start()]]} password {words[places[label.end() - 1] + 1:]}"
+    return words
+
+
+def _spelled_out(filename: str, with_labels=_with_whole_labels) -> str:
+    """The secret rules read single words. A filename glues them together and often writes "ue" for "ü"."""
+    words = re.sub(r"[._]+|(?<=[^\W\d_A-Z])(?=[A-Z])|(?<=[^\W\d_])(?=[0-9]{4})", " ", filename).casefold()
+    # The "ae" in "annaentsperrwort" is no umlaut, so the labels are also read before the umlauts.
+    words = re.sub("(?<!q)[aou]e", lambda pair: unicodedata.normalize("NFC", pair[0][0] + "\u0308"),
+                   with_labels(words))
+    return with_labels(words)
+
+
+def _file_name_holds_secret(filename: str) -> bool:
+    # A capital can start a new word or stand inside a label, so the name is also read in small letters.
+    small = filename.casefold()
+    parted = _SHORT_LABEL.sub(lambda label: f"{label[0].lower()} ", filename)
+    return any(map(_name_holds_secret, {filename, _spelled_out(filename), _spelled_out(parted), small,
+                                        _spelled_out(small), _spelled_out(small, _with_joined_labels)}))
+
+
+def _selection(metadata, originals, names):
+    """Check every suggestion. An unrelated older copy cannot invalidate a verified suggestion."""
+    if metadata is None:
+        return None
+    roles = {}
+    for key in ("use_attachments", "ignore_attachments"):
+        if key not in metadata:
+            continue
+        use = key == "use_attachments"
+        lines = _hint_lines(metadata[key], names, use=use)
+        if lines is None or use and not lines:
+            return None
+        for line, continued in lines:
+            refs = list(_references(line, names, use=use, continued=continued))
+            if use and not refs:
+                return None
+            for number, role in refs:
+                if number in roles:
+                    return None
+                row = originals.get(number)
+                if row is None or role is None:
+                    if use:
+                        return None
+                    continue
+                if use:
+                    filename = _clean(row["filename"])
+                    media = _base_media_type(row)
+                    if (media == "application/pdf" and filename.lower().endswith(".txt")
+                            or media == "text/plain" and filename.lower().endswith(".pdf")
+                            or re.search(r"\w@[\w.-]+\.\w", filename)
+                            or _file_name_holds_secret(filename)):
+                        return None
+                roles[number] = "recommended" if use else role
+    return roles
+
+
+def _file_order(file, originals):
+    number = int(file["attachment_id"])
+    if file["role"] != "recommended":
+        return 3, number
+    media = _base_media_type(originals[number])
+    return (0 if media == "application/pdf" else 1 if media.startswith("text/") else 2), number
+
+
+def _available(root, row):
+    """Only open the native original in its own task directory. Never read a document for a snapshot."""
+    name, task = row["filename"], row["task_id"]
+    if not all(isinstance(part, str) and part not in ("", ".", "..") and Path(part).name == part
+               for part in (task, name)):
+        return False
+    if (len(name) > 200 or str(root / task / name) != row["stored_path"]
+            or not 0 < row["size"] <= kanban_db.KANBAN_ATTACHMENT_MAX_BYTES):
+        return False
+    try:
+        directory = os.open(root / task, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                info = os.fstat(fd)
+                return stat.S_ISREG(info.st_mode) and info.st_size == row["size"]
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+    except (OSError, ValueError):
+        return False
+
+
+def _receipt(row, events, root):
+    if len(events) != 1:
+        return None
+    event, saved = events[0]
+    if (event["task_id"] != row["task_id"] or saved.get("filename") != row["filename"]
+            or type(saved.get("size")) is not int or saved["size"] != row["size"]
+            or "by" not in saved or saved["by"] != row["uploaded_by"]
+            or any(key.startswith("source_") for key in saved) or not _available(root, row)):
+        return None
+    return event, saved
+
+
+def _declared_files(events):
+    if len(events) != 1:
+        return {}
+    event, record = events[0]
+    entries = record.get("inputs") if record else None
+    if event["run_id"] is not None or not isinstance(entries, list) or len(entries) > inputs.MAX_INPUTS:
+        return {}
+    try:
+        specs = inputs.parse_named_inputs([{"name": e["name"], "type": e["type"]} for e in entries])
+    except (KeyError, TypeError, ValueError):
+        return {}
+    if inputs._declaration(specs) != record or any(type(e["n"]) is not int for e in entries):
+        return {}
+    return {e["file"]: (event["id"], inputs._MEDIA_TYPES[e["type"]][0]) for e in entries}
+
+
+def _owner_sources(rows, receipts, declarations):
+    """The store can rename a collision. Only the requested name binds the upload to the declaration."""
+    declared = _declared_files(declarations)
+    matches = defaultdict(list)
+    for row in rows:
+        number = row["id"]
+        if row["uploaded_by"] != inputs.OWNER_UPLOADER or not receipts.get(number):
+            continue
+        event, saved = receipts[number]
+        name = saved.get("requested_filename")
+        if isinstance(name, str) and name in declared:
+            before, media = declared[name]
+            stem, suffix = name.rsplit(".", 1)
+            stored = re.fullmatch(re.escape(stem) + r"(?: \([1-9][0-9]*\))?\." + suffix, row["filename"])
+            if (stored and event["run_id"] is None and before < event["id"] and media == row["content_type"]
+                    and row["size"] <= inputs.MAX_INPUT_BYTES):
+                matches[name].append(number)
+    return {numbers[0] for numbers in matches.values() if len(numbers) == 1}
+
+
+def _file_row(row, role):
+    return {"attachment_id": str(row["id"]), "created_at": _owner_timestamp(row["created_at"]), "role": role}
+
+
+def _worker_run(work):
+    written = work["written"]
+    if len(written) != 1 or written[0]["kind"] not in ("completed", "review_requested"):
+        return None
+    step = written[0]
+    # A recovered text can survive event cleanup. It cannot prove the order of the uploads.
+    if step["length"] == _UNRECORDED:
+        return None
+    run = next((r for r in work["runs"] if r["id"] == step["run_id"]), None)
+    if (not run or step["kind"] != run["outcome"] or not step["valid"] or run["ended_at"] is None
+            or run["status"] != ("review" if step["kind"] == "review_requested" else "done")):
+        return None
+    # After an owner reopens a reviewed card its next worker can still have the reviewer's profile.
+    claims = [s for s in work["steps"] if s["kind"] == "claimed" and s["id"] < step["id"]]
+    if (not claims or claims[0]["run_id"] != run["id"] or not claims[0]["valid"] or claims[0]["phase"] != "ready"
+            or any(s["run_id"] == run["id"] for s in claims[1:])):
+        return None
+    return {**run, "claimed": claims[0]["id"]}
+
+
+def _file_group(work, rows, receipts, metadata, checks, uncertain):
+    run = _worker_run(work)
+    originals = {}
+    for row in rows:
+        number = row["id"]
+        receipt = receipts.get(number)
+        if not receipt:
+            continue
+        event, _ = receipt
+        if (run and event["run_id"] == run["id"] and run["claimed"] < event["id"] < work["written"][0]["id"]
+                and run["started_at"] <= row["created_at"] <= run["ended_at"] and number not in checks):
+            originals[number] = row
+    # A line can also name a file of an earlier round by its stored name.
+    roles = None if uncertain or not run else _selection(
+        metadata.get(run["id"]), originals, {row["id"]: row["filename"] for row in rows})
+    files = []
+    for row in rows:
+        number = row["id"]
+        role = "check" if number in checks else "unknown"
+        if roles is not None and number in originals:
+            role = roles.get(number, "other")
+        files.append(_file_row(row, role))
+    files.sort(key=lambda file: _file_order(file, originals))
+    state = "unknown" if roles is None else "recommended" if "recommended" in roles.values() else "none"
+    return {"completed_at": work["finished_at"], "files": files, "state": state}
+
+
+def read_result_files(snapshot: dict) -> dict:
+    """Check only the authorized snapshot's originals. A read failure leaves ordinary downloads intact."""
+    project = snapshot["project"]
+    answer = {"project_id": project["id"], "groups": [], "separate": [], "truncated": False}
+    path = _listed_board_path(project["board"])
+    if (not path.is_file() or snapshot["board"]["project_id"] != project["id"]
+            or snapshot["board"]["slug"] != project["board"] or not 1 <= len(project["id"]) <= 128):
+        return {**answer, "truncated": True}
+    try:
+        conn = _open_read_only_sqlite(path, label="kanban.db")
+        # One broken record must not take the suggestions from the other works.
+        conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
+        try:
+            conn.execute("BEGIN")
+            return _result_files(conn, snapshot, answer)
+        finally:
+            conn.close()
+    except (OwnerWorkspaceError, sqlite3.Error, OSError, ValueError, TypeError, OverflowError):
+        return {**answer, "groups": [], "separate": [], "truncated": True}
+
+
+def _result_files(conn, snapshot, answer):
+    project, board = snapshot["project"]["id"], snapshot["project"]["board"]
+    root = (kanban_db.kanban_home() / "kanban" if board == kanban_db.DEFAULT_BOARD
+            else kanban_db.board_dir(board)) / "attachments"
+    root = root.resolve()
+    visible = {task["id"]: task["event_revision"] for column in snapshot["columns"] for task in column["tasks"]}
+    ids = json.dumps(list(visible))
+    # Bound histories before decoding event JSON. A long history can contain many attempts on a single card.
+    count, size = conn.execute(
+        "SELECT count(*), coalesce(sum(bytes),0) FROM ("
+        "SELECT length(CAST(payload AS BLOB)) AS bytes FROM task_events "
+        "WHERE task_id IN (SELECT value FROM json_each(?)) LIMIT 4001)", (ids,)).fetchone()
+    if count > 4000 or size > 4 * _MAX_BYTES:
+        return {**answer, "truncated": True}
+    tasks = conn.execute(
+        "SELECT t.id, t.status, t.assignee, t.completed_at, coalesce(max(e.id),0) AS revision "
+        "FROM tasks t LEFT JOIN task_events e ON e.task_id=t.id WHERE t.project_id=? AND t.task_kind='work' "
+        "AND t.id IN (SELECT value FROM json_each(?)) GROUP BY t.id ORDER BY t.id", (project, ids)).fetchall()
+    items = work_item_keys(conn, visible)
+    followups = {row[0] for row in conn.execute(_REVIEW_FOLLOWUPS)}
+    steps, runs, rows, receipts = (defaultdict(list) for _ in range(4))
+    for step in conn.execute(_FILE_STEPS, (ids,)):
+        steps[step["task_id"]].append(step)
+    history = conn.execute(
+        "SELECT task_id,id,profile,status,started_at,ended_at,outcome FROM task_runs "
+        "WHERE task_id IN (SELECT value FROM json_each(?)) "
+        "AND outcome IN ('completed','review_requested','changes_requested') ORDER BY id DESC LIMIT 4001",
+        (ids,)).fetchall()
+    if len(history) > 4000:
+        return {**answer, "truncated": True}
+    for run in history:
+        runs[run["task_id"]].append(run)
+    truncated = snapshot["truncated"]
+    answer["truncated"] = truncated["attachments"] or truncated["tasks"] or len(tasks) != len(visible)
+    attachments = {row["id"]: row for row in snapshot["attachments"] if row["source_attachment_id"] is None}
+    for row in conn.execute(
+            "SELECT a.*, t.status AS task_status FROM task_attachments a JOIN tasks t ON t.id=a.task_id "
+            "WHERE t.project_id=? AND t.task_kind='work' AND a.source_attachment_id IS NULL "
+            "ORDER BY a.created_at DESC, a.id DESC LIMIT ?", (project, _OWNER_PROJECT_MAX_ATTACHMENTS + 1)):
+        # Downloads retain archived originals. Check their projections but omit them from visible work.
+        if row["id"] <= 0 or _owner_project_attachment_projection(row) != attachments.pop(str(row["id"]), None):
+            answer["truncated"] = True
+            continue
+        if row["task_status"] == "archived":
+            continue
+        if row["task_id"] not in visible:
+            answer["truncated"] = True
+            continue
+        rows[row["task_id"]].append(row)
+    if attachments:
+        answer["truncated"] = True
+    declarations = defaultdict(list)
+    for event in conn.execute(
+            "SELECT id,kind,task_id,run_id,payload FROM task_events WHERE kind IN ('attached',?) "
+            "AND task_id IN (SELECT value FROM json_each(?))", (inputs.DECLARED_EVENT, ids)):
+        saved = _record(event["payload"])
+        if event["kind"] == inputs.DECLARED_EVENT:
+            declarations[event["task_id"]].append((event, saved))
+        elif saved and type(saved.get("attachment_id")) is int:
+            receipts[saved["attachment_id"]].append((event, saved))
+    works = []
+    for task in tasks:
+        card = task["id"]
+        if not 0 <= task["revision"] <= 2**53 - 1:
+            return {**answer, "truncated": True}
+        if visible[card] != task["revision"]:
+            answer["truncated"] = True
+            continue
+        if task["status"] != "done" or task["assignee"] == PLANNING_ROLE or not items[card]["current"]:
+            continue
+        work = _work_from_history(task, steps[card], runs[card])
+        if not _is_review_card(task, work, followups):
+            works.append((work["finished_at"] or "", card, work))
+    works.sort(key=lambda item: item[:2], reverse=True)
+    if len(works) > _MAX_RESULTS:
+        answer["truncated"] = True
+    groups = {card: work for _, card, work in works[:_MAX_RESULTS]}
+    chosen = [work["written"][0]["run_id"] for work in groups.values() if len(work["written"]) == 1]
+    metadata, size = {}, 0
+    for number, raw in conn.execute(
+            "SELECT id, CASE WHEN metadata IS NULL THEN '{}' WHEN length(metadata) <= ? THEN metadata ELSE '' END "
+            "FROM task_runs WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id DESC",
+            (_MAX_METADATA_CHARACTERS, json.dumps(chosen))):
+        size += len(raw)
+        if size > _MAX_BYTES:
+            answer["truncated"] = True
+            break
+        metadata[number] = _record(raw)
+    by_card = {}
+    # All rows are in memory. Do not hold the SQLite read lock during file checks.
+    conn.execute("COMMIT")
+    for task in tasks:
+        card = task["id"]
+        item = items[card]
+        key = {"work_key": item["key"], "source_revision": task["revision"]}
+        rows[card].sort(key=lambda row: row["id"])
+        # No selection survives truncation. Repeated polls need not open any of these files.
+        verified = {} if answer["truncated"] else {
+            r["id"]: _receipt(r, receipts[r["id"]], root) for r in rows[card]}
+        sources = _owner_sources(rows[card], verified, declarations[card]) if verified and item["current"] else set()
+        reviewers = {s["run_id"] for s in steps[card] if s["kind"] == "claimed" and s["phase"] == "review"}
+        reviewers.intersection_update(r["id"] for r in runs[card])
+        checks = {n for n, receipt in verified.items() if receipt and receipt[0]["run_id"] in reviewers}
+        worker_rows = []
+        for row in rows[card]:
+            number = row["id"]
+            if card in groups and row["uploaded_by"] != inputs.OWNER_UPLOADER:
+                worker_rows.append(row)
+                continue
+            role = "unknown"
+            if not answer["truncated"]:
+                if number in sources:
+                    role = "owner_source"
+                elif number in checks:
+                    role = "check"
+            answer["separate"].append({**key, **_file_row(row, role)})
+        if card in groups:
+            group = _file_group(groups[card], worker_rows, verified, metadata, checks, answer["truncated"])
+            by_card[card] = {**key, **group}
+    answer["groups"] = [by_card[card] for card in groups]
+    return answer
