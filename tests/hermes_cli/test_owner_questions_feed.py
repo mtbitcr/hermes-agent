@@ -10,6 +10,7 @@ board in its own temporary home through the real kernel calls.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import dataclasses
@@ -17,6 +18,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -24,8 +26,10 @@ import yaml
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from gateway.config import PlatformConfig
+from gateway import owner_heads_up
+from gateway.config import Platform, PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
+from gateway.platforms.base import SendResult
 from hermes_cli import owner_named_inputs as oni
 from hermes_cli.config import get_config_path
 from hermes_constants import get_hermes_home
@@ -313,6 +317,63 @@ def test_stop_ref_changes_when_the_card_is_blocked_again_and_differs_between_own
     assert mine == second
     assert theirs != second
     assert theirs == _stop_ref(other, task_id, event_id)
+
+
+def test_each_answered_capability_stop_asks_again_on_the_next_stop(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        for count in (2, 3):
+            previous = _item(owner, project, card, owner_answer=True)["question"]["stop_ref"]
+            assert oq.accept_answer(conn, card, previous, 1, None, owner=owner) == "resumed"
+            run = kb.claim_task(conn, card)
+            assert run is not None
+            assert kb.block_task(conn, card, kind="capability", reason=_PLAIN, expected_run_id=run.current_run_id)
+            task = kb.get_task(conn, card)
+            assert (task.status, task.block_recurrences) == ("blocked", count)
+            event = kb.list_events(conn, card)[-1]
+            assert (event.kind, event.payload["recurrences"]) == ("blocked", count)
+            question = _item(owner, project, card, owner_answer=True)["question"]
+            assert question["stop_ref"] == _stop_ref(owner, card, event.id) != previous
+            assert (question["stop"], question["text"], question["choices"]) == ("plain", _NEXT_STEP, _NEXT_CHOICES)
+            snapshot = ow.read_project_snapshot(owner, project["slug"], owner_waiting=True)
+            assert [wait["reason"] for wait in snapshot["steward"]["decisions_needed"]] == [_NEXT_LINE]
+
+
+@pytest.mark.parametrize("first_kind", ["capability", "transient"])
+def test_an_answer_does_not_cover_a_later_automatic_unblock(owner, first_kind):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind=first_kind)
+        stop = _current_ref(owner, conn, card)
+        assert oq.accept_answer(conn, card, stop, 1, None, owner=owner) == "resumed"
+        assert kb.claim_task(conn, card) is not None
+        assert kb.block_task(conn, card, kind="capability", reason=_PLAIN)
+        task = kb.get_task(conn, card)
+        count = 2 if first_kind == "capability" else 1
+        assert (task.status, task.block_recurrences) == ("blocked", count)
+        assert kb.unblock_task(conn, card)
+        assert kb.claim_task(conn, card) is not None
+        assert kb.block_task(conn, card, kind="capability", reason=_PLAIN)
+        task = kb.get_task(conn, card)
+        assert (task.status, task.block_recurrences) == ("triage", count + 1)
+        assert kb.list_events(conn, card)[-1].kind == "block_loop_detected"
+
+
+def test_an_archive_and_restore_end_the_previous_answer(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        stop = _current_ref(owner, conn, card)
+        assert oq.accept_answer(conn, card, stop, 1, None, owner=owner) == "resumed"
+        for source, target in (("ready", "archived"), ("archived", "ready")):
+            assert kb.cas_transition_task(
+                conn, card, expected_status=source, expected_revision=kb.task_event_revision(conn, card),
+                to_status=target, event_kind="owner_move", event_payload={"expected_status": source, "to_status": target},
+            )["moved"]
+        assert kb.claim_task(conn, card) is not None
+        assert kb.block_task(conn, card, kind="capability", reason=_PLAIN)
+        assert kb.get_task(conn, card).status == "triage"
 
 
 def test_a_resumed_card_has_no_question_until_it_stops_again(owner):
@@ -1010,7 +1071,7 @@ def test_a_card_that_stops_briefly_again_after_its_resume_gets_a_new_stop_ref_an
         first_event = _newest_blocked(conn, card)
         first_ref = _stop_ref(owner, card, first_event)
         assert oq.accept_answer(conn, card, first_ref, 1, None, owner=owner) == "resumed"
-        # The kernel sends a card that stops twice for one kind in a row to triage, so another kind comes between.
+        # A stop of another kind must also leave the next brief stop with its own reference.
         assert kb.claim_task(conn, card) is not None
         assert kb.block_task(conn, card, reason=_PLAIN, kind="needs_input") is True
         assert kb.unblock_task(conn, card) is True
@@ -2064,3 +2125,293 @@ async def test_a_key_in_an_older_suggestion_is_masked_before_its_reason_is_measu
         for case, (stored, _shown) in cases.items():
             _shift(conn, "UPDATE tasks SET recommendation_rationale = ? WHERE id = ?", stored, made[case])
     assert await _served_reasons(served, made) == {case: shown for case, (_stored, shown) in cases.items()}
+
+
+# An answered stop that comes back waits for the owner again. Nothing but an answer to the last stop does that.
+
+_HIDDEN = "block_loop_detected"
+
+
+def _answer(owner, conn, card: str, choice: int = 1) -> str:
+    return oq.accept_answer(conn, card, _current_ref(owner, conn, card), choice, None, owner=owner)
+
+
+def _stop_again(conn, card: str, *, kind: str = "capability", reason: str = _PLAIN) -> tuple[str, int, str]:
+    """Run the released card and stop it once more: its status, its count of repeats and its newest event."""
+    run = kb.claim_task(conn, card)
+    assert run is not None
+    assert kb.block_task(conn, card, kind=kind, reason=reason, expected_run_id=run.current_run_id)
+    task = kb.get_task(conn, card)
+    newest = conn.execute("SELECT kind FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1", (card,))
+    return task.status, task.block_recurrences, newest.fetchone()[0]
+
+
+def _moved(conn, card: str, event_kind: str, to_status: str) -> bool:
+    source = kb.get_task(conn, card).status
+    return kb.cas_transition_task(
+        conn, card, expected_status=source, expected_revision=kb.task_event_revision(conn, card),
+        to_status=to_status, event_kind=event_kind, event_payload={"expected_status": source, "to_status": to_status},
+    )["moved"]
+
+
+def _set_on_the_board(conn, card: str, *statuses: str) -> bool:
+    pytest.importorskip("multipart", reason="python-multipart is required to import plugin_api")
+    from plugins.kanban.dashboard import plugin_api
+
+    return all(plugin_api._set_status_direct(conn, card, status) for status in statuses)
+
+
+def _started_from_a_plan(conn, card: str) -> bool:
+    """A receipt parked the card, and its activation starts it."""
+    _shift(conn, "UPDATE tasks SET status = ?, park_generation = 'receipt' WHERE id = ?", kb.PARKED_STATUS, card)
+    return kb.activate_owner_work(conn, [card], generation="receipt") == [card]
+
+
+def _failed_to_start(conn, card: str) -> bool:
+    """The kernel gave up on the released card after a failed start."""
+    assert kb.claim_task(conn, card) is not None
+    kb._record_spawn_failure(conn, card, "spawn failed", failure_limit=1)
+    return kb.list_events(conn, card)[-1].kind == "gave_up"
+
+
+# Every way in which a stopped card goes on again without an ``owner_answer_recorded`` for its last stop.
+_OTHER_WAYS_ON = {
+    "a release": lambda conn, card: kb.unblock_task(conn, card),
+    "a retry by the owner": lambda conn, card: kb.unblock_task(conn, card, owner_retry={
+        "reason": "Please try once more.", "actor": "default", "profile": "default", "idempotency_key": "retry-1",
+    }),
+    "a promotion by hand": lambda conn, card: kb.promote_task(conn, card, actor="operator")[0],
+    "a wait for a time": lambda conn, card: kb.schedule_task(conn, card) and kb.unblock_task(conn, card),
+    "a status set on the board": lambda conn, card: _set_on_the_board(conn, card, "todo", "ready"),
+    "a move by the owner": lambda conn, card: _moved(conn, card, "owner_move", "ready"),
+    "a change of the plan": lambda conn, card: _moved(conn, card, "owner_project_plan_change", "ready"),
+    "the start of a plan": _started_from_a_plan,
+    "an archive and a restore": lambda conn, card: (
+        kb.archive_task(conn, card) and _moved(conn, card, "owner_move", "ready")
+    ),
+    "a release after a failed start": lambda conn, card: (
+        kb.unblock_task(conn, card) and _failed_to_start(conn, card) and kb.unblock_task(conn, card)
+    ),
+    "a sweep after a failed start": lambda conn, card: (
+        kb.unblock_task(conn, card) and _failed_to_start(conn, card) and kb.recompute_ready(conn)
+    ),
+}
+# What ends an answer that no stop used yet: a later stop of the kernel, an archive or a superseding move.
+_ENDS_AN_ANSWER = {
+    "a failed start": lambda conn, card: _failed_to_start(conn, card) and kb.unblock_task(conn, card),
+    "an archive": lambda conn, card: kb.archive_task(conn, card) and _set_on_the_board(conn, card, "ready"),
+    "a move by the owner": lambda conn, card: (
+        _moved(conn, card, "owner_move", "scheduled") and _moved(conn, card, "owner_move", "ready")
+    ),
+    "a change of the plan": lambda conn, card: (
+        _moved(conn, card, "owner_project_plan_change", "scheduled")
+        and _moved(conn, card, "owner_project_plan_change", "ready")
+    ),
+    "the start of a plan": _started_from_a_plan,
+}
+
+
+@pytest.mark.parametrize("answered_before", [False, True], ids=["never answered", "an earlier stop answered"])
+@pytest.mark.parametrize("way", _OTHER_WAYS_ON)
+def test_a_card_that_goes_on_without_an_answer_to_its_last_stop_goes_to_triage(owner, way, answered_before):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        if answered_before:
+            assert _answer(owner, conn, card) == "resumed"
+            assert _stop_again(conn, card) == ("blocked", 2, "blocked")
+        stops = 1 + answered_before
+        assert _OTHER_WAYS_ON[way](conn, card)
+        assert _stop_again(conn, card) == ("triage", stops + 1, _HIDDEN)
+    assert _found(owner, card, owner_answer=True) is None
+
+
+@pytest.mark.parametrize("later", _ENDS_AN_ANSWER)
+def test_a_later_stop_archive_or_move_ends_an_answer_that_was_not_used_yet(owner, later):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert _answer(owner, conn, card) == "resumed"
+        assert _ENDS_AN_ANSWER[later](conn, card)
+        assert _stop_again(conn, card) == ("triage", 2, _HIDDEN)
+
+
+def test_an_answer_to_a_card_that_failed_to_start_covers_its_next_stop(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert kb.unblock_task(conn, card) and _failed_to_start(conn, card)
+        stop = _item(owner, project, card, owner_answer=True)["question"]["stop_ref"]
+        assert oq.accept_answer(conn, card, stop, 1, None, owner=owner) == "resumed"
+        assert _stop_again(conn, card) == ("blocked", 2, "blocked")
+
+
+@pytest.mark.parametrize(
+    ("kind", "choice", "asks", "told"),
+    [
+        (
+            "capability", 2, (_NEXT_STEP, _NEXT_CHOICES),
+            "\n".join([_NEXT_STEP, *(f"{choice['n']}. {choice['sentence']}" for choice in _NEXT_CHOICES)]),
+        ),
+        ("transient", 1, (_BRIEF_TEXT, _CONTINUE), _BRIEF_TEXT),
+    ],
+    ids=["capability", "transient"],
+)
+def test_each_answered_stop_that_comes_back_is_told_in_a_new_message_with_the_same_words(
+    owner, kind, choice, asks, told,
+):
+    """Decisions and the message of ``owner_heads_up`` ask the owner again, each stop one time."""
+    get_config_path().write_text(yaml.safe_dump({
+        "platforms": {"telegram": {
+            "home_channel": {"platform": "telegram", "chat_id": "5550000000001", "name": "Home"},
+        }},
+        "gateway": {"api_server": {"owner_workspace": {"enabled": True}}},
+    }), encoding="utf-8")
+    sent, refs = [], []
+
+    async def send(_chat, text, **_kwargs):
+        sent.append(text)
+        return SendResult(success=True)
+
+    runner = SimpleNamespace(
+        adapters={Platform.TELEGRAM: SimpleNamespace(send=send)}, _active_profile_name=lambda: "default",
+    )
+
+    def told_now() -> int:
+        return asyncio.run(owner_heads_up.tick(runner))
+
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind=kind)
+        for count in (2, 3, None):
+            assert (told_now(), told_now()) == (1, 0)
+            question = _item(owner, project, card, owner_answer=True)["question"]
+            assert (question["text"], question["choices"]) == asks
+            refs.append(question["stop_ref"])
+            if count is not None:
+                assert _answer(owner, conn, card, choice) == "resumed"
+                assert told_now() == 0
+                assert _stop_again(conn, card, kind=kind) == ("blocked", count, "blocked")
+    assert sent == [sent[0]] * 3 and told in sent[0]
+    assert len(set(refs)) == 3
+
+
+def test_an_answer_that_comes_too_late_for_its_stop_does_not_count(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        first = _current_ref(owner, conn, card)
+        assert _answer(owner, conn, card) == "resumed"
+        assert _stop_again(conn, card) == ("blocked", 2, "blocked")
+        before = _written(conn)
+        assert oq.accept_answer(conn, card, first, 1, None, owner=owner) == "not_waiting"
+        assert _written(conn) == before
+        assert kb.unblock_task(conn, card)
+        assert _stop_again(conn, card) == ("triage", 3, _HIDDEN)
+
+
+def test_an_answer_counts_only_for_the_card_that_it_answered(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        answered = _stopped(conn, project, "Check the page", kind="capability")
+        released = _stopped(conn, project, "Check the form", kind="capability")
+        assert kb.unblock_task(conn, released)
+        assert _answer(owner, conn, answered) == "resumed"  # the newest event of the two cards
+        assert _stop_again(conn, released) == ("triage", 2, _HIDDEN)
+        assert _stop_again(conn, answered) == ("blocked", 2, "blocked")
+
+
+def test_a_wait_for_a_time_after_an_answer_leaves_it_for_one_stop(owner):
+    """The card did not stop in between, so the answered stop is still its last one until it stops again."""
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert _answer(owner, conn, card) == "resumed"
+        for expected in (("blocked", 2, "blocked"), ("triage", 3, _HIDDEN)):
+            assert kb.schedule_task(conn, card) and kb.unblock_task(conn, card)
+            assert _stop_again(conn, card) == expected
+
+
+def test_the_order_of_a_stop_and_its_answer_comes_from_their_ids_and_not_from_the_clock(owner):
+    project = _project(owner)
+    moved_clock = "UPDATE task_events SET created_at = created_at + ? WHERE task_id = ? AND kind = ?"
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert _answer(owner, conn, card) == "resumed"
+        _shift(conn, moved_clock, -_LATER, card, oq.ANSWERED_EVENT)
+        assert _stop_again(conn, card) == ("blocked", 2, "blocked")
+        assert kb.unblock_task(conn, card)
+        _shift(conn, moved_clock, 3 * _LATER, card, oq.ANSWERED_EVENT)
+        assert _stop_again(conn, card) == ("triage", 3, _HIDDEN)
+
+
+@pytest.mark.parametrize("gone", ["", " AND kind = 'blocked'"], ids=["every event", "the stop that was answered"])
+def test_an_answered_card_whose_history_is_gone_goes_to_triage(owner, gone):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert _answer(owner, conn, card) == "resumed"
+        _shift(conn, f"DELETE FROM task_events WHERE task_id = ?{gone}", card)
+        assert _stop_again(conn, card) == ("triage", 2, _HIDDEN)
+
+
+_FAULTS = {
+    "the read of the history": lambda conn: conn.set_authorizer(
+        lambda action, table, *_rest: sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_READ and table == "task_events" else sqlite3.SQLITE_OK
+    ),
+    "the write of the stop": lambda conn: conn.execute(
+        "CREATE TEMP TRIGGER stop_fails BEFORE INSERT ON main.task_events WHEN NEW.kind = 'blocked' "
+        "BEGIN SELECT RAISE(ABORT, 'disk fault'); END"
+    ),
+}
+
+
+@pytest.mark.parametrize("fault", _FAULTS)
+def test_a_stop_that_cannot_be_recorded_changes_nothing_and_does_not_use_up_the_answer(owner, fault):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert _answer(owner, conn, card) == "resumed"
+        run = kb.claim_task(conn, card)
+        stop = {"kind": "capability", "reason": _PLAIN, "expected_run_id": run.current_run_id}
+        before = _written(conn)
+        _FAULTS[fault](conn)
+        with pytest.raises(sqlite3.DatabaseError):
+            kb.block_task(conn, card, **stop)
+        conn.set_authorizer(None)
+        conn.execute("DROP TRIGGER IF EXISTS stop_fails")
+        task = kb.get_task(conn, card)
+        assert (task.status, task.block_recurrences, task.current_run_id) == ("running", 1, run.current_run_id)
+        assert _written(conn) == before
+        assert kb.block_task(conn, card, **stop)
+        task = kb.get_task(conn, card)
+        assert (task.status, task.block_recurrences) == ("blocked", 2)
+
+
+def test_a_repeat_in_any_script_asks_the_same_question(owner):
+    reason = "Die Prüfung geht nicht: 東京 \x00 🚧."
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert _answer(owner, conn, card) == "resumed"
+        assert _stop_again(conn, card, reason=reason) == ("blocked", 2, "blocked")
+        assert kb.list_events(conn, card)[-1].payload["reason"] == reason
+    question = _item(owner, project, card, owner_answer=True)["question"]
+    assert (question["text"], question["choices"]) == (_NEXT_STEP, _NEXT_CHOICES)
+
+
+def test_a_card_that_the_previous_version_hid_gets_no_new_try_from_its_old_answer(owner):
+    """That version sent the stop after an answer to triage. The stop is newer than the answer, so it ended it."""
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert _answer(owner, conn, card) == "resumed"
+        _stop_again(conn, card)
+        _shift(conn, "UPDATE tasks SET status = 'triage' WHERE id = ?", card)
+        _shift(
+            conn, "UPDATE task_events SET kind = ? WHERE id = (SELECT MAX(id) FROM task_events WHERE task_id = ?)",
+            _HIDDEN, card,
+        )
+        assert kb.specify_triage_task(conn, card, author="operator")
+        assert _stop_again(conn, card) == ("triage", 3, _HIDDEN)

@@ -125,7 +125,7 @@ from hermes_cli.kanban_run_metadata_merge import merge_edited_run_metadata, stri
 from hermes_cli.kanban_schedule_stop import capture_worker, stop_after_commit
 from hermes_cli.owner_named_inputs import OWNER_UPLOADER, InputHold, missing_inputs
 from hermes_cli.owner_named_inputs import hold_on_activation
-from hermes_cli.owner_questions import stop_at_review_limit
+from hermes_cli.owner_questions import ANSWERED_EVENT, stop_at_review_limit
 from hermes_cli.sqlite_util import (
     InitLockDirectoryAbsent,
     InitLockUnavailable,
@@ -164,7 +164,7 @@ VALID_INITIAL_STATUSES = {"running", "blocked"}
 # for a human, and the unblock-loop breaker (see ``block_task`` /
 # ``BLOCK_RECURRENCE_LIMIT``) escalates them to ``triage`` if a cron keeps
 # unblocking them only to have the worker re-block for the same reason.
-# Except ``needs_input``: a repeated owner question stays ``blocked``.
+# Repeated owner questions and stops after an owner answer stay ``blocked``.
 # ``None`` = legacy/un-typed block (treated as a generic human blocker).
 VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 
@@ -175,7 +175,7 @@ VALID_BLOCK_KINDS = {"dependency", "needs_input", "capability", "transient"}
 # human-in-the-loop decision. Mirrors the dispatcher's ``DEFAULT_FAILURE_LIMIT``
 # spirit (default 2) but counts a different signal: manual unblock recurrences,
 # not dispatcher spawn/crash/timeout failures.
-# ``needs_input`` is exempt: it stays ``blocked`` (still counted) for the owner.
+# Count both exceptions: ``needs_input`` and a repeat after the owner answered the last stop.
 BLOCK_RECURRENCE_LIMIT = 2
 VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 
@@ -16108,9 +16108,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- the SAME kind can be recognised as a loop.
     block_kind           TEXT,
     -- Unblock-loop counter. Incremented each time a task is re-blocked for the
-    -- same truly-blocked reason after having been unblocked. When it reaches
-    -- BLOCK_RECURRENCE_LIMIT the task is routed to ``triage`` instead of
-    -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
+    -- same truly-blocked reason after having been unblocked. At the limit,
+    -- only needs_input and repeats after the owner's answer stay blocked.
+    -- Route other repeats to triage to stop cron loops. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
     block_recurrences    INTEGER NOT NULL DEFAULT 0,
@@ -27366,6 +27366,19 @@ def edit_completed_task_result(
     return True
 
 
+def _owner_answered_last_stop(conn: sqlite3.Connection, task_id: str) -> bool:
+    # A move can archive a card without an ``archived`` event. Use the same boundaries as the owner feed.
+    stops = ("blocked", "block_loop_detected", "dependency_wait", "gave_up", *_STOP_SUPERSEDING_EVENT_KINDS)
+    # A stop and its answer can share a timestamp. Compare event IDs in one pass over this card.
+    row = conn.execute(
+        "SELECT MAX(CASE WHEN kind = ? THEN id END) > "
+        f"MAX(CASE WHEN kind IN ({','.join('?' for _ in stops)}) THEN id END) "
+        "FROM task_events WHERE task_id = ?",
+        (ANSWERED_EVENT, *stops, task_id),
+    ).fetchone()
+    return bool(row[0])
+
+
 def _block_task_within_txn(
     conn: sqlite3.Connection,
     task_id: str,
@@ -27474,9 +27487,12 @@ def _block_task_within_txn(
     same_cause = prev_kind == kind
     recurrences = prev_recurrences + 1 if same_cause else 1
 
-    # A ``needs_input`` block never goes through the loop breaker: a repeated
-    # owner question takes the ordinary blocked path, its count stored.
-    if recurrences >= BLOCK_RECURRENCE_LIMIT and kind != "needs_input":
+    # Keep the count so the next automatic unblock cannot start a loop.
+    if (
+        recurrences >= BLOCK_RECURRENCE_LIMIT
+        and kind != "needs_input"
+        and not _owner_answered_last_stop(conn, task_id)
+    ):
         # Loop detected — stop letting the unblocker spin this task. Route
         # to triage for a human-in-the-loop decision instead of blocked.
         cur = conn.execute(
@@ -27597,19 +27613,11 @@ def block_task(
       promotes it automatically once its parents finish. No human, no cron, no
       retry storm. This is Dale's "Type 2 — dependency blocked".
 
-    * ``needs_input`` / ``capability`` / ``None`` — "truly blocked" (Dale's
-      "Type 1"). Lands in ``blocked`` for a human. BUT: each time such a task
-      is re-blocked for the SAME kind after having been unblocked, the
-      unblock-loop counter (``block_recurrences``) increments. When it reaches
-      :data:`BLOCK_RECURRENCE_LIMIT`, the task is routed to ``triage`` instead
-      of ``blocked`` — breaking the cron-unblock ↔ worker-re-block loop and
-      forcing a human-in-the-loop triage decision. Except ``needs_input``: a
-      repeated owner question stays ``blocked`` with its count stored, so it
-      keeps waiting for the owner.
-
-    * ``transient`` — treated like a generic block for routing, but a worker
-      can use it to signal "this might clear on its own"; it still participates
-      in the loop breaker so a forever-flaky task eventually escalates.
+    * All other kinds, including ``transient`` and ``None``, increment
+      ``block_recurrences`` on each repeat of the same kind. At or above
+      :data:`BLOCK_RECURRENCE_LIMIT`, the task goes to ``triage`` to stop
+      automatic unblock loops. A ``needs_input`` stop or a repeat after the
+      owner answered the last stop stays ``blocked`` with its count intact.
 
     Returns True on any successful transition (to ``blocked``, ``todo``, or
     ``triage``), False when the task wasn't in a blockable state.
