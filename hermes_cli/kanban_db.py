@@ -27373,11 +27373,11 @@ def edit_completed_task_result(
 
 
 def _owner_answered_last_stop(conn: sqlite3.Connection, task_id: str) -> bool:
-    # A card can also be archived by a move, or with the card that it follows up: ``owner_answer_expired``.
+    # Limit accepted by the owner on 2026-12-27: for a card archived and put back, one question too many is fine,
+    # and no question is fine too. This also holds with an old archive record, and after a deletion or a cleanup.
     stops = ("blocked", "block_loop_detected", "dependency_wait", "gave_up", "owner_answer_expired",
-             *_STOP_SUPERSEDING_EVENT_KINDS)
-    # A stop and its answer can share a timestamp. Compare event IDs in one pass over this card.
-    answer, stop = conn.execute(
+             *_STOP_SUPERSEDING_EVENT_KINDS)  # Archived by a move, or with the card it follows up: owner_answer_expired
+    answer, stop = conn.execute(  # A stop and its answer can share a timestamp. Compare event IDs in one pass.
         "SELECT MAX(CASE WHEN kind = ? THEN id END), "
         f"MAX(CASE WHEN kind IN ({','.join('?' for _ in stops)}) THEN id END) FROM task_events WHERE task_id = ?",
         (ANSWERED_EVENT, *stops, task_id),
