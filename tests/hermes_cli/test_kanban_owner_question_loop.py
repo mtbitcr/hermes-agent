@@ -4,8 +4,8 @@ A ``needs_input`` block asks the owner a question. When the worker raises the
 same question a second time (blocked, unblocked, run again, blocked again),
 the unblock-loop breaker must not move the task to ``triage``, where the owner
 never sees it: the task stays ``blocked`` and stays listed as waiting on the
-owner. Every other kind keeps the loop breaker, so a repeated capability block
-still goes to ``triage``.
+owner. A repeated capability block still goes to ``triage`` when the owner
+did not answer the last stop.
 """
 
 from __future__ import annotations
