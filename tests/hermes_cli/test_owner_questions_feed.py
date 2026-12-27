@@ -2360,6 +2360,10 @@ _FAULTS = {
         lambda action, table, *_rest: sqlite3.SQLITE_DENY
         if action == sqlite3.SQLITE_READ and table == "task_events" else sqlite3.SQLITE_OK
     ),
+    "the read of the receipts": lambda conn: conn.set_authorizer(
+        lambda action, _none, function, *_rest: sqlite3.SQLITE_DENY
+        if (action, function) == (sqlite3.SQLITE_FUNCTION, "json_valid") else sqlite3.SQLITE_OK
+    ),
     "the write of the stop": lambda conn: conn.execute(
         "CREATE TEMP TRIGGER stop_fails BEFORE INSERT ON main.task_events WHEN NEW.kind = 'blocked' "
         "BEGIN SELECT RAISE(ABORT, 'disk fault'); END"
@@ -2446,6 +2450,17 @@ def _archived_with(conn, card: str, followup: str) -> bool:
     return kb.archive_task(conn, card) and kb.get_task(conn, followup).status == "archived"
 
 
+def _archived_by_an_earlier_version(conn, card: str, followup: str) -> bool:
+    """The same archive as an earlier version stored it: its only trace is the receipt on the main card."""
+    newest = kb.list_events(conn, followup)[-1].id
+    archived = _archived_with(conn, card, followup)
+    _shift(conn, "DELETE FROM task_events WHERE task_id = ? AND id > ?", followup, newest)
+    return archived
+
+
+_ARCHIVES = {"this version": _archived_with, "an earlier version": _archived_by_an_earlier_version}
+
+
 def _asks(owner, project: dict, card: str) -> tuple[dict | None, list[str]]:
     """The question of the card on Decisions, and each line that waits for the owner on the page of its Project."""
     item = _found(owner, card, owner_answer=True)
@@ -2489,27 +2504,33 @@ def test_the_answer_of_a_followup_counts_for_one_stop_while_its_main_card_is_not
         _card, followup = _answered_followup(owner, conn, project)
         if other:
             assert _archived_with(conn, *_answered_followup(owner, conn, project, "Check the form"))
-        assert kb.unblock_task(conn, followup)
+        assert _set_on_the_board(conn, followup, "todo", "ready")
         assert _stop_again(conn, followup) == ("blocked", 2, "blocked")
     question, waits = _asks(owner, project, followup)
     assert (question["text"], question["choices"], waits) == (_NEXT_STEP, _NEXT_CHOICES, [_NEXT_LINE])
 
 
-def test_an_answer_after_the_archive_of_the_main_card_counts_for_the_stop_that_it_answers(owner):
+@pytest.mark.parametrize("other", [False, True], ids=["alone", "another main card is archived later"])
+@pytest.mark.parametrize("version", _ARCHIVES)
+def test_an_answer_after_the_archive_of_the_main_card_counts_for_the_stop_that_it_answers(owner, version, other):
     project = _project(owner)
     with _board(project) as conn:
         card, followup = _answered_followup(owner, conn, project)
-        assert _archived_with(conn, card, followup) and _set_on_the_board(conn, followup, "ready")
+        assert _ARCHIVES[version](conn, card, followup) and _set_on_the_board(conn, followup, "ready")
         assert _failed_to_start(conn, followup)
         stop = _item(owner, project, followup, owner_answer=True)["question"]["stop_ref"]
         assert oq.accept_answer(conn, followup, stop, 1, None, owner=owner) == "resumed"
+        if other:
+            assert _ARCHIVES[version](conn, *_answered_followup(owner, conn, project, "Check the form"))
         assert _stop_again(conn, followup) == ("blocked", 2, "blocked")
+    question, waits = _asks(owner, project, followup)
+    assert (question["text"], question["choices"], waits) == (_NEXT_STEP, _NEXT_CHOICES, [_NEXT_LINE])
 
 
 @pytest.mark.parametrize(
     ("answered", "gone", "kinds"),
     [
-        (True, None, ["archived"]),
+        (True, None, ["owner_answer_expired"]),
         (False, None, []),
         (True, "DELETE FROM task_events WHERE task_id = ?", []),
     ],
@@ -2566,7 +2587,7 @@ def _event_unwritable(conn, card: str, kind: str) -> None:
 
 _ARCHIVE_FAULTS = {
     "the read of the answer": lambda conn, _card, followup: _history_unreadable_from_the_archive_of(conn, followup),
-    "the end of the answer": lambda conn, _card, followup: _event_unwritable(conn, followup, "archived"),
+    "the end of the answer": lambda conn, _card, followup: _event_unwritable(conn, followup, "owner_answer_expired"),
     "the receipt": lambda conn, card, _followup: _event_unwritable(conn, card, "review_followup_archived"),
 }
 
@@ -2590,14 +2611,128 @@ def test_an_archive_that_cannot_end_the_answer_of_the_followup_changes_neither_c
         assert _archived_with(conn, card, followup)
 
 
-def test_the_answer_of_a_followup_that_the_previous_version_archived_counts_one_last_time(owner):
-    """That version left no record of the archive on the follow-up. The owner is asked once more, and then it ends."""
+@pytest.mark.parametrize("clock", [0, -_LATER], ids=["the clock went on", "the clock was set back"])
+def test_a_followup_that_an_earlier_version_archived_gets_no_new_try_from_its_old_answer(owner, clock):
+    """Only the receipt on the main card tells of that archive. It is newer than the answer, so it ended it."""
     project = _project(owner)
     with _board(project) as conn:
         card, followup = _answered_followup(owner, conn, project)
-        assert _archived_with(conn, card, followup)
-        _shift(conn, "DELETE FROM task_events WHERE task_id = ? AND kind = 'archived'", followup)
+        assert _archived_by_an_earlier_version(conn, card, followup)
+        moved_clock = "UPDATE task_events SET created_at = created_at + ? WHERE kind = 'review_followup_archived'"
+        _shift(conn, moved_clock, clock)
         assert _set_on_the_board(conn, followup, "ready")
-        assert _stop_again(conn, followup) == ("blocked", 2, "blocked")
+        assert _stop_again(conn, followup) == ("triage", 2, _HIDDEN)
+    assert _asks(owner, project, followup) == (None, [])
+
+
+# Payloads of a receipt that is broken or names something else than the card.
+_OTHER_RECEIPTS = {
+    "no payload": lambda _card: None,
+    "empty text": lambda _card: "",
+    "no JSON": lambda card: f"closed {card}",
+    "cut off": lambda card: json.dumps({"followup_task_id": card})[:-1],
+    "bytes": lambda card: b"\xff\x00" + card.encode(),
+    "an empty payload": lambda _card: "{}",
+    "no followup_task_id": lambda card: json.dumps({"task_id": card}),
+    "a list": lambda card: json.dumps([card]),
+    "the bare name": lambda card: json.dumps(card),
+    "null": lambda _card: json.dumps({"followup_task_id": None}),
+    "zero": lambda _card: json.dumps({"followup_task_id": 0}),
+    "a negative number": lambda _card: json.dumps({"followup_task_id": -1}),
+    "a truth value": lambda _card: json.dumps({"followup_task_id": True}),
+    "a list of names": lambda card: json.dumps({"followup_task_id": [card]}),
+    "an object": lambda card: json.dumps({"followup_task_id": {"id": card}}),
+    "an empty name": lambda _card: json.dumps({"followup_task_id": ""}),
+    "a longer name in another script": lambda card: json.dumps({"followup_task_id": f"{card}東京"}, ensure_ascii=False),
+    "a longer name after a NUL": lambda card: json.dumps({"followup_task_id": f"{card}\x00t"}),
+    "a longer name after a raw NUL": lambda card: '{"followup_task_id": "' + card + '\x00t"}',
+}
+
+
+@pytest.mark.parametrize("receipt", _OTHER_RECEIPTS)
+def test_a_receipt_that_does_not_name_the_card_ends_no_answer_and_makes_no_stop_fail(owner, receipt):
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project)
+        _shift(
+            conn,
+            "INSERT INTO task_events (task_id, kind, payload, created_at) "
+            "SELECT ?, 'review_followup_archived', ?, MAX(created_at) FROM task_events",
+            card, _OTHER_RECEIPTS[receipt](followup),
+        )
         assert kb.unblock_task(conn, followup)
-        assert _stop_again(conn, followup) == ("triage", 3, _HIDDEN)
+        assert _stop_again(conn, followup) == ("blocked", 2, "blocked")
+
+
+def test_receipts_that_cannot_be_read_do_not_touch_a_repeat_without_an_answer(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card = _stopped(conn, project, "Check the page", kind="capability")
+        assert kb.unblock_task(conn, card)
+        run = kb.claim_task(conn, card)
+        _FAULTS["the read of the receipts"](conn)
+        assert kb.block_task(conn, card, kind="capability", reason=_PLAIN, expected_run_id=run.current_run_id)
+        conn.set_authorizer(None)
+        task = kb.get_task(conn, card)
+        assert (task.status, task.block_recurrences) == ("triage", 2)
+
+
+# A chat that follows a card hears of it until the card itself is archived.
+
+_CHAT = "chat-1"
+
+
+def _sent_by_the_gateway() -> list[str]:
+    """One run of the watcher in the gateway, with an adapter that records what it sends."""
+    from tests.gateway.test_kanban_notifier import RecordingAdapter, _make_runner, _run_one_notifier_tick
+
+    adapter = RecordingAdapter()
+    with pytest.MonkeyPatch.context() as patch:
+        asyncio.run(_run_one_notifier_tick(patch, _make_runner(adapter)))
+    return [sent["text"] for sent in adapter.sent]
+
+
+def _shown_in_the_terminal() -> list[str]:
+    from tui_gateway.server import _collect_kanban_notifications
+
+    return _collect_kanban_notifications({"session_key": _CHAT})
+
+
+# Each reader that tells a chat about a card: the platform of the chat, one run, and what it tells of a follow-up that
+# goes back to work and stops again. The terminal tells nothing of the hidden state.
+_POLLERS = {
+    "the gateway watcher": ("telegram", _sent_by_the_gateway, ["→ ready", "routed to TRIAGE"]),
+    "the terminal session poller": ("tui", _shown_in_the_terminal, ["→ ready"]),
+}
+
+
+@pytest.mark.parametrize("poller", _POLLERS)
+def test_the_chat_of_an_answered_followup_stays_when_its_main_card_is_archived(owner, poller):
+    """That archive ends the answer and not the chat, because the follow-up can still go back to work."""
+    platform, poll, told = _POLLERS[poller]
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project)
+        kb.add_notify_sub(conn, task_id=followup, platform=platform, chat_id=_CHAT)
+        assert poll() == []
+        assert _archived_with(conn, card, followup)
+        assert poll() == [] and len(kb.list_notify_subs(conn, task_id=followup)) == 1
+        assert _set_on_the_board(conn, followup, "ready")
+        assert _stop_again(conn, followup) == ("triage", 2, _HIDDEN)
+        updates = poll()
+        assert len(updates) == len(told)
+        assert all(followup in update and state in update for update, state in zip(updates, told))
+        assert len(kb.list_notify_subs(conn, task_id=followup)) == 1
+    assert _asks(owner, project, followup) == (None, [])
+
+
+@pytest.mark.parametrize("poller", _POLLERS)
+def test_a_direct_archive_of_an_answered_followup_ends_its_chat(owner, poller):
+    platform, poll, _told = _POLLERS[poller]
+    project = _project(owner)
+    with _board(project) as conn:
+        _card, followup = _answered_followup(owner, conn, project)
+        kb.add_notify_sub(conn, task_id=followup, platform=platform, chat_id=_CHAT)
+        assert poll() == [] and len(kb.list_notify_subs(conn, task_id=followup)) == 1
+        assert kb.archive_task(conn, followup)
+        assert poll() == [] and kb.list_notify_subs(conn, task_id=followup) == []

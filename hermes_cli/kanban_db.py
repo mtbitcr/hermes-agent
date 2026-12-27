@@ -23596,11 +23596,12 @@ def _append_event(
     """
     carrier = named_carrier(kind, payload)
     held = carrier is not None and not _parents_satisfied(conn, carrier)
-    # An archive ends the owner's answer, also on a follow-up that it takes along. The receipt stays the newest record.
+    # An archive ends the owner's answer, also on a follow-up that it takes along. It must not end the chat about that
+    # card, as ``archived`` would: the card can go back to work. The receipt stays the newest record.
     if kind == "review_followup_archived" and payload and conn.execute(
         "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ?", (payload["followup_task_id"], ANSWERED_EVENT)
     ).fetchone():
-        _append_event(conn, payload["followup_task_id"], "archived")
+        _append_event(conn, payload["followup_task_id"], "owner_answer_expired")
     now = int(time.time())
     pl = json.dumps(payload, ensure_ascii=False) if payload else None
     conn.execute(
@@ -27372,16 +27373,20 @@ def edit_completed_task_result(
 
 
 def _owner_answered_last_stop(conn: sqlite3.Connection, task_id: str) -> bool:
-    # A move can archive a card without an ``archived`` event. Use the same boundaries as the owner feed.
-    stops = ("blocked", "block_loop_detected", "dependency_wait", "gave_up", *_STOP_SUPERSEDING_EVENT_KINDS)
+    # A card can also be archived by a move, or with the card that it follows up: ``owner_answer_expired``.
+    stops = ("blocked", "block_loop_detected", "dependency_wait", "gave_up", "owner_answer_expired",
+             *_STOP_SUPERSEDING_EVENT_KINDS)
     # A stop and its answer can share a timestamp. Compare event IDs in one pass over this card.
-    row = conn.execute(
-        "SELECT MAX(CASE WHEN kind = ? THEN id END) > "
-        f"MAX(CASE WHEN kind IN ({','.join('?' for _ in stops)}) THEN id END) "
-        "FROM task_events WHERE task_id = ?",
+    answer, stop = conn.execute(
+        "SELECT MAX(CASE WHEN kind = ? THEN id END), "
+        f"MAX(CASE WHEN kind IN ({','.join('?' for _ in stops)}) THEN id END) FROM task_events WHERE task_id = ?",
         (ANSWERED_EVENT, *stops, task_id),
     ).fetchone()
-    return bool(row[0])
+    # Earlier versions left only the receipt on that other card. Read above the answer, never the whole history.
+    return None not in (answer, stop) and answer > stop and conn.execute(
+        "SELECT 1 FROM task_events WHERE id > ? AND kind = 'review_followup_archived' "
+        "AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.followup_task_id') END = ?", (answer, task_id)
+    ).fetchone() is None
 
 
 def _block_task_within_txn(
@@ -27493,11 +27498,7 @@ def _block_task_within_txn(
     recurrences = prev_recurrences + 1 if same_cause else 1
 
     # Keep the count so the next automatic unblock cannot start a loop.
-    if (
-        recurrences >= BLOCK_RECURRENCE_LIMIT
-        and kind != "needs_input"
-        and not _owner_answered_last_stop(conn, task_id)
-    ):
+    if recurrences >= BLOCK_RECURRENCE_LIMIT and kind != "needs_input" and not _owner_answered_last_stop(conn, task_id):
         # Loop detected — stop letting the unblocker spin this task. Route
         # to triage for a human-in-the-loop decision instead of blocked.
         cur = conn.execute(
@@ -27618,11 +27619,10 @@ def block_task(
       promotes it automatically once its parents finish. No human, no cron, no
       retry storm. This is Dale's "Type 2 — dependency blocked".
 
-    * All other kinds, including ``transient`` and ``None``, increment
-      ``block_recurrences`` on each repeat of the same kind. At or above
-      :data:`BLOCK_RECURRENCE_LIMIT`, the task goes to ``triage`` to stop
-      automatic unblock loops. A ``needs_input`` stop or a repeat after the
-      owner answered the last stop stays ``blocked`` with its count intact.
+    * All other kinds, including ``transient`` and ``None``, count each repeat of the same
+      kind in ``block_recurrences``. At or above :data:`BLOCK_RECURRENCE_LIMIT`, the task
+      goes to ``triage`` to stop unblock loops. A ``needs_input`` stop or a repeat after
+      the owner answered the last stop stays ``blocked`` with its count intact.
 
     Returns True on any successful transition (to ``blocked``, ``todo``, or
     ``triage``), False when the task wasn't in a blockable state.
