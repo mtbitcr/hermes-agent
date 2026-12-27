@@ -3789,6 +3789,46 @@ def test_result_files_never_suggest_a_name_that_glues_its_secret_together(projec
     assert _states(project) == {f"Document {number}": state for number, state in enumerate(names.values())}
 
 
+@pytest.mark.parametrize("entry", ["id {0.id}", "{0.filename} (id {0.id})"], ids=["id", "name"])
+@pytest.mark.parametrize("state, spellings, names", [
+    ("unknown", [str], """
+        WLAN-SCHLUESSEL-Blume7Haus.txt wlan-schluessel-blume7haus.txt SCHLUESSEL=4711.txt schluessel=4711.txt
+        PASSWORTSOMMER2026.txt passwortsommer2026.txt PasswortSommer2026.txt PASSWORTSOMMER.txt
+        CLIENTSECRET4711ABC.txt clientsecret4711abc.txt clientsecretblume.txt
+        APITOKEN4711.txt apitoken4711.txt apitokenblume.txt APITokenBlume7.txt"""),
+    # The label ends the word, stands behind an abbreviation or between other letters, or holds an umlaut.
+    ("unknown", [str, str.lower, str.upper], """
+        Blume7HausToken.txt Blume7HausClientSecret.txt WLANSchluessel-Blume7Haus.txt DBPasswortBlume.txt
+        Zugangscodeblume.txt ApiKeyBlume.txt Kennwort47.txt Passwoerter-Blume.txt Tuercode-4711.txt
+        WLAN-Schlu\u0308ssel-Blume7Haus.txt SecurityQuestion4711.txt SeedphraseBlume.txt Geheimwortblume.txt
+        Schlie\xdffachcodeBlume.txt SecretBlume.txt"""),
+    # The "ae" where a first name meets the label is no umlaut. Some secret rules read "Pass" only with a capital.
+    ("unknown", [str, str.lower, str.upper], """
+        AnnaEntsperrwort.txt BlumeSecrets.txt BenutzerdatenBlume.txt HausPass=4711.txt"""),
+    # A short label counts as a word of its own, and some of the secret rules read it only in capitals.
+    ("unknown", [str, str.lower, str.upper], "TAN-4711.txt Puk_4711.txt OTP.4711.txt CVV=123.txt PIN-4711.txt"),
+    ("recommended", [str, str.lower, str.upper], """
+        Speisekarte_Januar_2027.pdf FlyerCafeAnna2026.pdf Neue-Preise-Buero-v2.1.pdf Schluesseldienst-Flyer-2026.pdf
+        Kompass-Wanderkarte-2026.pdf Passfoto-Anna.pdf Pinnwand-Cafe-2026.pdf Tanzkurs-Fruehling-2026.pdf
+        Keyboard-Noten.pdf Barcode-Etiketten-2026.pdf WLANKeyboard-Anleitung.pdf Tokenizer-Report-2026.pdf
+        Autokennzeichen-Liste-2026.pdf Verlosung-2026.pdf Design-Tokens-2026.pdf Secretary-Tasks-2026.pdf"""),
+], ids=["reported", "glued", "joint", "short", "harmless"])
+def test_result_files_read_a_secret_in_a_file_name_alike_in_every_case(project, entry, state, spellings, names):
+    """Capitals or small letters say nothing about a secret. A short label inside a harmless word is none."""
+    names = [spelled(name) for name in names.split() for spelled in spellings]
+    for number, name in enumerate(names):
+        with _board(project) as conn:
+            card = kanban_db.create_task(conn, project_id=project["id"], title=f"Document {number}", assignee="worker")
+            run = kanban_db.claim_task(conn, card).current_run_id
+            kanban_db.store_attachment_bytes(
+                conn, card, name, b"example", board=project["board"], expected_run_id=run)
+            stored, = kanban_db.list_attachments(conn, card)
+            assert kanban_db.complete_task(
+                conn, card, summary="Document", metadata={"use_attachments": entry.format(stored)})
+    states = _states(project)
+    assert {name: states[f"Document {number}"] for number, name in enumerate(names)} == dict.fromkeys(names, state)
+
+
 @pytest.mark.parametrize("record, states", [
     ("attached", {}),
     # The files need the finish only for its run and its place in the order. Its own words choose nothing.
@@ -3858,6 +3898,136 @@ def test_result_files_read_exactly_the_form_that_the_workers_are_taught(project,
     assert several["state"] == "recommended"
     assert {row["attachment_id"]: row["role"] for row in several["files"]} == {
         "2": "earlier", **dict.fromkeys("3456", "recommended")}
+
+
+def _read_from_workers(project, handover, rows) -> list[tuple]:
+    """The rows as the owner's list shows them. Each row is one card that goes through the real tools.
+
+    A row holds the two entries, "unknown" or the role of each file that has one, and other names for the first
+    files. ``{1}`` stands for the id of the card's first file, also inside a name.
+    """
+    cards = {}
+    for row in rows:
+        use, ignore, _, *names = row
+        card = _new_card(project, "Flyer")
+        with _board(project) as conn:
+            run = kanban_db.claim_task(conn, card).current_run_id
+            last, = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_attachments").fetchone()
+        typed = json.dumps({"metadata": {key: entry for key, entry in (
+            ("use_attachments", use), ("ignore_attachments", ignore)) if entry}, "summary": "Flyer", "names": [
+                *names, *("draft.txt", "final.txt", "third.txt", "fourth.txt")[len(names):]]})
+        typed = json.loads(re.sub(r"\{([1-4])\}", lambda place: str(last + int(place[1])), typed))
+        with pytest.MonkeyPatch.context() as worker:
+            _pinned_to(worker, project["board"], card, get_hermes_home(), HERMES_KANBAN_RUN_ID=run)
+            for name in typed.pop("names"):
+                assert "error" not in json.loads(kanban_tools._handle_attach({
+                    "filename": name, "content_base64": base64.b64encode(name.encode()).decode()}))
+            assert "error" not in json.loads(getattr(kanban_tools, handover.replace("kanban", "_handle"))(typed))
+        if handover == "kanban_request_review":
+            _reviewer_approves(project, card)
+        cards[last] = row
+    seen = {}
+    for group in _files(project)["groups"]:
+        roles = {int(file["attachment_id"]): file["role"] for file in group["files"]}
+        last = min(roles) - 1
+        seen[last] = "unknown" if group["state"] == "unknown" else {
+            number - last: role for number, role in roles.items() if role != "other"}
+    return [(row[0], row[1], seen[last], *row[3:]) for last, row in cards.items()]
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("rows", [
+    pytest.param([
+        ("id {1}", "id {1}: replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "(id {1}): replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "ids {1}, {3}: replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "id {1} and id {3}: replaced by final.txt (id {2})", "unknown"),
+        ("id {3}", "(IDs {1}, {3}) : Replaced by final.txt (ID {2})", "unknown"),
+        ("draft.txt (id {1})", "id {1} : see id {3}, replaced by final.txt (id {2}): print that one", "unknown"),
+    ], id="the worker ignores the file it names as final"),
+    pytest.param([
+        ("id {1}", "id {1} - replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "id {1}, replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "id {1} replaced by final.txt (id {2})", "unknown"),
+        ("id {1}", "old copy id {1}, now final.txt (id {2})", "unknown"),
+        ("id {1}", "draft.txt (id {1}) replaced by final.txt (id {2})", "unknown"),
+        ("id {3}", "ids {1}, {3} replaced by final.txt (id {2}): print that one", "unknown"),
+        # That number belongs to no file of this work.
+        ("id {1}", "id {1} replaced by final.txt (id 999)", "unknown"),
+        ("id {1}", "id {1} replaced by final.txt (id 0)", "unknown"),
+        (None, "id {1} replaced by final.txt (id {2})", {}),
+    ], id="without a colon"),
+    pytest.param([
+        ("final.txt (id {2})", "id {1}: replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+        ("final.txt (id {2})", "(id {1}): replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+        ("final.txt (id {2})", "ids {1}, {3}: replaced by final.txt (id {2})",
+         {1: "earlier", 2: "recommended", 3: "earlier"}),
+        ("final.txt (id {2})", "id {1} : broken", {1: "may_not_open", 2: "recommended"}),
+    ], id="the final file keeps its suggestion"),
+    pytest.param([
+        (f"{opening}: {reason} (id {{2}})", None, "unknown", *names)
+        for opening, reason in (("id {1}", "replaces old.txt"), ("(id {1})", "replaces old.txt"),
+                                ("ids {1}, {3}", "replace old.txt"))
+        for names in ((), ("draft.txt", f"{opening}: {reason}"))
+    ], id="a reason behind a final file"),
+    pytest.param([
+        ("notes id {2}.txt (id {1})", None, {1: "recommended"}, "notes id {2}.txt"),
+        ("Flyer: Anna.pdf (id {1})", None, {1: "recommended"}, "Flyer: Anna.pdf"),
+        ("ÖFFNUNG: id {2}, Café 🍰.txt (id {1})", None, {1: "recommended"}, "ÖFFNUNG: id {2}, Café 🍰.txt"),
+        ("id {2}", "notes id {2}.txt (id {1}): old", {1: "earlier", 2: "recommended"}, "notes id {2}.txt"),
+        ("id {1}", "wrong.pdf (id {4}): obsolete", {1: "recommended"}),
+        ("id {1}", "wrong.pdf (id {4}): replaced by id {1}", {1: "recommended"}),
+        ("id {2}", "draft.txt (id {1}): replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+    ], id="a stored name can hold an id or a colon"),
+])
+def test_result_files_never_let_a_file_name_run_over_the_reference_that_opens_the_line(project, handover, rows):
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("entries", [
+    pytest.param({
+        "id {1}: replaced by\nid {2} instead: print this one": {1: "earlier"},
+        "id {1}: replaced by\nid {2} because this draft is broken: use the new copy": {1: "earlier"},
+        "id {1} replaced by\nid {2} instead: print this one": {1: "earlier"},
+        "id {1} replaced by\nid {2} because this draft is broken": {1: "earlier"},
+        "id {1}: old\nid {2} instead: see there\nid {4} too: really": {1: "earlier"},
+        "draft.txt (id {1}) replaced by\nfinal.txt (id {2})": {},
+        "id {1} replaced by final.txt (id {2})\nid {4} is an older one": {},
+        # A file that a reason only mentions is still no safe suggestion.
+        "id {1}: replaced by\nid {3} instead: print this one": "unknown",
+        "id {1} replaced by\nid {3} because this draft is broken": "unknown",
+    }, id="a reason goes on"),
+    pytest.param({
+        "id {1}: wrong internal index\nid {2}: draft": {1: "may_not_open", 2: "earlier"},
+        "id {1}: old\n(id {2}): old": {1: "earlier", 2: "earlier"},
+        "id {1}: old\nids {2}, {4}: old": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "id {1}: old\nfinal.txt (id {2}): broken": {1: "earlier", 2: "may_not_open"},
+        "id {1} is old\nid {2} : broken": {1: "earlier", 2: "may_not_open"},
+        # Nothing tells this reason from an entry of its own.
+        "id {1}: replaced by\nid {2}: final version": {1: "earlier", 2: "earlier"},
+        # A plain list over several lines gives no reason.
+        "id {1}\nid {2}": {1: "earlier", 2: "earlier"},
+        "id {1},\nid {2} and\nid {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "draft.txt (id {1})\nfinal.txt (id {2})": {1: "earlier", 2: "earlier"},
+    }, id="each line is an entry"),
+])
+def test_result_files_end_a_reason_only_at_a_complete_reference_with_a_colon(project, handover, entries):
+    rows = [("id {3}", entry.replace("\n", end), roles if roles == "unknown" else {**roles, 3: "recommended"})
+            for entry, roles in entries.items() for end in ("\n", "\r\n")]
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+def test_result_files_start_no_reason_inside_a_stored_name_or_in_another_entry(project, handover):
+    rows = [
+        ("id {3}", "notes id {2}.txt (id {1})\nid {4}", {1: "earlier", 3: "recommended", 4: "earlier"},
+         "notes id {2}.txt"),
+        ("notes id {2}.txt (id {1})\nid {3}", None, {1: "recommended", 3: "recommended"}, "notes id {2}.txt"),
+        ("id {3}", ["id {1}: old", "id {2} old"], {1: "earlier", 2: "earlier", 3: "recommended"}),
+        ("id {3}", {"a": "id {1} old", "b": "id {2}"}, {1: "earlier", 2: "earlier", 3: "recommended"}),
+    ]
+    assert _read_from_workers(project, handover, rows) == rows
 
 
 def _makes_a_file(project, card, name, finish=kanban_db.complete_task, run=None, entry=None) -> int:

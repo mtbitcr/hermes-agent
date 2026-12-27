@@ -1652,7 +1652,13 @@ def _shown_title(value: Any) -> str:
 _JOIN_IDS = r"(?:,\s*(?:and\s+)?|\s+and\s+)"
 _ID_LIST = re.compile(
     rf"\b(?:ids\s+[0-9]+(?:{_JOIN_IDS}(?:id\s+)?[0-9]+)*|id\s+[0-9]+(?:{_JOIN_IDS}id\s+[0-9]+)*)", re.I)
+# A whole list at the start of a line, up to its colon.
+_LISTED_FILES = re.compile(rf"(?:{_ID_LIST.pattern}|\({_ID_LIST.pattern}\))\s*(?=:|$)", re.I)
 _NAMED_FILE = re.compile(r"(.+?) \(id ([0-9]+)\)(?=:|$)", re.I)
+# Words behind a list start a reason also without a colon: "id 1 replaced by". An "and" can only join the next list.
+# Each part keeps what it took. Otherwise a long list without such words is tried again from every number in it.
+_REASON_BEHIND = re.compile(
+    rf"(?>{_ID_LIST.pattern}\b)[\W\d_]*+(?:and\b[\W\d_]*+)?(?!(?:and|ids?)\b)[^\W\d_]", re.I)
 _OPENING_WARNING = re.compile(r"\b(?:may not open|does not open|broken|wrong internal index)\b", re.I)
 _DENIAL = re.compile(r"\b(?:not broken|no wrong internal index|no longer|isn't broken)\b", re.I)
 
@@ -1674,44 +1680,48 @@ def _record(raw):
     return record if isinstance(record, dict) else None
 
 
-def _references(line, *, use, continued=False):
+def _attachment_number(digits):
+    return int(digits) if len(digits) <= 19 and not digits.startswith("0") else None
+
+
+def _opening(line, originals):
+    """The reference that opens a line, and its stored name: "" for a list, None for words that are no stored name."""
+    # The list goes first, because a file name can run across the colon behind it and take the id of the reason.
+    entry = _LISTED_FILES.match(line) or _NAMED_FILE.match(line)
+    if not entry or entry.re is not _NAMED_FILE:
+        return entry, ""
+    row = originals.get(_attachment_number(entry[2]))
+    return entry, entry[1] if row is not None and row["filename"] == entry[1] else None
+
+
+def _references(line, originals, *, use, continued=False):
     """The numbers in a line. One without a role is only mentioned, but it still contradicts a suggestion."""
-    named = _NAMED_FILE.match(line)
-    if named:
-        explanation = line[named.end():]
-    else:
-        label, _, explanation = line.partition(":")
-        label = label.strip()
-        if label.startswith("(") and label.endswith(")"):
-            label = label[1:-1]
-    entry = named or _ID_LIST.fullmatch(label)
+    entry, name = _opening(line, originals)
+    reason = line[entry.end():] if entry else line
     # A reason can name the copy that the worker replaced. Never select part of a line.
-    if use and (not entry or re.search(r"\bids?\b", explanation, re.I)):
+    if use and (not entry or re.search(r"\bids?\b", reason, re.I)):
         return
     # A stored name can contain a warning or even another id. Only parse the reference and reason.
-    start = named.end(1) if named else 0
-    matches = list(_ID_LIST.finditer(line, start))
-    reason = line[named.end():] if named else line
+    # Other words in front of an id are prose. They can hold the reference that the line is about.
+    matches = list(_ID_LIST.finditer(line, len(name or "")))
     caution = len(matches) == 1 and _OPENING_WARNING.search(reason) and not _DENIAL.search(reason)
     if re.search(r"\bids?\s+[^\s0-9]", reason, re.I):
-        yield None, None, "unknown"
+        yield None, "unknown"
     # Behind an earlier copy the reason names the file that replaced it. That file is no earlier copy.
     # In prose only a single list that opens the line says what the line is about.
-    clear = not continued and (entry or len(matches) == 1 and _ID_LIST.match(line))
+    clear = not continued and name is not None and (entry or len(matches) == 1 and _ID_LIST.match(line))
     if entry:
-        matches = [match for match in matches if match.end() <= len(line) - len(explanation)]
+        matches = [match for match in matches if match.end() <= entry.end()]
     for match in matches:
         # Never turn the prefix of a decimal or an alphanumeric token into a selection.
-        if re.match(r"[\w/-]|\.[0-9]", line[match.end():match.end() + 2]):
-            yield None, None, "unknown"
+        if name is not None and re.match(r"[\w/-]|\.[0-9]", line[match.end():match.end() + 2]):
+            yield None, "unknown"
             continue
-        name = named[1] if named and match.end() == named.end(2) else None
         for digits in re.findall(r"[0-9]+", match[0]):
-            number = int(digits) if len(digits) <= 19 and not digits.startswith("0") else None
-            yield number, name, None if not clear else "may_not_open" if caution else "earlier"
+            yield _attachment_number(digits), None if not clear else "may_not_open" if caution else "earlier"
 
 
-def _hint_lines(value, *, use):
+def _hint_lines(value, originals, *, use):
     if isinstance(value, str):
         value = [value]
     elif isinstance(value, dict) and len(value) <= _MAX_ENTRIES:
@@ -1726,8 +1736,10 @@ def _hint_lines(value, *, use):
             # A worker can wrap a reason onto the next line. Its ID can name the draft that the final file replaces.
             if use and explained:
                 return None
-            lines.append((line, explained and ":" not in line))
-            explained = explained or ":" in line
+            # A colon alone does not end that reason. The line has to open with a whole reference before its colon.
+            reference, name = _opening(line, originals)
+            lines.append((line, explained and not (reference and line[reference.end():])))
+            explained = explained or ":" in line or not name and bool(_REASON_BEHIND.search(line))
     return lines
 
 
@@ -1735,10 +1747,31 @@ def _base_media_type(row):
     return (row["content_type"] or "").partition(";")[0].strip().lower()
 
 
+# A filename also joins a label to more letters, and leaves out the sign inside it. The names of a password come from
+# the rules for whole words. Short ones such as "pin" or "key" also stand inside harmless words, so they count only
+# alone. "Pass" also counts in "Hauspass=4711", because the rules read it there only with a capital.
+_GLUED_LABEL = re.compile(
+    r"(?<![^\W\d_])(?:(?:pins|puk|tan|otp|cv[vc])(?![^\W\d_])|token(?!i[sz]|s\b)|secret(?!ar|i|ly))"
+    r"|(?:token|secrets?)(?![^\W\d_])|pass(?=\s*[:=])|(?P<name>"
+    r"(?:pass|kenn|zugangs|geheim|schlüssel|merk|lösungs|kode|anmelde|entsperr|zutritts)w[öo]rt"
+    r"|(?:zugangs|anmelde)kennung|benutzerdaten(?!ban)|kennziffer|parole|passkey|entsperrmuster"
+    r"|(?:security|sicherheits)(?:answer|question|antwort|frage(?!b[oö]gen))"
+    r"|(?:secret|access|entry|unlock|recovery|seed|sign-?in|log-?in|watch)(?:word|phrase|number)|"
+    + re.sub(r"\\b|\[- \]\??|(?<=\w)-(?=\w)", "", rf"{_OTHER_NAMES.pattern.removeprefix('(?i)')}|{_CREDENTIAL}")
+    .replace("ß", "ss") + ")(?!(?<=key)(?:board|note))", re.I)
+
+
+def _with_whole_labels(words: str) -> str:
+    return _GLUED_LABEL.sub(lambda label: label[0] if label["name"] and len(label[0]) < 6 else " password ", words)
+
+
 def _spelled_out(filename: str) -> str:
     """The secret rules read single words. A filename glues them together and often writes "ue" for "ü"."""
-    words = re.sub(r"[._]+|(?<=[^\W\d_A-Z])(?=[A-Z])|(?<=[^\W\d_])(?=[0-9]{4})", " ", filename)
-    return re.sub("[AOUaou]e", lambda pair: unicodedata.normalize("NFC", pair[0][0] + "\u0308"), words)
+    words = re.sub(r"[._]+|(?<=[^\W\d_A-Z])(?=[A-Z])|(?<=[^\W\d_])(?=[0-9]{4})", " ", filename).casefold()
+    # The "ae" in "annaentsperrwort" is no umlaut, so the labels are also read before the umlauts.
+    words = re.sub("(?<!q)[aou]e", lambda pair: unicodedata.normalize("NFC", pair[0][0] + "\u0308"),
+                   _with_whole_labels(words))
+    return _with_whole_labels(words)
 
 
 def _selection(metadata, originals):
@@ -1750,18 +1783,18 @@ def _selection(metadata, originals):
         if key not in metadata:
             continue
         use = key == "use_attachments"
-        lines = _hint_lines(metadata[key], use=use)
+        lines = _hint_lines(metadata[key], originals, use=use)
         if lines is None or use and not lines:
             return None
         for line, continued in lines:
-            refs = list(_references(line, use=use, continued=continued))
+            refs = list(_references(line, originals, use=use, continued=continued))
             if use and not refs:
                 return None
-            for number, name, role in refs:
+            for number, role in refs:
                 if number in roles:
                     return None
                 row = originals.get(number)
-                if row is None or role is None or name is not None and name != row["filename"]:
+                if row is None or role is None:
                     if use:
                         return None
                     continue
