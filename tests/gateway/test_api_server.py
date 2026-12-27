@@ -10045,3 +10045,118 @@ class TestBackgroundOwnerResponseAlwaysTerminalizes:
             )
         finally:
             release.set()
+
+
+@pytest.mark.asyncio
+async def test_result_files_on_the_authorized_snapshot_in_either_release_order(monkeypatch):
+    from hermes_cli import owner_results
+    from tests.hermes_cli.test_owner_planning_results import _bodies, _bootstrap
+    from tests.hermes_cli.test_owner_results import _flyers
+
+    project = _bootstrap("Breakfast")
+    _flyers(project)
+    files, notes = "capabilities=result_files_v1", "capabilities=owner_results_v1"
+    config = {"gateway": {"api_server": {"owner_workspace": {"enabled": True}}}}
+    reads = []
+    read = owner_results.read_result_files
+
+    def observed(snapshot):
+        reads.append(threading.get_ident())
+        return read(snapshot)
+
+    monkeypatch.setattr(owner_results, "read_result_files", observed)
+    with patch("gateway.run._load_gateway_config", return_value=config), patch("time.time", return_value=time.time()):
+        old, unknown, repeated, oversized, before, alone, both, reverse = await _bodies(
+            project, "", files + "_extra", files + "&" + notes, files + "," + "x" * 300, notes, files,
+            files + ",owner_results_v1", notes + ",result_files_v1")
+        # Simulate the platform before the new capability name was registered.
+        with patch.object(owner_results, "RESULT_FILES_CAPABILITY", "future_token"):
+            old_files, old_both = await _bodies(project, files, notes + ",result_files_v1")
+    assert old == unknown == repeated == oversized == old_files
+    assert old_both == before
+    assert len(reads) == 3 and threading.get_ident() not in reads
+    data = json.loads(both)["data"]
+    assert data == json.loads(reverse)["data"]
+    matches = data.pop("result_files")
+    assert data == json.loads(before)["data"]
+    assert [item["work_key"] for item in matches["groups"]] == [w["work_key"] for w in data["owner_results"]["results"]]
+    assert [[(f["attachment_id"], f["role"]) for f in g["files"]] for g in matches["groups"]] == [
+        [("19", "recommended"), ("20", "recommended"), ("17", "earlier"), ("18", "earlier")],
+        [("16", "recommended"), ("14", "recommended"), ("13", "may_not_open"), ("15", "may_not_open")]]
+    assert json.loads(alone)["data"] == {**json.loads(old)["data"], "result_files": matches}
+
+
+@pytest.mark.asyncio
+async def test_result_files_with_long_notes_leave_the_gateway_responsive():
+    from tests.hermes_cli.test_owner_planning_results import _bodies, _bootstrap
+    from tests.hermes_cli.test_owner_results import _finish
+
+    project = _bootstrap("Long notes")
+    _finish(project, summary="N" * 60_000, metadata={"use_attachments": ["id 1"] * 1000})
+    _finish(project, summary="1234567890123 " * 4000, metadata={"ignore_attachments": ["id 2 " * 1000]})
+    config = {"gateway": {"api_server": {"owner_workspace": {"enabled": True}}}}
+    with patch("gateway.run._load_gateway_config", return_value=config):
+        await _bodies(project, "")
+        start = last = time.monotonic()
+        longest = 0
+        request = asyncio.create_task(_bodies(project, "capabilities=owner_results_v1,result_files_v1"))
+        while not request.done():
+            await asyncio.sleep(0.005)
+            tick = time.monotonic()
+            longest = max(longest, tick - last)
+            last = tick
+        body, = await request
+    data = json.loads(body)["data"]
+    assert len(data["owner_results"]["results"]) == 2
+    assert [group["state"] for group in data["result_files"]["groups"]] == ["unknown", "unknown"]
+    print(f"Both capabilities took {last-start:.6f}s. Longest event loop gap was {longest:.6f}s.")
+    assert longest < 0.2
+
+
+@pytest.mark.asyncio
+async def test_result_files_leave_the_files_and_the_downloads_as_they_are(adapter):
+    """A suggestion is only a read: the list of files, each download, the stored files and the board stay the same."""
+    from hermes_cli import kanban_db
+    from tests.hermes_cli.test_owner_planning_results import _board, _bootstrap
+    from tests.hermes_cli.test_owner_results import _flyers
+
+    project = _bootstrap("Breakfast")
+    first, _revised = _flyers(project)
+    with _board(project) as conn:
+        assert kanban_db.archive_task(conn, first)
+    route = f"/v1/owner-workspace/projects/{project['slug']}"
+    name = "Fruehstuecksflyer-Cafe-Anna"
+    files = {13: (".pdf", 1553), 14: (".txt", 244), 15: ("-korrigiert.pdf", 1553), 16: ("-final.pdf", 1553),
+             17: ("-v2.pdf", 1248), 18: ("-v2.txt", 172), 19: ("-v2-final.pdf", 1249), 20: ("-v2-final.txt", 173)}
+    types = {"pdf": "application/pdf", "txt": "text/plain"}
+
+    def stored():
+        folder = kanban_db.attachments_root(project["board"])
+        with _board(project) as conn:
+            return list(conn.iterdump()), {
+                path: (path.read_bytes(), path.stat().st_mtime_ns) for path in folder.rglob("*") if path.is_file()}
+
+    async def downloads(client):
+        answers = []
+        for number in files:
+            resp = await client.get(f"{route}/attachments/{number}")
+            answers.append((resp.status, await resp.read(), resp.content_type, *(
+                resp.headers[key] for key in ("Content-Disposition", "X-File-Name", "Cache-Control"))))
+        return answers
+
+    config = {"gateway": {"api_server": {"owner_workspace": {"enabled": True}}}}
+    with patch("gateway.run._load_gateway_config", return_value=config):
+        async with TestClient(TestServer(_create_app(adapter))) as client:
+            kept, before = stored(), await downloads(client)
+            plain, asked = [(await (await client.get(f"{route}/snapshot{query}")).json())["data"] for query in (
+                "", "?capabilities=owner_results_v1,result_files_v1")]
+            after = await downloads(client)
+            missing = await client.get(f"{route}/attachments/21")
+    assert before == [(200, bytes([number]) * size, types[ending[-3:]], f'attachment; filename="{name}{ending}"',
+                       name + ending, "no-store") for number, (ending, size) in files.items()]
+    assert after == before and missing.status == 404
+    assert stored() == kept and len(kept[1]) == len(files)
+    assert asked["attachments"] == plain["attachments"] and "result_files" not in plain
+    # The archived flyer keeps its downloads. Only the work that the owner still sees gets a suggestion.
+    assert [[file["attachment_id"] for file in group["files"]] for group in asked["result_files"]["groups"]] == [
+        ["19", "20", "17", "18"]]

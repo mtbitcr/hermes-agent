@@ -549,3 +549,52 @@ def test_a_value_outside_its_row_fails_the_closed_vocabulary_check(case):
     with pytest.raises(AssertionError) as failure:
         contract.check_closed_vocabularies(label, FAMILY, kind, payload)
     assert f"{label} {FAMILY}/{kind}: {where} = {value!r}" in str(failure.value)
+
+
+@pytest.mark.asyncio
+async def test_result_files_example_keeps_the_two_flyers_separate(owner, owner_payload_example):
+    from tests.hermes_cli.test_owner_results import _flyers
+
+    project = _project(owner, "Breakfast Pilot")
+    slug = _slug(owner, project)
+    _flyers({"id": project["project_id"], "board": project["board"]})
+    async with TestClient(TestServer(_app())) as client:
+        live = await _snapshot(client, slug, "work_item_v1,owner_results_v1,result_files_v1")
+    saved = owner_payload_example(FAMILY, "result_files", live)
+    for answer in (live, saved):
+        data = answer["body"]["data"]
+        files = data["result_files"]
+        assert set(files) == {"project_id", "groups", "separate", "truncated"}
+        assert files["project_id"] == data["project"]["id"]
+        assert files["separate"] == [] and files["truncated"] is False
+        tasks = {t["work_item"]["key"]: t for t in _tasks(answer)}
+        originals = {a["id"]: a for a in data["attachments"] if a["source_attachment_id"] is None}
+        assert len(files["groups"]) == len(data["owner_results"]["results"]) == 2
+        for group, result, ids, earlier in zip(files["groups"], data["owner_results"]["results"],
+                                                ("19 20 17 18", "16 14 13 15"), ("earlier", "may_not_open")):
+            assert set(group) == {"work_key", "completed_at", "source_revision", "state", "files"}
+            assert group["work_key"] == result["work_key"]
+            assert group["completed_at"] == result["completed_at"]
+            assert group["source_revision"] == tasks[group["work_key"]]["event_revision"]
+            assert group["state"] == "recommended"
+            for row, key, role in zip(group["files"], ids.split(),
+                                      ("recommended", "recommended", earlier, earlier), strict=True):
+                assert row == {"attachment_id": key, "created_at": originals[key]["created_at"], "role": role}
+
+
+@pytest.mark.asyncio
+async def test_result_files_tell_the_work_of_a_file_that_stands_apart(owner):
+    """Unfinished work has no group. The app finds the work of such a file by the same two keys."""
+    project = _project(owner, "Breakfast Pilot")
+    with contextlib.closing(kanban_db.connect(board=project["board"])) as conn:
+        card = kanban_db.create_task(conn, project_id=project["project_id"], title="Flyer", assignee="worker")
+        kanban_db.store_attachment_bytes(
+            conn, card, "draft.pdf", b"example", board=project["board"], uploaded_by="worker")
+    async with TestClient(TestServer(_app())) as client:
+        live = await _snapshot(client, _slug(owner, project), "work_item_v1,result_files_v1")
+    data = live["body"]["data"]
+    task, = _tasks(live)
+    original, = data["attachments"]
+    assert data["result_files"] == {"project_id": data["project"]["id"], "groups": [], "truncated": False, "separate": [{
+        "attachment_id": original["id"], "created_at": original["created_at"], "role": "unknown",
+        "work_key": task["work_item"]["key"], "source_revision": task["event_revision"]}]}
