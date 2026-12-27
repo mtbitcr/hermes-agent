@@ -3829,6 +3829,42 @@ def test_result_files_read_a_secret_in_a_file_name_alike_in_every_case(project, 
     assert {name: states[f"Document {number}"] for number, name in enumerate(names)} == dict.fromkeys(names, state)
 
 
+def _labels_with_two_parts():
+    """Every kind of label that has two parts, with each sign between them and a value joined to its end."""
+    spellings = (str, str.upper, str.title, lambda name: "".join(
+        letter.upper() if place % 2 else letter for place, letter in enumerate(name)))
+    labels = ("wlan schluessel", "api key", "client secret", "access token", "backup code", "tuer code", "seed phrase",
+              "security question", "login daten", "geheim nummer")
+    names = [f"{label.replace(' ', sign)}blume.txt" for label in labels for sign in ("", " ", "-", "_", ".")]
+    return [spellings[number % 4](name) for number, name in enumerate(names)]
+
+
+@pytest.mark.parametrize("entry", ["id {{1}}", "{} (id {{1}})"], ids=["id", "name"])
+@pytest.mark.parametrize("roles, names", [
+    pytest.param("unknown", """
+        SchluEssel=4711.txt WLAN-SchluEssel-Blume7Haus.txt ApiKeyblume.txt apiKEYblume.txt API_KEYBlume.txt
+        API-KEYblume.txt wlanSchluesselblume7.txt APIKEYblume.txt PassWortBlume.txt pAsSwOrT4711.txt
+        KennWort=4711.txt ToKen-4711.txt ClientSeCret4711abc.txt SEcret=4711.txt ZuGangsCode4711.txt PiN-4711.txt
+        WPa2=blume7haus.txt schlUEssel=4711.txt SchlU\u0308ssel=4711.txt SchluEsselBlume7Haus.txt
+        SCHLUESSELBlume7Haus.txt annaSchluEsselBlume7Haus.txt KeYBlume7Haus.txt PINBlume7Haus.txt
+        LoGinBlume7Haus.txt""".split(), id="capitals inside"),
+    pytest.param("unknown", _labels_with_two_parts(), id="two parts"),
+    # A word that only starts like a label is none, also behind the first part of one.
+    pytest.param({1: "recommended"}, [spelled(name) for name in """
+        Product-Keywords-2026.pdf WLAN-Keyboard-Anleitung.pdf Access_Keynote.pdf Client-Secretary-Tasks.pdf
+        API-Tokenizer-Report.pdf API_Keywords.pdf Network.Keyboard.2026.pdf WiFi-Keynote.pdf App_Secretary.pdf
+        Motor-Codierung-2026.pdf AccessKeyboard.pdf""".split()
+        for spelled in (str, str.lower, str.upper, str.swapcase)], id="harmless"),
+    pytest.param({1: "recommended"}, [spelled(name) for name in """
+        Security-Questionnaire-2026.pdf Anmelde-Datenbank.pdf Product-Keyvisual.pdf Blog_Inhalt.pdf
+        Katalog_Innenseite.pdf Log_Index.pdf Schluesseldienst.pdf""".split()
+        for spelled in (str, str.lower, str.upper, str.swapcase)], id="harmless parts"),
+])
+def test_result_files_find_a_label_with_capitals_inside_or_with_a_sign_between_its_parts(project, entry, roles, names):
+    rows = [(entry.format(name), None, roles, name) for name in names]
+    assert _read_from_workers(project, "kanban_complete", rows) == rows
+
+
 @pytest.mark.parametrize("record, states", [
     ("attached", {}),
     # The files need the finish only for its run and its place in the order. Its own words choose nothing.
@@ -3984,6 +4020,56 @@ def test_result_files_never_let_a_file_name_run_over_the_reference_that_opens_th
     assert _read_from_workers(project, handover, rows) == rows
 
 
+def _two_readings():
+    """A stored name that itself holds a whole reference with its colon, as the worker writes it with its own id."""
+    for opening in ("id {1}", "(id {1})", "ids {1}, {3}", "id {1} and id {3}", "flyer.txt (id {1})"):
+        for colon in (":", " :"):
+            name = f"{opening}{colon} draft.txt"
+            for behind in (": superseded", " : superseded", "", " superseded"):
+                yield "id {2}", f"{name} (id {{2}}){behind}", "unknown", "flyer.txt", name
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("rows", [
+    pytest.param([*_two_readings()], id="ignored"),
+    pytest.param([
+        *((f"{name} (id {{2}})", None, "unknown", other, name) for other, name in (
+            ("draft.txt", "draft.txt (id {1}) : replaces old.txt"), ("draft.txt", "draft.txt (id {1}): replaces old.txt"),
+            # The number or the name in it belongs to no file of this work.
+            ("flyer.txt", "wrong.txt (id {1}): draft.txt"), ("flyer.txt", "id 999: draft.txt"),
+            ("flyer.txt", "(id 0) : draft.txt"),
+            # It also counts in the middle and at the end of the name.
+            ("flyer.txt", "Flyer, id {1}: draft.txt"), ("flyer.txt", "ÖFFNUNG 🍰 (IDS {1}, {3}) : Café.txt"),
+            ("flyer.txt", "Flyer id {1}:"))),
+        # Nothing is suggested here, but the first file is no earlier copy for sure.
+        (None, "id {1}: draft.txt (id {2}): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {3}", "id {1}: draft.txt (id {2})", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {3}", ["id {4}: old", "id {1}\nid {1}: draft.txt (id {2}): old"], "unknown", "flyer.txt", "id {1}: draft.txt"),
+        # The line names two files by their stored names.
+        ("a.txt (id {1}) b.txt (id {2})", None, "unknown", "a.txt", "a.txt (id {1}) b.txt"),
+        # A blank too many or too few in front of the id makes the line no clearer.
+        ("id {2}", "id {1}: draft.txt(id {2}): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {2}", "id {1}: draft.txt  (id {2}): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+        ("id {2}", "id {1}: draft.txt ( ID  {2} ): superseded", "unknown", "flyer.txt", "id {1}: draft.txt"),
+    ], id="final, foreign or only mentioned"),
+    pytest.param([
+        ("id {2}", "id {1}", {1: "earlier", 2: "recommended"}, "flyer.txt", "id {1}: draft.txt"),
+        ("id {2}", "id {1}: replaced by id {2}", {1: "earlier", 2: "recommended"}, "flyer.txt", "id {1}: draft.txt"),
+        ("final.txt (id {2})", "draft.txt (id {1}) : replaced by final.txt (id {2})", {1: "earlier", 2: "recommended"}),
+        ("final.txt (id {2}) : for print", "draft.txt (id {1})  : broken", {1: "may_not_open", 2: "recommended"}),
+        ("id {1}", "wrong.pdf (id {4}) : replaced by id {1}", {1: "recommended"}),
+        # An id without a colon behind it is a part of the name.
+        ("Flyer (id {3}).pdf (id {1})", "third.txt (id {3}): old", {1: "recommended", 3: "earlier"}, "Flyer (id {3}).pdf"),
+        ("Android {1}: Café.txt (id {2})", "id {1}", {1: "earlier", 2: "recommended"}, "a.txt", "Android {1}: Café.txt"),
+        ("Flyer (A5, id {1}).txt (id {2})", "id {1}", {1: "earlier", 2: "recommended"}, "a.txt", "Flyer (A5, id {1}).txt"),
+        ("id {2}", "notes id {2}.txt (id {1}) is an older one", {2: "recommended"}, "notes id {2}.txt"),
+    ], id="one reading"),
+])
+def test_result_files_give_no_role_when_a_line_has_two_readings(project, handover, rows):
+    """A stored name can itself look like an entry. Then nothing tells the entry from the name."""
+    assert _read_from_workers(project, handover, rows) == rows
+
+
 @pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
 @pytest.mark.parametrize("entries", [
     pytest.param({
@@ -4030,6 +4116,74 @@ def test_result_files_start_no_reason_inside_a_stored_name_or_in_another_entry(p
     assert _read_from_workers(project, handover, rows) == rows
 
 
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+@pytest.mark.parametrize("entries", [
+    pytest.param({
+        "id {1}\nreplaced by\nid {2}": {1: "earlier"},
+        "draft.txt (id {1})\nnow superseded by\nfinal.txt (id {2})": {1: "earlier"},
+        "id {1}\nreplaced by\nid {2} instead: print this one": {1: "earlier"},
+        "all files except\nid {2}": {},
+        "all files\nexcept\nfinal.txt (id {2})": {},
+        "id {1}\nid {2}\nreplaced by\nid {4}": {1: "earlier", 2: "earlier"},
+        "id {1}\nreplaced by\nid {2}\nid {4}: broken": {1: "earlier", 4: "may_not_open"},
+        "id {1}\nreplaced by\n\nid {2}\nfourth.txt (id {4}) : old": {1: "earlier", 4: "earlier"},
+        "id {1}\nid {2} is the new one": {1: "earlier"},
+        "id {1}\nid {2} instead: print this one": {1: "earlier"},
+        "id {1}\nand not\nid {2}": {1: "earlier"},
+        "id {1}\nnow id {2}\nid {4}": {1: "earlier"},
+        "id {1}: old\nid {2}": {1: "earlier"},
+        "id {1}\nwrong.txt (id {2})\nid {4}": {1: "earlier"},
+        "id {1}\nid {2}, id\nid {4}": {1: "earlier"},
+        "id {1} and,\nid {2}": {1: "earlier"},
+        "old copies:\nid {1}": {},
+        "id {1}\u2028replaced by\u2028id {2}": {1: "earlier"},
+    }, id="words"),
+    pytest.param({
+        **{f"id {{1}} {sign}\nid {{2}}": {1: "earlier"} for sign in ("->", "→", "=>", "…", "/")},
+        **{f"id {{1}}\n{sign}\nid {{2}}": {1: "earlier"} for sign in ("->", "→", "=>", "…", "/", "🍰")},
+        **{f"id {{1}}\n{sign} id {{2}}\nid {{4}}": {1: "earlier"} for sign in ("->", "→", "=>", "…", "/", "and")},
+        "draft.txt (id {1}) ->\nfinal.txt (id {2})": {},
+        "->\nid {2}": {},
+    }, id="signs"),
+    pytest.param({
+        "id {1}\nreplaced by\nid {3}": "unknown",
+        "draft.txt (id {1})\nreplaced by\nthird.txt (id {3})": "unknown",
+        "id {1}\n->\nid {3}": "unknown",
+        "all files except\nid {3}": "unknown",
+    }, id="the final file"),
+    pytest.param({
+        "id {1}\nid {2}": {1: "earlier", 2: "earlier"},
+        "id {1},\nid {2} and\nid {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "id {1}\nand\nid {2}": {1: "earlier", 2: "earlier"},
+        "id {1}\n,\nid {2}, and\n\n AND \nid {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "(id {1})\nids {2}, {4}": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "draft.txt (id {1})\nfinal.txt (id {2})": {1: "earlier", 2: "earlier"},
+        "id {1}\n(id {2}) and\nfourth.txt (id {4}),": {1: "earlier", 2: "earlier", 4: "earlier"},
+        "id {1}: wrong internal index\nid {2}: draft": {1: "may_not_open", 2: "earlier"},
+        "id {1}\nid {2}: broken\nid {4}": {1: "earlier", 2: "may_not_open"},
+    }, id="a plain list"),
+])
+def test_result_files_end_a_list_at_the_first_line_that_is_more_than_a_reference(project, handover, entries):
+    """What stands between two references can say that the second one replaces the first, also on a line of its own."""
+    rows = [("id {3}", entry.replace("\n", end), roles if roles == "unknown" else {**roles, 3: "recommended"})
+            for entry, roles in entries.items() for end in ("\n", "\r\n")]
+    assert _read_from_workers(project, handover, rows) == rows
+
+
+@pytest.mark.parametrize("handover", ["kanban_complete", "kanban_request_review"])
+def test_result_files_start_each_string_with_a_new_list_and_let_only_a_plain_one_go_on(project, handover):
+    rows = [
+        ("id {3}", ["id {1}\nreplaced by\nid {2}", "id {4}"], {1: "earlier", 3: "recommended", 4: "earlier"}),
+        ("id {3}", {"a": "all files except", "b": "id {2}\nid {4}"}, {2: "earlier", 3: "recommended", 4: "earlier"}),
+        ("id {1}\nfinal.txt (id {2})\nid {3}: for print", None, dict.fromkeys((1, 2, 3), "recommended")),
+        *((use, None, "unknown") for use in (
+            "id {1}\nreplaces\nid {2}", "id {1} ->\nid {2}", "id {1}\n->\nid {2}", "id {1}\nid {2}: final\nid {3}",
+            "id {1},\nid {2}", "id {1}\nand\nid {2}", "draft.txt (id {1}) :\nfinal.txt (id {2})",
+            "all files except\nid {2}")),
+    ]
+    assert _read_from_workers(project, handover, rows) == rows
+
+
 def _makes_a_file(project, card, name, finish=kanban_db.complete_task, run=None, entry=None) -> int:
     """A run makes one file and names it as final, or writes ``entry`` instead."""
     with _board(project) as conn:
@@ -4056,6 +4210,27 @@ def _reviewer_returns(project, card, _parent) -> None:
     with _board(project) as conn:
         run = kanban_db.claim_review_task(conn, card).current_run_id
         assert kanban_db.request_changes(conn, card, reason="Bitte die Uhrzeit prüfen.", expected_run_id=run)[0]
+
+
+@pytest.mark.parametrize("name, roles", [
+    ("old", ("unknown", "earlier", "recommended")),
+    # Nothing tells whether this line is about file 1 or about the file with that name.
+    ("id 1: old", ("unknown", "unknown", "unknown")),
+])
+def test_result_files_know_the_name_of_a_file_from_an_earlier_round(project, name, roles):
+    """The list of the last round can go on behind a file that the round before it made."""
+    card = _new_card(project, "Flyer")
+    old = _makes_a_file(project, card, name, _waits_for_a_review)
+    _reviewer_returns(project, card, None)
+    with _board(project) as conn:
+        run = kanban_db.claim_task(conn, card).current_run_id
+        draft, final = (kanban_db.store_attachment_bytes(
+            conn, card, file, b"example", board=project["board"], expected_run_id=run)
+            for file in ("draft.pdf", "final.pdf"))
+        assert kanban_db.complete_task(conn, card, summary="Flyer", expected_run_id=run, metadata={
+            "use_attachments": f"id {final}", "ignore_attachments": f"{name}.pdf (id {old})\nid {draft}"})
+    group, = _files(project)["groups"]
+    assert {int(row["attachment_id"]): row["role"] for row in group["files"]} == dict(zip((old, draft, final), roles))
 
 
 def test_result_files_belong_to_the_finish_whose_text_the_note_shows(project):

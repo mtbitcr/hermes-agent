@@ -1652,13 +1652,14 @@ def _shown_title(value: Any) -> str:
 _JOIN_IDS = r"(?:,\s*(?:and\s+)?|\s+and\s+)"
 _ID_LIST = re.compile(
     rf"\b(?:ids\s+[0-9]+(?:{_JOIN_IDS}(?:id\s+)?[0-9]+)*|id\s+[0-9]+(?:{_JOIN_IDS}id\s+[0-9]+)*)", re.I)
+_WHOLE_LIST = rf"(?:{_ID_LIST.pattern}|\({_ID_LIST.pattern}\))\s*"
 # A whole list at the start of a line, up to its colon.
-_LISTED_FILES = re.compile(rf"(?:{_ID_LIST.pattern}|\({_ID_LIST.pattern}\))\s*(?=:|$)", re.I)
-_NAMED_FILE = re.compile(r"(.+?) \(id ([0-9]+)\)(?=:|$)", re.I)
-# Words behind a list start a reason also without a colon: "id 1 replaced by". An "and" can only join the next list.
-# Each part keeps what it took. Otherwise a long list without such words is tried again from every number in it.
-_REASON_BEHIND = re.compile(
-    rf"(?>{_ID_LIST.pattern}\b)[\W\d_]*+(?:and\b[\W\d_]*+)?(?!(?:and|ids?)\b)[^\W\d_]", re.I)
+_LISTED_FILES = re.compile(rf"{_WHOLE_LIST}(?=:|$)", re.I)
+_NAMED_FILE = re.compile(r"(.+?) \(id ([0-9]+)\)\s*(?=:|$)", re.I)
+_ENTRY_IN_NAME = re.compile(rf"{_WHOLE_LIST}:", re.I)
+# Everything before such an id can be a stored name, also with a blank too many or too few.
+_ID_BEHIND_NAME = re.compile(r"(?<=.)\(\s*id\s+([0-9]+)\s*\)", re.I)
+_JOINS_NEXT_LINE = re.compile(r"(?<![^\s,])and$", re.I)
 _OPENING_WARNING = re.compile(r"\b(?:may not open|does not open|broken|wrong internal index)\b", re.I)
 _DENIAL = re.compile(r"\b(?:not broken|no wrong internal index|no longer|isn't broken)\b", re.I)
 
@@ -1684,19 +1685,26 @@ def _attachment_number(digits):
     return int(digits) if len(digits) <= 19 and not digits.startswith("0") else None
 
 
-def _opening(line, originals):
-    """The reference that opens a line, and its stored name: "" for a list, None for words that are no stored name."""
+def _opening(line, names):
+    """The reference that opens a line, and its stored name: "" for a list, None for words that are no stored name.
+
+    There is no answer for a line with two readings.
+    """
+    stored = [name for place in _ID_BEHIND_NAME.finditer(line)
+              if (name := line[:place.start()].rstrip()) == names.get(_attachment_number(place[1]))]
+    # A stored name can look like an entry itself. Then nothing tells whether the line means that entry or the name.
+    if len(stored) > 1 or stored and _ENTRY_IN_NAME.search(stored[0]):
+        return None
     # The list goes first, because a file name can run across the colon behind it and take the id of the reason.
     entry = _LISTED_FILES.match(line) or _NAMED_FILE.match(line)
-    if not entry or entry.re is not _NAMED_FILE:
-        return entry, ""
-    row = originals.get(_attachment_number(entry[2]))
-    return entry, entry[1] if row is not None and row["filename"] == entry[1] else None
+    if stored:
+        return entry if entry and entry[1] == stored[0] else None, stored[0]
+    return entry, None if entry and entry.re is _NAMED_FILE else ""
 
 
-def _references(line, originals, *, use, continued=False):
+def _references(line, names, *, use, continued):
     """The numbers in a line. One without a role is only mentioned, but it still contradicts a suggestion."""
-    entry, name = _opening(line, originals)
+    entry, name = _opening(line, names)
     reason = line[entry.end():] if entry else line
     # A reason can name the copy that the worker replaced. Never select part of a line.
     if use and (not entry or re.search(r"\bids?\b", reason, re.I)):
@@ -1709,7 +1717,8 @@ def _references(line, originals, *, use, continued=False):
         yield None, "unknown"
     # Behind an earlier copy the reason names the file that replaced it. That file is no earlier copy.
     # In prose only a single list that opens the line says what the line is about.
-    clear = not continued and name is not None and (entry or len(matches) == 1 and _ID_LIST.match(line))
+    clear = not continued and name is not None and (
+        entry or not name and len(matches) == 1 and _ID_LIST.match(line))
     if entry:
         matches = [match for match in matches if match.end() <= entry.end()]
     for match in matches:
@@ -1721,7 +1730,7 @@ def _references(line, originals, *, use, continued=False):
             yield _attachment_number(digits), None if not clear else "may_not_open" if caution else "earlier"
 
 
-def _hint_lines(value, originals, *, use):
+def _hint_lines(value, names, *, use):
     if isinstance(value, str):
         value = [value]
     elif isinstance(value, dict) and len(value) <= _MAX_ENTRIES:
@@ -1731,15 +1740,23 @@ def _hint_lines(value, originals, *, use):
         return None
     lines = []
     for entry in value:
-        explained = False
-        for line in filter(None, map(str.strip, entry.splitlines())):
+        listed = True
+        for place, line in enumerate(filter(None, map(str.strip, entry.splitlines()))):
             # A worker can wrap a reason onto the next line. Its ID can name the draft that the final file replaces.
-            if use and explained:
+            # So only whole references without any other word or sign make a list that goes on in the next line.
+            if use and not listed:
                 return None
-            # A colon alone does not end that reason. The line has to open with a whole reference before its colon.
-            reference, name = _opening(line, originals)
-            lines.append((line, explained and not (reference and line[reference.end():])))
-            explained = explained or ":" in line or not name and bool(_REASON_BEHIND.search(line))
+            bare = _JOINS_NEXT_LINE.sub("", line).rstrip().removesuffix(",").rstrip()
+            opening = _opening(bare, names)
+            if opening is None:
+                return None
+            reference, name = opening
+            whole = reference and name is not None
+            alone = whole and reference.end() == len(bare)
+            # Behind the list a line counts only as an entry of its own, up to its colon.
+            continued = place and not (whole and (listed or not alone))
+            lines.append((bare if place and not use else line, continued))
+            listed = listed and (alone or place and not bare)
     return lines
 
 
@@ -1765,16 +1782,43 @@ def _with_whole_labels(words: str) -> str:
     return _GLUED_LABEL.sub(lambda label: label[0] if label["name"] and len(label[0]) < 6 else " password ", words)
 
 
-def _spelled_out(filename: str) -> str:
+# "Product keywords" and the like only start with a label of two parts.
+_NO_LABEL = re.compile(
+    r"(?<=key)(?:word|visual)|(?<=secret)ar[yi]|(?<=token)i[sz][aei]|(?<=daten)b[aä]nk|(?<=question)naire")
+# A short label counts only alone, so with capitals inside only the capital of the next word shows where it ends.
+_SHORT_LABEL = re.compile(
+    r"(?:(?<![^\W\d_])|(?<=[a-z])(?=[A-Z]))(?i:schl(?:ue|ü)ssel|pins?|puk|tan|otp|cv[vc]|key|pass|code|login|pwd?|wpa[23]?)"
+    r"(?=[A-Z][a-z]|(?<=[a-z])[A-Z])")
+
+
+def _with_joined_labels(words: str) -> str:
+    """Read the labels without the signs between their parts, so that no sign decides whether a name holds a secret."""
+    places = [place for place, letter in enumerate(words) if letter not in "- "]
+    glued = "".join(words[place] for place in places)
+    for label in reversed([*_GLUED_LABEL.finditer(glued)]):
+        if len(label[0]) > 5 and not _NO_LABEL.match(glued, label.end()):
+            words = f"{words[:places[label.start()]]} password {words[places[label.end() - 1] + 1:]}"
+    return words
+
+
+def _spelled_out(filename: str, with_labels=_with_whole_labels) -> str:
     """The secret rules read single words. A filename glues them together and often writes "ue" for "ü"."""
     words = re.sub(r"[._]+|(?<=[^\W\d_A-Z])(?=[A-Z])|(?<=[^\W\d_])(?=[0-9]{4})", " ", filename).casefold()
     # The "ae" in "annaentsperrwort" is no umlaut, so the labels are also read before the umlauts.
     words = re.sub("(?<!q)[aou]e", lambda pair: unicodedata.normalize("NFC", pair[0][0] + "\u0308"),
-                   _with_whole_labels(words))
-    return _with_whole_labels(words)
+                   with_labels(words))
+    return with_labels(words)
 
 
-def _selection(metadata, originals):
+def _file_name_holds_secret(filename: str) -> bool:
+    # A capital can start a new word or stand inside a label, so the name is also read in small letters.
+    small = filename.casefold()
+    parted = _SHORT_LABEL.sub(lambda label: f"{label[0].lower()} ", filename)
+    return any(map(_name_holds_secret, {filename, _spelled_out(filename), _spelled_out(parted), small,
+                                        _spelled_out(small), _spelled_out(small, _with_joined_labels)}))
+
+
+def _selection(metadata, originals, names):
     """Check every suggestion. An unrelated older copy cannot invalidate a verified suggestion."""
     if metadata is None:
         return None
@@ -1783,11 +1827,11 @@ def _selection(metadata, originals):
         if key not in metadata:
             continue
         use = key == "use_attachments"
-        lines = _hint_lines(metadata[key], originals, use=use)
+        lines = _hint_lines(metadata[key], names, use=use)
         if lines is None or use and not lines:
             return None
         for line, continued in lines:
-            refs = list(_references(line, originals, use=use, continued=continued))
+            refs = list(_references(line, names, use=use, continued=continued))
             if use and not refs:
                 return None
             for number, role in refs:
@@ -1804,7 +1848,7 @@ def _selection(metadata, originals):
                     if (media == "application/pdf" and filename.lower().endswith(".txt")
                             or media == "text/plain" and filename.lower().endswith(".pdf")
                             or re.search(r"\w@[\w.-]+\.\w", filename)
-                            or _name_holds_secret(filename) or _name_holds_secret(_spelled_out(filename))):
+                            or _file_name_holds_secret(filename)):
                         return None
                 roles[number] = "recommended" if use else role
     return roles
@@ -1926,7 +1970,9 @@ def _file_group(work, rows, receipts, metadata, checks, uncertain):
         if (run and event["run_id"] == run["id"] and run["claimed"] < event["id"] < work["written"][0]["id"]
                 and run["started_at"] <= row["created_at"] <= run["ended_at"] and number not in checks):
             originals[number] = row
-    roles = None if uncertain or not run else _selection(metadata.get(run["id"]), originals)
+    # A line can also name a file of an earlier round by its stored name.
+    roles = None if uncertain or not run else _selection(
+        metadata.get(run["id"]), originals, {row["id"]: row["filename"] for row in rows})
     files = []
     for row in rows:
         number = row["id"]
