@@ -2415,3 +2415,189 @@ def test_a_card_that_the_previous_version_hid_gets_no_new_try_from_its_old_answe
         )
         assert kb.specify_triage_task(conn, card, author="operator")
         assert _stop_again(conn, card) == ("triage", 3, _HIDDEN)
+
+
+# A card that is archived takes its open review follow-up along. That archive ends the answers on the follow-up too.
+
+
+def _followup(conn, project: dict, title: str = "Check the page") -> tuple[str, str]:
+    """A card that its review sent back, and the follow-up the kernel recorded for it: unlinked, started and stopped."""
+    from tests.hermes_cli.test_kanban_review_followup_resolution import _park_for_review, _vouched_followups
+
+    card, _run = _running(conn, project, title)
+    review = _park_for_review(conn, card)
+    assert kb.request_changes(conn, card, reason="Fix the boundary.", expected_run_id=review) == (True, _WORKER)
+    [followup] = _vouched_followups(conn, card)
+    assert kb.unlink_tasks(conn, card, followup) and _set_on_the_board(conn, followup, "ready")
+    assert _stop_again(conn, followup) == ("blocked", 1, "blocked")
+    return card, followup
+
+
+def _answered_followup(owner, conn, project: dict, title: str = "Check the page") -> tuple[str, str]:
+    """The owner answered the stop of the follow-up on Decisions, and the follow-up waits for a time."""
+    card, followup = _followup(conn, project, title)
+    stop = _item(owner, project, followup, owner_answer=True)["question"]["stop_ref"]
+    assert oq.accept_answer(conn, followup, stop, 1, None, owner=owner) == "resumed"
+    assert kb.schedule_task(conn, followup)
+    return card, followup
+
+
+def _archived_with(conn, card: str, followup: str) -> bool:
+    return kb.archive_task(conn, card) and kb.get_task(conn, followup).status == "archived"
+
+
+def _asks(owner, project: dict, card: str) -> tuple[dict | None, list[str]]:
+    """The question of the card on Decisions, and each line that waits for the owner on the page of its Project."""
+    item = _found(owner, card, owner_answer=True)
+    waits = ow.read_project_snapshot(owner, project["slug"], owner_waiting=True)["steward"]["decisions_needed"]
+    return item and item["question"], [wait["reason"] for wait in waits]
+
+
+# What happens to the main card, whose record names the follow-up, while the follow-up goes back to work.
+_BACK_TO_WORK = {
+    "the main card stays": lambda conn, _card, followup: _set_on_the_board(conn, followup, "ready"),
+    "the main card is deleted": lambda conn, card, followup: (
+        kb.delete_archived_task(conn, card) and _set_on_the_board(conn, followup, "ready")
+    ),
+    "the history of the main card is cleaned up": lambda conn, _card, followup: (
+        _set_on_the_board(conn, followup, "ready") and kb.gc_events(conn, older_than_seconds=-_LATER)
+    ),
+}
+
+
+@pytest.mark.parametrize("back", _BACK_TO_WORK)
+def test_the_archive_of_the_main_card_ends_the_answer_of_its_followup(owner, back):
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project)
+        assert _archived_with(conn, card, followup)
+        assert _BACK_TO_WORK[back](conn, card, followup)
+        assert kb.claim_task(conn, followup) is not None
+        with pytest.MonkeyPatch.context() as worker:
+            worker.setenv("HERMES_KANBAN_TASK", followup)
+            worker.setenv("HERMES_KANBAN_BOARD", project["board"])
+            stop = json.loads(registry.dispatch("kanban_block", {"kind": "capability", "reason": _PLAIN}))
+        newest = kb.list_events(conn, followup)[-1].kind
+        assert (stop["status"], kb.get_task(conn, followup).block_recurrences, newest) == ("triage", 2, _HIDDEN)
+    assert _asks(owner, project, followup) == (None, [])
+
+
+@pytest.mark.parametrize("other", [False, True], ids=["no archive", "the archive of another main card"])
+def test_the_answer_of_a_followup_counts_for_one_stop_while_its_main_card_is_not_archived(owner, other):
+    project = _project(owner)
+    with _board(project) as conn:
+        _card, followup = _answered_followup(owner, conn, project)
+        if other:
+            assert _archived_with(conn, *_answered_followup(owner, conn, project, "Check the form"))
+        assert kb.unblock_task(conn, followup)
+        assert _stop_again(conn, followup) == ("blocked", 2, "blocked")
+    question, waits = _asks(owner, project, followup)
+    assert (question["text"], question["choices"], waits) == (_NEXT_STEP, _NEXT_CHOICES, [_NEXT_LINE])
+
+
+def test_an_answer_after_the_archive_of_the_main_card_counts_for_the_stop_that_it_answers(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project)
+        assert _archived_with(conn, card, followup) and _set_on_the_board(conn, followup, "ready")
+        assert _failed_to_start(conn, followup)
+        stop = _item(owner, project, followup, owner_answer=True)["question"]["stop_ref"]
+        assert oq.accept_answer(conn, followup, stop, 1, None, owner=owner) == "resumed"
+        assert _stop_again(conn, followup) == ("blocked", 2, "blocked")
+
+
+@pytest.mark.parametrize(
+    ("answered", "gone", "kinds"),
+    [
+        (True, None, ["archived"]),
+        (False, None, []),
+        (True, "DELETE FROM task_events WHERE task_id = ?", []),
+    ],
+    ids=["answered", "never answered", "its history is gone"],
+)
+def test_the_archive_leaves_one_receipt_and_marks_only_a_followup_with_an_answer(owner, answered, gone, kinds):
+    """The receipt of the main card stays the newest record, so nothing on the follow-up looks later than its end."""
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project) if answered else _followup(conn, project)
+        if gone:
+            _shift(conn, gone, followup)
+        before = conn.execute("SELECT MAX(id) FROM task_events").fetchone()[0]
+        assert _archived_with(conn, card, followup)
+        written = conn.execute("SELECT task_id, kind, payload FROM task_events WHERE id > ? ORDER BY id", (before,))
+        assert [tuple(row) for row in written] == [
+            (card, "archived", None),
+            *((followup, kind, None) for kind in kinds),
+            (card, "review_followup_archived", json.dumps({"followup_task_id": followup})),
+        ]
+
+
+def test_a_card_whose_followup_was_deleted_is_archived_alone(owner):
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project)
+        assert kb.delete_task(conn, followup)
+        events, comments = _written(conn)
+        assert kb.archive_task(conn, card)
+        assert _written(conn) == (events + 1, comments)
+        assert kb.list_events(conn, card)[-1].kind == "archived"
+
+
+def _history_unreadable_from_the_archive_of(conn, followup: str) -> None:
+    """The archive reads the history once before it: which follow-ups the main card recorded."""
+    archived = []
+    conn.create_function("followup_is_archived", 0, lambda: archived.append(followup))
+    conn.execute(
+        "CREATE TEMP TRIGGER archive_fails AFTER UPDATE OF status ON main.tasks "
+        f"WHEN NEW.id = '{followup}' BEGIN SELECT followup_is_archived(); END"
+    )
+    conn.set_authorizer(
+        lambda action, table, *_rest: sqlite3.SQLITE_DENY
+        if archived and action == sqlite3.SQLITE_READ and table == "task_events" else sqlite3.SQLITE_OK
+    )
+
+
+def _event_unwritable(conn, card: str, kind: str) -> None:
+    conn.execute(
+        "CREATE TEMP TRIGGER archive_fails BEFORE INSERT ON main.task_events "
+        f"WHEN NEW.task_id = '{card}' AND NEW.kind = '{kind}' BEGIN SELECT RAISE(ABORT, 'disk fault'); END"
+    )
+
+
+_ARCHIVE_FAULTS = {
+    "the read of the answer": lambda conn, _card, followup: _history_unreadable_from_the_archive_of(conn, followup),
+    "the end of the answer": lambda conn, _card, followup: _event_unwritable(conn, followup, "archived"),
+    "the receipt": lambda conn, card, _followup: _event_unwritable(conn, card, "review_followup_archived"),
+}
+
+
+@pytest.mark.parametrize("fault", _ARCHIVE_FAULTS)
+def test_an_archive_that_cannot_end_the_answer_of_the_followup_changes_neither_card(owner, fault):
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project)
+
+        def state() -> tuple:
+            return [tuple(row) for row in conn.execute("SELECT * FROM tasks ORDER BY id")], _written(conn)
+
+        before = state()
+        _ARCHIVE_FAULTS[fault](conn, card, followup)
+        with pytest.raises(sqlite3.DatabaseError):
+            kb.archive_task(conn, card)
+        conn.set_authorizer(None)
+        conn.execute("DROP TRIGGER archive_fails")
+        assert state() == before
+        assert _archived_with(conn, card, followup)
+
+
+def test_the_answer_of_a_followup_that_the_previous_version_archived_counts_one_last_time(owner):
+    """That version left no record of the archive on the follow-up. The owner is asked once more, and then it ends."""
+    project = _project(owner)
+    with _board(project) as conn:
+        card, followup = _answered_followup(owner, conn, project)
+        assert _archived_with(conn, card, followup)
+        _shift(conn, "DELETE FROM task_events WHERE task_id = ? AND kind = 'archived'", followup)
+        assert _set_on_the_board(conn, followup, "ready")
+        assert _stop_again(conn, followup) == ("blocked", 2, "blocked")
+        assert kb.unblock_task(conn, followup)
+        assert _stop_again(conn, followup) == ("triage", 3, _HIDDEN)

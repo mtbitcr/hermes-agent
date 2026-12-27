@@ -23596,6 +23596,11 @@ def _append_event(
     """
     carrier = named_carrier(kind, payload)
     held = carrier is not None and not _parents_satisfied(conn, carrier)
+    # An archive ends the owner's answer, also on a follow-up that it takes along. The receipt stays the newest record.
+    if kind == "review_followup_archived" and payload and conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ?", (payload["followup_task_id"], ANSWERED_EVENT)
+    ).fetchone():
+        _append_event(conn, payload["followup_task_id"], "archived")
     now = int(time.time())
     pl = json.dumps(payload, ensure_ascii=False) if payload else None
     conn.execute(
