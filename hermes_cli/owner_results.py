@@ -1647,6 +1647,16 @@ def _shown_title(value: Any) -> str:
     return check_owner_text(None, "title") if hidden else title
 
 
+# One entry for each file is read right, as KANBAN_GUIDANCE (agent/prompt_builder.py) teaches the workers: the stored
+# file name with "(id 3)" behind it, for an earlier copy also a colon and a short reason. The owner decided that this
+# is enough and accepts the limits below. A suggestion or the mark of an earlier copy can be missing or wrong there:
+# - several files in one text, or a reason without a colon; a file called both final and old there can stay suggested
+# - an id in an explanation without a colon, or a reason that goes on in another line
+# - one giant entry that uses up the limit of characters that all works share; other works can lose their suggestions
+# - a stored name that itself looks like an entry, or holds a key label that the shared title rule lets through
+# - an invisible sign inside a file name; it can hide a password or a key from the check
+# - unusual capital letters and made-up spellings, in entries and in file names
+# Add no new forms or word lists for these limits.
 # Only an explicit marker starts a list. A singular marker must repeat for each number.
 # Prices, version numbers and references in the explanation without markers stay out.
 _JOIN_IDS = r"(?:,\s*(?:and\s+)?|\s+and\s+)"
